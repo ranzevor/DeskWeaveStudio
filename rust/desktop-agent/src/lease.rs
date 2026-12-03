@@ -297,6 +297,7 @@ struct ResumeFailureContext<'a> {
 #[derive(Clone)]
 struct ResumeReceipt {
     lease_id: String,
+    owner_session: String,
     request: ResumeRequestKey,
     outcome: Result<LeaseSnapshot, PlatformError>,
 }
@@ -406,9 +407,32 @@ impl CoordinatorState {
         )
     }
 
+    fn replay_resume_receipt(
+        &self,
+        key: &(String, String, String),
+        owner_session: &str,
+        request: &ResumeRequestKey,
+    ) -> Option<Result<LeaseSnapshot, PlatformError>> {
+        let receipt = self.resume_receipts.get(key)?;
+        Some(if receipt.owner_session != owner_session {
+            Err(PlatformError::new(
+                "ACCESS_DENIED",
+                "当前连接不是该桌面租约的拥有者。",
+            ))
+        } else if receipt.request != *request {
+            Err(PlatformError::new(
+                "REQUEST_CONFLICT",
+                "相同 resumeAttemptId 的恢复参数与已有收据冲突。",
+            ))
+        } else {
+            receipt.outcome.clone()
+        })
+    }
+
     fn record_resume_receipt(
         &mut self,
         key: (String, String, String),
+        owner_session: &str,
         request: ResumeRequestKey,
         outcome: Result<LeaseSnapshot, PlatformError>,
     ) -> Result<LeaseSnapshot, PlatformError> {
@@ -418,6 +442,7 @@ impl CoordinatorState {
         }
         let receipt = ResumeReceipt {
             lease_id: key.1.clone(),
+            owner_session: owner_session.to_owned(),
             request,
             outcome: outcome.clone(),
         };
@@ -3139,14 +3164,10 @@ impl LeaseCoordinator {
             lease_id.clone(),
             resume_attempt_id.clone(),
         );
-        if let Some(existing) = state.resume_receipts.get(&receipt_lookup_key) {
-            if existing.request == request_key {
-                return existing.outcome.clone();
-            }
-            return Err(PlatformError::new(
-                "REQUEST_CONFLICT",
-                "相同 resumeAttemptId 的恢复参数与已有收据冲突。",
-            ));
+        if let Some(outcome) =
+            state.replay_resume_receipt(&receipt_lookup_key, &ctx.session_id, &request_key)
+        {
+            return outcome;
         }
 
         if self.enforce_emergency_lock_locked(&mut state, desktop) {
@@ -3227,14 +3248,10 @@ impl LeaseCoordinator {
         state = self.state.lock().unwrap();
         clear_call_probe_cancel(&mut state, &lease_id, generation, pre_probe_id);
 
-        if let Some(existing) = state.resume_receipts.get(&receipt_lookup_key) {
-            if existing.request == request_key {
-                return existing.outcome.clone();
-            }
-            return Err(PlatformError::new(
-                "REQUEST_CONFLICT",
-                "相同 resumeAttemptId 的恢复参数与已有收据冲突。",
-            ));
+        if let Some(outcome) =
+            state.replay_resume_receipt(&receipt_lookup_key, &ctx.session_id, &request_key)
+        {
+            return outcome;
         }
         if self.enforce_emergency_lock_locked(&mut state, desktop) {
             ensure_lease_caller_authorized(&state, &lease_id, ctx)?;
@@ -3337,6 +3354,7 @@ impl LeaseCoordinator {
             targets: &targets,
             pause_snapshot: &pause_snapshot,
             reg: reg.as_ref(),
+            confirmation_grant: confirmation_grant.as_deref(),
             rpc_wall_start: &rpc_wall_start,
             rpc_deadline_budget,
             probe_cancel: cancel.clone(),
@@ -3364,7 +3382,12 @@ impl LeaseCoordinator {
             ResumeRestorationOutcome::Completed { resumed_pointer } => resumed_pointer,
             ResumeRestorationOutcome::FailedClean(err) => {
                 self.wait_cv.notify_all();
-                return state.record_resume_receipt(receipt_lookup_key, request_key, Err(err));
+                return state.record_resume_receipt(
+                    receipt_lookup_key,
+                    &ctx.session_id,
+                    request_key,
+                    Err(err),
+                );
             }
             ResumeRestorationOutcome::CleanupPending {
                 error,
@@ -3381,7 +3404,12 @@ impl LeaseCoordinator {
                     );
                 }
                 self.wait_cv.notify_all();
-                return state.record_resume_receipt(receipt_lookup_key, request_key, Err(error));
+                return state.record_resume_receipt(
+                    receipt_lookup_key,
+                    &ctx.session_id,
+                    request_key,
+                    Err(error),
+                );
             }
             ResumeRestorationOutcome::Uncertain { cleanup } => {
                 let res = fail_resume_uncertain_locked(
@@ -3441,6 +3469,7 @@ impl LeaseCoordinator {
         snapshot.validate()?;
         state.record_resume_receipt(
             receipt_lookup_key.clone(),
+            &ctx.session_id,
             request_key.clone(),
             Ok(snapshot.clone()),
         )?;
@@ -3516,7 +3545,12 @@ impl LeaseCoordinator {
             }));
         };
         final_snapshot.validate()?;
-        state.record_resume_receipt(receipt_lookup_key, request_key, Ok(final_snapshot))
+        state.record_resume_receipt(
+            receipt_lookup_key,
+            &ctx.session_id,
+            request_key,
+            Ok(final_snapshot),
+        )
     }
 
     fn revalidate_resume_target_state<'a>(
@@ -3530,18 +3564,9 @@ impl LeaseCoordinator {
         MutexGuard<'a, CoordinatorState>,
         Option<ResumeRestorationOutcome>,
     ) {
-        if let Some(early) = check_resume_boundary_locked(
-            self,
-            &mut state,
-            desktop,
-            check_ctx.lease_id,
-            check_ctx.generation,
-            check_ctx.reg,
-            check_ctx.rpc_wall_start,
-            check_ctx.rpc_deadline_budget,
-            check_ctx.probe_cancel.as_ref(),
-            &mut resume_guard.restored_held,
-        ) {
+        if let Some(early) =
+            check_resume_boundary_locked(self, &mut state, desktop, check_ctx, resume_guard)
+        {
             return (state, Some(early));
         }
 
@@ -3697,18 +3722,9 @@ impl LeaseCoordinator {
             reval_probe_id,
         );
 
-        if let Some(early) = check_resume_boundary_locked(
-            self,
-            &mut state,
-            desktop,
-            check_ctx.lease_id,
-            check_ctx.generation,
-            check_ctx.reg,
-            check_ctx.rpc_wall_start,
-            check_ctx.rpc_deadline_budget,
-            check_ctx.probe_cancel.as_ref(),
-            &mut resume_guard.restored_held,
-        ) {
+        if let Some(early) =
+            check_resume_boundary_locked(self, &mut state, desktop, check_ctx, resume_guard)
+        {
             return (state, Some(early));
         }
 
@@ -3731,18 +3747,9 @@ impl LeaseCoordinator {
         should_restore_pointer: bool,
         resume_guard: &mut ResumingGuard<'_>,
     ) -> (MutexGuard<'a, CoordinatorState>, ResumeRestorationOutcome) {
-        if let Some(early) = check_resume_boundary_locked(
-            self,
-            &mut state,
-            desktop,
-            check_ctx.lease_id,
-            check_ctx.generation,
-            check_ctx.reg,
-            check_ctx.rpc_wall_start,
-            check_ctx.rpc_deadline_budget,
-            check_ctx.probe_cancel.as_ref(),
-            &mut resume_guard.restored_held,
-        ) {
+        if let Some(early) =
+            check_resume_boundary_locked(self, &mut state, desktop, check_ctx, resume_guard)
+        {
             return (state, early);
         }
 
@@ -3795,6 +3802,7 @@ impl LeaseCoordinator {
                 state = self.state.lock().unwrap();
                 match move_res {
                     Ok(SubmissionOutcome::Submitted) => {
+                        resume_guard.pointer_restored = true;
                         let (next_state, early) = self.revalidate_resume_target_state(
                             state,
                             desktop,
@@ -6516,6 +6524,7 @@ struct ResumingGuard<'a> {
     generation: u64,
     restored_held: Vec<HeldInput>,
     in_flight_press: Option<HeldInput>,
+    pointer_restored: bool,
     active: bool,
 }
 
@@ -6533,6 +6542,7 @@ impl<'a> ResumingGuard<'a> {
             generation,
             restored_held: Vec::new(),
             in_flight_press: None,
+            pointer_restored: false,
             active: false,
         }
     }
@@ -6765,6 +6775,7 @@ struct ResumeCheckContext<'a> {
     targets: &'a [String],
     pause_snapshot: &'a PauseSnapshot,
     reg: Option<&'a RegisteredConfirmation>,
+    confirmation_grant: Option<&'a str>,
     rpc_wall_start: &'a Instant,
     rpc_deadline_budget: Duration,
     probe_cancel: Option<ProbeCancel>,
@@ -7026,19 +7037,16 @@ fn record_potentially_held_press(held_inputs: &mut Vec<HeldInput>, action: &Nati
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn check_resume_boundary_locked(
     coordinator: &LeaseCoordinator,
     state: &mut CoordinatorState,
     desktop: &dyn DesktopSession,
-    lease_id: &str,
-    generation: u64,
-    reg: Option<&RegisteredConfirmation>,
-    rpc_wall_start: &Instant,
-    rpc_deadline_budget: Duration,
-    probe_cancel: Option<&ProbeCancel>,
-    restored_held: &mut Vec<HeldInput>,
+    check_ctx: &ResumeCheckContext<'_>,
+    resume_guard: &mut ResumingGuard<'_>,
 ) -> Option<ResumeRestorationOutcome> {
+    let lease_id = check_ctx.lease_id;
+    let generation = check_ctx.generation;
+    let restored_held = &mut resume_guard.restored_held;
     let Some((
         l_state,
         expires_at_us,
@@ -7156,41 +7164,25 @@ fn check_resume_boundary_locked(
         });
     }
 
-    if reg.is_some_and(|r| now_us >= r.expires_at_us) {
-        let cleanup = deferred_resume_cleanup_outcome(restored_held);
-        let error = PlatformError::new(
-            "RESOURCE_DENIED",
-            "恢复确认授权已超过有效期，保持 paused 状态。",
-        );
-        return Some(if cleanup == CleanupOutcome::NotRequired {
-            ResumeRestorationOutcome::FailedClean(error)
-        } else {
-            ResumeRestorationOutcome::Uncertain { cleanup }
-        });
+    let error = if check_ctx.reg.is_some_and(|r| now_us >= r.expires_at_us) {
+        PlatformError::new("RESOURCE_DENIED", "恢复确认授权已超过有效期。")
+    } else if check_ctx
+        .probe_cancel
+        .as_ref()
+        .is_some_and(ProbeCancel::is_cancelled)
+    {
+        PlatformError::session_unavailable("恢复期间探测或会话已取消。").with_retry("afterQuery")
+    } else if check_ctx.rpc_wall_start.elapsed() >= check_ctx.rpc_deadline_budget {
+        PlatformError::new("DEADLINE_EXCEEDED", "恢复执行超出请求时限。").with_retry("afterQuery")
+    } else {
+        return None;
+    };
+    if (resume_guard.pointer_restored || !restored_held.is_empty())
+        && let Some(grant) = check_ctx.confirmation_grant
+    {
+        state.record_consumed_confirmation(grant.to_owned());
     }
-
-    if probe_cancel.is_some_and(ProbeCancel::is_cancelled) {
-        let cleanup = deferred_resume_cleanup_outcome(restored_held);
-        let error =
-            PlatformError::session_unavailable("恢复期间探测或会话已取消，保持 paused 状态。")
-                .with_retry("afterQuery");
-        return Some(if cleanup == CleanupOutcome::NotRequired {
-            ResumeRestorationOutcome::FailedClean(error)
-        } else {
-            ResumeRestorationOutcome::Uncertain { cleanup }
-        });
-    }
-
-    if rpc_wall_start.elapsed() >= rpc_deadline_budget {
-        let error = PlatformError::new(
-            "DEADLINE_EXCEEDED",
-            "恢复执行超出请求时限，保持 paused 状态。",
-        )
-        .with_retry("afterQuery");
-        return Some(rollback_resume_error(error, restored_held));
-    }
-
-    None
+    Some(rollback_resume_error(error, restored_held))
 }
 
 fn rollback_resume_error(
@@ -7541,7 +7533,7 @@ fn fail_resume_uncertain_locked(
             },
         )?;
     }
-    state.record_resume_receipt(receipt_lookup_key, request_key, Ok(snap))
+    state.record_resume_receipt(receipt_lookup_key, &ctx.session_id, request_key, Ok(snap))
 }
 
 fn current_topology_version(

@@ -10149,21 +10149,13 @@ mod tests {
         let emg_gen = scripted.emergency().trigger_lock().unwrap();
         let mv_err = h_seg.join().unwrap().unwrap_err();
         assert_eq!(mv_err.code, "RESOURCE_DENIED");
-        let _settled_first =
-            wait_for_lease_cleanup(&leases, scripted.as_ref(), &ctx, &acq.lease_id).unwrap();
+        let st1 = wait_for_lease_cleanup(&leases, scripted.as_ref(), &ctx, &acq.lease_id).unwrap();
         assert_eq!(
             scripted.inner.released_batches().last().unwrap(),
             &vec![HeldInput::Key {
                 key: "ShiftLeft".to_owned()
             }]
         );
-        let st1 = leases
-            .handle_lease_status(
-                &json_obj(json!({"leaseId": acq.lease_id})),
-                &ctx,
-                scripted.as_ref(),
-            )
-            .unwrap();
         assert_eq!(st1.state, LeaseState::Released);
         assert_eq!(st1.reason.as_deref(), Some("EMERGENCY_LOCKED"));
 
@@ -10233,21 +10225,244 @@ mod tests {
 
         let pre_err = h_pre.join().unwrap().unwrap_err();
         assert_eq!(pre_err.code, "TARGET_LOST");
+        let st2 = wait_for_lease_cleanup(&leases, scripted.as_ref(), &ctx, &acq2.lease_id).unwrap();
+        assert_eq!(
+            st2.cleanup,
+            deskweave_platform_api::CleanupOutcome::Succeeded
+        );
+        assert_eq!(scripted.inner.released_batches().len(), 2);
         assert_eq!(
             scripted.inner.released_batches().last().unwrap(),
             &vec![HeldInput::Key {
                 key: "ShiftLeft".to_owned()
             }]
         );
-        let st2 = leases
-            .handle_lease_status(
-                &json_obj(json!({"leaseId": acq2.lease_id})),
-                &ctx,
-                scripted.as_ref(),
-            )
-            .unwrap();
         assert_eq!(st2.state, LeaseState::Released);
         assert_eq!(st2.reason.as_deref(), Some("EMERGENCY_LOCKED"));
+    }
+
+    fn assert_interrupted_resume_rollback(
+        expected_error: &str,
+        interrupt: impl Fn(&ScriptedDesktop, &deskweave_platform_api::ProbeCancel),
+    ) {
+        use deskweave_platform_api::{
+            CleanupOutcome, HeldInput, LeaseState, PhysicalPoint, ProbeCancel,
+        };
+
+        for cleanup in [
+            CleanupOutcome::Succeeded,
+            CleanupOutcome::Failed,
+            CleanupOutcome::NotRequired,
+        ] {
+            let restore_key = cleanup != CleanupOutcome::NotRequired;
+            let (topology, caps) = macos_topology_and_caps();
+            let desktop = Arc::new(ScriptedDesktop::new(caps, Ok(topology)));
+            let leases = LeaseCoordinator::new();
+            leases.attach_desktop(Arc::clone(&desktop) as Arc<dyn DesktopSession>);
+            let owner = initial_ctx();
+            desktop
+                .inner
+                .register_grant("grant-a", target_desc("target-a", "2099-01-01T00:00:00Z"));
+            leases
+                .handle_target_bind(
+                    &json_obj(json!({"selectionGrant": "grant-a"})),
+                    &owner,
+                    desktop.as_ref(),
+                )
+                .unwrap();
+            let lease = leases
+                .handle_lease_acquire(
+                    &json_obj(
+                        json!({"runId": "run-rollback", "targets": ["target-a"], "waitMs": 0}),
+                    ),
+                    &owner,
+                    desktop.as_ref(),
+                    || false,
+                    5000,
+                )
+                .unwrap();
+            let (operation, expected_action) = if restore_key {
+                (
+                    json!({
+                        "id": "input", "title": "按住 Control", "action": "keyboard.down",
+                        "params": {"target": "main", "key": "ControlLeft"}, "on": {}
+                    }),
+                    NativeInputAction::KeyDown("ControlLeft".into()),
+                )
+            } else {
+                (
+                    json!({
+                        "id": "input", "title": "移动指针", "action": "pointer.move",
+                        "params": {
+                            "target": "main",
+                            "position": {"kind": "point", "space": "desktopPhysical", "x": 350, "y": 260},
+                            "durationMs": 0
+                        },
+                        "on": {}
+                    }),
+                    NativeInputAction::PointerMovePhysical(PhysicalPoint { x: 350, y: 260 }),
+                )
+            };
+            let payload_hash = compute_segment_payload_hash("target-a", &operation, None).unwrap();
+            let segment = json_obj(json!({
+                "leaseId": lease.lease_id,
+                "generation": lease.generation,
+                "segmentId": "input",
+                "payloadHash": payload_hash,
+                "targetToken": "target-a",
+                "operation": operation
+            }));
+            leases
+                .handle_segment_submit(&segment, &owner, desktop.as_ref(), 5000)
+                .unwrap();
+            let snapshot = leases
+                .handle_lease_pause(
+                    &json_obj(json!({"leaseId": lease.lease_id, "generation": lease.generation})),
+                    &owner,
+                    desktop.as_ref(),
+                    5000,
+                )
+                .unwrap()
+                .pause_snapshot
+                .unwrap();
+            let plan_hash = "a".repeat(64);
+            let grant = crate::lease::RegisteredConfirmation {
+                owner_workspace: owner.workspace_id.clone(),
+                lease_id: lease.lease_id.clone(),
+                pause_id: snapshot.pause_id.clone(),
+                agent_epoch: owner.agent_epoch.clone(),
+                generation: lease.generation,
+                checkpoint_hash: snapshot.checkpoint_hash.clone(),
+                resume_plan_hash: plan_hash.clone(),
+                restore_target_token: snapshot.input_target_token.clone(),
+                pointer_to_restore: (!restore_key).then(|| snapshot.pointer.clone()),
+                expires_at_us: desktop.clock().now_us() + 1_000,
+            };
+            leases
+                .register_confirmation("resume-grant", grant.clone())
+                .unwrap();
+            let request = json_obj(json!({
+                "leaseId": lease.lease_id,
+                "generation": lease.generation,
+                "pauseId": snapshot.pause_id,
+                "resumeAttemptId": "resume-once",
+                "resumePlanHash": plan_hash,
+                "confirmationGrant": "resume-grant"
+            }));
+            let submitted_before = desktop.inner.submitted_actions().len();
+            let releases_before = desktop.inner.released_batches().len();
+            desktop.inner.set_cleanup_outcome(cleanup);
+            let cancel = ProbeCancel::new();
+            let (probing, gate) = if restore_key {
+                desktop.gate_pointer_interruptible_on(1)
+            } else {
+                // The first two checks precede pointer dispatch. The third follows it.
+                desktop.gate_verify_interruptible_on(3)
+            };
+            let error = thread::scope(|scope| {
+                let resume = scope.spawn(|| {
+                    leases.handle_lease_resume_with_context(
+                        &request,
+                        &owner,
+                        desktop.as_ref(),
+                        Instant::now() + Duration::from_secs(5),
+                        Some(cancel.clone()),
+                    )
+                });
+                probing.recv_timeout(Duration::from_secs(2)).unwrap();
+                let submitted = desktop.inner.submitted_actions();
+                assert_eq!(submitted.len(), submitted_before + 1);
+                assert_eq!(submitted.last().unwrap().1, expected_action);
+                interrupt(&desktop, &cancel);
+                let (open, changed) = &*gate;
+                *open.lock().unwrap() = true;
+                changed.notify_all();
+                resume.join().unwrap().unwrap_err()
+            });
+            assert_eq!(error.code, expected_error);
+            let settled =
+                wait_for_lease_cleanup(&leases, desktop.as_ref(), &owner, &lease.lease_id).unwrap();
+            assert_eq!(settled.cleanup, cleanup);
+            if cleanup == CleanupOutcome::Failed {
+                assert_eq!(settled.state, LeaseState::Uncertain);
+                assert!(settled.pause_snapshot.is_none());
+            } else {
+                assert_eq!(settled.state, LeaseState::Paused);
+                assert_eq!(settled.pause_snapshot.as_ref(), Some(&snapshot));
+            }
+            let released = desktop.inner.released_batches();
+            assert_eq!(released.len(), releases_before + usize::from(restore_key));
+            if restore_key {
+                assert_eq!(
+                    released.last().unwrap().as_slice(),
+                    &[HeldInput::Key {
+                        key: "ControlLeft".into()
+                    }]
+                );
+            }
+            let replay = leases.handle_lease_resume(&request, &owner, desktop.as_ref(), 5000);
+            assert_eq!(replay.unwrap_err(), error);
+            let observer = make_ctx("observer", &owner.workspace_id);
+            let mut conflicting_request = request.clone();
+            conflicting_request.insert("resumePlanHash".into(), json!("b".repeat(64)));
+            for query in [&request, &conflicting_request] {
+                let denied = leases
+                    .handle_lease_resume(query, &observer, desktop.as_ref(), 5000)
+                    .unwrap_err();
+                assert_eq!(denied.code, "ACCESS_DENIED");
+            }
+
+            let mut retry = request.clone();
+            retry.insert("resumeAttemptId".into(), json!("resume-again"));
+            if cleanup != CleanupOutcome::Failed {
+                let denied = leases
+                    .handle_lease_resume(&retry, &owner, desktop.as_ref(), 5000)
+                    .unwrap_err();
+                assert_eq!(denied.code, "RESOURCE_DENIED");
+            }
+            assert_eq!(
+                desktop.inner.submitted_actions().len(),
+                submitted_before + 1
+            );
+            assert_eq!(desktop.inner.released_batches(), released);
+
+            if cleanup != CleanupOutcome::Failed {
+                leases
+                    .register_confirmation(
+                        "fresh-grant",
+                        crate::lease::RegisteredConfirmation {
+                            expires_at_us: desktop.clock().now_us() + 1_000,
+                            ..grant
+                        },
+                    )
+                    .unwrap();
+                retry.insert("confirmationGrant".into(), json!("fresh-grant"));
+                let resumed = leases
+                    .handle_lease_resume(&retry, &owner, desktop.as_ref(), 5000)
+                    .unwrap();
+                assert_eq!(resumed.state, LeaseState::Active);
+                assert_eq!(
+                    resumed.last_resume_attempt_id.as_deref(),
+                    Some("resume-again")
+                );
+                let submitted = desktop.inner.submitted_actions();
+                assert_eq!(submitted.len(), submitted_before + 2);
+                assert_eq!(submitted.last().unwrap().1, expected_action);
+                assert_eq!(desktop.inner.released_batches(), released);
+            }
+        }
+    }
+
+    #[test]
+    fn expired_confirmation_rolls_back_partial_resume() {
+        assert_interrupted_resume_rollback("RESOURCE_DENIED", |desktop, _| {
+            desktop.inner.fake_clock().advance_us(1_000);
+        });
+    }
+
+    #[test]
+    fn cancelled_probe_rolls_back_partial_resume() {
+        assert_interrupted_resume_rollback("SESSION_UNAVAILABLE", |_, cancel| cancel.cancel());
     }
 
     #[test]
@@ -17146,9 +17361,25 @@ mod tests {
             );
 
             let submitted_before_replay = scripted.inner.submitted_actions().len();
-            for (id, hash, expected_code) in [
-                ("pptr-replay", plan_hash.clone(), "DEADLINE_EXCEEDED"),
-                ("pptr-conflict", "4".repeat(64), "REQUEST_CONFLICT"),
+            for (id, attempt, hash, expected_code) in [
+                (
+                    "pptr-replay",
+                    "att-post-ptr",
+                    plan_hash.clone(),
+                    "DEADLINE_EXCEEDED",
+                ),
+                (
+                    "pptr-conflict",
+                    "att-post-ptr",
+                    "4".repeat(64),
+                    "REQUEST_CONFLICT",
+                ),
+                (
+                    "pptr-reuse-grant",
+                    "att-new-with-old-grant",
+                    plan_hash.clone(),
+                    "RESOURCE_DENIED",
+                ),
             ] {
                 let reply = send_and_recv(
                     &mut c_reader,
@@ -17159,7 +17390,7 @@ mod tests {
                         "method": "lease.resume", "deadlineMs": 5000,
                         "params": {
                             "leaseId": lid, "generation": lgen, "pauseId": snap.pause_id,
-                            "resumeAttemptId": "att-post-ptr", "resumePlanHash": hash,
+                            "resumeAttemptId": attempt, "resumePlanHash": hash,
                             "confirmationGrant": "grant-pptr-res"
                         }
                     }),
