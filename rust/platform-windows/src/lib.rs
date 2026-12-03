@@ -1,10 +1,10 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 
 use deskweave_platform_api::{
     BackendKind, CapabilitySnapshot, CaptureSource, CredentialStore, DesktopSession,
     DisplayTopology, EmergencyControl, FeatureSet, FeatureStatus, InputClock, InputEmitter,
-    InputRecorder, MAX_SAFE_INT, PlatformArch, PlatformError, PlatformOs, TargetBinding,
-    TopologyCoverage, TrajectoryVersion, UnimplementedPorts,
+    InputRecorder, MAX_SAFE_INT, PausePoint, PlatformArch, PlatformError, PlatformOs,
+    ProbeDeadline, TargetBinding, TopologyCoverage, TrajectoryVersion, UnimplementedPorts,
 };
 
 pub const BACKEND_VERSION: &str = "0.1.0";
@@ -17,22 +17,28 @@ pub struct WindowsSessionFacts {
 
 impl WindowsSessionFacts {
     pub fn probe() -> Self {
+        Self::probe_with_deadline(&ProbeDeadline::unlimited())
+            .expect("unlimited Windows session probe cannot fail")
+    }
+
+    fn probe_with_deadline(probe: &ProbeDeadline) -> Result<Self, PlatformError> {
         #[cfg(windows)]
         {
-            probe_windows_session()
+            probe_windows_session(probe)
         }
         #[cfg(not(windows))]
         {
-            Self {
+            probe.check()?;
+            Ok(Self {
                 interactive_session: false,
                 desktop_name: None,
-            }
+            })
         }
     }
 }
 
 #[cfg(windows)]
-fn probe_windows_session() -> WindowsSessionFacts {
+fn probe_windows_session(probe: &ProbeDeadline) -> Result<WindowsSessionFacts, PlatformError> {
     use std::ffi::c_void;
 
     const UOI_FLAGS: u32 = 1;
@@ -61,8 +67,23 @@ fn probe_windows_session() -> WindowsSessionFacts {
         ) -> i32;
     }
 
+    struct DesktopGuard(*mut c_void);
+
+    impl Drop for DesktopGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: This guard owns the handle returned by OpenInputDesktop.
+                unsafe {
+                    let _ = CloseDesktop(self.0);
+                }
+            }
+        }
+    }
+
+    probe.check()?;
     // Read-only query on the current process window station; never closes the returned handle.
     let winsta = unsafe { GetProcessWindowStation() };
+    probe.check()?;
     let winsta_visible = if winsta.is_null() {
         false
     } else {
@@ -72,6 +93,7 @@ fn probe_windows_session() -> WindowsSessionFacts {
             flags: 0,
         };
         let mut needed = 0_u32;
+        probe.check()?;
         let ok = unsafe {
             GetUserObjectInformationW(
                 winsta,
@@ -81,27 +103,38 @@ fn probe_windows_session() -> WindowsSessionFacts {
                 &raw mut needed,
             )
         };
+        probe.check()?;
         ok != 0 && (flags.flags & WSF_VISIBLE) != 0
     };
 
     if !winsta_visible {
-        return WindowsSessionFacts {
+        probe.check()?;
+        return Ok(WindowsSessionFacts {
             interactive_session: false,
             desktop_name: None,
-        };
+        });
     }
 
     // Read-only check of the active input desktop; fails on UAC/Winlogon secure desktop or locked/disconnected sessions.
+    probe.check()?;
     let desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
+    let desktop_guard = if desktop.is_null() {
+        None
+    } else {
+        Some(DesktopGuard(desktop))
+    };
+    probe.check()?;
     if desktop.is_null() {
-        return WindowsSessionFacts {
+        return Ok(WindowsSessionFacts {
             interactive_session: false,
             desktop_name: None,
-        };
+        });
     }
+    let desktop_guard = desktop_guard.expect("non-null desktop handle has an owner");
 
     let mut name_buf = [0_u16; 128];
     let mut needed = 0_u32;
+    probe.check()?;
     let ok = unsafe {
         GetUserObjectInformationW(
             desktop,
@@ -111,9 +144,8 @@ fn probe_windows_session() -> WindowsSessionFacts {
             &raw mut needed,
         )
     };
-    unsafe {
-        let _ = CloseDesktop(desktop);
-    }
+    drop(desktop_guard);
+    probe.check()?;
 
     let desktop_name = if ok != 0 {
         let len = name_buf
@@ -125,10 +157,10 @@ fn probe_windows_session() -> WindowsSessionFacts {
         Some(String::new())
     };
 
-    WindowsSessionFacts {
+    Ok(WindowsSessionFacts {
         interactive_session: true,
         desktop_name,
-    }
+    })
 }
 
 pub fn build_capabilities(
@@ -157,34 +189,102 @@ pub fn build_capabilities(
 struct TrackedWindowsState {
     last_facts: Option<WindowsSessionFacts>,
     generation: u64,
-    invalidated: bool,
+    invalidation_revision: u64,
+    applied_invalidation_revision: u64,
 }
 
-type WindowsProbeFn = Box<dyn Fn() -> WindowsSessionFacts + Send + Sync>;
+type WindowsProbeFn =
+    Box<dyn Fn(&ProbeDeadline) -> Result<WindowsSessionFacts, PlatformError> + Send + Sync>;
+
+struct ProbeGate {
+    active: Mutex<bool>,
+    changed: Arc<Condvar>,
+}
+
+struct ProbeGateGuard<'a> {
+    gate: &'a ProbeGate,
+}
+
+impl ProbeGate {
+    fn new() -> Self {
+        Self {
+            active: Mutex::new(false),
+            changed: Arc::new(Condvar::new()),
+        }
+    }
+
+    fn acquire(&self, probe: &ProbeDeadline) -> Result<ProbeGateGuard<'_>, PlatformError> {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *active {
+            active = probe
+                .wait_while(&self.changed, active, |active| *active)
+                .map_err(|(_, error)| error)?;
+        }
+        probe.check()?;
+        *active = true;
+        Ok(ProbeGateGuard { gate: self })
+    }
+}
+
+impl Drop for ProbeGateGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .gate
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = false;
+        self.gate.changed.notify_all();
+    }
+}
 
 pub struct WindowsBackend {
     arch: PlatformArch,
     probe: WindowsProbeFn,
+    probe_gate: ProbeGate,
     state: Mutex<TrackedWindowsState>,
     ports: UnimplementedPorts,
 }
 
 impl WindowsBackend {
     pub fn detect() -> Self {
-        Self::with_probe(PlatformArch::current(), WindowsSessionFacts::probe)
+        Self::with_deadline_probe(
+            PlatformArch::current(),
+            WindowsSessionFacts::probe_with_deadline,
+        )
     }
 
     pub fn with_probe(
         arch: PlatformArch,
         probe: impl Fn() -> WindowsSessionFacts + Send + Sync + 'static,
     ) -> Self {
+        Self::with_deadline_probe(arch, move |deadline| {
+            deadline.check()?;
+            let facts = probe();
+            deadline.check()?;
+            Ok(facts)
+        })
+    }
+
+    pub fn with_deadline_probe(
+        arch: PlatformArch,
+        probe: impl Fn(&ProbeDeadline) -> Result<WindowsSessionFacts, PlatformError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
         Self {
             arch,
             probe: Box::new(probe),
+            probe_gate: ProbeGate::new(),
             state: Mutex::new(TrackedWindowsState {
                 last_facts: None,
                 generation: 1,
-                invalidated: false,
+                invalidation_revision: 0,
+                applied_invalidation_revision: 0,
             }),
             ports: UnimplementedPorts::new(PlatformOs::Windows),
         }
@@ -200,28 +300,50 @@ impl WindowsBackend {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.invalidated = true;
+        state.invalidation_revision = state.invalidation_revision.saturating_add(1);
     }
 
-    fn refresh(&self) -> (WindowsSessionFacts, u64) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let facts = (self.probe)();
-        match &state.last_facts {
-            None => {
-                state.last_facts = Some(facts.clone());
-                state.invalidated = false;
+    fn refresh_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<(WindowsSessionFacts, u64), PlatformError> {
+        let _probe_guard = self.probe_gate.acquire(probe)?;
+        loop {
+            probe.check()?;
+            let seen_invalidation_revision = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .invalidation_revision;
+
+            // The native probe runs without the state mutex held.
+            let facts = (self.probe)(probe)?;
+            probe.check()?;
+
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            probe.check()?;
+            if state.invalidation_revision != seen_invalidation_revision {
+                drop(state);
+                continue;
             }
-            Some(prev) if *prev != facts || state.invalidated => {
-                state.generation = state.generation.saturating_add(1).min(MAX_SAFE_INT);
-                state.last_facts = Some(facts.clone());
-                state.invalidated = false;
+
+            let invalidated = state.applied_invalidation_revision != seen_invalidation_revision;
+            match &state.last_facts {
+                None => {
+                    state.last_facts = Some(facts.clone());
+                }
+                Some(prev) if *prev != facts || invalidated => {
+                    state.generation = state.generation.saturating_add(1).min(MAX_SAFE_INT);
+                    state.last_facts = Some(facts.clone());
+                }
+                Some(_) => {}
             }
-            Some(_) => {}
+            state.applied_invalidation_revision = seen_invalidation_revision;
+            return Ok((facts, state.generation));
         }
-        (facts, state.generation)
     }
 }
 
@@ -243,12 +365,31 @@ impl DesktopSession for WindowsBackend {
     }
 
     fn capabilities(&self) -> CapabilitySnapshot {
-        let (facts, generation) = self.refresh();
+        let (facts, generation) = self
+            .refresh_with_deadline(&ProbeDeadline::unlimited())
+            .expect("unlimited Windows capability probe cannot fail");
         build_capabilities(self.arch, &facts, generation)
     }
 
+    fn capabilities_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<CapabilitySnapshot, PlatformError> {
+        let (facts, generation) = self.refresh_with_deadline(probe)?;
+        probe.check()?;
+        Ok(build_capabilities(self.arch, &facts, generation))
+    }
+
     fn topology(&self) -> Result<DisplayTopology, PlatformError> {
-        let (facts, _) = self.refresh();
+        self.topology_with_deadline(&ProbeDeadline::unlimited())
+    }
+
+    fn topology_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<DisplayTopology, PlatformError> {
+        let (facts, _) = self.refresh_with_deadline(probe)?;
+        probe.check()?;
         if facts.interactive_session {
             Err(PlatformError::capability_not_implemented(
                 "Windows 原生显示拓扑枚举尚未实现。",
@@ -258,6 +399,16 @@ impl DesktopSession for WindowsBackend {
                 "当前进程不在可交互 Windows 桌面会话中。",
             ))
         }
+    }
+
+    fn pointer_position_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<PausePoint, PlatformError> {
+        probe.check()?;
+        let res = self.pointer_position();
+        probe.check()?;
+        res
     }
 
     fn clock(&self) -> &dyn InputClock {

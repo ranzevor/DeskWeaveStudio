@@ -4,6 +4,7 @@
 
 ### 新增
 
+- 接入桌面租约、暂停检查点与输入段控制（`rust/platform-api`、`rust/desktop-agent`、`python/deskweave`）：提供 RFC 8785 JCS 规范化编码与 FIPS 180-4 SHA-256 摘要、五次最小加加速度平滑指针运动与累计取整守恒、组合键正序按下与逆序释放、会话级单活动租约与有界 FIFO 等待队列、2 秒单调时钟心跳、连接断开自动释放、持有输入台账、实时暂停检查点及 `target.bind`、`lease.acquire`、`lease.renew`、`lease.release`、`lease.pause`、`lease.status`、`lease.resume`、`segment.submit`、`segment.status` 跨进程 RPC。
 - 建立 Rust 平台端口与四类桌面后端边界（`rust/platform-api`、`platform-windows`、`platform-macos`、`platform-linux-x11`、`platform-linux-wayland`）：提供 10 类端口抽象、12 项平台能力语义校验、2D 可逆仿射变换、Trajectory 1.0/1.1 与跨屏回放兼容校验、只读会话探测与可控内存替身；Rust Agent 接入服务端 `session` 绑定、1MiB 严格 JSON 控制信封路由及 `desktop.capabilities` / `desktop.topology`；Engine 扩展 `platform-capabilities-v1` / `display-coordinates-v1` 协商并注册公开方法 `system.capabilities`。
 - 完善 Rust Desktop Agent 跨 Engine 共享接入：原生多客户端监听（Windows 登录 SID DACL 命名管道与 Linux/macOS 私有 Unix socket）、`agent.json` 原子发现发布、连接优先并发首启、Ed25519 + HMAC 双向接入认证与 `idle_grace` 原子排空退出。
 - 增加 Rust Desktop Agent 连接基础：受控启动、原生对端核验、登录会话独占、存活探测和实例更换。
@@ -27,6 +28,10 @@
 
 ### 修复
 
+- macOS 原生探测容量达到上限时，公开同步探测返回 `DESKTOP_BUSY`，能力查询报告 `BACKEND_UNAVAILABLE` 而不 panic；SessionProbeCache 按 revision 条件提交，避免旧 refresh 覆盖较新的 session observation。
+- 会话工作线程准入使用原子比较交换，容量上限在并发竞争下保持严格；探测容量恢复回归使用实际附加的执行对象。
+- `lease.release` 将原生输入释放调度到独立有界清理执行器，先返回 `Uncertain/Pending`，清理完成后按租约身份与代次更新状态；清理执行期间不持有租约全局状态锁，失败或未入队时可查询并重试。
+- Rust 与 Python 对齐 RFC 3339 时间戳的大小写标记、数值时区偏移及任意长度小数秒解析，期限比较统一到纳秒精度。
 - POSIX 启动锁使用排他创建与已有文件打开，处理 macOS 并发首次创建失败；多个宿主共享同一锁文件并保留文件内容与身份检查。
 
 - Windows 共享发现记录在存在并发读取句柄时仍可原子替换，已有读取保留原记录，新打开读取新记录。

@@ -1,13 +1,17 @@
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use deskweave_platform_api::{
     BackendKind, CapabilitySnapshot, CaptureSource, CredentialStore, DesktopSession,
     DisplayTopology, EmergencyControl, FeatureReason, FeatureSet, FeatureState, FeatureStatus,
-    InputClock, InputEmitter, InputRecorder, MAX_SAFE_INT, NextAction, PlatformArch, PlatformError,
-    PlatformOs, TargetBinding, TopologyCoverage, TrajectoryVersion, UnimplementedPorts,
+    InputClock, InputEmitter, InputRecorder, MAX_SAFE_INT, NextAction, PausePoint, PlatformArch,
+    PlatformError, PlatformOs, ProbeCancel, ProbeDeadline, TargetBinding, TopologyCoverage,
+    TrajectoryVersion, UnimplementedPorts,
 };
 
 pub const BACKEND_VERSION: &str = "0.1.0";
+const LIVE_SESSION_PROBE_TTL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MacOsSessionFacts {
@@ -115,38 +119,90 @@ impl MacOsPermissionTracker {
 }
 
 impl MacOsRawProbe {
-    pub fn probe() -> Self {
+    pub fn probe() -> Result<Self, PlatformError> {
+        Self::probe_with_executor(&NativeProbeExecutor::shared())
+    }
+
+    fn probe_with_executor(executor: &NativeProbeExecutor) -> Result<Self, PlatformError> {
+        executor.run(&ProbeDeadline::unlimited(), Self::probe_with_deadline)
+    }
+
+    fn probe_with_deadline(probe: &ProbeDeadline) -> Result<Self, PlatformError> {
         #[cfg(target_os = "macos")]
         {
-            probe_macos_raw()
+            probe_macos_raw(probe)
         }
         #[cfg(not(target_os = "macos"))]
         {
-            Self {
+            probe.check()?;
+            Ok(Self {
                 graphical_session: false,
                 screen_recording: false,
                 input_monitoring: false,
                 accessibility: false,
-            }
+            })
         }
     }
 }
 
 impl MacOsSessionFacts {
-    pub fn probe() -> Self {
-        Self {
-            graphical_session: MacOsRawProbe::probe().graphical_session,
+    pub fn probe() -> Result<Self, PlatformError> {
+        Self::probe_with_executor(&NativeProbeExecutor::shared())
+    }
+
+    fn probe_with_executor(executor: &NativeProbeExecutor) -> Result<Self, PlatformError> {
+        executor.run(&ProbeDeadline::unlimited(), Self::probe_with_deadline)
+    }
+
+    fn probe_with_deadline(probe: &ProbeDeadline) -> Result<Self, PlatformError> {
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Self {
+                graphical_session: probe_macos_graphical_session(probe)?,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            probe.check()?;
+            Ok(Self {
+                graphical_session: false,
+            })
         }
     }
 }
 
 #[cfg(target_os = "macos")]
-fn probe_macos_raw() -> MacOsRawProbe {
+fn probe_macos_graphical_session(probe: &ProbeDeadline) -> Result<bool, PlatformError> {
     use std::ffi::c_void;
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGSessionCopyCurrentDictionary() -> *const c_void;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(value: *const c_void);
+    }
+
+    probe.check()?;
+    // Read-only WindowServer session query; never triggers any TCC privacy prompt.
+    let dict = unsafe { CGSessionCopyCurrentDictionary() };
+    if dict.is_null() {
+        probe.check()?;
+        Ok(false)
+    } else {
+        // Release the returned CoreFoundation object before observing cancellation.
+        unsafe { CFRelease(dict) };
+        probe.check()?;
+        Ok(true)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_raw(probe: &ProbeDeadline) -> Result<MacOsRawProbe, PlatformError> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
         fn CGPreflightScreenCaptureAccess() -> u8;
         fn CGPreflightListenEventAccess() -> u8;
     }
@@ -156,38 +212,31 @@ fn probe_macos_raw() -> MacOsRawProbe {
         fn AXIsProcessTrusted() -> u8;
     }
 
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFRelease(value: *const c_void);
-    }
-
-    // Read-only WindowServer session query; never triggers any TCC privacy prompt.
-    let dict = unsafe { CGSessionCopyCurrentDictionary() };
-    let graphical_session = if dict.is_null() {
-        false
-    } else {
-        unsafe { CFRelease(dict) };
-        true
-    };
+    let graphical_session = probe_macos_graphical_session(probe)?;
     if !graphical_session {
-        return MacOsRawProbe {
+        return Ok(MacOsRawProbe {
             graphical_session: false,
             screen_recording: false,
             input_monitoring: false,
             accessibility: false,
-        };
+        });
     }
 
-    // All three TCC preflights are strictly read-only and never open a system consent dialog.
+    // Each synchronous TCC query is bracketed by the caller's deadline/cancellation checks.
+    probe.check()?;
     let screen_recording = unsafe { CGPreflightScreenCaptureAccess() != 0 };
+    probe.check()?;
     let input_monitoring = unsafe { CGPreflightListenEventAccess() != 0 };
+    probe.check()?;
     let accessibility = unsafe { AXIsProcessTrusted() != 0 };
-    MacOsRawProbe {
+    probe.check()?;
+
+    Ok(MacOsRawProbe {
         graphical_session: true,
         screen_recording,
         input_monitoring,
         accessibility,
-    }
+    })
 }
 
 pub fn project_permission(grant: PermissionGrant) -> FeatureStatus {
@@ -246,17 +295,351 @@ pub fn build_capabilities(
     }
 }
 
+fn build_backend_unavailable_capabilities(
+    arch: PlatformArch,
+    generation: u64,
+) -> CapabilitySnapshot {
+    CapabilitySnapshot {
+        os: PlatformOs::Macos,
+        arch,
+        backend: BackendKind::MacosQuartz,
+        backend_version: BACKEND_VERSION.to_owned(),
+        generation,
+        topology_version: None,
+        topology_coverage: TopologyCoverage::Unknown,
+        trajectory_versions: vec![TrajectoryVersion::V1_0, TrajectoryVersion::V1_1],
+        features: FeatureSet::all(FeatureStatus::unsupported(
+            FeatureReason::BackendUnavailable,
+            NextAction::None,
+        )),
+    }
+}
+
 struct TrackedMacOsState {
     last_state: Option<MacOsProbeState>,
     generation: u64,
-    invalidated: bool,
+    invalidation_revision: u64,
+    applied_invalidation_revision: u64,
 }
 
-type MacOsProbeFn = Box<dyn Fn() -> MacOsProbeState + Send + Sync>;
+type MacOsProbeFn =
+    Arc<dyn Fn(&ProbeDeadline) -> Result<MacOsProbeState, PlatformError> + Send + Sync>;
+type MacOsSessionProbeFn = Arc<dyn Fn(&ProbeDeadline) -> Result<bool, PlatformError> + Send + Sync>;
+
+const MAX_MACOS_NATIVE_PROBE_WORKERS: usize = 4;
+
+struct NativeProbeSlotGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for NativeProbeSlotGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct NativeProbeCancelOnExitGuard {
+    cancel: Option<ProbeCancel>,
+}
+
+impl NativeProbeCancelOnExitGuard {
+    fn new(cancel: ProbeCancel) -> Self {
+        Self {
+            cancel: Some(cancel),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.cancel = None;
+    }
+}
+
+impl Drop for NativeProbeCancelOnExitGuard {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.cancel();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct NativeProbeExecutor {
+    active: Arc<AtomicUsize>,
+}
+
+impl NativeProbeExecutor {
+    fn new() -> Self {
+        Self {
+            active: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn shared() -> Self {
+        static SHARED: OnceLock<NativeProbeExecutor> = OnceLock::new();
+        SHARED.get_or_init(Self::new).clone()
+    }
+
+    #[cfg(test)]
+    fn active_workers(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    fn reserve(&self) -> Result<NativeProbeSlotGuard, PlatformError> {
+        let mut active = self.active.load(Ordering::Acquire);
+        loop {
+            if active >= MAX_MACOS_NATIVE_PROBE_WORKERS {
+                return Err(
+                    PlatformError::new("DESKTOP_BUSY", "macOS 原生探测执行数量达到上限。")
+                        .with_retry("afterQuery"),
+                );
+            }
+            match self.active.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(NativeProbeSlotGuard {
+                        active: Arc::clone(&self.active),
+                    });
+                }
+                Err(next) => active = next,
+            }
+        }
+    }
+
+    fn run<T: Send + 'static>(
+        &self,
+        probe: &ProbeDeadline,
+        f: impl FnOnce(&ProbeDeadline) -> Result<T, PlatformError> + Send + 'static,
+    ) -> Result<T, PlatformError> {
+        probe.check()?;
+        let slot = self.reserve()?;
+        let worker_probe = probe.child();
+        let mut exit_cancel = NativeProbeCancelOnExitGuard::new(
+            worker_probe
+                .cancel
+                .clone()
+                .expect("child probe always carries a ProbeCancel"),
+        );
+        let result = Arc::new(Mutex::new(None::<Result<T, PlatformError>>));
+        let wait_cv = Arc::new(Condvar::new());
+        let worker_result = Arc::clone(&result);
+        let worker_cv = Arc::clone(&wait_cv);
+        let spawn_result = std::thread::Builder::new()
+            .name("deskweave-macos-native-probe".to_owned())
+            .spawn(move || {
+                let worker_slot = slot;
+                let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    worker_probe.check()?;
+                    let result = f(&worker_probe);
+                    worker_probe.check()?;
+                    result
+                }))
+                .unwrap_or_else(|_| {
+                    Err(PlatformError::new(
+                        "INTERNAL_ERROR",
+                        "macOS 原生探测工作线程异常中止。",
+                    ))
+                });
+                *worker_result
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
+                drop(worker_slot);
+                worker_cv.notify_all();
+            });
+        if spawn_result.is_err() {
+            return Err(PlatformError::new(
+                "INTERNAL_ERROR",
+                "无法启动 macOS 原生探测工作线程。",
+            ));
+        }
+
+        let mut guard = result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(value) = guard.take() {
+                probe.check()?;
+                exit_cancel.disarm();
+                return value;
+            }
+            guard = match probe.wait_while(&wait_cv, guard, |result| result.is_none()) {
+                Ok(next) => next,
+                Err((_, error)) => return Err(error),
+            };
+        }
+    }
+}
+
+struct ProbeGate {
+    active: Mutex<bool>,
+    changed: Arc<Condvar>,
+}
+
+struct ProbeGateGuard<'a> {
+    gate: &'a ProbeGate,
+}
+
+impl ProbeGate {
+    fn new() -> Self {
+        Self {
+            active: Mutex::new(false),
+            changed: Arc::new(Condvar::new()),
+        }
+    }
+
+    fn acquire(&self, probe: &ProbeDeadline) -> Result<ProbeGateGuard<'_>, PlatformError> {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *active {
+            active = probe
+                .wait_while(&self.changed, active, |active| *active)
+                .map_err(|(_, error)| error)?;
+        }
+        probe.check()?;
+        *active = true;
+        Ok(ProbeGateGuard { gate: self })
+    }
+}
+
+impl Drop for ProbeGateGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .gate
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = false;
+        self.gate.changed.notify_all();
+    }
+}
+
+struct SessionProbeCacheEntry {
+    revision: u64,
+    cached: Option<(bool, Instant)>,
+}
+
+struct SessionProbeCache {
+    ttl: Option<Duration>,
+    entry: Mutex<SessionProbeCacheEntry>,
+}
+
+impl SessionProbeCache {
+    fn disabled() -> Self {
+        Self {
+            ttl: None,
+            entry: Mutex::new(SessionProbeCacheEntry {
+                revision: 0,
+                cached: None,
+            }),
+        }
+    }
+
+    fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            ttl: Some(ttl),
+            entry: Mutex::new(SessionProbeCacheEntry {
+                revision: 0,
+                cached: None,
+            }),
+        }
+    }
+
+    fn clear(&self) {
+        let mut entry = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entry.revision = entry.revision.saturating_add(1);
+        entry.cached = None;
+    }
+
+    fn revision(&self) -> u64 {
+        self.entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .revision
+    }
+
+    fn record_if_revision(&self, expected_revision: u64, graphical_session: bool) -> bool {
+        if self.ttl.is_none() {
+            return true;
+        }
+        let mut entry = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entry.revision != expected_revision {
+            return false;
+        }
+        entry.revision = entry.revision.saturating_add(1);
+        entry.cached = Some((graphical_session, Instant::now()));
+        true
+    }
+
+    fn get_or_probe(
+        &self,
+        session_probe: &MacOsSessionProbeFn,
+        probe: &ProbeDeadline,
+        gate: &ProbeGate,
+        executor: &NativeProbeExecutor,
+    ) -> Result<bool, PlatformError> {
+        let _probe_guard = gate.acquire(probe)?;
+        let Some(ttl) = self.ttl else {
+            let session_probe = Arc::clone(session_probe);
+            return executor.run(probe, move |probe| session_probe(probe));
+        };
+
+        loop {
+            probe.check()?;
+            let (revision, cached) = {
+                let entry = self
+                    .entry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (
+                    entry.revision,
+                    entry
+                        .cached
+                        .filter(|(_, at)| at.elapsed() < ttl)
+                        .map(|(cached, _)| cached),
+                )
+            };
+            if let Some(cached) = cached {
+                probe.check()?;
+                return Ok(cached);
+            }
+
+            let session_probe = Arc::clone(session_probe);
+            let live = executor.run(probe, move |probe| session_probe(probe))?;
+            probe.check()?;
+            let mut entry = self
+                .entry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if entry.revision != revision {
+                drop(entry);
+                continue;
+            }
+            entry.revision = entry.revision.saturating_add(1);
+            entry.cached = Some((live, Instant::now()));
+            return Ok(live);
+        }
+    }
+}
 
 pub struct MacOsBackend {
     arch: PlatformArch,
     probe: MacOsProbeFn,
+    probe_gate: ProbeGate,
+    session_probe_gate: ProbeGate,
+    session_probe: Option<MacOsSessionProbeFn>,
+    session_cache: SessionProbeCache,
+    native_probe_executor: NativeProbeExecutor,
     state: Mutex<TrackedMacOsState>,
     ports: UnimplementedPorts,
 }
@@ -264,29 +647,108 @@ pub struct MacOsBackend {
 impl MacOsBackend {
     pub fn detect() -> Self {
         let tracker = Mutex::new(MacOsPermissionTracker::new());
-        Self::with_probe(PlatformArch::current(), move || {
-            let raw = MacOsRawProbe::probe();
-            tracker
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .observe(raw)
-        })
+        Self::with_deadline_session_probe(
+            PlatformArch::current(),
+            move |probe| {
+                let raw = MacOsRawProbe::probe_with_deadline(probe)?;
+                probe.check()?;
+                Ok(tracker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .observe(raw))
+            },
+            |probe| {
+                MacOsSessionFacts::probe_with_deadline(probe).map(|facts| facts.graphical_session)
+            },
+            LIVE_SESSION_PROBE_TTL,
+        )
     }
-
     pub fn with_probe(
         arch: PlatformArch,
         probe: impl Fn() -> MacOsProbeState + Send + Sync + 'static,
     ) -> Self {
+        Self::with_deadline_probe(arch, move |deadline| {
+            deadline.check()?;
+            let state = probe();
+            deadline.check()?;
+            Ok(state)
+        })
+    }
+
+    pub fn with_deadline_probe(
+        arch: PlatformArch,
+        probe: impl Fn(&ProbeDeadline) -> Result<MacOsProbeState, PlatformError> + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_deadline_probe_and_executor(arch, probe, NativeProbeExecutor::shared())
+    }
+
+    fn with_deadline_probe_and_executor(
+        arch: PlatformArch,
+        probe: impl Fn(&ProbeDeadline) -> Result<MacOsProbeState, PlatformError> + Send + Sync + 'static,
+        native_probe_executor: NativeProbeExecutor,
+    ) -> Self {
         Self {
             arch,
-            probe: Box::new(probe),
+            probe: Arc::new(probe),
+            probe_gate: ProbeGate::new(),
+            session_probe_gate: ProbeGate::new(),
+            session_probe: None,
+            session_cache: SessionProbeCache::disabled(),
+            native_probe_executor,
             state: Mutex::new(TrackedMacOsState {
                 last_state: None,
                 generation: 1,
-                invalidated: false,
+                invalidation_revision: 0,
+                applied_invalidation_revision: 0,
             }),
             ports: UnimplementedPorts::new(PlatformOs::Macos),
         }
+    }
+
+    pub fn with_deadline_session_probe(
+        arch: PlatformArch,
+        probe: impl Fn(&ProbeDeadline) -> Result<MacOsProbeState, PlatformError> + Send + Sync + 'static,
+        session_probe: impl Fn(&ProbeDeadline) -> Result<bool, PlatformError> + Send + Sync + 'static,
+        cache_ttl: Duration,
+    ) -> Self {
+        let mut backend = Self::with_deadline_probe(arch, probe);
+        backend.session_probe = Some(Arc::new(session_probe));
+        backend.session_cache = SessionProbeCache::with_ttl(cache_ttl);
+        backend
+    }
+
+    #[cfg(test)]
+    fn with_isolated_executor(mut self) -> Self {
+        self.native_probe_executor = NativeProbeExecutor::new();
+        self
+    }
+
+    #[cfg(test)]
+    fn with_session_probe(
+        arch: PlatformArch,
+        probe: impl Fn() -> MacOsProbeState + Send + Sync + 'static,
+        session_probe: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        let mut backend = Self::with_probe(arch, probe).with_isolated_executor();
+        backend.session_probe = Some(Arc::new(move |probe| {
+            probe.check()?;
+            let live = session_probe();
+            probe.check()?;
+            Ok(live)
+        }));
+        backend
+    }
+
+    #[cfg(test)]
+    fn with_cached_session_probe(
+        arch: PlatformArch,
+        probe: impl Fn() -> MacOsProbeState + Send + Sync + 'static,
+        session_probe: impl Fn() -> bool + Send + Sync + 'static,
+        ttl: Duration,
+    ) -> Self {
+        let mut backend = Self::with_session_probe(arch, probe, session_probe);
+        backend.session_cache = SessionProbeCache::with_ttl(ttl);
+        backend
     }
 
     pub fn with_raw_probe(
@@ -321,28 +783,60 @@ impl MacOsBackend {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.invalidated = true;
+        state.invalidation_revision = state.invalidation_revision.saturating_add(1);
+        self.session_cache.clear();
     }
 
-    fn refresh(&self) -> (MacOsProbeState, u64) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let probed = (self.probe)();
-        match state.last_state {
-            None => {
-                state.last_state = Some(probed);
-                state.invalidated = false;
+    fn refresh_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<(MacOsProbeState, u64), PlatformError> {
+        let _probe_guard = self.probe_gate.acquire(probe)?;
+        loop {
+            probe.check()?;
+            let seen_session_cache_revision = self.session_cache.revision();
+            let seen_invalidation_revision = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .invalidation_revision;
+
+            // The native probe runs without the state mutex held.
+            let probe_fn = Arc::clone(&self.probe);
+            let probed = self
+                .native_probe_executor
+                .run(probe, move |probe| probe_fn(probe))?;
+            probe.check()?;
+
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            probe.check()?;
+            if state.invalidation_revision != seen_invalidation_revision {
+                drop(state);
+                continue;
             }
-            Some(prev) if prev != probed || state.invalidated => {
-                state.generation = state.generation.saturating_add(1).min(MAX_SAFE_INT);
-                state.last_state = Some(probed);
-                state.invalidated = false;
+
+            let invalidated = state.applied_invalidation_revision != seen_invalidation_revision;
+            match state.last_state {
+                None => {
+                    state.last_state = Some(probed);
+                }
+                Some(prev) if prev != probed || invalidated => {
+                    state.generation = state.generation.saturating_add(1).min(MAX_SAFE_INT);
+                    state.last_state = Some(probed);
+                }
+                Some(_) => {}
             }
-            Some(_) => {}
+            state.applied_invalidation_revision = seen_invalidation_revision;
+            // Do not replace a newer session observation committed after this refresh began.
+            self.session_cache.record_if_revision(
+                seen_session_cache_revision,
+                probed.session.graphical_session,
+            );
+            return Ok((probed, state.generation));
         }
-        (probed, state.generation)
     }
 }
 
@@ -364,13 +858,60 @@ impl DesktopSession for MacOsBackend {
     }
 
     fn capabilities(&self) -> CapabilitySnapshot {
-        let (probed, generation) = self.refresh();
-        build_capabilities(self.arch, probed.session, probed.permissions, generation)
+        match self.refresh_with_deadline(&ProbeDeadline::unlimited()) {
+            Ok((probed, generation)) => {
+                build_capabilities(self.arch, probed.session, probed.permissions, generation)
+            }
+            Err(_) => {
+                let generation = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .generation;
+                build_backend_unavailable_capabilities(self.arch, generation)
+            }
+        }
+    }
+
+    fn capabilities_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<CapabilitySnapshot, PlatformError> {
+        let (probed, generation) = self.refresh_with_deadline(probe)?;
+        probe.check()?;
+        Ok(build_capabilities(
+            self.arch,
+            probed.session,
+            probed.permissions,
+            generation,
+        ))
     }
 
     fn topology(&self) -> Result<DisplayTopology, PlatformError> {
-        let (probed, _) = self.refresh();
-        if probed.session.graphical_session {
+        self.topology_with_deadline(&ProbeDeadline::unlimited())
+    }
+
+    fn topology_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<DisplayTopology, PlatformError> {
+        probe.check()?;
+        let graphical_session = match &self.session_probe {
+            Some(session_probe) => self.session_cache.get_or_probe(
+                session_probe,
+                probe,
+                &self.session_probe_gate,
+                &self.native_probe_executor,
+            )?,
+            None => {
+                self.refresh_with_deadline(probe)?
+                    .0
+                    .session
+                    .graphical_session
+            }
+        };
+        probe.check()?;
+        if graphical_session {
             Err(PlatformError::capability_not_implemented(
                 "macOS 原生显示拓扑枚举尚未实现。",
             ))
@@ -379,6 +920,15 @@ impl DesktopSession for MacOsBackend {
                 "当前进程不在活动 macOS 图形会话中。",
             ))
         }
+    }
+    fn pointer_position_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<PausePoint, PlatformError> {
+        probe.check()?;
+        let res = self.pointer_position();
+        probe.check()?;
+        res
     }
 
     fn clock(&self) -> &dyn InputClock {
@@ -454,7 +1004,8 @@ mod tests {
                 input_monitoring: PermissionGrant::Granted,
                 accessibility: PermissionGrant::Granted,
             },
-        );
+        )
+        .with_isolated_executor();
         let h_caps = headless.capabilities();
         h_caps.validate().unwrap();
         assert!(
@@ -477,7 +1028,8 @@ mod tests {
         }));
         let reader = Arc::clone(&raw);
         let backend =
-            MacOsBackend::with_raw_probe(PlatformArch::Arm64, move || *reader.lock().unwrap());
+            MacOsBackend::with_raw_probe(PlatformArch::Arm64, move || *reader.lock().unwrap())
+                .with_isolated_executor();
 
         // Step 1: All three TCC permissions initially missing -> permissionRequired, generation 1.
         let c1 = backend.capabilities();
@@ -568,7 +1120,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_backend_serializes_concurrent_raw_probes_and_recovers_from_poison() {
+    fn macos_backend_serializes_concurrent_raw_probes_and_recovers_after_probe_failure() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex, mpsc};
         use std::thread;
@@ -591,9 +1143,8 @@ mod tests {
         let calls_p = Arc::clone(&calls);
         let panic_p = Arc::clone(&panic_next);
         let release_p = Arc::clone(&release_rx);
-        let backend = Arc::new(MacOsBackend::with_raw_probe(
-            PlatformArch::Arm64,
-            move || {
+        let backend = Arc::new(
+            MacOsBackend::with_raw_probe(PlatformArch::Arm64, move || {
                 assert!(
                     !in_probe_p.swap(true, Ordering::SeqCst),
                     "concurrent macOS TCC probe overlapped outside lock"
@@ -617,14 +1168,15 @@ mod tests {
                     release_p.lock().unwrap().recv().unwrap();
                 }
                 snapshot
-            },
-        ));
+            })
+            .with_isolated_executor(),
+        );
 
         let b1 = Arc::clone(&backend);
         let t1 = thread::spawn(move || b1.capabilities());
         entered_rx.recv().unwrap();
 
-        // Revoke Accessibility while Thread 1 holds the state lock inside the initial granted probe.
+        // Revoke Accessibility while Thread 1 is inside the initial granted probe.
         raw.lock().unwrap().accessibility = false;
         let b2 = Arc::clone(&backend);
         let t2 = thread::spawn(move || b2.capabilities());
@@ -647,12 +1199,20 @@ mod tests {
         );
         assert_eq!(backend.capabilities().generation, 2);
 
-        // Poison recovery preserves ever-granted Denied state and recovers cleanly.
+        // A transient native-probe panic degrades capabilities without panicking the caller.
         panic_next.store(true, Ordering::SeqCst);
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.capabilities()))
-                .is_err()
+        let unavailable = backend.capabilities();
+        unavailable.validate().unwrap();
+        assert_eq!(
+            unavailable.features.input_keyboard.state,
+            FeatureState::Unsupported
         );
+        assert_eq!(
+            unavailable.features.input_keyboard.reason,
+            FeatureReason::BackendUnavailable
+        );
+
+        // A subsequent refresh retains the previously observed permission history.
         backend.invalidate();
         let recovered = backend.capabilities();
         assert_eq!(recovered.generation, 3);
@@ -660,6 +1220,135 @@ mod tests {
             recovered.features.input_keyboard.state,
             FeatureState::Denied
         );
+    }
+
+    #[test]
+    fn macos_topology_uses_lightweight_session_probe_without_tcc_calls() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let full_probe_calls = Arc::new(AtomicUsize::new(0));
+        let graphical_session = Arc::new(AtomicBool::new(true));
+
+        let full_probe_calls_p = Arc::clone(&full_probe_calls);
+        let graphical_p = Arc::clone(&graphical_session);
+        let graphical_s = Arc::clone(&graphical_session);
+        let backend = MacOsBackend::with_session_probe(
+            PlatformArch::Arm64,
+            move || {
+                full_probe_calls_p.fetch_add(1, Ordering::SeqCst);
+                MacOsProbeState {
+                    session: MacOsSessionFacts {
+                        graphical_session: graphical_p.load(Ordering::SeqCst),
+                    },
+                    permissions: MacOsPermissionFacts {
+                        screen_recording: PermissionGrant::Missing,
+                        input_monitoring: PermissionGrant::Missing,
+                        accessibility: PermissionGrant::Missing,
+                    },
+                }
+            },
+            move || graphical_s.load(Ordering::SeqCst),
+        );
+
+        assert_eq!(
+            backend.topology().unwrap_err().code,
+            "CAPABILITY_NOT_IMPLEMENTED"
+        );
+        graphical_session.store(false, Ordering::SeqCst);
+        assert_eq!(backend.topology().unwrap_err().code, "SESSION_UNAVAILABLE");
+        graphical_session.store(true, Ordering::SeqCst);
+        assert_eq!(
+            backend.topology().unwrap_err().code,
+            "CAPABILITY_NOT_IMPLEMENTED"
+        );
+        assert_eq!(full_probe_calls.load(Ordering::SeqCst), 0);
+
+        let caps = backend.capabilities();
+        caps.validate().unwrap();
+        assert_eq!(full_probe_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn macos_live_session_cache_reuses_within_ttl_and_clears_on_invalidate() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let session_probe_calls = Arc::new(AtomicUsize::new(0));
+        let graphical_session = Arc::new(AtomicBool::new(true));
+
+        let graphical_p = Arc::clone(&graphical_session);
+        let calls_s = Arc::clone(&session_probe_calls);
+        let graphical_s = Arc::clone(&graphical_session);
+        let backend = MacOsBackend::with_cached_session_probe(
+            PlatformArch::Arm64,
+            move || MacOsProbeState {
+                session: MacOsSessionFacts {
+                    graphical_session: graphical_p.load(Ordering::SeqCst),
+                },
+                permissions: MacOsPermissionFacts {
+                    screen_recording: PermissionGrant::Missing,
+                    input_monitoring: PermissionGrant::Missing,
+                    accessibility: PermissionGrant::Missing,
+                },
+            },
+            move || {
+                calls_s.fetch_add(1, Ordering::SeqCst);
+                graphical_s.load(Ordering::SeqCst)
+            },
+            Duration::from_millis(200),
+        );
+
+        assert_eq!(
+            backend.topology().unwrap_err().code,
+            "CAPABILITY_NOT_IMPLEMENTED"
+        );
+        assert_eq!(
+            backend.topology().unwrap_err().code,
+            "CAPABILITY_NOT_IMPLEMENTED"
+        );
+        assert_eq!(session_probe_calls.load(Ordering::SeqCst), 1);
+
+        graphical_session.store(false, Ordering::SeqCst);
+        backend.invalidate();
+        assert_eq!(backend.topology().unwrap_err().code, "SESSION_UNAVAILABLE");
+        assert_eq!(session_probe_calls.load(Ordering::SeqCst), 2);
+
+        let short_calls = Arc::new(AtomicUsize::new(0));
+        let short_session = Arc::new(AtomicBool::new(true));
+        let short_p = Arc::clone(&short_session);
+        let short_calls_s = Arc::clone(&short_calls);
+        let short_s = Arc::clone(&short_session);
+        let short_backend = MacOsBackend::with_cached_session_probe(
+            PlatformArch::Arm64,
+            move || MacOsProbeState {
+                session: MacOsSessionFacts {
+                    graphical_session: short_p.load(Ordering::SeqCst),
+                },
+                permissions: MacOsPermissionFacts {
+                    screen_recording: PermissionGrant::Missing,
+                    input_monitoring: PermissionGrant::Missing,
+                    accessibility: PermissionGrant::Missing,
+                },
+            },
+            move || {
+                short_calls_s.fetch_add(1, Ordering::SeqCst);
+                short_s.load(Ordering::SeqCst)
+            },
+            Duration::from_millis(15),
+        );
+
+        assert_eq!(
+            short_backend.topology().unwrap_err().code,
+            "CAPABILITY_NOT_IMPLEMENTED"
+        );
+        assert_eq!(short_calls.load(Ordering::SeqCst), 1);
+
+        short_session.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(
+            short_backend.topology().unwrap_err().code,
+            "SESSION_UNAVAILABLE"
+        );
+        assert_eq!(short_calls.load(Ordering::SeqCst), 2);
     }
 
     #[cfg(target_os = "macos")]
@@ -675,5 +1364,409 @@ mod tests {
                 .iter()
                 .all(|(_, s)| s.state != FeatureState::Available)
         );
+        assert!(matches!(
+            backend.topology().unwrap_err().code,
+            "CAPABILITY_NOT_IMPLEMENTED" | "SESSION_UNAVAILABLE"
+        ));
+    }
+
+    #[test]
+    fn macos_native_probe_executor_bounds_unresponsive_calls_and_recovers() {
+        let executor = NativeProbeExecutor::new();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
+        let mut callers = Vec::new();
+
+        for _ in 0..MAX_MACOS_NATIVE_PROBE_WORKERS {
+            let executor = executor.clone();
+            let release = Arc::clone(&release);
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            let started = Arc::clone(&started);
+            callers.push(std::thread::spawn(move || {
+                let deadline =
+                    ProbeDeadline::new(Some(Instant::now() + Duration::from_secs(2)), None);
+                executor.run(&deadline, move |_probe| {
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(current, Ordering::SeqCst);
+                    started.fetch_add(1, Ordering::SeqCst);
+                    let (lock, changed) = &*release;
+                    let mut released = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    while !*released {
+                        released = changed
+                            .wait(released)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(true)
+                })
+            }));
+        }
+
+        let start_deadline = Instant::now() + Duration::from_secs(2);
+        while started.load(Ordering::SeqCst) < MAX_MACOS_NATIVE_PROBE_WORKERS
+            && Instant::now() < start_deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            MAX_MACOS_NATIVE_PROBE_WORKERS
+        );
+
+        for caller in callers {
+            let error = caller.join().unwrap().unwrap_err();
+            assert_eq!(error.code, "DEADLINE_EXCEEDED");
+        }
+        assert_eq!(executor.active_workers(), MAX_MACOS_NATIVE_PROBE_WORKERS);
+
+        let overflow = executor.run(
+            &ProbeDeadline::new(Some(Instant::now() + Duration::from_secs(1)), None),
+            |_| Ok(false),
+        );
+        assert_eq!(overflow.unwrap_err().code, "DESKTOP_BUSY");
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            MAX_MACOS_NATIVE_PROBE_WORKERS
+        );
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            MAX_MACOS_NATIVE_PROBE_WORKERS
+        );
+
+        assert_eq!(
+            MacOsRawProbe::probe_with_executor(&executor)
+                .unwrap_err()
+                .code,
+            "DESKTOP_BUSY"
+        );
+        assert_eq!(
+            MacOsSessionFacts::probe_with_executor(&executor)
+                .unwrap_err()
+                .code,
+            "DESKTOP_BUSY"
+        );
+
+        let probed_state = MacOsProbeState {
+            session: MacOsSessionFacts {
+                graphical_session: true,
+            },
+            permissions: MacOsPermissionFacts {
+                screen_recording: PermissionGrant::Granted,
+                input_monitoring: PermissionGrant::Granted,
+                accessibility: PermissionGrant::Granted,
+            },
+        };
+        let backend = MacOsBackend::with_deadline_probe_and_executor(
+            PlatformArch::Arm64,
+            move |probe| {
+                probe.check()?;
+                Ok(probed_state)
+            },
+            executor.clone(),
+        );
+        let unavailable = backend.capabilities();
+        unavailable.validate().unwrap();
+        assert_eq!(
+            unavailable.features.input_keyboard.state,
+            FeatureState::Unsupported
+        );
+        assert_eq!(
+            unavailable.features.input_keyboard.reason,
+            FeatureReason::BackendUnavailable
+        );
+
+        {
+            let (lock, changed) = &*release;
+            *lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            changed.notify_all();
+        }
+
+        let recovery_deadline = Instant::now() + Duration::from_secs(2);
+        while executor.active_workers() != 0 && Instant::now() < recovery_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(executor.active_workers(), 0);
+
+        let _raw = MacOsRawProbe::probe_with_executor(&executor).unwrap();
+        let _session = MacOsSessionFacts::probe_with_executor(&executor).unwrap();
+        let recovered_capabilities = backend.capabilities();
+        recovered_capabilities.validate().unwrap();
+        assert_eq!(
+            recovered_capabilities.features.input_keyboard.state,
+            FeatureState::Unimplemented
+        );
+
+        let recovered = executor
+            .run(
+                &ProbeDeadline::new(Some(Instant::now() + Duration::from_secs(1)), None),
+                |_| Ok(42_u8),
+            )
+            .unwrap();
+        assert_eq!(recovered, 42);
+    }
+
+    #[test]
+    fn macos_capability_refresh_allows_invalidation_while_native_probe_is_blocked() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_probe = Arc::clone(&release);
+        let block_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let block_probe = Arc::clone(&block_once);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_probe = Arc::clone(&calls);
+        let facts = MacOsProbeState {
+            session: MacOsSessionFacts {
+                graphical_session: true,
+            },
+            permissions: MacOsPermissionFacts {
+                screen_recording: PermissionGrant::Granted,
+                input_monitoring: PermissionGrant::Granted,
+                accessibility: PermissionGrant::Granted,
+            },
+        };
+        let executor = NativeProbeExecutor::new();
+        let backend = Arc::new(MacOsBackend::with_deadline_probe_and_executor(
+            PlatformArch::Arm64,
+            move |probe| {
+                probe.check()?;
+                calls_probe.fetch_add(1, Ordering::SeqCst);
+                if block_probe.swap(false, Ordering::SeqCst) {
+                    started_tx.send(()).unwrap();
+                    let (lock, changed) = &*release_probe;
+                    let mut released = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    while !*released {
+                        released = changed
+                            .wait(released)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                }
+                probe.check()?;
+                Ok(facts)
+            },
+            executor,
+        ));
+
+        assert_eq!(backend.capabilities().generation, 1);
+        block_once.store(true, Ordering::SeqCst);
+
+        let refresh_backend = Arc::clone(&backend);
+        let refresh = std::thread::spawn(move || {
+            refresh_backend.capabilities_with_deadline(&ProbeDeadline::new(
+                Some(Instant::now() + Duration::from_secs(5)),
+                None,
+            ))
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("capability probe did not enter the blocking substitute");
+
+        let (invalidate_tx, invalidate_rx) = std::sync::mpsc::channel();
+        let invalidate_backend = Arc::clone(&backend);
+        let invalidate = std::thread::spawn(move || {
+            invalidate_backend.invalidate();
+            invalidate_tx.send(()).unwrap();
+        });
+        let invalidation_completed = invalidate_rx
+            .recv_timeout(Duration::from_millis(250))
+            .is_ok();
+
+        {
+            let (lock, changed) = &*release;
+            *lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            changed.notify_all();
+        }
+
+        let refreshed = refresh.join().unwrap().unwrap();
+        invalidate.join().unwrap();
+        assert!(
+            invalidation_completed,
+            "invalidate() waited for the blocked native capability probe"
+        );
+        assert_eq!(refreshed.generation, 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        refreshed.validate().unwrap();
+    }
+
+    #[test]
+    fn macos_session_cache_invalidation_discards_in_flight_probe_result() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release_probe = Arc::clone(&release);
+        let calls_probe = Arc::clone(&calls);
+        let facts = MacOsProbeState {
+            session: MacOsSessionFacts {
+                graphical_session: true,
+            },
+            permissions: MacOsPermissionFacts {
+                screen_recording: PermissionGrant::Granted,
+                input_monitoring: PermissionGrant::Granted,
+                accessibility: PermissionGrant::Granted,
+            },
+        };
+        let backend = Arc::new(
+            MacOsBackend::with_deadline_session_probe(
+                PlatformArch::Arm64,
+                move |probe| {
+                    probe.check()?;
+                    Ok(facts)
+                },
+                move |_probe| {
+                    let call = calls_probe.fetch_add(1, Ordering::SeqCst) + 1;
+                    if call == 1 {
+                        started_tx.send(()).unwrap();
+                        let (lock, changed) = &*release_probe;
+                        let mut released = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        while !*released {
+                            released = changed
+                                .wait(released)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                },
+                Duration::from_secs(60),
+            )
+            .with_isolated_executor(),
+        );
+
+        let backend_for_call = Arc::clone(&backend);
+        let call = std::thread::spawn(move || {
+            backend_for_call.topology_with_deadline(&ProbeDeadline::new(
+                Some(Instant::now() + Duration::from_secs(5)),
+                None,
+            ))
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("uninterruptible session probe did not start");
+
+        let (invalidate_tx, invalidate_rx) = std::sync::mpsc::channel();
+        let backend_for_invalidate = Arc::clone(&backend);
+        let invalidate_call = std::thread::spawn(move || {
+            backend_for_invalidate.invalidate();
+            invalidate_tx.send(()).unwrap();
+        });
+        invalidate_rx
+            .recv_timeout(Duration::from_millis(250))
+            .expect("cache invalidation waited for the uninterruptible probe");
+        invalidate_call.join().unwrap();
+        {
+            let (lock, changed) = &*release;
+            *lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            changed.notify_all();
+        }
+
+        assert_eq!(
+            call.join().unwrap().unwrap_err().code,
+            "SESSION_UNAVAILABLE"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.topology().unwrap_err().code, "SESSION_UNAVAILABLE");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn macos_session_cache_rejects_older_refresh_after_newer_session_observation() {
+        let (refresh_started_tx, refresh_started_rx) = std::sync::mpsc::channel();
+        let refresh_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_probe = Arc::clone(&refresh_release);
+        let old_state = MacOsProbeState {
+            session: MacOsSessionFacts {
+                graphical_session: false,
+            },
+            permissions: MacOsPermissionFacts {
+                screen_recording: PermissionGrant::Missing,
+                input_monitoring: PermissionGrant::Missing,
+                accessibility: PermissionGrant::Missing,
+            },
+        };
+        let session_calls = Arc::new(AtomicUsize::new(0));
+        let session_calls_probe = Arc::clone(&session_calls);
+        let backend = Arc::new(
+            MacOsBackend::with_deadline_session_probe(
+                PlatformArch::Arm64,
+                move |_probe| {
+                    refresh_started_tx.send(()).unwrap();
+                    let (lock, changed) = &*release_probe;
+                    let mut released = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    while !*released {
+                        released = changed
+                            .wait(released)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    Ok(old_state)
+                },
+                move |probe| {
+                    probe.check()?;
+                    session_calls_probe.fetch_add(1, Ordering::SeqCst);
+                    Ok(true)
+                },
+                Duration::from_secs(60),
+            )
+            .with_isolated_executor(),
+        );
+
+        let refresh_backend = Arc::clone(&backend);
+        let refresh = std::thread::spawn(move || {
+            refresh_backend.capabilities_with_deadline(&ProbeDeadline::new(
+                Some(Instant::now() + Duration::from_secs(5)),
+                None,
+            ))
+        });
+        refresh_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("older capability refresh did not start");
+
+        assert_eq!(
+            backend
+                .topology_with_deadline(&ProbeDeadline::new(
+                    Some(Instant::now() + Duration::from_secs(2)),
+                    None,
+                ))
+                .unwrap_err()
+                .code,
+            "CAPABILITY_NOT_IMPLEMENTED"
+        );
+
+        {
+            let (lock, changed) = &*refresh_release;
+            *lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            changed.notify_all();
+        }
+        refresh.join().unwrap().unwrap();
+
+        assert_eq!(
+            backend
+                .topology_with_deadline(&ProbeDeadline::new(
+                    Some(Instant::now() + Duration::from_secs(2)),
+                    None,
+                ))
+                .unwrap_err()
+                .code,
+            "CAPABILITY_NOT_IMPLEMENTED"
+        );
+        assert_eq!(session_calls.load(Ordering::SeqCst), 1);
     }
 }

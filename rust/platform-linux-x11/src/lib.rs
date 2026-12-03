@@ -3,8 +3,8 @@ use std::sync::Mutex;
 use deskweave_platform_api::{
     BackendKind, CapabilitySnapshot, CaptureSource, CredentialStore, DesktopSession,
     DisplayTopology, EmergencyControl, FeatureSet, FeatureStatus, InputClock, InputEmitter,
-    InputRecorder, MAX_SAFE_INT, PlatformArch, PlatformError, PlatformOs, TargetBinding,
-    TopologyCoverage, TrajectoryVersion, UnimplementedPorts,
+    InputRecorder, MAX_SAFE_INT, PausePoint, PlatformArch, PlatformError, PlatformOs,
+    ProbeDeadline, TargetBinding, TopologyCoverage, TrajectoryVersion, UnimplementedPorts,
 };
 
 pub const BACKEND_VERSION: &str = "0.1.0";
@@ -49,10 +49,18 @@ pub struct X11SocketIdentity {
 /// behind by crashed/closed servers return `ECONNREFUSED` -> `false`.
 #[cfg(target_os = "linux")]
 pub fn probe_unix_stream_listening(path: &std::path::Path) -> bool {
+    probe_unix_stream_listening_with_deadline(path, &ProbeDeadline::unlimited()).unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+pub fn probe_unix_stream_listening_with_deadline(
+    path: &std::path::Path,
+    probe: &ProbeDeadline,
+) -> Result<bool, PlatformError> {
     use std::ffi::{c_int, c_short, c_ulong, c_ushort, c_void};
     use std::io::{Error, ErrorKind};
     use std::os::unix::ffi::OsStrExt;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     const AF_UNIX: c_int = 1;
     const SOCK_STREAM: c_int = 1;
@@ -63,6 +71,7 @@ pub fn probe_unix_stream_listening(path: &std::path::Path) -> bool {
     const POLLOUT: c_short = 0x0004;
     const EINPROGRESS: i32 = 115;
     const PROBE_TIMEOUT: Duration = Duration::from_millis(50);
+    const POLL_SLICE: Duration = Duration::from_millis(5);
 
     #[repr(C)]
     struct SockAddrUn {
@@ -101,15 +110,17 @@ pub fn probe_unix_stream_listening(path: &std::path::Path) -> bool {
         }
     }
 
+    probe.check()?;
+
     let bytes = path.as_os_str().as_bytes();
     if bytes.is_empty() || bytes.len() >= 108 || bytes.contains(&0) {
-        return false;
+        return Ok(false);
     }
 
     // SAFETY: Creating a non-blocking close-on-exec AF_UNIX stream socket.
     let fd = unsafe { socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) };
     if fd < 0 {
-        return false;
+        return Ok(false);
     }
     let _guard = FdGuard(fd);
 
@@ -119,30 +130,37 @@ pub fn probe_unix_stream_listening(path: &std::path::Path) -> bool {
     };
     addr.sun_path[..bytes.len()].copy_from_slice(bytes);
     let addr_len = (std::mem::offset_of!(SockAddrUn, sun_path) + bytes.len() + 1) as u32;
-    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let budget = probe.effective_timeout(PROBE_TIMEOUT)?;
+    let deadline = std::time::Instant::now() + budget;
 
     loop {
+        probe.check()?;
         // SAFETY: `fd` is a valid socket descriptor and `addr` is valid for `addr_len` bytes.
         let rc = unsafe { connect(fd, (&raw const addr).cast::<c_void>(), addr_len) };
         if rc == 0 {
-            return true;
+            return Ok(true);
         }
         let err = Error::last_os_error();
         match err.kind() {
             // On Linux AF_UNIX SOCK_STREAM, non-blocking connect returns EAGAIN only when a live
             // listening socket exists on that inode and its accept backlog is currently full.
-            ErrorKind::WouldBlock => return true,
+            ErrorKind::WouldBlock => return Ok(true),
             ErrorKind::Interrupted => {
-                if Instant::now() >= deadline {
-                    return false;
+                probe.check()?;
+                if std::time::Instant::now() >= deadline {
+                    return Ok(false);
                 }
                 continue;
             }
             _ if err.raw_os_error() == Some(EINPROGRESS) => loop {
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    return false;
+                probe.check()?;
+                let Some(local_rem) = deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    probe.check()?;
+                    return Ok(false);
                 };
-                let wait_ms = remaining.as_millis().clamp(1, 50) as c_int;
+                let step_rem = probe.effective_timeout(local_rem.min(POLL_SLICE))?;
+                let wait_ms = step_rem.as_millis().clamp(1, 5) as c_int;
                 let mut pfd = PollFd {
                     fd,
                     events: POLLOUT,
@@ -154,10 +172,10 @@ pub fn probe_unix_stream_listening(path: &std::path::Path) -> bool {
                     if Error::last_os_error().kind() == ErrorKind::Interrupted {
                         continue;
                     }
-                    return false;
+                    return Ok(false);
                 }
                 if ready == 0 {
-                    return false;
+                    continue;
                 }
                 let mut so_error: c_int = 0;
                 let mut opt_len = std::mem::size_of::<c_int>() as u32;
@@ -171,22 +189,36 @@ pub fn probe_unix_stream_listening(path: &std::path::Path) -> bool {
                         &raw mut opt_len,
                     )
                 };
-                return opt_rc == 0 && so_error == 0;
+                return Ok(opt_rc == 0 && so_error == 0);
             },
-            _ => return false,
+            _ => return Ok(false),
         }
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 pub fn probe_unix_stream_listening(path: &std::path::Path) -> bool {
+    probe_unix_stream_listening_with_deadline(path, &ProbeDeadline::unlimited()).unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn probe_unix_stream_listening_with_deadline(
+    path: &std::path::Path,
+    probe: &ProbeDeadline,
+) -> Result<bool, PlatformError> {
     let _ = path;
-    false
+    probe.check()?;
+    Ok(false)
 }
 
 /// Probes a specific local X11 Unix socket path on Linux, verifying it is a non-symlink Unix
-/// socket with an active listening peer and returning its stable filesystem identity.
-pub fn probe_x11_socket_path(path: &std::path::Path) -> Option<X11SocketIdentity> {
+/// socket with an active listening peer and returning its stable filesystem identity while
+/// honoring `probe` deadlines and cancellation.
+pub fn probe_x11_socket_path_with_deadline(
+    path: &std::path::Path,
+    probe: &ProbeDeadline,
+) -> Result<Option<X11SocketIdentity>, PlatformError> {
+    probe.check()?;
     #[cfg(target_os = "linux")]
     {
         use std::fs;
@@ -204,30 +236,58 @@ pub fn probe_x11_socket_path(path: &std::path::Path) -> Option<X11SocketIdentity
                 })
         };
         for _ in 0..2 {
-            let before = read_identity()?;
-            if !probe_unix_stream_listening(path) {
-                return None;
+            probe.check()?;
+            let Some(before) = read_identity() else {
+                return Ok(None);
+            };
+            if !probe_unix_stream_listening_with_deadline(path, probe)? {
+                return Ok(None);
             }
-            let after = read_identity()?;
+            probe.check()?;
+            let Some(after) = read_identity() else {
+                return Ok(None);
+            };
             if before == after {
-                return Some(after);
+                return Ok(Some(after));
             }
         }
-        None
+        Ok(None)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = path;
-        None
+        Ok(None)
     }
+}
+
+/// Probes a specific local X11 Unix socket path on Linux, verifying it is a non-symlink Unix
+/// socket with an active listening peer and returning its stable filesystem identity.
+pub fn probe_x11_socket_path(path: &std::path::Path) -> Option<X11SocketIdentity> {
+    probe_x11_socket_path_with_deadline(path, &ProbeDeadline::unlimited())
+        .ok()
+        .flatten()
+}
+
+/// Probes the local X11 Unix socket `/tmp/.X11-unix/X<n>` on Linux while honoring `probe`
+/// deadlines and cancellation.
+pub fn x11_socket_identity_with_deadline(
+    display: &str,
+    probe: &ProbeDeadline,
+) -> Result<Option<X11SocketIdentity>, PlatformError> {
+    probe.check()?;
+    let Some(num) = parse_local_display_number(display) else {
+        return Ok(None);
+    };
+    let path = std::path::PathBuf::from(format!("/tmp/.X11-unix/X{num}"));
+    probe_x11_socket_path_with_deadline(&path, probe)
 }
 
 /// Probes the local X11 Unix socket `/tmp/.X11-unix/X<n>` on Linux and returns its stable
 /// filesystem identity when present as a non-symlink Unix socket with an active listener.
 pub fn x11_socket_identity(display: &str) -> Option<X11SocketIdentity> {
-    let num = parse_local_display_number(display)?;
-    let path = std::path::PathBuf::from(format!("/tmp/.X11-unix/X{num}"));
-    probe_x11_socket_path(&path)
+    x11_socket_identity_with_deadline(display, &ProbeDeadline::unlimited())
+        .ok()
+        .flatten()
 }
 
 /// Checks whether the local X11 Unix socket `/tmp/.X11-unix/X<n>` exists on Linux.
@@ -267,10 +327,14 @@ struct ObservedX11State {
 struct TrackedX11State {
     last_state: Option<ObservedX11State>,
     generation: u64,
-    invalidated: bool,
+    probe_seq: u64,
+    committed_seq: u64,
+    invalidate_seq: u64,
+    committed_invalidate_seq: u64,
 }
 
-type X11ProbeFn = Box<dyn Fn() -> ObservedX11State + Send + Sync>;
+type X11ProbeFn =
+    Box<dyn Fn(&ProbeDeadline) -> Result<ObservedX11State, PlatformError> + Send + Sync>;
 
 pub struct LinuxX11Backend {
     arch: PlatformArch,
@@ -288,9 +352,12 @@ impl LinuxX11Backend {
         arch: PlatformArch,
         probe: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Self {
-        Self::from_observed_probe(arch, move || ObservedX11State {
-            active: probe(),
-            endpoint: None,
+        Self::from_observed_probe(arch, move |p| {
+            p.check()?;
+            Ok(ObservedX11State {
+                active: probe(),
+                endpoint: None,
+            })
         })
     }
 
@@ -298,18 +365,41 @@ impl LinuxX11Backend {
         arch: PlatformArch,
         probe: impl Fn() -> Option<X11SocketIdentity> + Send + Sync + 'static,
     ) -> Self {
-        Self::from_observed_probe(arch, move || {
+        Self::from_observed_probe(arch, move |p| {
+            p.check()?;
             let endpoint = probe();
-            ObservedX11State {
+            p.check()?;
+            Ok(ObservedX11State {
                 active: endpoint.is_some(),
                 endpoint,
-            }
+            })
+        })
+    }
+
+    pub fn with_deadline_probe(
+        arch: PlatformArch,
+        probe: impl Fn(&ProbeDeadline) -> Result<Option<X11SocketIdentity>, PlatformError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self::from_observed_probe(arch, move |p| {
+            p.check()?;
+            let endpoint = probe(p)?;
+            p.check()?;
+            Ok(ObservedX11State {
+                active: endpoint.is_some(),
+                endpoint,
+            })
         })
     }
 
     fn from_observed_probe(
         arch: PlatformArch,
-        probe: impl Fn() -> ObservedX11State + Send + Sync + 'static,
+        probe: impl Fn(&ProbeDeadline) -> Result<ObservedX11State, PlatformError>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         Self {
             arch,
@@ -317,7 +407,10 @@ impl LinuxX11Backend {
             state: Mutex::new(TrackedX11State {
                 last_state: None,
                 generation: 1,
-                invalidated: false,
+                probe_seq: 0,
+                committed_seq: 0,
+                invalidate_seq: 0,
+                committed_invalidate_seq: 0,
             }),
             ports: UnimplementedPorts::new(PlatformOs::Linux),
         }
@@ -328,28 +421,59 @@ impl LinuxX11Backend {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.invalidated = true;
+        state.invalidate_seq = state.invalidate_seq.wrapping_add(1);
     }
 
     fn refresh(&self) -> (bool, u64) {
+        self.refresh_with_deadline(&ProbeDeadline::unlimited())
+            .unwrap_or_else(|_| {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (state.last_state.is_some_and(|s| s.active), state.generation)
+            })
+    }
+
+    fn refresh_with_deadline(&self, probe: &ProbeDeadline) -> Result<(bool, u64), PlatformError> {
+        probe.check()?;
+        let (my_seq, seen_inv_seq) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.probe_seq = state.probe_seq.saturating_add(1);
+            (state.probe_seq, state.invalidate_seq)
+        };
+        let observed = (self.probe)(probe)?;
+        probe.check()?;
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let observed = (self.probe)();
-        match state.last_state {
-            None => {
-                state.last_state = Some(observed);
-                state.invalidated = false;
+        let active = if my_seq > state.committed_seq {
+            let inv_pending = seen_inv_seq != state.committed_invalidate_seq;
+            match state.last_state {
+                None => {
+                    state.last_state = Some(observed);
+                    state.committed_invalidate_seq = seen_inv_seq;
+                    state.committed_seq = my_seq;
+                }
+                Some(prev) if prev != observed || inv_pending => {
+                    state.generation = state.generation.saturating_add(1).min(MAX_SAFE_INT);
+                    state.last_state = Some(observed);
+                    state.committed_invalidate_seq = seen_inv_seq;
+                    state.committed_seq = my_seq;
+                }
+                Some(_) => {
+                    state.committed_seq = my_seq;
+                }
             }
-            Some(prev) if prev != observed || state.invalidated => {
-                state.generation = state.generation.saturating_add(1).min(MAX_SAFE_INT);
-                state.last_state = Some(observed);
-                state.invalidated = false;
-            }
-            Some(_) => {}
-        }
-        (observed.active, state.generation)
+            observed.active
+        } else {
+            state.last_state.map_or(observed.active, |s| s.active)
+        };
+        Ok((active, state.generation))
     }
 }
 
@@ -375,8 +499,25 @@ impl DesktopSession for LinuxX11Backend {
         build_capabilities(self.arch, active, generation)
     }
 
+    fn capabilities_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<CapabilitySnapshot, PlatformError> {
+        let (active, generation) = self.refresh_with_deadline(probe)?;
+        probe.check()?;
+        Ok(build_capabilities(self.arch, active, generation))
+    }
+
     fn topology(&self) -> Result<DisplayTopology, PlatformError> {
-        let (active, _) = self.refresh();
+        self.topology_with_deadline(&ProbeDeadline::unlimited())
+    }
+
+    fn topology_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<DisplayTopology, PlatformError> {
+        let (active, _) = self.refresh_with_deadline(probe)?;
+        probe.check()?;
         if active {
             Err(PlatformError::capability_not_implemented(
                 "Linux X11 显示拓扑枚举尚未实现。",
@@ -386,6 +527,16 @@ impl DesktopSession for LinuxX11Backend {
                 "当前进程不在活动 X11 图形会话中。",
             ))
         }
+    }
+
+    fn pointer_position_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<PausePoint, PlatformError> {
+        probe.check()?;
+        let res = self.pointer_position();
+        probe.check()?;
+        res
     }
 
     fn clock(&self) -> &dyn InputClock {
@@ -613,5 +764,119 @@ mod tests {
             FeatureState::SessionUnavailable
         );
         assert_eq!(backend.topology().unwrap_err().code, "SESSION_UNAVAILABLE");
+    }
+
+    #[test]
+    fn x11_with_deadline_runs_unlocked_and_honors_short_deadline_and_cancel() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let first_probe = AtomicBool::new(true);
+        let backend = Arc::new(LinuxX11Backend::with_deadline_probe(
+            PlatformArch::X64,
+            move |probe| {
+                if first_probe.swap(false, Ordering::SeqCst) {
+                    entered_tx.send(()).unwrap();
+                    let _ = probe.sleep(Duration::from_millis(200));
+                    let _ = release_rx.lock().unwrap().recv();
+                }
+                probe.check()?;
+                Ok(Some(X11SocketIdentity {
+                    dev: 1,
+                    ino: 200,
+                    ctime: 1_700_000_000,
+                    ctime_nsec: 0,
+                }))
+            },
+        ));
+
+        let b1 = Arc::clone(&backend);
+        let t1 = std::thread::spawn(move || {
+            let dl = ProbeDeadline::new(Some(Instant::now() + Duration::from_secs(5)), None);
+            b1.capabilities_with_deadline(&dl)
+        });
+        entered_rx.recv().unwrap();
+
+        // `invalidate()` and concurrent short-deadline queries must not block behind Thread 1.
+        backend.invalidate();
+        let cancel = deskweave_platform_api::ProbeCancel::new();
+        cancel.cancel();
+        let cancelled =
+            ProbeDeadline::new(Some(Instant::now() + Duration::from_secs(5)), Some(cancel));
+        assert_eq!(
+            backend.topology_with_deadline(&cancelled).unwrap_err().code,
+            "SESSION_UNAVAILABLE"
+        );
+        let expired = ProbeDeadline::new(Some(Instant::now()), None);
+        assert_eq!(
+            backend
+                .capabilities_with_deadline(&expired)
+                .unwrap_err()
+                .code,
+            "DEADLINE_EXCEEDED"
+        );
+
+        let healthy = ProbeDeadline::new(Some(Instant::now() + Duration::from_secs(5)), None);
+        let fast_caps = backend.capabilities_with_deadline(&healthy).unwrap();
+        assert_eq!(fast_caps.generation, 1);
+
+        release_tx.send(()).unwrap();
+        let late_caps = t1.join().unwrap().unwrap();
+        assert_eq!(late_caps.generation, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_socket_probe_with_deadline_stops_on_cancel_and_expiry() {
+        use std::fs;
+        use std::os::unix::net::UnixListener;
+        use std::path::PathBuf;
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("dw-x11-dl-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _cleanup = TempDirGuard(dir.clone());
+        let sock_path = dir.join("X98");
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+
+        let healthy = ProbeDeadline::new(Some(Instant::now() + Duration::from_secs(2)), None);
+        assert!(
+            probe_x11_socket_path_with_deadline(&sock_path, &healthy)
+                .unwrap()
+                .is_some()
+        );
+
+        let cancel = deskweave_platform_api::ProbeCancel::new();
+        cancel.cancel();
+        let cancelled =
+            ProbeDeadline::new(Some(Instant::now() + Duration::from_secs(2)), Some(cancel));
+        assert_eq!(
+            probe_x11_socket_path_with_deadline(&sock_path, &cancelled)
+                .unwrap_err()
+                .code,
+            "SESSION_UNAVAILABLE"
+        );
+
+        let expired = ProbeDeadline::new(Some(Instant::now()), None);
+        assert_eq!(
+            probe_unix_stream_listening_with_deadline(&sock_path, &expired)
+                .unwrap_err()
+                .code,
+            "DEADLINE_EXCEEDED"
+        );
     }
 }

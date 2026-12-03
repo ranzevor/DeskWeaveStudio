@@ -90,11 +90,11 @@ emergency.rearm 的 confirmationGrant 只能由受信本地确认路径产生，
 
 检查点、租约快照与继续计划结构见 [execution-control.schema.json](../../contracts/execution-control.schema.json)。`lease.pause` 是正常控制路径，不能通过 lease.release 再申请租约代替；释放会使实时游标失效。Agent 在可确认的原生事件边界冻结源游标和剩余主动等待，再释放实际登记输入。单个 Unicode 标量的原生批次不拆分；系统调用部分接受、精确位置不明时进入 uncertain，不创建推测检查点。
 
-paused 必须同时具有有效 pauseSnapshot 和成功或无须清理的 cleanup。检查点的 leaseId、generation、agentEpoch 与租约一致，nextEventIndex 不超过 eventCount；heldInputs 是暂停清理前集合，实际释放结果另计。inputTargetToken 由 Agent 独立保存最后实际输入目标，不依赖 cursor 是否存在；显式 down 节点成功后保留租约持有集合，不能因段完成而误清理，停止或运行退出仍释放。segment.status 的 paused 及 pauseId 只表达当前仍存活的暂停，不把整段标为 sent。段结束且完成清理后才按原有收据规则报告完成。
+原生释放进行中，lease.status 返回 pausing 和 pending。清理成功或无须清理时进入 paused 并提供有效的 pauseSnapshot，清理失败时进入 uncertain。检查点的 leaseId、generation、agentEpoch 与租约一致，nextEventIndex 不超过 eventCount；heldInputs 是暂停清理前集合，实际释放结果另计。inputTargetToken 由 Agent 独立保存最后实际输入目标，不依赖 cursor 是否存在；显式 down 节点成功后保留租约持有集合，不能因段完成而误清理，停止或运行退出仍释放。segment.status 的 paused 及 pauseId 只表达当前仍存活的暂停，不把整段标为 sent。段结束且完成清理后才按原有收据规则报告完成。
 
 Engine 把实时检查点与运行控制版本绑定。无恢复输入和指针需求时可在同一 Agent 内直接继续；需要恢复时只接受可信 Host 签发、当前计划绑定的一次性 confirmationGrant。resumePlanHash 必须等于 Engine 审阅计划摘要，Agent 核对 pauseId、epoch、generation、目标与拓扑、持有集合、restoreTargetToken 及恢复指针目的地。确认交互期间允许 Studio 处于前台，确认后的目标激活只针对 restoreTargetToken，且必须等于检查点 inputTargetToken 并属于已固定目标集合；cursor=null 的跨节点持有使用同一规则，实际前台核对成功后才恢复；物理输入冲突不能通过激活目标绕过。确认后发送的指针与按住事件独立记账，不推进源事件游标。
 
-`resumeAttemptId` 同拥有者、同参数可重复查询；同标识异参拒绝。首次恢复部分失败须释放该次已登记输入，无法确认实际效果则返回 uncertain；不能用新 attempt 重发源事件。状态轮询不延长暂停或计划时限，Engine 失联、停止、急停和会话撤销可以打断恢复事务，提交前再次检查代次。
+`resumeAttemptId` 同拥有者、同参数可重复查询；同标识异参拒绝。首次恢复部分失败须释放该次已登记输入，无法确认实际效果则返回 uncertain；不能用新 attempt 重发源事件。恢复超出请求时限时返回 DEADLINE_EXCEEDED，回滚清理成功后恢复原暂停检查点，清理失败时进入 uncertain。状态轮询不延长暂停或计划时限，Engine 失联、停止、急停和会话撤销可以打断恢复事务，提交前再次检查代次。
 
 同一个 Agent 仍存活、检查点未到期且授权事实未变才可正常继续。重启、失去精确游标或旧 epoch 的检查点不接受恢复，持久日志只供核对。拖拽暂停的释放已真实发生，后续重新按下构成新的输入，目标应用是否延续同一业务手势需要流程后置检查。
 

@@ -3,8 +3,9 @@ use std::sync::Mutex;
 use deskweave_platform_api::{
     BackendKind, CapabilitySnapshot, CaptureSource, CredentialStore, DesktopSession,
     DisplayTopology, EmergencyControl, FeatureReason, FeatureSet, FeatureStatus, InputClock,
-    InputEmitter, InputRecorder, MAX_SAFE_INT, NextAction, PlatformArch, PlatformError, PlatformOs,
-    TargetBinding, TopologyCoverage, TrajectoryVersion, UnimplementedPorts,
+    InputEmitter, InputRecorder, MAX_SAFE_INT, NextAction, PausePoint, PlatformArch, PlatformError,
+    PlatformOs, ProbeDeadline, TargetBinding, TopologyCoverage, TrajectoryVersion,
+    UnimplementedPorts,
 };
 
 pub const BACKEND_VERSION: &str = "0.1.0";
@@ -296,17 +297,40 @@ pub fn parse_dbus_unix_socket_path(address: &str) -> Option<&str> {
 /// `unix:path=...` entries in that explicit address list are probed in order (never silently
 /// falling back to `$XDG_RUNTIME_DIR/bus`); `$XDG_RUNTIME_DIR/bus` is consulted only when
 /// `DBUS_SESSION_BUS_ADDRESS` is unset (`None`).
+pub fn resolve_portal_bus_endpoint_with_deadline<T>(
+    dbus_address: Option<&str>,
+    probe: &ProbeDeadline,
+    mut check_explicit_path: impl FnMut(&str, &ProbeDeadline) -> Result<Option<T>, PlatformError>,
+    check_runtime_bus: impl FnOnce(&ProbeDeadline) -> Result<Option<T>, PlatformError>,
+) -> Result<Option<T>, PlatformError> {
+    probe.check()?;
+    match dbus_address {
+        Some(addr) => {
+            for path in parse_dbus_unix_socket_paths(addr) {
+                probe.check()?;
+                if let Some(found) = check_explicit_path(path, probe)? {
+                    return Ok(Some(found));
+                }
+            }
+            Ok(None)
+        }
+        None => check_runtime_bus(probe),
+    }
+}
+
 pub fn resolve_portal_bus_endpoint<T>(
     dbus_address: Option<&str>,
-    check_explicit_path: impl FnMut(&str) -> Option<T>,
+    mut check_explicit_path: impl FnMut(&str) -> Option<T>,
     check_runtime_bus: impl FnOnce() -> Option<T>,
 ) -> Option<T> {
-    match dbus_address {
-        Some(addr) => parse_dbus_unix_socket_paths(addr)
-            .into_iter()
-            .find_map(check_explicit_path),
-        None => check_runtime_bus(),
-    }
+    resolve_portal_bus_endpoint_with_deadline(
+        dbus_address,
+        &ProbeDeadline::unlimited(),
+        |path, _| Ok(check_explicit_path(path)),
+        |_| Ok(check_runtime_bus()),
+    )
+    .ok()
+    .flatten()
 }
 
 /// Resolves whether a D-Bus session bus socket for Wayland Portal is available.
@@ -347,17 +371,19 @@ fn is_private_owned_dir(path: &std::path::Path, expected_uid: u32) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn verify_wayland_socket(
+fn verify_wayland_socket_with_deadline(
     display: &str,
     runtime_dir: Option<&str>,
     expected_uid: u32,
-) -> Option<SocketEndpointId> {
+    probe: &ProbeDeadline,
+) -> Result<Option<SocketEndpointId>, PlatformError> {
     use std::fs;
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::path::{Component, Path, PathBuf};
 
+    probe.check()?;
     if display.is_empty() || display.bytes().any(|b| b == 0) {
-        return None;
+        return Ok(None);
     }
     let path = if Path::new(display).is_absolute() {
         let candidate = PathBuf::from(display);
@@ -365,21 +391,25 @@ fn verify_wayland_socket(
             .components()
             .any(|c| matches!(c, Component::ParentDir))
         {
-            return None;
+            return Ok(None);
         }
-        let parent = candidate.parent()?;
+        let Some(parent) = candidate.parent() else {
+            return Ok(None);
+        };
         if !is_private_owned_dir(parent, expected_uid) {
-            return None;
+            return Ok(None);
         }
         candidate
     } else {
         if !is_safe_relative_wayland_display(display) {
-            return None;
+            return Ok(None);
         }
-        let runtime = runtime_dir?;
+        let Some(runtime) = runtime_dir else {
+            return Ok(None);
+        };
         let runtime_path = Path::new(runtime);
         if !is_private_owned_dir(runtime_path, expected_uid) {
-            return None;
+            return Ok(None);
         }
         runtime_path.join(display)
     };
@@ -399,25 +429,50 @@ fn verify_wayland_socket(
             })
     };
     for _ in 0..2 {
-        let before = read_identity()?;
-        if !deskweave_platform_linux_x11::probe_unix_stream_listening(&path) {
-            return None;
+        probe.check()?;
+        let Some(before) = read_identity() else {
+            return Ok(None);
+        };
+        if !deskweave_platform_linux_x11::probe_unix_stream_listening_with_deadline(&path, probe)? {
+            return Ok(None);
         }
-        let after = read_identity()?;
+        probe.check()?;
+        let Some(after) = read_identity() else {
+            return Ok(None);
+        };
         if before == after {
-            return Some(after);
+            return Ok(Some(after));
         }
     }
-    None
+    Ok(None)
+}
+
+#[cfg(all(target_os = "linux", test))]
+fn verify_wayland_socket(
+    display: &str,
+    runtime_dir: Option<&str>,
+    expected_uid: u32,
+) -> Option<SocketEndpointId> {
+    verify_wayland_socket_with_deadline(
+        display,
+        runtime_dir,
+        expected_uid,
+        &ProbeDeadline::unlimited(),
+    )
+    .ok()
+    .flatten()
 }
 
 #[cfg(target_os = "linux")]
-pub fn probe_linux_session_facts_with_mode(
+pub fn probe_linux_session_facts_with_mode_and_deadline(
     override_mode: Option<WaylandBackendMode>,
-) -> LinuxSessionFacts {
+    probe: &ProbeDeadline,
+) -> Result<LinuxSessionFacts, PlatformError> {
     use std::env;
     use std::fs;
     use std::os::unix::fs::MetadataExt;
+
+    probe.check()?;
 
     let read_env = |key: &str| {
         env::var(key)
@@ -449,49 +504,62 @@ pub fn probe_linux_session_facts_with_mode(
             .and_then(|body| parse_systemd_session_type(&body, euid))
     });
 
+    probe.check()?;
+
     let xdg_session_type = read_env("XDG_SESSION_TYPE").map(|v| v.to_ascii_lowercase());
     let wayland_display = read_env("WAYLAND_DISPLAY");
     let xdg_runtime_dir = read_env("XDG_RUNTIME_DIR");
-    let wayland_endpoint = current_euid.and_then(|euid| {
-        wayland_display
-            .as_deref()
-            .and_then(|disp| verify_wayland_socket(disp, xdg_runtime_dir.as_deref(), euid))
-    });
+    let wayland_endpoint = match (current_euid, wayland_display.as_deref()) {
+        (Some(euid), Some(disp)) => {
+            verify_wayland_socket_with_deadline(disp, xdg_runtime_dir.as_deref(), euid, probe)?
+        }
+        _ => None,
+    };
+
+    probe.check()?;
 
     // Preserve any non-empty DBUS_SESSION_BUS_ADDRESS verbatim (including whitespace-only or
     // sentinel values) so explicit configuration never silently falls back to $XDG_RUNTIME_DIR/bus.
     let dbus_address = env::var("DBUS_SESSION_BUS_ADDRESS")
         .ok()
         .filter(|v| !v.is_empty());
-    let portal_endpoint = current_euid.and_then(|euid| {
-        resolve_portal_bus_endpoint(
+    let portal_endpoint = match current_euid {
+        Some(euid) => resolve_portal_bus_endpoint_with_deadline(
             dbus_address.as_deref(),
-            |path| verify_wayland_socket(path, None, euid),
-            || verify_wayland_socket("bus", xdg_runtime_dir.as_deref(), euid),
-        )
-    });
+            probe,
+            |path, p| verify_wayland_socket_with_deadline(path, None, euid, p),
+            |p| verify_wayland_socket_with_deadline("bus", xdg_runtime_dir.as_deref(), euid, p),
+        )?,
+        None => None,
+    };
+
+    probe.check()?;
 
     let compositor_socket = read_env("DESKWEAVE_WAYLAND_COMPOSITOR_SOCKET");
-    let compositor_endpoint = current_euid.and_then(|euid| {
-        compositor_socket
-            .as_deref()
-            .and_then(|sock| verify_wayland_socket(sock, xdg_runtime_dir.as_deref(), euid))
-    });
+    let compositor_endpoint = match (current_euid, compositor_socket.as_deref()) {
+        (Some(euid), Some(sock)) => {
+            verify_wayland_socket_with_deadline(sock, xdg_runtime_dir.as_deref(), euid, probe)?
+        }
+        _ => None,
+    };
+
+    probe.check()?;
 
     let x11_display = read_env("DISPLAY");
-    let x11_endpoint = x11_display
-        .as_deref()
-        .and_then(deskweave_platform_linux_x11::x11_socket_identity)
-        .map(|id| SocketEndpointId {
-            dev: id.dev,
-            ino: id.ino,
-            ctime: id.ctime,
-            ctime_nsec: id.ctime_nsec,
-        });
+    let x11_endpoint = match x11_display.as_deref() {
+        Some(disp) => deskweave_platform_linux_x11::x11_socket_identity_with_deadline(disp, probe)?
+            .map(|id| SocketEndpointId {
+                dev: id.dev,
+                ino: id.ino,
+                ctime: id.ctime,
+                ctime_nsec: id.ctime_nsec,
+            }),
+        None => None,
+    };
 
     let wayland_backend_mode = override_mode.unwrap_or_else(WaylandBackendMode::from_env);
 
-    LinuxSessionFacts {
+    Ok(LinuxSessionFacts {
         logind_session_type,
         xdg_session_type,
         wayland_display,
@@ -505,7 +573,30 @@ pub fn probe_linux_session_facts_with_mode(
         wayland_backend_mode,
         compositor_endpoint_present: compositor_endpoint.is_some(),
         compositor_endpoint,
-    }
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn probe_linux_session_facts_with_mode(
+    override_mode: Option<WaylandBackendMode>,
+) -> LinuxSessionFacts {
+    probe_linux_session_facts_with_mode_and_deadline(override_mode, &ProbeDeadline::unlimited())
+        .unwrap_or_else(|_| LinuxSessionFacts {
+            wayland_backend_mode: override_mode.unwrap_or_else(WaylandBackendMode::from_env),
+            ..LinuxSessionFacts::default()
+        })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn probe_linux_session_facts_with_mode_and_deadline(
+    override_mode: Option<WaylandBackendMode>,
+    probe: &ProbeDeadline,
+) -> Result<LinuxSessionFacts, PlatformError> {
+    probe.check()?;
+    Ok(LinuxSessionFacts {
+        wayland_backend_mode: override_mode.unwrap_or_else(WaylandBackendMode::from_env),
+        ..LinuxSessionFacts::default()
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -516,6 +607,12 @@ pub fn probe_linux_session_facts_with_mode(
         wayland_backend_mode: override_mode.unwrap_or_else(WaylandBackendMode::from_env),
         ..LinuxSessionFacts::default()
     }
+}
+
+pub fn probe_linux_session_facts_with_deadline(
+    probe: &ProbeDeadline,
+) -> Result<LinuxSessionFacts, PlatformError> {
+    probe_linux_session_facts_with_mode_and_deadline(None, probe)
 }
 
 pub fn probe_linux_session_facts() -> LinuxSessionFacts {
@@ -592,6 +689,95 @@ pub fn build_compositor_capabilities(
     }
 }
 
+struct VersionedProbeInner<S> {
+    last_state: Option<S>,
+    generation: u64,
+    probe_seq: u64,
+    committed_seq: u64,
+    invalidate_seq: u64,
+    committed_invalidate_seq: u64,
+}
+
+struct VersionedProbeTracker<S> {
+    inner: Mutex<VersionedProbeInner<S>>,
+}
+
+impl<S: Copy + Eq> VersionedProbeTracker<S> {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(VersionedProbeInner {
+                last_state: None,
+                generation: 1,
+                probe_seq: 0,
+                committed_seq: 0,
+                invalidate_seq: 0,
+                committed_invalidate_seq: 0,
+            }),
+        }
+    }
+
+    fn invalidate(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.invalidate_seq = inner.invalidate_seq.wrapping_add(1);
+    }
+
+    fn current_or(&self, fallback: S) -> (S, u64) {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (inner.last_state.unwrap_or(fallback), inner.generation)
+    }
+
+    fn refresh_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+        run_probe: &dyn Fn(&ProbeDeadline) -> Result<S, PlatformError>,
+    ) -> Result<(S, u64), PlatformError> {
+        probe.check()?;
+        let (my_seq, seen_inv_seq) = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.probe_seq = inner.probe_seq.saturating_add(1);
+            (inner.probe_seq, inner.invalidate_seq)
+        };
+        let observed = run_probe(probe)?;
+        probe.check()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let effective = if my_seq > inner.committed_seq {
+            let inv_pending = seen_inv_seq != inner.committed_invalidate_seq;
+            match inner.last_state {
+                None => {
+                    inner.last_state = Some(observed);
+                    inner.committed_invalidate_seq = seen_inv_seq;
+                    inner.committed_seq = my_seq;
+                }
+                Some(prev) if prev != observed || inv_pending => {
+                    inner.generation = inner.generation.saturating_add(1).min(MAX_SAFE_INT);
+                    inner.last_state = Some(observed);
+                    inner.committed_invalidate_seq = seen_inv_seq;
+                    inner.committed_seq = my_seq;
+                }
+                Some(_) => {
+                    inner.committed_seq = my_seq;
+                }
+            }
+            observed
+        } else {
+            inner.last_state.unwrap_or(observed)
+        };
+        Ok((effective, inner.generation))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ObservedPortalState {
     session_active: bool,
@@ -600,18 +786,13 @@ struct ObservedPortalState {
     portal_endpoint: Option<SocketEndpointId>,
 }
 
-struct TrackedPortalState {
-    last_state: Option<ObservedPortalState>,
-    generation: u64,
-    invalidated: bool,
-}
-
-type PortalProbeFn = Box<dyn Fn() -> ObservedPortalState + Send + Sync>;
+type PortalProbeFn =
+    Box<dyn Fn(&ProbeDeadline) -> Result<ObservedPortalState, PlatformError> + Send + Sync>;
 
 pub struct LinuxWaylandPortalBackend {
     arch: PlatformArch,
     probe: PortalProbeFn,
-    state: Mutex<TrackedPortalState>,
+    tracker: VersionedProbeTracker<ObservedPortalState>,
     ports: UnimplementedPorts,
 }
 
@@ -624,14 +805,16 @@ impl LinuxWaylandPortalBackend {
         arch: PlatformArch,
         probe: impl Fn() -> (bool, bool) + Send + Sync + 'static,
     ) -> Self {
-        Self::from_observed_probe(arch, move || {
+        Self::from_observed_probe(arch, move |p| {
+            p.check()?;
             let (session_active, portal_available) = probe();
-            ObservedPortalState {
+            p.check()?;
+            Ok(ObservedPortalState {
                 session_active,
                 portal_available,
                 wayland_endpoint: None,
                 portal_endpoint: None,
-            }
+            })
         })
     }
 
@@ -639,64 +822,50 @@ impl LinuxWaylandPortalBackend {
         arch: PlatformArch,
         probe: impl Fn() -> (Option<SocketEndpointId>, Option<SocketEndpointId>) + Send + Sync + 'static,
     ) -> Self {
-        Self::from_observed_probe(arch, move || {
+        Self::from_observed_probe(arch, move |p| {
+            p.check()?;
             let (wayland_endpoint, portal_endpoint) = probe();
-            ObservedPortalState {
+            p.check()?;
+            Ok(ObservedPortalState {
                 session_active: wayland_endpoint.is_some(),
                 portal_available: portal_endpoint.is_some(),
                 wayland_endpoint,
                 portal_endpoint,
-            }
+            })
         })
     }
 
     fn from_observed_probe(
         arch: PlatformArch,
-        probe: impl Fn() -> ObservedPortalState + Send + Sync + 'static,
+        probe: impl Fn(&ProbeDeadline) -> Result<ObservedPortalState, PlatformError>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         Self {
             arch,
             probe: Box::new(probe),
-            state: Mutex::new(TrackedPortalState {
-                last_state: None,
-                generation: 1,
-                invalidated: false,
-            }),
+            tracker: VersionedProbeTracker::new(),
             ports: UnimplementedPorts::new(PlatformOs::Linux),
         }
     }
 
     pub fn invalidate(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.invalidated = true;
+        self.tracker.invalidate();
     }
 
-    fn refresh(&self) -> (bool, bool, u64) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = (self.probe)();
-        match state.last_state {
-            None => {
-                state.last_state = Some(current);
-                state.invalidated = false;
-            }
-            Some(prev) if prev != current || state.invalidated => {
-                state.generation = state.generation.saturating_add(1).min(MAX_SAFE_INT);
-                state.last_state = Some(current);
-                state.invalidated = false;
-            }
-            Some(_) => {}
-        }
-        (
-            current.session_active,
-            current.portal_available,
-            state.generation,
-        )
+    fn refresh_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<(bool, bool, u64), PlatformError> {
+        let (observed, generation) = self
+            .tracker
+            .refresh_with_deadline(probe, self.probe.as_ref())?;
+        Ok((
+            observed.session_active,
+            observed.portal_available,
+            generation,
+        ))
     }
 }
 
@@ -718,12 +887,49 @@ impl DesktopSession for LinuxWaylandPortalBackend {
     }
 
     fn capabilities(&self) -> CapabilitySnapshot {
-        let (session_active, portal_available, generation) = self.refresh();
-        build_portal_capabilities(self.arch, session_active, portal_available, generation)
+        let (observed, generation) = self
+            .tracker
+            .refresh_with_deadline(&ProbeDeadline::unlimited(), self.probe.as_ref())
+            .unwrap_or_else(|_| {
+                self.tracker.current_or(ObservedPortalState {
+                    session_active: false,
+                    portal_available: false,
+                    wayland_endpoint: None,
+                    portal_endpoint: None,
+                })
+            });
+        build_portal_capabilities(
+            self.arch,
+            observed.session_active,
+            observed.portal_available,
+            generation,
+        )
+    }
+
+    fn capabilities_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<CapabilitySnapshot, PlatformError> {
+        let (session_active, portal_available, generation) = self.refresh_with_deadline(probe)?;
+        probe.check()?;
+        Ok(build_portal_capabilities(
+            self.arch,
+            session_active,
+            portal_available,
+            generation,
+        ))
     }
 
     fn topology(&self) -> Result<DisplayTopology, PlatformError> {
-        let (session_active, portal_available, _) = self.refresh();
+        self.topology_with_deadline(&ProbeDeadline::unlimited())
+    }
+
+    fn topology_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<DisplayTopology, PlatformError> {
+        let (session_active, portal_available, _) = self.refresh_with_deadline(probe)?;
+        probe.check()?;
         if !session_active {
             Err(PlatformError::session_unavailable(
                 "当前进程不在活动 Wayland 图形会话中。",
@@ -737,6 +943,16 @@ impl DesktopSession for LinuxWaylandPortalBackend {
                 "Wayland Portal 显示拓扑枚举尚未实现。",
             ))
         }
+    }
+
+    fn pointer_position_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<PausePoint, PlatformError> {
+        probe.check()?;
+        let res = self.pointer_position();
+        probe.check()?;
+        res
     }
 
     fn clock(&self) -> &dyn InputClock {
@@ -775,18 +991,13 @@ struct ObservedCompositorState {
     compositor_endpoint: Option<SocketEndpointId>,
 }
 
-struct TrackedCompositorState {
-    last_state: Option<ObservedCompositorState>,
-    generation: u64,
-    invalidated: bool,
-}
-
-type CompositorProbeFn = Box<dyn Fn() -> ObservedCompositorState + Send + Sync>;
+type CompositorProbeFn =
+    Box<dyn Fn(&ProbeDeadline) -> Result<ObservedCompositorState, PlatformError> + Send + Sync>;
 
 pub struct LinuxWaylandCompositorBackend {
     arch: PlatformArch,
     probe: CompositorProbeFn,
-    state: Mutex<TrackedCompositorState>,
+    tracker: VersionedProbeTracker<ObservedCompositorState>,
     ports: UnimplementedPorts,
 }
 
@@ -799,10 +1010,13 @@ impl LinuxWaylandCompositorBackend {
         arch: PlatformArch,
         probe: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Self {
-        Self::from_observed_probe(arch, move || ObservedCompositorState {
-            active: probe(),
-            wayland_endpoint: None,
-            compositor_endpoint: None,
+        Self::from_observed_probe(arch, move |p| {
+            p.check()?;
+            Ok(ObservedCompositorState {
+                active: probe(),
+                wayland_endpoint: None,
+                compositor_endpoint: None,
+            })
         })
     }
 
@@ -810,59 +1024,42 @@ impl LinuxWaylandCompositorBackend {
         arch: PlatformArch,
         probe: impl Fn() -> (Option<SocketEndpointId>, Option<SocketEndpointId>) + Send + Sync + 'static,
     ) -> Self {
-        Self::from_observed_probe(arch, move || {
+        Self::from_observed_probe(arch, move |p| {
+            p.check()?;
             let (wayland_endpoint, compositor_endpoint) = probe();
-            ObservedCompositorState {
+            p.check()?;
+            Ok(ObservedCompositorState {
                 active: wayland_endpoint.is_some(),
                 wayland_endpoint,
                 compositor_endpoint,
-            }
+            })
         })
     }
 
     fn from_observed_probe(
         arch: PlatformArch,
-        probe: impl Fn() -> ObservedCompositorState + Send + Sync + 'static,
+        probe: impl Fn(&ProbeDeadline) -> Result<ObservedCompositorState, PlatformError>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         Self {
             arch,
             probe: Box::new(probe),
-            state: Mutex::new(TrackedCompositorState {
-                last_state: None,
-                generation: 1,
-                invalidated: false,
-            }),
+            tracker: VersionedProbeTracker::new(),
             ports: UnimplementedPorts::new(PlatformOs::Linux),
         }
     }
 
     pub fn invalidate(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.invalidated = true;
+        self.tracker.invalidate();
     }
 
-    fn refresh(&self) -> (bool, u64) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = (self.probe)();
-        match state.last_state {
-            None => {
-                state.last_state = Some(current);
-                state.invalidated = false;
-            }
-            Some(prev) if prev != current || state.invalidated => {
-                state.generation = state.generation.saturating_add(1).min(MAX_SAFE_INT);
-                state.last_state = Some(current);
-                state.invalidated = false;
-            }
-            Some(_) => {}
-        }
-        (current.active, state.generation)
+    fn refresh_with_deadline(&self, probe: &ProbeDeadline) -> Result<(bool, u64), PlatformError> {
+        let (current, generation) = self
+            .tracker
+            .refresh_with_deadline(probe, self.probe.as_ref())?;
+        Ok((current.active, generation))
     }
 }
 
@@ -884,12 +1081,42 @@ impl DesktopSession for LinuxWaylandCompositorBackend {
     }
 
     fn capabilities(&self) -> CapabilitySnapshot {
-        let (session_active, generation) = self.refresh();
-        build_compositor_capabilities(self.arch, session_active, generation)
+        let (observed, generation) = self
+            .tracker
+            .refresh_with_deadline(&ProbeDeadline::unlimited(), self.probe.as_ref())
+            .unwrap_or_else(|_| {
+                self.tracker.current_or(ObservedCompositorState {
+                    active: false,
+                    wayland_endpoint: None,
+                    compositor_endpoint: None,
+                })
+            });
+        build_compositor_capabilities(self.arch, observed.active, generation)
+    }
+
+    fn capabilities_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<CapabilitySnapshot, PlatformError> {
+        let (session_active, generation) = self.refresh_with_deadline(probe)?;
+        probe.check()?;
+        Ok(build_compositor_capabilities(
+            self.arch,
+            session_active,
+            generation,
+        ))
     }
 
     fn topology(&self) -> Result<DisplayTopology, PlatformError> {
-        let (session_active, _) = self.refresh();
+        self.topology_with_deadline(&ProbeDeadline::unlimited())
+    }
+
+    fn topology_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<DisplayTopology, PlatformError> {
+        let (session_active, _) = self.refresh_with_deadline(probe)?;
+        probe.check()?;
         if session_active {
             Err(PlatformError::capability_not_implemented(
                 "Wayland 合成器专用显示拓扑枚举尚未实现。",
@@ -899,6 +1126,16 @@ impl DesktopSession for LinuxWaylandCompositorBackend {
                 "当前进程不在活动 Wayland 图形会话中。",
             ))
         }
+    }
+
+    fn pointer_position_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<PausePoint, PlatformError> {
+        probe.check()?;
+        let res = self.pointer_position();
+        probe.check()?;
+        res
     }
 
     fn clock(&self) -> &dyn InputClock {
@@ -974,28 +1211,23 @@ impl EffectiveLinuxSessionState {
     }
 }
 
-struct TrackedLinuxSessionState {
-    last_state: Option<EffectiveLinuxSessionState>,
-    generation: u64,
-    invalidated: bool,
-}
-
-type LinuxFactsProbeFn = Box<dyn Fn() -> LinuxSessionFacts + Send + Sync>;
+type LinuxFactsProbeFn =
+    Box<dyn Fn(&ProbeDeadline) -> Result<LinuxSessionFacts, PlatformError> + Send + Sync>;
 
 /// Dynamic Linux `DesktopSession` that re-probes session/socket/portal/compositor facts on every
-/// query and increments capability `generation` whenever backend selection, availability, or any
-/// active socket endpoint identity changes.
+/// query without holding its state mutex across external probes, honors caller `ProbeDeadline`
+/// and cancellation, and increments capability `generation` monotonically on observed changes.
 pub struct LinuxDesktopSession {
     arch: PlatformArch,
     probe: LinuxFactsProbeFn,
-    state: Mutex<TrackedLinuxSessionState>,
+    tracker: VersionedProbeTracker<EffectiveLinuxSessionState>,
     ports: UnimplementedPorts,
 }
 
 impl LinuxDesktopSession {
     pub fn detect(override_mode: Option<WaylandBackendMode>) -> Self {
-        Self::with_probe(PlatformArch::current(), move || {
-            probe_linux_session_facts_with_mode(override_mode)
+        Self::with_deadline_probe(PlatformArch::current(), move |probe| {
+            probe_linux_session_facts_with_mode_and_deadline(override_mode, probe)
         })
     }
 
@@ -1003,75 +1235,51 @@ impl LinuxDesktopSession {
         arch: PlatformArch,
         probe: impl Fn() -> LinuxSessionFacts + Send + Sync + 'static,
     ) -> Self {
+        Self::with_deadline_probe(arch, move |p| {
+            p.check()?;
+            let facts = probe();
+            p.check()?;
+            Ok(facts)
+        })
+    }
+
+    pub fn with_deadline_probe(
+        arch: PlatformArch,
+        probe: impl Fn(&ProbeDeadline) -> Result<LinuxSessionFacts, PlatformError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
         Self {
             arch,
             probe: Box::new(probe),
-            state: Mutex::new(TrackedLinuxSessionState {
-                last_state: None,
-                generation: 1,
-                invalidated: false,
-            }),
+            tracker: VersionedProbeTracker::new(),
             ports: UnimplementedPorts::new(PlatformOs::Linux),
         }
     }
 
     pub fn invalidate(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.invalidated = true;
+        self.tracker.invalidate();
     }
 
-    fn refresh(&self) -> (SelectedLinuxBackend, u64) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let facts = (self.probe)();
-        let selection = select_linux_session(&facts);
-        let observed = EffectiveLinuxSessionState::from_facts(selection, &facts);
-        match state.last_state {
-            None => {
-                state.last_state = Some(observed);
-                state.invalidated = false;
-            }
-            Some(prev) if prev != observed || state.invalidated => {
-                state.generation = state.generation.saturating_add(1).min(MAX_SAFE_INT);
-                state.last_state = Some(observed);
-                state.invalidated = false;
-            }
-            Some(_) => {}
-        }
-        (selection, state.generation)
-    }
-}
-
-impl DesktopSession for LinuxDesktopSession {
-    fn os(&self) -> PlatformOs {
-        PlatformOs::Linux
+    fn refresh_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<(SelectedLinuxBackend, u64), PlatformError> {
+        let probe_fn = &self.probe;
+        let (observed, generation) = self.tracker.refresh_with_deadline(probe, &|p| {
+            let facts = probe_fn(p)?;
+            let selection = select_linux_session(&facts);
+            Ok(EffectiveLinuxSessionState::from_facts(selection, &facts))
+        })?;
+        Ok((observed.selection, generation))
     }
 
-    fn arch(&self) -> PlatformArch {
-        self.arch
-    }
-
-    fn backend(&self) -> BackendKind {
-        match self.refresh().0 {
-            SelectedLinuxBackend::WaylandPortal { .. } | SelectedLinuxBackend::Inactive => {
-                BackendKind::LinuxWaylandPortal
-            }
-            SelectedLinuxBackend::WaylandCompositor { .. } => BackendKind::LinuxWaylandCompositor,
-            SelectedLinuxBackend::X11 { .. } => BackendKind::LinuxX11,
-        }
-    }
-
-    fn backend_version(&self) -> &str {
-        BACKEND_VERSION
-    }
-
-    fn capabilities(&self) -> CapabilitySnapshot {
-        let (selection, generation) = self.refresh();
+    fn build_capabilities_for(
+        &self,
+        selection: SelectedLinuxBackend,
+        generation: u64,
+    ) -> CapabilitySnapshot {
         match selection {
             SelectedLinuxBackend::WaylandPortal {
                 active,
@@ -1088,9 +1296,82 @@ impl DesktopSession for LinuxDesktopSession {
             }
         }
     }
+}
+
+impl DesktopSession for LinuxDesktopSession {
+    fn os(&self) -> PlatformOs {
+        PlatformOs::Linux
+    }
+
+    fn arch(&self) -> PlatformArch {
+        self.arch
+    }
+
+    fn backend(&self) -> BackendKind {
+        let selection = self
+            .refresh_with_deadline(&ProbeDeadline::unlimited())
+            .map(|(sel, _)| sel)
+            .unwrap_or_else(|_| {
+                self.tracker
+                    .current_or(EffectiveLinuxSessionState {
+                        selection: SelectedLinuxBackend::Inactive,
+                        wayland_endpoint: None,
+                        compositor_endpoint: None,
+                        portal_endpoint: None,
+                        x11_endpoint: None,
+                    })
+                    .0
+                    .selection
+            });
+        match selection {
+            SelectedLinuxBackend::WaylandPortal { .. } | SelectedLinuxBackend::Inactive => {
+                BackendKind::LinuxWaylandPortal
+            }
+            SelectedLinuxBackend::WaylandCompositor { .. } => BackendKind::LinuxWaylandCompositor,
+            SelectedLinuxBackend::X11 { .. } => BackendKind::LinuxX11,
+        }
+    }
+
+    fn backend_version(&self) -> &str {
+        BACKEND_VERSION
+    }
+
+    fn capabilities(&self) -> CapabilitySnapshot {
+        let (selection, generation) = self
+            .refresh_with_deadline(&ProbeDeadline::unlimited())
+            .unwrap_or_else(|_| {
+                let (state, gen_id) = self.tracker.current_or(EffectiveLinuxSessionState {
+                    selection: SelectedLinuxBackend::Inactive,
+                    wayland_endpoint: None,
+                    compositor_endpoint: None,
+                    portal_endpoint: None,
+                    x11_endpoint: None,
+                });
+                (state.selection, gen_id)
+            });
+        self.build_capabilities_for(selection, generation)
+    }
+
+    fn capabilities_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<CapabilitySnapshot, PlatformError> {
+        let (selection, generation) = self.refresh_with_deadline(probe)?;
+        probe.check()?;
+        Ok(self.build_capabilities_for(selection, generation))
+    }
 
     fn topology(&self) -> Result<DisplayTopology, PlatformError> {
-        match self.refresh().0 {
+        self.topology_with_deadline(&ProbeDeadline::unlimited())
+    }
+
+    fn topology_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<DisplayTopology, PlatformError> {
+        let (selection, _) = self.refresh_with_deadline(probe)?;
+        probe.check()?;
+        match selection {
             SelectedLinuxBackend::WaylandPortal {
                 active: true,
                 portal_available: true,
@@ -1122,6 +1403,16 @@ impl DesktopSession for LinuxDesktopSession {
                 "当前进程不在活动 X11 图形会话中。",
             )),
         }
+    }
+
+    fn pointer_position_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<PausePoint, PlatformError> {
+        probe.check()?;
+        let res = self.pointer_position();
+        probe.check()?;
+        res
     }
 
     fn clock(&self) -> &dyn InputClock {
@@ -1685,10 +1976,12 @@ mod tests {
     }
 
     #[test]
-    fn linux_desktop_session_serializes_concurrent_probes_and_recovers_from_poison() {
+    fn linux_desktop_session_runs_probes_unlocked_with_monotonic_generation_and_recovers_from_panic()
+     {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex, mpsc};
         use std::thread;
+        use std::time::{Duration, Instant};
 
         let facts = Arc::new(Mutex::new(LinuxSessionFacts {
             logind_session_type: Some("wayland".to_owned()),
@@ -1698,7 +1991,7 @@ mod tests {
             wayland_backend_mode: WaylandBackendMode::Portal,
             ..LinuxSessionFacts::default()
         }));
-        let in_probe = Arc::new(AtomicBool::new(false));
+        let active_probes = Arc::new(AtomicUsize::new(0));
         let calls = Arc::new(AtomicUsize::new(0));
         let panic_next = Arc::new(AtomicBool::new(false));
         let (entered_tx, entered_rx) = mpsc::channel();
@@ -1706,24 +1999,22 @@ mod tests {
         let release_rx = Arc::new(Mutex::new(release_rx));
 
         let facts_p = Arc::clone(&facts);
-        let in_probe_p = Arc::clone(&in_probe);
+        let active_p = Arc::clone(&active_probes);
         let calls_p = Arc::clone(&calls);
         let panic_p = Arc::clone(&panic_next);
         let release_p = Arc::clone(&release_rx);
-        let session = Arc::new(LinuxDesktopSession::with_probe(
+        let session = Arc::new(LinuxDesktopSession::with_deadline_probe(
             PlatformArch::X64,
-            move || {
-                assert!(
-                    !in_probe_p.swap(true, Ordering::SeqCst),
-                    "concurrent Linux probe overlapped outside lock"
-                );
-                struct Guard(Arc<AtomicBool>);
-                impl Drop for Guard {
+            move |probe| {
+                struct ActiveGuard(Arc<AtomicUsize>);
+                impl Drop for ActiveGuard {
                     fn drop(&mut self) {
-                        self.0.store(false, Ordering::SeqCst);
+                        self.0.fetch_sub(1, Ordering::SeqCst);
                     }
                 }
-                let _guard = Guard(Arc::clone(&in_probe_p));
+                active_p.fetch_add(1, Ordering::SeqCst);
+                let _guard = ActiveGuard(Arc::clone(&active_p));
+                probe.check()?;
 
                 if panic_p.swap(false, Ordering::SeqCst) {
                     panic!("simulated transient Linux probe failure");
@@ -1733,38 +2024,58 @@ mod tests {
                 let snapshot = facts_p.lock().unwrap().clone();
                 if call_no == 0 {
                     entered_tx.send(()).unwrap();
-                    release_p.lock().unwrap().recv().unwrap();
+                    let rx = release_p.lock().unwrap();
+                    while rx.recv_timeout(Duration::from_millis(5)).is_err() {
+                        probe.check()?;
+                    }
                 }
-                snapshot
+                Ok(snapshot)
             },
         ));
 
         let s1 = Arc::clone(&session);
-        let t1 = thread::spawn(move || s1.capabilities());
+        let t1 = thread::spawn(move || {
+            let dl = ProbeDeadline::new(Some(Instant::now() + Duration::from_secs(5)), None);
+            s1.capabilities_with_deadline(&dl)
+        });
         entered_rx.recv().unwrap();
 
-        // Close Portal bus while Thread 1 holds the state lock inside the initial active probe.
+        // While Thread 1 is blocked inside its external probe, `invalidate()` and concurrent
+        // queries (including Portal bus closing) must execute immediately without waiting on Thread 1.
         facts.lock().unwrap().portal_available = false;
-        let s2 = Arc::clone(&session);
-        let t2 = thread::spawn(move || s2.capabilities());
-
-        release_tx.send(()).unwrap();
-        let c1 = t1.join().unwrap();
-        let c2 = t2.join().unwrap();
-
-        assert_eq!(c1.generation, 1);
-        assert_eq!(
-            c1.features.input_keyboard.state,
-            FeatureState::Unimplemented
-        );
-        assert_eq!(c2.generation, 2);
+        let dl2 = ProbeDeadline::new(Some(Instant::now() + Duration::from_secs(5)), None);
+        let c2 = session.capabilities_with_deadline(&dl2).unwrap();
+        assert_eq!(c2.generation, 1);
         assert_eq!(
             c2.features.input_keyboard.state,
             FeatureState::SessionUnavailable
         );
-        assert_eq!(session.capabilities().generation, 2);
 
-        // Poison recovery must preserve generation continuity and recover cleanly.
+        // Stale Thread 1 result must not overwrite newer committed state or falsely revert capabilities.
+        release_tx.send(()).unwrap();
+        let c1 = t1.join().unwrap().unwrap();
+        assert_eq!(c1.generation, 1);
+        assert_eq!(
+            c1.features.input_keyboard.state,
+            FeatureState::SessionUnavailable
+        );
+        assert_eq!(session.capabilities().generation, 1);
+
+        // Subsequent transition bumps generation monotonically.
+        facts.lock().unwrap().portal_available = true;
+        let c3 = session
+            .capabilities_with_deadline(&ProbeDeadline::new(
+                Some(Instant::now() + Duration::from_secs(5)),
+                None,
+            ))
+            .unwrap();
+        assert_eq!(c3.generation, 2);
+        assert_eq!(
+            c3.features.input_keyboard.state,
+            FeatureState::Unimplemented
+        );
+
+        // Panic recovery must preserve generation continuity and recover cleanly.
         panic_next.store(true, Ordering::SeqCst);
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.capabilities()))
@@ -1775,8 +2086,64 @@ mod tests {
         assert_eq!(recovered.generation, 3);
         assert_eq!(
             recovered.features.input_keyboard.state,
-            FeatureState::SessionUnavailable
+            FeatureState::Unimplemented
         );
+        assert_eq!(active_probes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn linux_multi_socket_probe_stops_after_cancel_or_short_deadline() {
+        use deskweave_platform_api::ProbeCancel;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let probed_sockets = Arc::new(AtomicUsize::new(0));
+        let (first_started_tx, first_started_rx) = mpsc::channel();
+        let cancel = ProbeCancel::new();
+        let deadline = ProbeDeadline::new(
+            Some(Instant::now() + Duration::from_secs(5)),
+            Some(cancel.clone()),
+        );
+        let probed_clone = Arc::clone(&probed_sockets);
+        let handle = std::thread::spawn(move || {
+            resolve_portal_bus_endpoint_with_deadline(
+                Some("unix:path=/tmp/sock1;unix:path=/tmp/sock2;unix:path=/tmp/sock3"),
+                &deadline,
+                move |_path, p| {
+                    let count = probed_clone.fetch_add(1, Ordering::SeqCst);
+                    if count == 0 {
+                        first_started_tx.send(()).unwrap();
+                    }
+                    p.sleep(Duration::from_secs(2))?;
+                    Ok(None::<()>)
+                },
+                |_| Ok(None),
+            )
+        });
+        first_started_rx.recv().unwrap();
+        cancel.cancel();
+        let err = handle.join().unwrap().unwrap_err();
+        assert_eq!(err.code, "SESSION_UNAVAILABLE");
+        assert_eq!(probed_sockets.load(Ordering::SeqCst), 1);
+
+        // Short shared deadline aborts mid-chain and never touches subsequent sockets.
+        let short_count = Arc::new(AtomicUsize::new(0));
+        let short_clone = Arc::clone(&short_count);
+        let short_dl = ProbeDeadline::new(Some(Instant::now() + Duration::from_millis(15)), None);
+        let short_err = resolve_portal_bus_endpoint_with_deadline(
+            Some("unix:path=/tmp/sockA;unix:path=/tmp/sockB;unix:path=/tmp/sockC"),
+            &short_dl,
+            move |_path, p| {
+                short_clone.fetch_add(1, Ordering::SeqCst);
+                p.sleep(Duration::from_millis(30))?;
+                Ok(None::<()>)
+            },
+            |_| Ok(None),
+        )
+        .unwrap_err();
+        assert_eq!(short_err.code, "DEADLINE_EXCEEDED");
+        assert_eq!(short_count.load(Ordering::SeqCst), 1);
     }
 
     #[cfg(target_os = "linux")]
@@ -1817,6 +2184,27 @@ mod tests {
                 Some(id1)
             );
         }
+
+        // Cancelled / expired ProbeDeadline aborts socket liveness probe immediately.
+        let cancel = deskweave_platform_api::ProbeCancel::new();
+        cancel.cancel();
+        let cancelled = ProbeDeadline::new(
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(2)),
+            Some(cancel),
+        );
+        assert_eq!(
+            verify_wayland_socket_with_deadline("wayland-0", Some(dir_str), euid, &cancelled)
+                .unwrap_err()
+                .code,
+            "SESSION_UNAVAILABLE"
+        );
+        let expired = ProbeDeadline::new(Some(std::time::Instant::now()), None);
+        assert_eq!(
+            verify_wayland_socket_with_deadline("wayland-0", Some(dir_str), euid, &expired)
+                .unwrap_err()
+                .code,
+            "DEADLINE_EXCEEDED"
+        );
 
         // Closing the listener WITHOUT unlinking leaves a stale socket node on disk; liveness
         // probe must immediately reject it as None.
