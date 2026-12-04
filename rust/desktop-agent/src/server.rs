@@ -9268,7 +9268,7 @@ mod tests {
                 .any(|(_, a)| matches!(a, NativeInputAction::PointerMovePhysical(p) if *p == PhysicalPoint { x: 350, y: 260 }))
         );
 
-        // Finding [12] Subcase B: Two held keys; second key Rejected with cleanup Succeeded keeps Paused + grant intact.
+        // A rejection after successful restoration input rolls back the held key.
         for (sid, key_name) in [("seg-k1", "ControlLeft"), ("seg-k2", "ShiftLeft")] {
             let op = json!({
                 "id": sid,
@@ -9304,22 +9304,20 @@ mod tests {
             .unwrap();
         let snap2 = paused2.pause_snapshot.unwrap();
         let plan_hash2 = "4".repeat(64);
+        let registration = crate::lease::RegisteredConfirmation {
+            owner_workspace: ctx.workspace_id.clone(),
+            lease_id: acq.lease_id.clone(),
+            pause_id: snap2.pause_id.clone(),
+            agent_epoch: ctx.agent_epoch.clone(),
+            generation: acq.generation,
+            checkpoint_hash: snap2.checkpoint_hash.clone(),
+            resume_plan_hash: plan_hash2.clone(),
+            restore_target_token: Some("target-a".to_owned()),
+            pointer_to_restore: Some(snap2.pointer.clone()),
+            expires_at_us: u64::MAX,
+        };
         leases
-            .register_confirmation(
-                "grant-po-2",
-                crate::lease::RegisteredConfirmation {
-                    owner_workspace: ctx.workspace_id.clone(),
-                    lease_id: acq.lease_id.clone(),
-                    pause_id: snap2.pause_id.clone(),
-                    agent_epoch: ctx.agent_epoch.clone(),
-                    generation: acq.generation,
-                    checkpoint_hash: snap2.checkpoint_hash.clone(),
-                    resume_plan_hash: plan_hash2.clone(),
-                    restore_target_token: Some("target-a".to_owned()),
-                    pointer_to_restore: Some(snap2.pointer.clone()),
-                    expires_at_us: u64::MAX,
-                },
-            )
+            .register_confirmation("grant-po-2", registration.clone())
             .unwrap();
         scripted.push_submit_outcome(Ok(SubmissionOutcome::Submitted)); // pointer
         scripted.push_submit_outcome(Ok(SubmissionOutcome::Submitted)); // ControlLeft
@@ -9346,39 +9344,81 @@ mod tests {
         let settled_rej2 =
             wait_for_lease_cleanup(&leases, scripted.as_ref(), &ctx, &acq.lease_id).unwrap();
         assert_eq!(settled_rej2.state, LeaseState::Paused);
+        assert_eq!(settled_rej2.pause_snapshot.as_ref(), Some(&snap2));
         assert_eq!(
             scripted.inner.released_batches().last().unwrap(),
             &vec![HeldInput::Key {
                 key: "ControlLeft".to_owned()
             }]
         );
-        let st_still_paused = leases
-            .handle_lease_status(
-                &json_obj(json!({"leaseId": acq.lease_id})),
-                &ctx,
-                scripted.as_ref(),
-            )
-            .unwrap();
-        assert_eq!(st_still_paused.state, LeaseState::Paused);
-        assert!(st_still_paused.pause_snapshot.is_some());
+        let mut retry = json_obj(json!({
+            "leaseId": acq.lease_id,
+            "generation": acq.generation,
+            "pauseId": snap2.pause_id,
+            "resumeAttemptId": "att-k-ok",
+            "resumePlanHash": plan_hash2,
+            "confirmationGrant": "grant-po-2"
+        }));
+        let actions = scripted.inner.submitted_actions();
+        let releases = scripted.inner.released_batches();
+        let denied = leases
+            .handle_lease_resume(&retry, &ctx, scripted.as_ref(), 5000)
+            .unwrap_err();
+        assert_eq!(denied.code, "RESOURCE_DENIED");
+        assert_eq!(scripted.inner.submitted_actions(), actions);
+        assert_eq!(scripted.inner.released_batches(), releases);
 
-        // Finding [12] Subcase C: Retry same grant cleanly succeeds now that native side stopped rejecting.
+        leases
+            .register_confirmation("grant-po-3", registration.clone())
+            .unwrap();
+        retry.insert("confirmationGrant".into(), json!("grant-po-3"));
         let ok2 = leases
-            .handle_lease_resume(
-                &json_obj(json!({
-                    "leaseId": acq.lease_id,
-                    "generation": acq.generation,
-                    "pauseId": snap2.pause_id,
-                    "resumeAttemptId": "att-k-ok",
-                    "resumePlanHash": plan_hash2,
-                    "confirmationGrant": "grant-po-2"
-                })),
+            .handle_lease_resume(&retry, &ctx, scripted.as_ref(), 5000)
+            .unwrap();
+        assert_eq!(ok2.state, LeaseState::Active);
+
+        // If the first restoration move panics, the pointer effect is unknown.
+        let paused = leases
+            .handle_lease_pause(
+                &json_obj(json!({"leaseId": acq.lease_id, "generation": acq.generation})),
                 &ctx,
                 scripted.as_ref(),
                 5000,
             )
+            .unwrap()
+            .pause_snapshot
             .unwrap();
-        assert_eq!(ok2.state, LeaseState::Active);
+        leases
+            .register_confirmation(
+                "grant-po-panic",
+                crate::lease::RegisteredConfirmation {
+                    pause_id: paused.pause_id.clone(),
+                    checkpoint_hash: paused.checkpoint_hash,
+                    pointer_to_restore: Some(paused.pointer),
+                    ..registration
+                },
+            )
+            .unwrap();
+        retry.insert("pauseId".into(), json!(paused.pause_id));
+        retry.insert("resumeAttemptId".into(), json!("att-po-panic"));
+        retry.insert("confirmationGrant".into(), json!("grant-po-panic"));
+        let actions = scripted.inner.submitted_actions();
+        let releases = scripted.inner.released_batches();
+        scripted.panic_on_submit_number(1);
+        let result = leases
+            .handle_lease_resume(&retry, &ctx, scripted.as_ref(), 5000)
+            .unwrap();
+        assert_eq!(result.state, LeaseState::Uncertain);
+        assert_eq!(result.cleanup, CleanupOutcome::NotRequired);
+        assert!(result.pause_snapshot.is_none());
+        assert_eq!(
+            leases
+                .handle_lease_resume(&retry, &ctx, scripted.as_ref(), 5000)
+                .unwrap(),
+            result
+        );
+        assert_eq!(scripted.inner.submitted_actions(), actions);
+        assert_eq!(scripted.inner.released_batches(), releases);
     }
 
     #[test]
@@ -11314,37 +11354,33 @@ mod tests {
             .unwrap();
 
         // First restored key (ControlLeft) submits, second restored key (ShiftLeft) panics while state mutex is dropped.
+        let request = json_obj(json!({
+            "leaseId": acq.lease_id,
+            "generation": acq.generation,
+            "pauseId": snap.pause_id,
+            "resumeAttemptId": "att-res-panic",
+            "resumePlanHash": plan_hash,
+            "confirmationGrant": "grant-res-panic"
+        }));
+        let actions_before = scripted.inner.submitted_actions().len();
+        let releases_before = scripted.inner.released_batches().len();
         scripted.panic_on_submit_number(2);
-        let h_resume = {
-            let l = Arc::clone(&leases);
-            let d = Arc::clone(&scripted);
-            let c = ctx.clone();
-            let lid = acq.lease_id.clone();
-            let lg = acq.generation;
-            let pid = snap.pause_id;
-            thread::spawn(move || {
-                l.handle_lease_resume(
-                    &json_obj(json!({
-                        "leaseId": lid,
-                        "generation": lg,
-                        "pauseId": pid,
-                        "resumeAttemptId": "att-res-panic",
-                        "resumePlanHash": plan_hash,
-                        "confirmationGrant": "grant-res-panic"
-                    })),
-                    &c,
-                    d.as_ref(),
-                    5000,
-                )
-            })
-        };
-        assert!(h_resume.join().is_err());
+        let receipt = leases
+            .handle_lease_resume(&request, &ctx, scripted.as_ref(), 5000)
+            .unwrap();
+        assert_eq!(receipt.state, LeaseState::Uncertain);
+        assert_eq!(receipt.cleanup, CleanupOutcome::Pending);
+        assert!(receipt.pause_snapshot.is_none());
 
         // Coordinator state must remain unpoisoned, restored + in-flight keys released, Uncertain entered, and close unblocked.
-        let _settled =
+        let settled =
             wait_for_lease_cleanup(&leases, scripted.as_ref(), &ctx, &acq.lease_id).unwrap();
+        assert_eq!(settled.state, LeaseState::Uncertain);
+        assert_eq!(settled.cleanup, CleanupOutcome::Succeeded);
+        let releases = scripted.inner.released_batches();
+        assert_eq!(releases.len(), releases_before + 1);
         assert_eq!(
-            scripted.inner.released_batches().last().unwrap(),
+            releases.last().unwrap(),
             &vec![
                 HeldInput::Key {
                     key: "ControlLeft".to_owned()
@@ -11354,15 +11390,16 @@ mod tests {
                 },
             ]
         );
-        let st = leases
-            .handle_lease_status(
-                &json_obj(json!({"leaseId": acq.lease_id})),
-                &ctx,
-                scripted.as_ref(),
-            )
-            .unwrap();
-        assert_eq!(st.state, LeaseState::Uncertain);
-        assert_eq!(st.cleanup, CleanupOutcome::Succeeded);
+        let actions = scripted.inner.submitted_actions();
+        assert_eq!(actions.len(), actions_before + 1);
+        assert_eq!(
+            leases
+                .handle_lease_resume(&request, &ctx, scripted.as_ref(), 5000)
+                .unwrap(),
+            receipt
+        );
+        assert_eq!(scripted.inner.submitted_actions(), actions);
+        assert_eq!(scripted.inner.released_batches(), releases);
 
         let (closed_tx, closed_rx) = mpsc::channel();
         {
@@ -11444,199 +11481,117 @@ mod tests {
             .unwrap();
         let snap = paused.pause_snapshot.unwrap();
         let plan_hash = "4".repeat(64);
+        let registration = crate::lease::RegisteredConfirmation {
+            owner_workspace: ctx.workspace_id.clone(),
+            lease_id: acq.lease_id.clone(),
+            pause_id: snap.pause_id.clone(),
+            agent_epoch: ctx.agent_epoch.clone(),
+            generation: acq.generation,
+            checkpoint_hash: snap.checkpoint_hash.clone(),
+            resume_plan_hash: plan_hash.clone(),
+            restore_target_token: Some("target-a".to_owned()),
+            pointer_to_restore: None,
+            expires_at_us: u64::MAX,
+        };
+        let expected_held = [
+            HeldInput::Key {
+                key: "ShiftLeft".into(),
+            },
+            HeldInput::Key {
+                key: "ControlLeft".into(),
+            },
+        ];
+        let expected_actions = [
+            NativeInputAction::KeyDown("ShiftLeft".into()),
+            NativeInputAction::KeyDown("ControlLeft".into()),
+        ];
+        let resume_request = |attempt: &str, grant: &str| {
+            json_obj(json!({
+                "leaseId": acq.lease_id,
+                "generation": acq.generation,
+                "pauseId": snap.pause_id,
+                "resumeAttemptId": attempt,
+                "resumePlanHash": plan_hash,
+                "confirmationGrant": grant
+            }))
+        };
+
+        // Drift after either press prevents activation and rolls back what was submitted.
+        for (change, status, version, pressed) in [
+            ("version", TargetStatus::Active, Some("v-drifted"), 1),
+            ("focus", TargetStatus::Unfocused, None, 1),
+            ("final", TargetStatus::Active, Some("v-drifted-final"), 2),
+        ] {
+            let grant = format!("grant-reval-{change}");
+            leases
+                .register_confirmation(&grant, registration.clone())
+                .unwrap();
+            let request = resume_request(&format!("attempt-{change}"), &grant);
+            let actions_before = scripted.inner.submitted_actions().len();
+            let releases_before = scripted.inner.released_batches().len();
+            let err = thread::scope(|scope| {
+                let (entered, continue_submit) = scripted.gate_submit_on(pressed);
+                let resume = scope
+                    .spawn(|| leases.handle_lease_resume(&request, &ctx, scripted.as_ref(), 5000));
+                entered.recv_timeout(Duration::from_secs(2)).unwrap();
+                scripted.inner.set_target_status("target-a", status);
+                scripted.set_target_version_override(version.map(|v| Ok(Some(v.to_owned()))));
+                continue_submit.send(()).unwrap();
+                resume.join().unwrap().unwrap_err()
+            });
+            assert_eq!(err.code, "TARGET_LOST");
+            let settled =
+                wait_for_lease_cleanup(&leases, scripted.as_ref(), &ctx, &acq.lease_id).unwrap();
+            assert_eq!(settled.state, LeaseState::Paused);
+            assert_eq!(settled.pause_snapshot.as_ref(), Some(&snap));
+            let actions = scripted.inner.submitted_actions();
+            let restored: Vec<_> = actions[actions_before..]
+                .iter()
+                .map(|(_, action)| action.clone())
+                .collect();
+            assert_eq!(restored.as_slice(), &expected_actions[..pressed]);
+            let releases = scripted.inner.released_batches();
+            assert_eq!(releases.len(), releases_before + 1);
+            assert_eq!(
+                releases.last().unwrap().as_slice(),
+                &expected_held[..pressed]
+            );
+
+            scripted
+                .inner
+                .set_target_status("target-a", TargetStatus::Active);
+            scripted.set_target_version_override(None);
+            assert_eq!(
+                leases
+                    .handle_lease_resume(&request, &ctx, scripted.as_ref(), 5000)
+                    .unwrap_err(),
+                err
+            );
+            let reused = leases
+                .handle_lease_resume(
+                    &resume_request(&format!("reuse-{change}"), &grant),
+                    &ctx,
+                    scripted.as_ref(),
+                    5000,
+                )
+                .unwrap_err();
+            assert_eq!(reused.code, "RESOURCE_DENIED");
+            assert_eq!(scripted.inner.submitted_actions(), actions);
+            assert_eq!(scripted.inner.released_batches(), releases);
+        }
+
         leases
-            .register_confirmation(
-                "grant-reval-res",
-                crate::lease::RegisteredConfirmation {
-                    owner_workspace: ctx.workspace_id.clone(),
-                    lease_id: acq.lease_id.clone(),
-                    pause_id: snap.pause_id.clone(),
-                    agent_epoch: ctx.agent_epoch.clone(),
-                    generation: acq.generation,
-                    checkpoint_hash: snap.checkpoint_hash.clone(),
-                    resume_plan_hash: plan_hash.clone(),
-                    restore_target_token: Some("target-a".to_owned()),
-                    pointer_to_restore: None,
-                    expires_at_us: u64::MAX,
-                },
+            .register_confirmation("grant-reval-fresh", registration)
+            .unwrap();
+        let resumed = leases
+            .handle_lease_resume(
+                &resume_request("attempt-fresh", "grant-reval-fresh"),
+                &ctx,
+                scripted.as_ref(),
+                5000,
             )
             .unwrap();
-
-        // 1. Target version drift between 1st and 2nd restored key aborts restoration,
-        //    cleans up 1st key, never submits 2nd key, and keeps lease Paused.
-        let (entered_1, release_1) = scripted.gate_submit_on(1);
-        let h_1 = {
-            let l = Arc::clone(&leases);
-            let d = Arc::clone(&scripted);
-            let c = ctx.clone();
-            let lid = acq.lease_id.clone();
-            let pid = snap.pause_id.clone();
-            let ph = plan_hash.clone();
-            thread::spawn(move || {
-                l.handle_lease_resume(
-                    &json_obj(json!({
-                        "leaseId": lid,
-                        "generation": acq.generation,
-                        "pauseId": pid,
-                        "resumeAttemptId": "att-reval-ver",
-                        "resumePlanHash": ph,
-                        "confirmationGrant": "grant-reval-res"
-                    })),
-                    &c,
-                    d.as_ref(),
-                    5000,
-                )
-            })
-        };
-        entered_1.recv_timeout(Duration::from_secs(2)).unwrap();
-        let actions_before_release_1 = scripted.inner.submitted_actions().len();
-        scripted.set_target_version_override(Some(Ok(Some("v-drifted".to_owned()))));
-        release_1.send(()).unwrap();
-        let err_1 = h_1.join().unwrap().unwrap_err();
-        assert_eq!(err_1.code, "TARGET_LOST");
-        let settled_1 =
-            wait_for_lease_cleanup(&leases, scripted.as_ref(), &ctx, &acq.lease_id).unwrap();
-        assert_eq!(settled_1.state, LeaseState::Paused);
-        assert!(settled_1.pause_snapshot.is_some());
-        assert_eq!(
-            scripted.inner.submitted_actions().len(),
-            actions_before_release_1 + 1,
-            "second key must not be submitted after target version drift"
-        );
-        assert_eq!(
-            scripted.inner.submitted_actions().last().unwrap().1,
-            NativeInputAction::KeyDown("ShiftLeft".to_owned())
-        );
-        assert_eq!(
-            scripted.inner.released_batches().last().unwrap(),
-            &vec![HeldInput::Key {
-                key: "ShiftLeft".to_owned()
-            }]
-        );
-        assert_eq!(
-            leases
-                .handle_lease_status(
-                    &json_obj(json!({"leaseId": acq.lease_id})),
-                    &ctx,
-                    scripted.as_ref(),
-                )
-                .unwrap()
-                .state,
-            LeaseState::Paused
-        );
-
-        // 2. Focus loss (TargetStatus::Unfocused) between 1st and 2nd key aborts cleanly.
-        scripted.set_target_version_override(None);
-        let (entered_2, release_2) = scripted.gate_submit_on(1);
-        let h_2 = {
-            let l = Arc::clone(&leases);
-            let d = Arc::clone(&scripted);
-            let c = ctx.clone();
-            let lid = acq.lease_id.clone();
-            let pid = snap.pause_id.clone();
-            let ph = plan_hash.clone();
-            thread::spawn(move || {
-                l.handle_lease_resume(
-                    &json_obj(json!({
-                        "leaseId": lid,
-                        "generation": acq.generation,
-                        "pauseId": pid,
-                        "resumeAttemptId": "att-reval-focus",
-                        "resumePlanHash": ph,
-                        "confirmationGrant": "grant-reval-res"
-                    })),
-                    &c,
-                    d.as_ref(),
-                    5000,
-                )
-            })
-        };
-        entered_2.recv_timeout(Duration::from_secs(2)).unwrap();
-        let actions_before_release_2 = scripted.inner.submitted_actions().len();
-        scripted
-            .inner
-            .set_target_status("target-a", TargetStatus::Unfocused);
-        release_2.send(()).unwrap();
-        let err_2 = h_2.join().unwrap().unwrap_err();
-        assert_eq!(err_2.code, "TARGET_LOST");
-        let settled_2 =
-            wait_for_lease_cleanup(&leases, scripted.as_ref(), &ctx, &acq.lease_id).unwrap();
-        assert_eq!(settled_2.state, LeaseState::Paused);
-        assert!(settled_2.pause_snapshot.is_some());
-        assert_eq!(
-            scripted.inner.submitted_actions().len(),
-            actions_before_release_2 + 1
-        );
-        assert_eq!(
-            scripted.inner.submitted_actions().last().unwrap().1,
-            NativeInputAction::KeyDown("ShiftLeft".to_owned())
-        );
-        assert_eq!(
-            scripted.inner.released_batches().last().unwrap(),
-            &vec![HeldInput::Key {
-                key: "ShiftLeft".to_owned()
-            }]
-        );
-
-        // 3. Target version drift during the final restored key still rejects transition to Active
-        //    and releases both restored keys before returning TARGET_LOST.
-        scripted
-            .inner
-            .set_target_status("target-a", TargetStatus::Active);
-        let (entered_3, release_3) = scripted.gate_submit_on(2);
-        let h_3 = {
-            let l = Arc::clone(&leases);
-            let d = Arc::clone(&scripted);
-            let c = ctx.clone();
-            let lid = acq.lease_id.clone();
-            let pid = snap.pause_id;
-            thread::spawn(move || {
-                l.handle_lease_resume(
-                    &json_obj(json!({
-                        "leaseId": lid,
-                        "generation": acq.generation,
-                        "pauseId": pid,
-                        "resumeAttemptId": "att-reval-final",
-                        "resumePlanHash": plan_hash,
-                        "confirmationGrant": "grant-reval-res"
-                    })),
-                    &c,
-                    d.as_ref(),
-                    5000,
-                )
-            })
-        };
-        entered_3.recv_timeout(Duration::from_secs(2)).unwrap();
-        scripted.set_target_version_override(Some(Ok(Some("v-drifted-final".to_owned()))));
-        release_3.send(()).unwrap();
-        let err_3 = h_3.join().unwrap().unwrap_err();
-        assert_eq!(err_3.code, "TARGET_LOST");
-        let settled_3 =
-            wait_for_lease_cleanup(&leases, scripted.as_ref(), &ctx, &acq.lease_id).unwrap();
-        assert_eq!(settled_3.state, LeaseState::Paused);
-        assert!(settled_3.pause_snapshot.is_some());
-        assert_eq!(
-            scripted.inner.released_batches().last().unwrap(),
-            &vec![
-                HeldInput::Key {
-                    key: "ShiftLeft".to_owned()
-                },
-                HeldInput::Key {
-                    key: "ControlLeft".to_owned()
-                },
-            ]
-        );
-        assert_eq!(
-            leases
-                .handle_lease_status(
-                    &json_obj(json!({"leaseId": acq.lease_id})),
-                    &ctx,
-                    scripted.as_ref(),
-                )
-                .unwrap()
-                .state,
-            LeaseState::Paused
-        );
+        assert_eq!(resumed.state, LeaseState::Active);
     }
 
     #[test]

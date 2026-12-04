@@ -288,7 +288,6 @@ struct ResumeFailureContext<'a> {
     coordinator: &'a LeaseCoordinator,
     desktop: &'a dyn DesktopSession,
     ctx: &'a SessionContext,
-    confirmation_grant: Option<String>,
     receipt_lookup_key: (String, String, String),
     lease_id: String,
     request_key: ResumeRequestKey,
@@ -3345,7 +3344,7 @@ impl LeaseCoordinator {
         {
             let lease = state.current_lease.as_mut().unwrap();
             lease.resuming = true;
-            resume_guard.arm();
+            resume_guard.arm(confirmation_grant);
         }
         let check_ctx = ResumeCheckContext {
             workspace_id: &ctx.workspace_id,
@@ -3354,7 +3353,6 @@ impl LeaseCoordinator {
             targets: &targets,
             pause_snapshot: &pause_snapshot,
             reg: reg.as_ref(),
-            confirmation_grant: confirmation_grant.as_deref(),
             rpc_wall_start: &rpc_wall_start,
             rpc_deadline_budget,
             probe_cancel: cancel.clone(),
@@ -3374,6 +3372,12 @@ impl LeaseCoordinator {
             .filter(|l| l.lease_id == lease_id && l.generation == generation)
         {
             lease.resuming = false;
+        }
+        if matches!(
+            &restoration_outcome,
+            ResumeRestorationOutcome::Completed { .. } | ResumeRestorationOutcome::Uncertain { .. }
+        ) {
+            resume_guard.consume_confirmation(&mut state);
         }
         let (restored_held, in_flight_press) = resume_guard.disarm();
         debug_assert!(in_flight_press.is_none());
@@ -3418,7 +3422,6 @@ impl LeaseCoordinator {
                         coordinator: self,
                         desktop,
                         ctx,
-                        confirmation_grant,
                         receipt_lookup_key,
                         lease_id,
                         request_key,
@@ -3429,10 +3432,6 @@ impl LeaseCoordinator {
                 return res;
             }
         };
-
-        if let Some(grant) = confirmation_grant {
-            state.record_consumed_confirmation(grant);
-        }
 
         let now_us = desktop.clock().now_us();
         let (suspended, snapshot) = {
@@ -3564,9 +3563,13 @@ impl LeaseCoordinator {
         MutexGuard<'a, CoordinatorState>,
         Option<ResumeRestorationOutcome>,
     ) {
-        if let Some(early) =
-            check_resume_boundary_locked(self, &mut state, desktop, check_ctx, resume_guard)
-        {
+        if let Some(early) = check_resume_boundary_locked(
+            self,
+            &mut state,
+            desktop,
+            check_ctx,
+            &mut resume_guard.restored_held,
+        ) {
             return (state, Some(early));
         }
 
@@ -3722,9 +3725,13 @@ impl LeaseCoordinator {
             reval_probe_id,
         );
 
-        if let Some(early) =
-            check_resume_boundary_locked(self, &mut state, desktop, check_ctx, resume_guard)
-        {
+        if let Some(early) = check_resume_boundary_locked(
+            self,
+            &mut state,
+            desktop,
+            check_ctx,
+            &mut resume_guard.restored_held,
+        ) {
             return (state, Some(early));
         }
 
@@ -3747,9 +3754,13 @@ impl LeaseCoordinator {
         should_restore_pointer: bool,
         resume_guard: &mut ResumingGuard<'_>,
     ) -> (MutexGuard<'a, CoordinatorState>, ResumeRestorationOutcome) {
-        if let Some(early) =
-            check_resume_boundary_locked(self, &mut state, desktop, check_ctx, resume_guard)
-        {
+        if let Some(early) = check_resume_boundary_locked(
+            self,
+            &mut state,
+            desktop,
+            check_ctx,
+            &mut resume_guard.restored_held,
+        ) {
             return (state, early);
         }
 
@@ -3802,7 +3813,7 @@ impl LeaseCoordinator {
                 state = self.state.lock().unwrap();
                 match move_res {
                     Ok(SubmissionOutcome::Submitted) => {
-                        resume_guard.pointer_restored = true;
+                        resume_guard.consume_confirmation(&mut state);
                         let (next_state, early) = self.revalidate_resume_target_state(
                             state,
                             desktop,
@@ -3850,6 +3861,7 @@ impl LeaseCoordinator {
                 resume_guard.in_flight_press = None;
                 match submit_res {
                     Ok(SubmissionOutcome::Submitted) => {
+                        resume_guard.consume_confirmation(&mut state);
                         resume_guard.restored_held.push(held.clone());
                         let (next_state, early) = self.revalidate_resume_target_state(
                             state,
@@ -5671,10 +5683,7 @@ impl LeaseCoordinator {
                     cancel.clone(),
                 )
             });
-            let submit_outcome = catch_unwind(AssertUnwindSafe(|| {
-                submit_native_action(desktop, &run.target_token, &event.action)
-            }))
-            .unwrap_or(Ok(SubmissionOutcome::Uncertain));
+            let submit_outcome = submit_native_action(desktop, &run.target_token, &event.action);
             let observed_delta_probe =
                 match (&submit_outcome, &event.action, &delta_probe_arm) {
                     (
@@ -6524,7 +6533,7 @@ struct ResumingGuard<'a> {
     generation: u64,
     restored_held: Vec<HeldInput>,
     in_flight_press: Option<HeldInput>,
-    pointer_restored: bool,
+    confirmation_grant: Option<String>,
     active: bool,
 }
 
@@ -6542,13 +6551,20 @@ impl<'a> ResumingGuard<'a> {
             generation,
             restored_held: Vec::new(),
             in_flight_press: None,
-            pointer_restored: false,
+            confirmation_grant: None,
             active: false,
         }
     }
 
-    fn arm(&mut self) {
+    fn arm(&mut self, confirmation_grant: Option<String>) {
+        self.confirmation_grant = confirmation_grant;
         self.active = true;
+    }
+
+    fn consume_confirmation(&mut self, state: &mut CoordinatorState) {
+        if let Some(grant) = self.confirmation_grant.take() {
+            state.record_consumed_confirmation(grant);
+        }
     }
 
     fn disarm(&mut self) -> (Vec<HeldInput>, Option<HeldInput>) {
@@ -6570,6 +6586,9 @@ impl Drop for ResumingGuard<'_> {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.in_flight_press.is_some() {
+            self.consume_confirmation(&mut state);
+        }
         if let Some(in_flight) = self.in_flight_press.take()
             && !self.restored_held.contains(&in_flight)
         {
@@ -6775,7 +6794,6 @@ struct ResumeCheckContext<'a> {
     targets: &'a [String],
     pause_snapshot: &'a PauseSnapshot,
     reg: Option<&'a RegisteredConfirmation>,
-    confirmation_grant: Option<&'a str>,
     rpc_wall_start: &'a Instant,
     rpc_deadline_budget: Duration,
     probe_cancel: Option<ProbeCancel>,
@@ -7042,11 +7060,10 @@ fn check_resume_boundary_locked(
     state: &mut CoordinatorState,
     desktop: &dyn DesktopSession,
     check_ctx: &ResumeCheckContext<'_>,
-    resume_guard: &mut ResumingGuard<'_>,
+    restored_held: &mut Vec<HeldInput>,
 ) -> Option<ResumeRestorationOutcome> {
     let lease_id = check_ctx.lease_id;
     let generation = check_ctx.generation;
-    let restored_held = &mut resume_guard.restored_held;
     let Some((
         l_state,
         expires_at_us,
@@ -7177,11 +7194,6 @@ fn check_resume_boundary_locked(
     } else {
         return None;
     };
-    if (resume_guard.pointer_restored || !restored_held.is_empty())
-        && let Some(grant) = check_ctx.confirmation_grant
-    {
-        state.record_consumed_confirmation(grant.to_owned());
-    }
     Some(rollback_resume_error(error, restored_held))
 }
 
@@ -7443,15 +7455,11 @@ fn fail_resume_uncertain_locked(
         coordinator,
         desktop,
         ctx,
-        confirmation_grant,
         receipt_lookup_key,
         lease_id,
         request_key,
     } = context;
     let (cleanup, mut restored_held, resume_attempt_id) = outcome;
-    if let Some(grant) = confirmation_grant {
-        state.record_consumed_confirmation(grant);
-    }
     if !state.current_lease.as_ref().is_some_and(|lease| {
         lease.lease_id == lease_id && lease.generation == request_key.generation
     }) {
@@ -9057,7 +9065,11 @@ fn submit_native_action(
     action: &NativeInputAction,
 ) -> Result<SubmissionOutcome, PlatformError> {
     let token = TargetToken(target_token.to_owned());
-    match desktop.emitter().submit_event(&token, action) {
+    let submission = catch_unwind(AssertUnwindSafe(|| {
+        desktop.emitter().submit_event(&token, action)
+    }))
+    .unwrap_or(Ok(SubmissionOutcome::Uncertain));
+    match submission {
         Ok(outcome) => Ok(outcome),
         #[cfg(feature = "test-authority")]
         Err(err) if err.code == "CAPABILITY_NOT_IMPLEMENTED" => Ok(SubmissionOutcome::Submitted),
@@ -9838,7 +9850,7 @@ mod tests {
                     lease.lease_id.clone(),
                     lease.generation,
                 );
-                guard.arm();
+                guard.arm(None);
                 guard.restored_held.push(held.clone());
             }
             let status = || {
@@ -9900,7 +9912,7 @@ mod tests {
             acq.lease_id.clone(),
             acq.generation,
         );
-        guard.arm();
+        guard.arm(None);
         guard.restored_held.push(HeldInput::Key {
             key: "KeyA".to_owned(),
         });
