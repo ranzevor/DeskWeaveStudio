@@ -338,7 +338,7 @@ fn execute_validated_request(
         "emergency.stop" => serialize_result(id, leases.handle_emergency_stop(params, desktop)),
         "emergency.rearm" => serialize_result(
             id,
-            leases.handle_emergency_rearm(params, desktop, is_draining),
+            leases.handle_emergency_rearm(params, desktop, is_draining, req.deadline),
         ),
         "desktop.capabilities" => {
             if !params.is_empty() {
@@ -3196,7 +3196,9 @@ mod tests {
 
         fn rearm_after_local_confirmation(&self, generation: u64) {
             let grant = self.inner.confirm_rearm_locally(generation).unwrap();
-            self.emergency().rearm(generation, &grant).unwrap();
+            self.emergency()
+                .rearm(generation, &grant, Instant::now() + Duration::from_secs(2))
+                .unwrap();
         }
 
         fn push_verify_outcome(&self, outcome: Result<TargetStatus, PlatformError>) {
@@ -4018,6 +4020,44 @@ mod tests {
         assert_ne!(new["result"]["leaseId"], lease_id);
         drop(client);
         server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn expired_emergency_rearm_keeps_the_lock_and_confirmation() {
+        let (topology, capabilities) = macos_topology_and_caps();
+        let desktop = ScriptedDesktop::new(capabilities, Ok(topology));
+        let leases = LeaseCoordinator::new();
+        let result =
+            serde_json::to_value(leases.trigger_emergency_stop(&desktop).unwrap()).unwrap();
+        let generation = result["generation"].as_u64().unwrap();
+        let grant = desktop.inner.confirm_rearm_locally(generation).unwrap();
+        let params = json_obj(json!({
+            "expectedGeneration": generation,
+            "confirmationGrant": grant
+        }));
+
+        let error = leases
+            .handle_emergency_rearm(&params, &desktop, &|| false, Instant::now())
+            .unwrap_err();
+        assert_eq!(error.code, "DEADLINE_EXCEEDED");
+        assert_eq!(
+            desktop.emergency().state(),
+            deskweave_platform_api::EmergencyState::Locked
+        );
+        assert_eq!(desktop.emergency().generation(), generation);
+
+        let rearmed = leases
+            .handle_emergency_rearm(
+                &params,
+                &desktop,
+                &|| false,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(rearmed).unwrap(),
+            json!({"state": "armed", "generation": generation + 1})
+        );
     }
 
     #[test]
@@ -12709,7 +12749,12 @@ mod tests {
             "confirmationGrant": grant
         }));
         let error = leases
-            .handle_emergency_rearm(&rearm, scripted.as_ref(), &|| false)
+            .handle_emergency_rearm(
+                &rearm,
+                scripted.as_ref(),
+                &|| false,
+                Instant::now() + Duration::from_secs(2),
+            )
             .unwrap_err();
         assert_eq!(error.code, "RESOURCE_DENIED");
         assert_eq!(scripted.emergency().state(), EmergencyState::Locked);

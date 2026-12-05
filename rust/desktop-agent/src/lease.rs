@@ -1055,6 +1055,7 @@ impl LeaseCoordinator {
         params: &Map<String, Value>,
         desktop: &dyn DesktopSession,
         is_draining: &dyn Fn() -> bool,
+        deadline: Instant,
     ) -> Result<EmergencyRearmResult, PlatformError> {
         if params.len() != 2 {
             return Err(PlatformError::invalid_argument(
@@ -1064,6 +1065,12 @@ impl LeaseCoordinator {
         let expected = require_u64_in_range(params, "expectedGeneration", 0, MAX_SAFE_INT)?;
         let grant = require_non_empty_string(params, "confirmationGrant")?;
         let mut state = self.state.lock().unwrap();
+        if Instant::now() >= deadline {
+            return Err(
+                PlatformError::new("DEADLINE_EXCEEDED", "急停解除请求已超时。")
+                    .with_retry("afterQuery"),
+            );
+        }
         if is_draining() {
             return Err(PlatformError::new("RESOURCE_DENIED", "Agent 正在排空。"));
         }
@@ -1084,7 +1091,7 @@ impl LeaseCoordinator {
                     .with_retry("afterQuery"),
             );
         }
-        let generation = desktop.emergency().rearm(expected, &grant)?;
+        let generation = desktop.emergency().rearm(expected, &grant, deadline)?;
         state.emergency_lease = None;
         self.wait_cv.notify_all();
         Ok(EmergencyRearmResult {

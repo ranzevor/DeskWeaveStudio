@@ -269,8 +269,12 @@ mod tests {
             SubmissionOutcome::Rejected
         );
         let grant = fake.confirm_rearm_locally(gen1).unwrap();
-        assert!(fake.emergency().rearm(gen1 + 1, &grant).is_err());
-        assert_eq!(fake.emergency().rearm(gen1, &grant).unwrap(), gen1 + 1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        assert!(fake.emergency().rearm(gen1 + 1, &grant, deadline).is_err());
+        assert_eq!(
+            fake.emergency().rearm(gen1, &grant, deadline).unwrap(),
+            gen1 + 1
+        );
         assert_eq!(fake.emergency().state(), EmergencyState::Armed);
 
         fake.credentials()

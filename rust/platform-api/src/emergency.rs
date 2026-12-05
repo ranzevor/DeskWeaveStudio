@@ -103,12 +103,24 @@ impl EmergencyLatch {
         Ok(grant)
     }
 
-    pub fn rearm(&self, expected_generation: u64, grant: &str) -> Result<u64, PlatformError> {
+    pub fn rearm(
+        &self,
+        expected_generation: u64,
+        grant: &str,
+        deadline: Instant,
+    ) -> Result<u64, PlatformError> {
         let digest = sha256_bytes(grant.as_bytes());
         let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(
+                PlatformError::new("DEADLINE_EXCEEDED", "急停解除请求已超时。")
+                    .with_retry("afterQuery"),
+            );
+        }
         state.check_rearm(expected_generation)?;
         if !state.confirmation.as_ref().is_some_and(|confirmation| {
-            confirmation.digest == digest && Instant::now() < confirmation.expires_at
+            confirmation.digest == digest && now < confirmation.expires_at
         }) {
             return Err(PlatformError::new(
                 "RESOURCE_DENIED",
@@ -142,14 +154,21 @@ mod tests {
             .as_mut()
             .unwrap()
             .expires_at = Instant::now();
-        assert!(latch.rearm(generation, &expired).is_err());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert!(latch.rearm(generation, &expired, deadline).is_err());
 
         let grant = latch.confirm_rearm_locally(generation).unwrap();
         let other_instance = EmergencyLatch::new(true);
         assert_eq!(other_instance.trigger_lock(), generation);
-        assert!(other_instance.rearm(generation, &grant).is_err());
-        assert_eq!(latch.rearm(generation, &grant).unwrap(), generation + 1);
-        assert!(latch.rearm(generation + 1, &grant).is_err());
+        assert!(other_instance.rearm(generation, &grant, deadline).is_err());
+        let error = latch.rearm(generation, &grant, Instant::now()).unwrap_err();
+        assert_eq!(error.code, "DEADLINE_EXCEEDED");
+        assert_eq!(latch.snapshot().state, EmergencyState::Locked);
+        assert_eq!(
+            latch.rearm(generation, &grant, deadline).unwrap(),
+            generation + 1
+        );
+        assert!(latch.rearm(generation + 1, &grant, deadline).is_err());
     }
 
     #[test]
@@ -166,10 +185,17 @@ mod tests {
 
         latch.set_hotkey_ready(true);
         assert_eq!(latch.snapshot().state, EmergencyState::Locked);
-        assert!(latch.rearm(unavailable.generation, &grant).is_err());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert!(
+            latch
+                .rearm(unavailable.generation, &grant, deadline)
+                .is_err()
+        );
         let grant = latch.confirm_rearm_locally(unavailable.generation).unwrap();
         assert_eq!(
-            latch.rearm(unavailable.generation, &grant).unwrap(),
+            latch
+                .rearm(unavailable.generation, &grant, deadline)
+                .unwrap(),
             unavailable.generation + 1
         );
     }

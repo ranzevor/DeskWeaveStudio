@@ -534,8 +534,13 @@ impl EmergencyControl for FakeDesktopSession {
         Ok(self.emergency.trigger_lock())
     }
 
-    fn rearm(&self, expected_generation: u64, grant: &str) -> Result<u64, PlatformError> {
-        self.emergency.rearm(expected_generation, grant)
+    fn rearm(
+        &self,
+        expected_generation: u64,
+        grant: &str,
+        deadline: Instant,
+    ) -> Result<u64, PlatformError> {
+        self.emergency.rearm(expected_generation, grant, deadline)
     }
 }
 

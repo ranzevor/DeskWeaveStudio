@@ -655,6 +655,7 @@ pub trait EmergencyControl: Send + Sync {
         &self,
         expected_generation: u64,
         confirmation_grant: &str,
+        deadline: Instant,
     ) -> Result<u64, PlatformError>;
 }
 
@@ -880,9 +881,10 @@ impl EmergencyControl for UnimplementedPorts {
         &self,
         expected_generation: u64,
         confirmation_grant: &str,
+        deadline: Instant,
     ) -> Result<u64, PlatformError> {
         self.emergency
-            .rearm(expected_generation, confirmation_grant)
+            .rearm(expected_generation, confirmation_grant, deadline)
     }
 }
 
