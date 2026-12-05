@@ -11915,6 +11915,109 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_segment_admission_rejects_an_obsolete_pointer_sample() {
+        use deskweave_platform_api::{PhysicalPoint, SegmentState};
+
+        let (topo, caps) = macos_topology_and_caps();
+        let desktop = Arc::new(ScriptedDesktop::new(caps, Ok(topo)));
+        desktop
+            .inner
+            .register_grant("grant-a", target_desc("target-a", "2099-01-01T00:00:00Z"));
+        desktop.inner.set_pointer(PhysicalPoint { x: 100, y: 100 });
+        let leases = LeaseCoordinator::new();
+        leases.attach_desktop(Arc::clone(&desktop) as Arc<dyn DesktopSession>);
+        let ctx = initial_ctx();
+        leases
+            .handle_target_bind(
+                &json_obj(json!({"selectionGrant": "grant-a"})),
+                &ctx,
+                desktop.as_ref(),
+            )
+            .unwrap();
+        let lease = leases
+            .handle_lease_acquire(
+                &json_obj(
+                    json!({"runId": "run-ptr-overlap", "targets": ["target-a"], "waitMs": 0}),
+                ),
+                &ctx,
+                desktop.as_ref(),
+                || false,
+                5000,
+            )
+            .unwrap();
+        let move_request = |id: &str, x: i64, y: i64, duration_ms: u64| {
+            let operation = json!({
+                "id": id,
+                "title": "并发指针移动",
+                "action": "pointer.move",
+                "params": {
+                    "target": "main",
+                    "position": {"kind": "point", "space": "desktopPhysical", "x": x, "y": y},
+                    "durationMs": duration_ms
+                },
+                "on": {}
+            });
+            let hash = compute_segment_payload_hash("target-a", &operation, None).unwrap();
+            json_obj(json!({
+                "leaseId": lease.lease_id,
+                "generation": lease.generation,
+                "segmentId": id,
+                "payloadHash": hash,
+                "targetToken": "target-a",
+                "operation": operation
+            }))
+        };
+        let smooth = move_request("smooth-move", 500, 380, 40);
+        let direct = move_request("direct-move", 400, 300, 0);
+        let (entered, gate) = desktop.hold_first_n_topologies_interruptible(1);
+        let (stale, direct_result, direct_actions) = thread::scope(|scope| {
+            let pending =
+                scope.spawn(|| leases.handle_segment_submit(&smooth, &ctx, desktop.as_ref(), 5000));
+            // The first admission reads the pointer before reaching the gated topology query.
+            let blocked = entered.recv_timeout(Duration::from_secs(2));
+            let direct_result = blocked
+                .is_ok()
+                .then(|| leases.handle_segment_submit(&direct, &ctx, desktop.as_ref(), 5000));
+            let direct_actions = desktop.inner.submitted_actions();
+            {
+                let (open, changed) = &*gate;
+                *open.lock().unwrap() = true;
+                changed.notify_all();
+            }
+            blocked.expect("initial admission did not reach its topology query");
+            (
+                pending.join().unwrap(),
+                direct_result.unwrap().unwrap(),
+                direct_actions,
+            )
+        });
+        assert_eq!(direct_result.state, SegmentState::Sent);
+        assert_eq!(direct_actions.len(), 1);
+        assert_eq!(
+            direct_actions[0].1,
+            NativeInputAction::PointerMovePhysical(PhysicalPoint { x: 400, y: 300 })
+        );
+        let error = stale.unwrap_err();
+        assert_eq!(error.code, "DESKTOP_BUSY");
+        assert_eq!(error.retry, "afterQuery");
+        assert_eq!(desktop.inner.submitted_actions(), direct_actions);
+
+        let retry = leases
+            .handle_segment_submit(&smooth, &ctx, desktop.as_ref(), 5000)
+            .unwrap();
+        assert_eq!(retry.state, SegmentState::Sent);
+        let actions = desktop.inner.submitted_actions();
+        assert!(actions.len() >= direct_actions.len() + 5);
+        for (_, action) in &actions[direct_actions.len()..] {
+            let NativeInputAction::PointerMovePhysical(point) = action else {
+                panic!("expected PointerMovePhysical");
+            };
+            assert!((400..=500).contains(&point.x) && (300..=380).contains(&point.y));
+        }
+        assert_eq!(desktop.inner.pointer(), PhysicalPoint { x: 500, y: 380 });
+    }
+
+    #[test]
     fn idle_held_lease_emergency_lock_revokes_clears_waiters_and_blocks_concurrent_renew() {
         use deskweave_platform_api::{
             CleanupOutcome, EmergencyState, HeldInput, LeaseState, compute_segment_payload_hash,

@@ -161,6 +161,7 @@ struct ActiveLease {
     active_probes: BTreeMap<u64, ProbeCancel>,
     next_probe_id: u64,
     control_revision: u64,
+    segment_revision: u64,
     resuming: bool,
     pause_probing: bool,
     release_waiters: usize,
@@ -2133,6 +2134,7 @@ impl LeaseCoordinator {
             active_probes: BTreeMap::new(),
             next_probe_id: 1,
             control_revision: 0,
+            segment_revision: 0,
             resuming: false,
             pause_probing: false,
             release_waiters: 0,
@@ -4148,7 +4150,7 @@ impl LeaseCoordinator {
                 .and_then(Value::as_u64)
                 .is_some_and(|d| d > 0);
 
-        let (lease_targets, submit_control_revision) = {
+        let (lease_targets, submit_control_revision, submit_segment_revision) = {
             let lease = require_active_owner_lease_mut(&mut state, &lease_id, generation, ctx)?;
             if lease.in_flight.is_some()
                 || lease.resuming
@@ -4168,7 +4170,11 @@ impl LeaseCoordinator {
                     "输入段 targetToken 不在该租约已授权的目标集合内。",
                 ));
             }
-            (lease.targets.clone(), lease.control_revision)
+            (
+                lease.targets.clone(),
+                lease.control_revision,
+                lease.segment_revision,
+            )
         };
 
         let submit_probe_ctx = ProbeDeadline::new(
@@ -4294,6 +4300,13 @@ impl LeaseCoordinator {
                 return Err(PlatformError::new(
                     "DESKTOP_BUSY",
                     "输入段准入探测期间租约经历了暂停或恢复转换，请重新查询后提交。",
+                )
+                .with_retry("afterQuery"));
+            }
+            if lease.segment_revision != submit_segment_revision {
+                return Err(PlatformError::new(
+                    "DESKTOP_BUSY",
+                    "准入探测期间该租约已接纳另一输入段，请重新查询后提交。",
                 )
                 .with_retry("afterQuery"));
             }
@@ -4480,6 +4493,7 @@ impl LeaseCoordinator {
             if lease.baseline_targets.is_none() {
                 lease.baseline_targets = Some(admission_targets.clone());
             }
+            lease.segment_revision = lease.segment_revision.wrapping_add(1);
             lease.in_flight = Some(InFlightSegment {
                 target_token: target_token.clone(),
                 pause_requested: false,

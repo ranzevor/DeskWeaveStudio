@@ -50,7 +50,7 @@ payloadHash 覆盖含 targetToken、operation 以及可选 trajectorySha256 的�
 
 同段同摘要返回已知收据，同段不同摘要返回冲突。Agent 对整段登记准入与结果；轨迹逐事件台账只服务实时调度和释放，不能用持久日志推测崩溃发生时的精确播放位置。
 
-正时长的 `pointer.move` 以本次准入探测到的实时指针位置为起点。探测失败时，Agent 在派发本段输入前返回原始探测错误。
+正时长的 `pointer.move` 以本次准入探测到的实时指针位置为起点。探测失败时，Agent 在派发本段输入前返回原始探测错误。同一租约的另一输入段先通过准入时，尚在探测的请求返回 `DESKTOP_BUSY`，可重新查询后重试。
 
 轨迹中的 pointer.move 和 pointer.delta 固定为已有事件，不按当前光标状态切换语义。Agent 保留所有中间点和原始增量，按事件期限通过同一原生输入流发送；按钮按下、持续移动与释放顺序不可拆散。Windows 使用 MOVE_NOCOALESCE 防止系统合并移动消息，绝对输入同时使用 ABSOLUTE 和 VIRTUALDESK。时序超限后的段状态为 paused 并返回 pauseId，lease.status.reason=INPUT_TIMING_OVERRUN，pauseSnapshot 仍使用同一实时游标；累计顺延作为 Agent 内部段调度状态随暂停冻结，不能通过持久摘要重建。具体调度与时序超限见[连续指针与笔画](../design/pointer-motion.md)。
 
