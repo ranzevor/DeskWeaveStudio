@@ -11762,7 +11762,7 @@ mod tests {
     }
 
     #[test]
-    fn between_segment_pointer_drift_refreshes_ledger_before_smooth_move() {
+    fn between_segment_smooth_move_requires_live_pointer() {
         use deskweave_platform_api::{PausePoint, PhysicalPoint, compute_segment_payload_hash};
 
         let (topo, caps) = macos_topology_and_caps();
@@ -11827,7 +11827,7 @@ mod tests {
 
         // Simulate external pointer movement between segments while interruptPolicy=ignore.
         scripted.inner.set_pointer(PhysicalPoint { x: 400, y: 300 });
-        let before = scripted.inner.submitted_actions().len();
+        let before = scripted.inner.submitted_actions();
         let move_2 = json!({
             "id": "ptr-move-2",
             "title": "跨段观测平滑移动",
@@ -11840,23 +11840,30 @@ mod tests {
             "on": {}
         });
         let h_2 = compute_segment_payload_hash("target-a", &move_2, None).unwrap();
-        leases
-            .handle_segment_submit(
-                &json_obj(json!({
-                    "leaseId": acq.lease_id,
-                    "generation": acq.generation,
-                    "segmentId": "seg-ptr-2",
-                    "payloadHash": h_2,
-                    "targetToken": "target-a",
-                    "operation": move_2
-                })),
-                &ctx,
-                scripted.as_ref(),
-                5000,
-            )
-            .unwrap();
+        let smooth_move = json_obj(json!({
+            "leaseId": acq.lease_id,
+            "generation": acq.generation,
+            "segmentId": "seg-ptr-2",
+            "payloadHash": h_2,
+            "targetToken": "target-a",
+            "operation": move_2
+        }));
+        let busy =
+            PlatformError::new("DESKTOP_BUSY", "本次指针探测繁忙。").with_retry("afterQuery");
+        scripted.inner.set_pointer_error(Some(busy.clone()));
+        let error = leases
+            .handle_segment_submit(&smooth_move, &ctx, scripted.as_ref(), 5000)
+            .unwrap_err();
+        assert_eq!(error, busy);
+        assert_eq!(scripted.inner.submitted_actions(), before);
 
-        let moved = &scripted.inner.submitted_actions()[before..];
+        scripted.inner.set_pointer_error(None);
+        let retry = leases
+            .handle_segment_submit(&smooth_move, &ctx, scripted.as_ref(), 5000)
+            .unwrap();
+        assert_eq!(retry.state, deskweave_platform_api::SegmentState::Sent);
+
+        let moved = &scripted.inner.submitted_actions()[before.len()..];
         assert!(moved.len() >= 5);
         for (_, action) in moved {
             let NativeInputAction::PointerMovePhysical(pt) = action else {

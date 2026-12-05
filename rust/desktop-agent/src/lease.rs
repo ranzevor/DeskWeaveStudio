@@ -4417,11 +4417,8 @@ impl LeaseCoordinator {
                         lease.pointer = Some(PausePoint::Physical(origin));
                     }
                 }
-                Err(err) => {
-                    if needs_start_pointer && lease.pointer.is_none() {
-                        return Err(err);
-                    }
-                }
+                Err(err) if needs_start_pointer => return Err(err),
+                Err(_) => {}
             }
             lease.pointer.clone()
         };
