@@ -6473,7 +6473,7 @@ mod tests {
     #[test]
     fn concurrent_pause_release_and_release_timeout_do_not_panic_or_corrupt_next_workspace_lease() {
         use deskweave_platform_api::{
-            CleanupOutcome, LeaseState, NativeInputAction, SegmentState,
+            CleanupOutcome, HeldInput, LeaseState, NativeInputAction, SegmentState,
             compute_segment_payload_hash,
         };
 
@@ -6773,6 +6773,7 @@ mod tests {
         let h_mid = compute_segment_payload_hash("target-a", &mid_text, None).unwrap();
         let h_mid_q = h_mid.clone();
         let (entered_mid, release_mid) = scripted.gate_submit_on(1);
+        let (mid_result_tx, mid_result_rx) = mpsc::channel();
         let h_seg_mid = {
             let l = Arc::clone(&leases);
             let d = Arc::clone(&scripted);
@@ -6780,7 +6781,7 @@ mod tests {
             let lid = acq_a3.lease_id.clone();
             let lease_gen = acq_a3.generation;
             thread::spawn(move || {
-                l.handle_segment_submit(
+                let result = l.handle_segment_submit(
                     &json_obj(json!({
                         "leaseId": lid,
                         "generation": lease_gen,
@@ -6792,10 +6793,11 @@ mod tests {
                     &c,
                     d.as_ref(),
                     5000,
-                )
+                );
+                let _ = mid_result_tx.send(result);
             })
         };
-        entered_mid.recv().unwrap();
+        entered_mid.recv_timeout(Duration::from_secs(2)).unwrap();
 
         let h_pause = {
             let l = Arc::clone(&leases);
@@ -6847,13 +6849,39 @@ mod tests {
             })
         };
         assert!(leases.wait_for_release_waiter(&acq_a3.lease_id, Duration::from_secs(2)));
-        release_mid.send(()).unwrap();
+        let releases_before_mid = scripted.inner.released_batches().len();
+        let (cleanup_entered, cleanup_gate) = scripted.hold_all_releases();
+        let event_released = release_mid.send(());
+        let cleanup_started = cleanup_entered.recv_timeout(Duration::from_secs(2));
+        let mid_result = mid_result_rx.recv_timeout(Duration::from_secs(2));
+        {
+            let (lock, changed) = &*cleanup_gate;
+            *lock.lock().unwrap() = true;
+            changed.notify_all();
+        }
+        event_released.unwrap();
+        cleanup_started.expect("native release did not reach the cleanup gate");
+        h_seg_mid.join().unwrap();
+        let mid_res = mid_result
+            .expect("segment response blocked behind native release cleanup")
+            .unwrap();
+        assert_eq!(mid_res.state, SegmentState::Uncertain);
+        assert_eq!(mid_res.cleanup, CleanupOutcome::Pending);
 
         let rel_res = h_release.join().unwrap().unwrap();
         assert_eq!(rel_res.cleanup, CleanupOutcome::Pending);
         let settled_release =
             wait_for_lease_cleanup(&leases, scripted.as_ref(), &ctx_a, &acq_a3.lease_id).unwrap();
+        assert_eq!(settled_release.state, LeaseState::Released);
         assert_eq!(settled_release.cleanup, CleanupOutcome::Succeeded);
+        let released = scripted.inner.released_batches();
+        assert_eq!(released.len(), releases_before_mid + 1);
+        assert_eq!(
+            released[releases_before_mid],
+            vec![HeldInput::Key {
+                key: "ShiftLeft".to_owned()
+            }]
+        );
 
         let acq_b = leases
             .handle_lease_acquire(
@@ -6865,9 +6893,6 @@ mod tests {
             )
             .unwrap();
 
-        let mid_res = h_seg_mid.join().unwrap().unwrap();
-        assert_eq!(mid_res.state, SegmentState::Uncertain);
-        assert_eq!(mid_res.cleanup, CleanupOutcome::Pending);
         let _pause_out = h_pause.join().unwrap();
 
         let st_b_lease = leases
@@ -6887,6 +6912,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(st_a_mid.state, SegmentState::Uncertain);
+        assert_eq!(st_a_mid.cleanup, CleanupOutcome::Succeeded);
         assert!(
             scripted
                 .inner
@@ -12090,7 +12116,9 @@ mod tests {
         let releases_before_bg = scripted.inner.released_batches().len();
         let bg_emg_gen = scripted.emergency().trigger_lock().unwrap();
         let bg_cleanup_deadline = Instant::now() + Duration::from_secs(2);
-        while scripted.inner.released_batches().len() == releases_before_bg {
+        while scripted.inner.released_batches().len() == releases_before_bg
+            || leases.active_cleanup_workers() != 0
+        {
             assert!(
                 Instant::now() < bg_cleanup_deadline,
                 "background emergency monitor did not release idle held inputs in time"
@@ -12200,6 +12228,7 @@ mod tests {
         let cleanup_deadline = Instant::now() + Duration::from_secs(2);
         while scripted.inner.released_batches().len() == releases_before_lock
             || leases.wait_queue_len() != 0
+            || leases.active_cleanup_workers() != 0
         {
             assert!(
                 Instant::now() < cleanup_deadline,
@@ -12332,19 +12361,20 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(subtick_renew_err.code, "LEASE_EXPIRED");
-        assert_eq!(
-            scripted.inner.released_batches().len(),
-            releases_before_subtick + 1
-        );
-        let status_2 = leases
-            .handle_lease_status(
-                &json_obj(json!({"leaseId": acq_2.lease_id})),
-                &ctx_owner,
-                scripted.as_ref(),
-            )
-            .unwrap();
+        let status_2 =
+            wait_for_lease_cleanup(&leases, scripted.as_ref(), &ctx_owner, &acq_2.lease_id)
+                .unwrap();
         assert_eq!(status_2.state, LeaseState::Released);
         assert_eq!(status_2.reason.as_deref(), Some("EMERGENCY_LOCKED"));
+        assert_eq!(status_2.cleanup, CleanupOutcome::Succeeded);
+        let released = scripted.inner.released_batches();
+        assert_eq!(released.len(), releases_before_subtick + 1);
+        assert_eq!(
+            released[releases_before_subtick],
+            vec![HeldInput::Key {
+                key: "ShiftLeft".to_owned()
+            }]
+        );
 
         // Subcase C: Idle emergency lock with release failure marks Uncertain and blocks subsequent acquire after rearm.
         let acq_3 = leases
