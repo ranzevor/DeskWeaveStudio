@@ -1,8 +1,11 @@
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::capabilities::{BackendKind, CapabilitySnapshot, PlatformArch, PlatformOs};
+use crate::control::PausePoint;
 use crate::error::PlatformError;
 use crate::topology::{DisplayPoint, DisplayTopology, PhysicalPoint, PhysicalRect};
 use crate::trajectory::{CoordinateMode, PointerButton, TrajectoryEvent};
@@ -40,11 +43,419 @@ pub enum TargetStatus {
     Expired,
 }
 
+struct ProbeCancelState {
+    cancelled: bool,
+    waiters: Vec<Weak<Condvar>>,
+    callbacks: Vec<(u64, Box<dyn FnOnce() + Send>)>,
+    children: Vec<Weak<ProbeCancelInner>>,
+    next_id: u64,
+}
+
+impl Default for ProbeCancelState {
+    fn default() -> Self {
+        Self {
+            cancelled: false,
+            waiters: Vec::new(),
+            callbacks: Vec::new(),
+            children: Vec::new(),
+            next_id: 1,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProbeCancelInner {
+    cancelled: AtomicBool,
+    state: Mutex<ProbeCancelState>,
+}
+
+/// RAII handle removing an uncommitted `ProbeCancel::on_cancel` callback on drop.
+pub struct CancelRegistration {
+    inner: Weak<ProbeCancelInner>,
+    id: u64,
+}
+
+impl Drop for CancelRegistration {
+    fn drop(&mut self) {
+        if self.id == 0 {
+            return;
+        }
+        if let Some(inner) = self.inner.upgrade() {
+            let mut state = inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.callbacks.retain(|(entry_id, _)| *entry_id != self.id);
+        }
+    }
+}
+
+/// Cooperative cancellation signal for interruptible, bounded native probes.
+#[derive(Clone, Default)]
+pub struct ProbeCancel {
+    inner: Arc<ProbeCancelInner>,
+}
+
+impl ProbeCancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a child signal cancelled whenever the parent is cancelled; child cancellation is independent.
+    pub fn child(&self) -> Self {
+        let child = Self::new();
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.cancelled {
+            drop(state);
+            child.cancel();
+            return child;
+        }
+        state.children.retain(|c| c.strong_count() > 0);
+        state.children.push(Arc::downgrade(&child.inner));
+        child
+    }
+
+    pub fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::Release);
+        let (waiters, callbacks, children) = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.cancelled {
+                return;
+            }
+            state.cancelled = true;
+            let waiters: Vec<Arc<Condvar>> = state
+                .waiters
+                .drain(..)
+                .filter_map(|w| Weak::upgrade(&w))
+                .collect();
+            let callbacks: Vec<Box<dyn FnOnce() + Send>> =
+                state.callbacks.drain(..).map(|(_, cb)| cb).collect();
+            let children: Vec<Self> = state
+                .children
+                .drain(..)
+                .filter_map(|c| Weak::upgrade(&c).map(|inner| Self { inner }))
+                .collect();
+            (waiters, callbacks, children)
+        };
+        for cv in waiters {
+            cv.notify_all();
+        }
+        for cb in callbacks {
+            cb();
+        }
+        for child in children {
+            child.cancel();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn register_waiter(&self, cv: &Arc<Condvar>) {
+        if self.is_cancelled() {
+            cv.notify_all();
+            return;
+        }
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.waiters.retain(|w| w.strong_count() > 0);
+        if state.cancelled {
+            drop(state);
+            cv.notify_all();
+        } else {
+            state.waiters.push(Arc::downgrade(cv));
+        }
+    }
+
+    /// Registers a one-shot callback invoked promptly when cancelled; unregisters when dropped.
+    pub fn on_cancel(&self, f: impl FnOnce() + Send + 'static) -> CancelRegistration {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.cancelled {
+            drop(state);
+            f();
+            return CancelRegistration {
+                inner: Weak::new(),
+                id: 0,
+            };
+        }
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1).max(1);
+        state.callbacks.push((id, Box::new(f)));
+        CancelRegistration {
+            inner: Arc::downgrade(&self.inner),
+            id,
+        }
+    }
+}
+
+/// Execution budget and cooperative cancellation token passed into native probe operations.
+#[derive(Clone, Default)]
+pub struct ProbeDeadline {
+    pub deadline: Option<Instant>,
+    pub cancel: Option<ProbeCancel>,
+}
+
+impl ProbeDeadline {
+    pub const fn unlimited() -> Self {
+        Self {
+            deadline: None,
+            cancel: None,
+        }
+    }
+
+    pub const fn new(deadline: Option<Instant>, cancel: Option<ProbeCancel>) -> Self {
+        Self { deadline, cancel }
+    }
+
+    /// Derives a child `ProbeDeadline` sharing `deadline` whose cancellation cascades from parent
+    /// without cancelling the parent when the child is cancelled.
+    pub fn child(&self) -> Self {
+        Self {
+            deadline: self.deadline,
+            cancel: Some(
+                self.cancel
+                    .as_ref()
+                    .map_or_else(ProbeCancel::new, ProbeCancel::child),
+            ),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(ProbeCancel::is_cancelled)
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.deadline.is_some_and(|dl| Instant::now() >= dl)
+    }
+
+    pub fn remaining(&self) -> Option<Duration> {
+        self.deadline
+            .map(|dl| dl.saturating_duration_since(Instant::now()))
+    }
+
+    pub fn effective_timeout(&self, max_wait: Duration) -> Result<Duration, PlatformError> {
+        self.check()?;
+        match self.remaining() {
+            Some(rem) if rem.is_zero() => Err(PlatformError::new(
+                "DEADLINE_EXCEEDED",
+                "原生探测超出请求或监控时限。",
+            )
+            .with_retry("afterQuery")),
+            Some(rem) => Ok(rem.min(max_wait)),
+            None => Ok(max_wait),
+        }
+    }
+
+    pub fn on_cancel(&self, f: impl FnOnce() + Send + 'static) -> Option<CancelRegistration> {
+        self.cancel.as_ref().map(|c| c.on_cancel(f))
+    }
+
+    pub fn check(&self) -> Result<(), PlatformError> {
+        if self.is_cancelled() {
+            return Err(
+                PlatformError::session_unavailable("原生探测因会话或服务停止已取消。")
+                    .with_retry("afterQuery"),
+            );
+        }
+        if self.is_expired() {
+            return Err(
+                PlatformError::new("DEADLINE_EXCEEDED", "原生探测超出请求或监控时限。")
+                    .with_retry("afterQuery"),
+            );
+        }
+        Ok(())
+    }
+
+    /// Waits on `cv` until notified, cancelled, or expired.
+    pub fn wait_condvar<'a, T>(
+        &self,
+        cv: &Arc<Condvar>,
+        guard: MutexGuard<'a, T>,
+    ) -> Result<MutexGuard<'a, T>, (MutexGuard<'a, T>, PlatformError)> {
+        if let Some(ref cancel) = self.cancel {
+            cancel.register_waiter(cv);
+        }
+        if let Err(err) = self.check() {
+            return Err((guard, err));
+        }
+        let max_slice = Duration::from_millis(10);
+        let wait_slice = match (self.remaining(), self.cancel.is_some()) {
+            (Some(rem), true) => Some(rem.min(max_slice)),
+            (Some(rem), false) => Some(rem),
+            (None, true) => Some(max_slice),
+            (None, false) => None,
+        };
+        let next_guard = match wait_slice {
+            Some(rem) => {
+                let (g, _) = cv
+                    .wait_timeout(guard, rem)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                g
+            }
+            None => cv
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        };
+        if let Err(err) = self.check() {
+            return Err((next_guard, err));
+        }
+        Ok(next_guard)
+    }
+
+    /// Waits on `cv` while `cond` stays true, aborting cleanly on cancellation or deadline expiry.
+    pub fn wait_while<'a, T>(
+        &self,
+        cv: &Arc<Condvar>,
+        mut guard: MutexGuard<'a, T>,
+        mut cond: impl FnMut(&mut T) -> bool,
+    ) -> Result<MutexGuard<'a, T>, (MutexGuard<'a, T>, PlatformError)> {
+        if let Some(ref cancel) = self.cancel {
+            cancel.register_waiter(cv);
+        }
+        let max_slice = Duration::from_millis(10);
+        while cond(&mut *guard) {
+            if let Err(err) = self.check() {
+                return Err((guard, err));
+            }
+            let wait_slice = match (self.remaining(), self.cancel.is_some()) {
+                (Some(rem), _) if rem.is_zero() => {
+                    return Err((
+                        guard,
+                        PlatformError::new("DEADLINE_EXCEEDED", "原生探测超出请求或监控时限。")
+                            .with_retry("afterQuery"),
+                    ));
+                }
+                (Some(rem), true) => Some(rem.min(max_slice)),
+                (Some(rem), false) => Some(rem),
+                (None, true) => Some(max_slice),
+                (None, false) => None,
+            };
+            guard = match wait_slice {
+                Some(rem) => {
+                    let (g, _) = cv
+                        .wait_timeout(guard, rem)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g
+                }
+                None => cv
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            };
+        }
+        if let Err(err) = self.check() {
+            return Err((guard, err));
+        }
+        Ok(guard)
+    }
+
+    /// Sleeps up to `duration` while aborting promptly on cancellation or `self.deadline`.
+    pub fn sleep(&self, duration: Duration) -> Result<(), PlatformError> {
+        self.check()?;
+        let wait_state = Arc::new((Mutex::new(false), Condvar::new()));
+        let cb_state = Arc::clone(&wait_state);
+        let _cancel_reg = self.on_cancel(move || {
+            let (lock, cv) = &*cb_state;
+            let mut cancelled = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *cancelled = true;
+            cv.notify_all();
+        });
+        let target = Instant::now() + duration;
+        let (lock, cv) = &*wait_state;
+        let mut cancelled = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            self.check()?;
+            if *cancelled {
+                return Err(
+                    PlatformError::session_unavailable("原生探测因会话或服务停止已取消。")
+                        .with_retry("afterQuery"),
+                );
+            }
+            let now = Instant::now();
+            if now >= target {
+                return Ok(());
+            }
+            let wait_for = match self.deadline {
+                Some(dl) => {
+                    if now >= dl {
+                        self.check()?;
+                    }
+                    target.min(dl).saturating_duration_since(now)
+                }
+                None => target.saturating_duration_since(now),
+            };
+            let (next_cancelled, _) = cv
+                .wait_timeout(cancelled, wait_for)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cancelled = next_cancelled;
+        }
+    }
+}
+
 /// Port 4: Opaque target binding & foreground/validity verification.
+///
+/// Normative interruptible probe contract: `*_with_deadline` methods must bound blocking
+/// waits and abort promptly when `probe` is cancelled or expires, rather than leaving
+/// underlying OS/IPC waits running past `probe`.
 pub trait TargetBinding: Send + Sync {
     fn bind_selection(&self, selection_grant: &str) -> Result<TargetDescriptor, PlatformError>;
     fn verify_target(&self, token: &TargetToken) -> Result<TargetStatus, PlatformError>;
     fn focus_target(&self, token: &TargetToken) -> Result<(), PlatformError>;
+    fn target_version(&self, _token: &TargetToken) -> Result<Option<String>, PlatformError> {
+        Ok(None)
+    }
+
+    fn bind_selection_with_deadline(
+        &self,
+        selection_grant: &str,
+        probe: &ProbeDeadline,
+    ) -> Result<TargetDescriptor, PlatformError> {
+        probe.check()?;
+        let desc = self.bind_selection(selection_grant)?;
+        probe.check()?;
+        Ok(desc)
+    }
+
+    fn verify_target_with_deadline(
+        &self,
+        token: &TargetToken,
+        probe: &ProbeDeadline,
+    ) -> Result<TargetStatus, PlatformError> {
+        probe.check()?;
+        let status = self.verify_target(token)?;
+        probe.check()?;
+        Ok(status)
+    }
+
+    fn target_version_with_deadline(
+        &self,
+        token: &TargetToken,
+        probe: &ProbeDeadline,
+    ) -> Result<Option<String>, PlatformError> {
+        probe.check()?;
+        let version = self.target_version(token)?;
+        probe.check()?;
+        Ok(version)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +515,28 @@ pub trait InputRecorder: Send + Sync {
 pub enum HeldInput {
     Key { key: String },
     Button { button: PointerButton },
+}
+
+impl HeldInput {
+    pub fn sort_key(&self) -> (&'static str, &str) {
+        match self {
+            Self::Button { button } => ("button", button.as_str()),
+            Self::Key { key } => ("key", key.as_str()),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), PlatformError> {
+        match self {
+            Self::Button { .. } => Ok(()),
+            Self::Key { key } => {
+                let chars = key.chars().count();
+                if !(1..=32).contains(&chars) || key.bytes().any(|b| b == 0) {
+                    return Err(PlatformError::invalid_argument("按键名称长度应为 1～32。"));
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -234,13 +667,53 @@ pub trait CredentialStore: Send + Sync {
 }
 
 /// Port 1: Root desktop session facade combining capability/topology inspection with all sub-ports.
+///
+/// Normative interruptible probe contract: `*_with_deadline` methods must bound blocking waits
+/// and react promptly to `ProbeDeadline` / `ProbeCancel`.
 pub trait DesktopSession: Send + Sync {
     fn os(&self) -> PlatformOs;
     fn arch(&self) -> PlatformArch;
     fn backend(&self) -> BackendKind;
     fn backend_version(&self) -> &str;
     fn capabilities(&self) -> CapabilitySnapshot;
+    /// Returns a live-refreshed capability snapshot while honoring `probe` cancellation and
+    /// deadline. Backends must detect session/endpoint/permission transitions (incrementing
+    /// `generation` on observed changes or after `invalidate()`), may cache short-lived
+    /// sub-probes only where safe, and must not block across external probes without checking
+    /// `probe`.
+    fn capabilities_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<CapabilitySnapshot, PlatformError> {
+        probe.check()?;
+        let snapshot = self.capabilities();
+        probe.check()?;
+        Ok(snapshot)
+    }
     fn topology(&self) -> Result<DisplayTopology, PlatformError>;
+    fn pointer_position(&self) -> Result<PausePoint, PlatformError> {
+        Err(PlatformError::capability_not_implemented(
+            "当前平台适配器尚未实现原生指针位置查询。",
+        ))
+    }
+    fn topology_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<DisplayTopology, PlatformError> {
+        probe.check()?;
+        let topo = self.topology()?;
+        probe.check()?;
+        Ok(topo)
+    }
+    fn pointer_position_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<PausePoint, PlatformError> {
+        probe.check()?;
+        let pt = self.pointer_position()?;
+        probe.check()?;
+        Ok(pt)
+    }
     fn clock(&self) -> &dyn InputClock;
     fn targets(&self) -> &dyn TargetBinding;
     fn capture(&self) -> &dyn CaptureSource;
@@ -290,6 +763,33 @@ impl TargetBinding for UnimplementedPorts {
         Err(PlatformError::capability_not_implemented(
             "原生目标激活尚未实现。",
         ))
+    }
+
+    fn bind_selection_with_deadline(
+        &self,
+        selection_grant: &str,
+        probe: &ProbeDeadline,
+    ) -> Result<TargetDescriptor, PlatformError> {
+        probe.check()?;
+        self.bind_selection(selection_grant)
+    }
+
+    fn verify_target_with_deadline(
+        &self,
+        token: &TargetToken,
+        probe: &ProbeDeadline,
+    ) -> Result<TargetStatus, PlatformError> {
+        probe.check()?;
+        self.verify_target(token)
+    }
+
+    fn target_version_with_deadline(
+        &self,
+        token: &TargetToken,
+        probe: &ProbeDeadline,
+    ) -> Result<Option<String>, PlatformError> {
+        probe.check()?;
+        self.target_version(token)
     }
 }
 
