@@ -1,5 +1,6 @@
 pub mod capabilities;
 pub mod control;
+pub mod emergency;
 pub mod error;
 pub mod fake;
 pub mod jcs;
@@ -20,6 +21,7 @@ pub use control::{
     parse_utc_timestamp, parse_utc_timestamp_nanos, quintic_progress,
     reject_unresolved_expressions, sort_held_inputs, sort_target_states,
 };
+pub use emergency::{EmergencyLatch, EmergencySnapshot};
 pub use error::PlatformError;
 pub use fake::{FakeClock, FakeDesktopSession};
 pub use jcs::{canonical_json_bytes, format_jcs_f64, jcs_sha256_hex, sha256_bytes, sha256_hex};
@@ -266,8 +268,9 @@ mod tests {
                 .unwrap(),
             SubmissionOutcome::Rejected
         );
-        assert!(fake.emergency().rearm(gen1 + 1).is_err());
-        assert_eq!(fake.emergency().rearm(gen1).unwrap(), gen1 + 1);
+        let grant = fake.confirm_rearm_locally(gen1).unwrap();
+        assert!(fake.emergency().rearm(gen1 + 1, &grant).is_err());
+        assert_eq!(fake.emergency().rearm(gen1, &grant).unwrap(), gen1 + 1);
         assert_eq!(fake.emergency().state(), EmergencyState::Armed);
 
         fake.credentials()

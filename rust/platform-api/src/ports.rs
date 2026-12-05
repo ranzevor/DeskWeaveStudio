@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::capabilities::{BackendKind, CapabilitySnapshot, PlatformArch, PlatformOs};
 use crate::control::PausePoint;
+use crate::emergency::{EmergencyLatch, EmergencySnapshot};
 use crate::error::PlatformError;
 use crate::topology::{DisplayPoint, DisplayTopology, PhysicalPoint, PhysicalRect};
 use crate::trajectory::{CoordinateMode, PointerButton, TrajectoryEvent};
@@ -638,12 +639,23 @@ pub enum EmergencyState {
 
 /// Port 9: Independent emergency stop control & native global hotkey boundary.
 pub trait EmergencyControl: Send + Sync {
-    fn state(&self) -> EmergencyState;
-    fn generation(&self) -> u64;
-    fn hotkey_ready(&self) -> bool;
+    fn snapshot(&self) -> EmergencySnapshot;
+    fn state(&self) -> EmergencyState {
+        self.snapshot().state
+    }
+    fn generation(&self) -> u64 {
+        self.snapshot().generation
+    }
+    fn hotkey_ready(&self) -> bool {
+        self.snapshot().hotkey_ready
+    }
     fn register_hotkey(&self, hotkey: &EmergencyHotkey) -> Result<(), PlatformError>;
     fn trigger_lock(&self) -> Result<u64, PlatformError>;
-    fn rearm(&self, expected_generation: u64) -> Result<u64, PlatformError>;
+    fn rearm(
+        &self,
+        expected_generation: u64,
+        confirmation_grant: &str,
+    ) -> Result<u64, PlatformError>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -727,6 +739,7 @@ pub trait DesktopSession: Send + Sync {
 pub struct UnimplementedPorts {
     os: PlatformOs,
     clock: MonotonicClock,
+    emergency: EmergencyLatch,
 }
 
 impl UnimplementedPorts {
@@ -734,6 +747,7 @@ impl UnimplementedPorts {
         Self {
             os,
             clock: MonotonicClock::new(),
+            emergency: EmergencyLatch::new(false),
         }
     }
 
@@ -848,16 +862,8 @@ impl InputEmitter for UnimplementedPorts {
 }
 
 impl EmergencyControl for UnimplementedPorts {
-    fn state(&self) -> EmergencyState {
-        EmergencyState::Armed
-    }
-
-    fn generation(&self) -> u64 {
-        0
-    }
-
-    fn hotkey_ready(&self) -> bool {
-        false
+    fn snapshot(&self) -> EmergencySnapshot {
+        self.emergency.snapshot()
     }
 
     fn register_hotkey(&self, _hotkey: &EmergencyHotkey) -> Result<(), PlatformError> {
@@ -867,15 +873,16 @@ impl EmergencyControl for UnimplementedPorts {
     }
 
     fn trigger_lock(&self) -> Result<u64, PlatformError> {
-        Err(PlatformError::capability_not_implemented(
-            "原生急停控制尚未实现。",
-        ))
+        Ok(self.emergency.trigger_lock())
     }
 
-    fn rearm(&self, _expected_generation: u64) -> Result<u64, PlatformError> {
-        Err(PlatformError::capability_not_implemented(
-            "原生急停解除尚未实现。",
-        ))
+    fn rearm(
+        &self,
+        expected_generation: u64,
+        confirmation_grant: &str,
+    ) -> Result<u64, PlatformError> {
+        self.emergency
+            .rearm(expected_generation, confirmation_grant)
     }
 }
 

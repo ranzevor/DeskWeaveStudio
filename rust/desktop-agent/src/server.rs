@@ -335,6 +335,11 @@ fn execute_validated_request(
     let id = &req.id;
     let params = &req.params;
     match req.method.as_str() {
+        "emergency.stop" => serialize_result(id, leases.handle_emergency_stop(params, desktop)),
+        "emergency.rearm" => serialize_result(
+            id,
+            leases.handle_emergency_rearm(params, desktop, is_draining),
+        ),
         "desktop.capabilities" => {
             if !params.is_empty() {
                 return serialize_error(
@@ -3189,6 +3194,11 @@ mod tests {
             self.submit_outcomes.lock().unwrap().push_back(outcome);
         }
 
+        fn rearm_after_local_confirmation(&self, generation: u64) {
+            let grant = self.inner.confirm_rearm_locally(generation).unwrap();
+            self.emergency().rearm(generation, &grant).unwrap();
+        }
+
         fn push_verify_outcome(&self, outcome: Result<TargetStatus, PlatformError>) {
             self.verify_outcomes.lock().unwrap().push_back(outcome);
         }
@@ -3803,6 +3813,278 @@ mod tests {
             None,
         );
         assert_eq!(result.unwrap_err().code, "DEADLINE_EXCEEDED");
+    }
+
+    #[test]
+    fn ipc_emergency_stop_releases_interrupted_input_before_local_rearm() {
+        use deskweave_platform_api::{HeldInput, NativeInputAction, compute_segment_payload_hash};
+
+        let (topology, capabilities) = macos_topology_and_caps();
+        let desktop = Arc::new(ScriptedDesktop::new(capabilities, Ok(topology)));
+        desktop.inner.register_grant(
+            "grant-emergency",
+            target_desc("target-a", "2099-01-01T00:00:00Z"),
+        );
+        let (server_stream, mut client) = MemStream::pair();
+        let stop = StopSignal::new().unwrap();
+        let ctx = initial_ctx();
+        let server = {
+            let desktop = Arc::clone(&desktop) as Arc<dyn DesktopSession>;
+            let ctx = ctx.clone();
+            let stop = stop.clone();
+            thread::spawn(move || {
+                serve_session(server_stream, &ctx, desktop, FRAME_READ_TIMEOUT, &stop)
+            })
+        };
+        let request = |id: &str, method: &str, params: Value| {
+            json!({
+                "protocolVersion": "1.0",
+                "kind": "request",
+                "id": id,
+                "session": ctx.session_id,
+                "workspace": ctx.workspace_id,
+                "method": method,
+                "deadlineMs": 5000,
+                "params": params
+            })
+        };
+        let rpc = |client: &mut MemStream, id, method, params| {
+            client_rpc(client, &request(id, method, params), &stop).unwrap()
+        };
+        let invalid = rpc(
+            &mut client,
+            "invalid",
+            "emergency.stop",
+            json!({"target": "one"}),
+        );
+        assert_eq!(invalid["error"]["code"], "INVALID_ARGUMENT");
+        let bound = rpc(
+            &mut client,
+            "bind",
+            "target.bind",
+            json!({"selectionGrant": "grant-emergency"}),
+        );
+        assert_eq!(bound["ok"], true);
+        let acquire = json!({"runId": "run-emergency", "targets": ["target-a"], "waitMs": 0});
+        let acquired = rpc(&mut client, "acquire", "lease.acquire", acquire.clone());
+        assert_eq!(acquired["ok"], true);
+        let lease_id = acquired["result"]["leaseId"].as_str().unwrap();
+        let lease_generation = acquired["result"]["generation"].as_u64().unwrap();
+        let segment = |id, operation: Value| {
+            let hash = compute_segment_payload_hash("target-a", &operation, None).unwrap();
+            json!({
+                "leaseId": lease_id,
+                "generation": lease_generation,
+                "segmentId": id,
+                "payloadHash": hash,
+                "targetToken": "target-a",
+                "operation": operation
+            })
+        };
+        let hold = rpc(
+            &mut client,
+            "hold",
+            "segment.submit",
+            segment(
+                "hold",
+                json!({
+                    "id": "hold", "title": "保持按键", "action": "keyboard.down",
+                    "params": {"target": "main", "key": "ShiftLeft"}, "on": {}
+                }),
+            ),
+        );
+        assert_eq!(hold["result"]["state"], "sent");
+        let text = segment(
+            "typing",
+            json!({
+                "id": "typing", "title": "输入文字", "action": "keyboard.text",
+                "params": {"target": "main", "text": "abc", "intervalMs": 0}, "on": {}
+            }),
+        );
+        let (entered, finish_event) = desktop.gate_submit_on(2);
+        let mut io = DeadlineIo::new(
+            &mut client,
+            Some(Instant::now() + Duration::from_secs(2)),
+            &stop,
+        );
+        write_frame(&mut io, &request("typing", "segment.submit", text.clone())).unwrap();
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let stopped = rpc(&mut client, "stop", "emergency.stop", json!({}));
+        let generation = stopped["result"]["generation"].as_u64().unwrap();
+        assert_eq!(
+            stopped["result"],
+            json!({"state": "locked", "generation": generation, "cleanup": "pending"})
+        );
+        let grant = desktop.inner.confirm_rearm_locally(generation).unwrap();
+        let rearm = json!({"expectedGeneration": generation, "confirmationGrant": grant});
+        let early = rpc(&mut client, "early-rearm", "emergency.rearm", rearm.clone());
+        assert_eq!(early["error"]["code"], "RESOURCE_DENIED");
+        finish_event.send(()).unwrap();
+        let mut io = DeadlineIo::new(
+            &mut client,
+            Some(Instant::now() + Duration::from_secs(2)),
+            &stop,
+        );
+        let interrupted: Value = read_frame(&mut io).unwrap().unwrap();
+        assert_eq!(interrupted["replyTo"], "typing");
+        assert_eq!(interrupted["result"]["state"], "uncertain");
+        assert_eq!(interrupted["result"]["cleanup"], "pending");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let status = rpc(
+                &mut client,
+                "lease-status",
+                "lease.status",
+                json!({"leaseId": lease_id}),
+            );
+            if status["result"]["state"] == "released" {
+                assert_eq!(status["result"]["cleanup"], "succeeded");
+                assert_eq!(status["result"]["reason"], "EMERGENCY_LOCKED");
+                break;
+            }
+            assert!(Instant::now() < deadline, "emergency lease did not settle");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let receipt = rpc(
+            &mut client,
+            "receipt",
+            "segment.status",
+            json!({
+                "segmentId": "typing", "payloadHash": text["payloadHash"]
+            }),
+        );
+        assert_eq!(receipt["result"]["state"], "uncertain");
+        assert_eq!(receipt["result"]["cleanup"], "succeeded");
+        assert_eq!(
+            desktop.inner.released_batches(),
+            vec![vec![HeldInput::Key {
+                key: "ShiftLeft".to_owned()
+            }]]
+        );
+        assert_eq!(
+            desktop
+                .inner
+                .submitted_actions()
+                .iter()
+                .filter_map(|(_, action)| match action {
+                    NativeInputAction::UnicodeText(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            ["a"]
+        );
+
+        let stopped_again = rpc(&mut client, "stop-again", "emergency.stop", json!({}));
+        assert_eq!(stopped_again["result"]["cleanup"], "succeeded");
+        let new_generation = stopped_again["result"]["generation"].as_u64().unwrap();
+        assert!(new_generation > generation);
+        let stale = rpc(&mut client, "stale", "emergency.rearm", rearm);
+        assert_eq!(stale["error"]["code"], "RESOURCE_DENIED");
+        let forged = rpc(
+            &mut client,
+            "forged",
+            "emergency.rearm",
+            json!({
+                "expectedGeneration": new_generation, "confirmationGrant": "unregistered"
+            }),
+        );
+        assert_eq!(forged["error"]["code"], "RESOURCE_DENIED");
+        let grant = desktop.inner.confirm_rearm_locally(new_generation).unwrap();
+        let unlocked = rpc(
+            &mut client,
+            "rearm",
+            "emergency.rearm",
+            json!({
+                "expectedGeneration": new_generation, "confirmationGrant": grant
+            }),
+        );
+        assert_eq!(
+            unlocked["result"],
+            json!({"state": "armed", "generation": new_generation + 1})
+        );
+        let old = rpc(
+            &mut client,
+            "renew-old",
+            "lease.renew",
+            json!({
+                "leaseId": lease_id, "generation": lease_generation
+            }),
+        );
+        assert_eq!(old["error"]["code"], "LEASE_EXPIRED");
+        let new = rpc(&mut client, "new", "lease.acquire", acquire);
+        assert_eq!(new["ok"], true);
+        assert_ne!(new["result"]["leaseId"], lease_id);
+        drop(client);
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn emergency_stop_cancels_lease_preparation_and_waiters_across_workspaces() {
+        let (topology, capabilities) = macos_topology_and_caps();
+        let desktop = Arc::new(ScriptedDesktop::new(capabilities, Ok(topology)));
+        let leases = Arc::new(LeaseCoordinator::new());
+        leases.attach_desktop(Arc::clone(&desktop) as Arc<dyn DesktopSession>);
+        let first = make_ctx("first-session", "first-workspace");
+        let second = make_ctx("second-session", "second-workspace");
+        for (ctx, key, target) in [
+            (&first, "first-grant", "target-a"),
+            (&second, "second-grant", "target-b"),
+        ] {
+            desktop
+                .inner
+                .register_grant(key, target_desc(target, "2099-01-01T00:00:00Z"));
+            leases
+                .handle_target_bind(
+                    &json_obj(json!({"selectionGrant": key})),
+                    ctx,
+                    desktop.as_ref(),
+                )
+                .unwrap();
+        }
+        let (entered, gate) = desktop.hold_first_n_topologies_interruptible(1);
+        let spawn_acquire = |ctx: SessionContext, target: &str, wait_ms| {
+            let leases = Arc::clone(&leases);
+            let desktop = Arc::clone(&desktop);
+            let params =
+                json_obj(json!({"runId": "run-emergency", "targets": [target], "waitMs": wait_ms}));
+            let (finished, result) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let acquire =
+                    leases.handle_lease_acquire(&params, &ctx, desktop.as_ref(), || false, 5000);
+                let _ = finished.send(acquire);
+            });
+            (worker, result)
+        };
+        let (preparing, prepared_result) = spawn_acquire(first, "target-a", 0);
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (waiting, waiting_result) = spawn_acquire(second, "target-b", 5000);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while leases.wait_queue_len() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let queued = leases.wait_queue_len();
+        let stop = leases.trigger_emergency_stop(desktop.as_ref());
+        let prepared_result = prepared_result.recv_timeout(Duration::from_secs(2));
+        let waiting_result = waiting_result.recv_timeout(Duration::from_secs(2));
+        let (lock, changed) = &*gate;
+        *lock.lock().unwrap() = true;
+        changed.notify_all();
+        preparing.join().unwrap();
+        waiting.join().unwrap();
+
+        assert_eq!(queued, 1);
+        let stopped = serde_json::to_value(stop.unwrap()).unwrap();
+        assert_eq!(stopped["state"], "locked");
+        assert_eq!(stopped["cleanup"], "notRequired");
+        assert_eq!(
+            prepared_result.unwrap().unwrap_err().code,
+            "RESOURCE_DENIED"
+        );
+        assert_eq!(waiting_result.unwrap().unwrap_err().code, "RESOURCE_DENIED");
+        assert_eq!(leases.wait_queue_len(), 0);
+        assert!(desktop.inner.submitted_actions().is_empty());
     }
 
     #[test]
@@ -9618,7 +9900,7 @@ mod tests {
         assert_eq!(st_adm.state, LeaseState::Released);
 
         // Part C: Emergency lock beats pending pause_req mid-segment.
-        scripted.emergency().rearm(emg_gen).unwrap();
+        scripted.rearm_after_local_confirmation(emg_gen);
         assert_eq!(scripted.emergency().state(), EmergencyState::Armed);
         let acq3 = leases
             .handle_lease_acquire(
@@ -10226,7 +10508,7 @@ mod tests {
         assert_eq!(st1.reason.as_deref(), Some("EMERGENCY_LOCKED"));
 
         // Sub-part 2: Pre-dispatch TargetLost during event 0 under EmergencyState::Locked must revoke, not Pause.
-        scripted.emergency().rearm(emg_gen).unwrap();
+        scripted.rearm_after_local_confirmation(emg_gen);
         assert_eq!(scripted.emergency().state(), EmergencyState::Armed);
         let acq2 = leases
             .handle_lease_acquire(
@@ -12156,7 +12438,7 @@ mod tests {
             .unwrap();
         assert_eq!(bg_status.state, LeaseState::Released);
         assert_eq!(bg_status.reason.as_deref(), Some("EMERGENCY_LOCKED"));
-        scripted.emergency().rearm(bg_emg_gen).unwrap();
+        scripted.rearm_after_local_confirmation(bg_emg_gen);
         assert_eq!(scripted.emergency().state(), EmergencyState::Armed);
         let after_bg_rearm_renew = leases
             .handle_lease_renew(
@@ -12273,7 +12555,7 @@ mod tests {
         assert_eq!(status.state, LeaseState::Released);
         assert_eq!(status.reason.as_deref(), Some("EMERGENCY_LOCKED"));
 
-        scripted.emergency().rearm(emg_gen).unwrap();
+        scripted.rearm_after_local_confirmation(emg_gen);
         assert_eq!(scripted.emergency().state(), EmergencyState::Armed);
         let after_rearm_renew = leases
             .handle_lease_renew(
@@ -12347,7 +12629,7 @@ mod tests {
 
         let releases_before_subtick = scripted.inner.released_batches().len();
         let subtick_lock_gen = scripted.emergency().trigger_lock().unwrap();
-        scripted.emergency().rearm(subtick_lock_gen).unwrap();
+        scripted.rearm_after_local_confirmation(subtick_lock_gen);
         leases.notify_all();
 
         let waiter_rearm_err = waiter_rearm_handle.join().unwrap().unwrap_err();
@@ -12418,7 +12700,20 @@ mod tests {
                 .unwrap();
         assert_eq!(status_3.state, LeaseState::Uncertain);
         assert_eq!(status_3.cleanup, CleanupOutcome::Failed);
-        scripted.emergency().rearm(uncertain_lock_gen).unwrap();
+        let grant = scripted
+            .inner
+            .confirm_rearm_locally(uncertain_lock_gen)
+            .unwrap();
+        let rearm = json_obj(json!({
+            "expectedGeneration": uncertain_lock_gen,
+            "confirmationGrant": grant
+        }));
+        let error = leases
+            .handle_emergency_rearm(&rearm, scripted.as_ref(), &|| false)
+            .unwrap_err();
+        assert_eq!(error.code, "RESOURCE_DENIED");
+        assert_eq!(scripted.emergency().state(), EmergencyState::Locked);
+        scripted.rearm_after_local_confirmation(uncertain_lock_gen);
         let after_uncertain_acq = leases
             .handle_lease_acquire(
                 &json_obj(
@@ -12502,7 +12797,7 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(owner_resume_err.code, "RESOURCE_DENIED");
-        scripted_2.emergency().rearm(emg_gen_d).unwrap();
+        scripted_2.rearm_after_local_confirmation(emg_gen_d);
         let status_d = leases_2
             .handle_lease_status(
                 &json_obj(json!({"leaseId": acq_d.lease_id})),
@@ -12565,7 +12860,7 @@ mod tests {
             .unwrap();
         assert_eq!(status_e.state, LeaseState::Released);
         assert_eq!(status_e.reason.as_deref(), Some("EMERGENCY_LOCKED"));
-        scripted_2.emergency().rearm(emg_gen_e).unwrap();
+        scripted_2.rearm_after_local_confirmation(emg_gen_e);
 
         // Subcase F: Emergency lock triggered inside pointer_position during in-flight pause revokes EMERGENCY_LOCKED rather than wedging Uncertain.
         let acq_f = leases_2
@@ -12654,7 +12949,7 @@ mod tests {
         assert_eq!(status_f.state, LeaseState::Released);
         assert_eq!(status_f.reason.as_deref(), Some("EMERGENCY_LOCKED"));
         let emg_gen_f = scripted_2.emergency().generation();
-        scripted_2.emergency().rearm(emg_gen_f).unwrap();
+        scripted_2.rearm_after_local_confirmation(emg_gen_f);
         let acq_after_f = leases_2
             .handle_lease_acquire(
                 &json_obj(
@@ -12785,7 +13080,7 @@ mod tests {
             }]
         );
         let emg_gen_g = scripted_2.emergency().generation();
-        scripted_2.emergency().rearm(emg_gen_g).unwrap();
+        scripted_2.rearm_after_local_confirmation(emg_gen_g);
         let acq_after_g = leases_2
             .handle_lease_acquire(
                 &json_obj(json!({"runId": "run-after-suspend-zero-g", "targets": ["target-a"], "waitMs": 0})),
@@ -14903,7 +15198,7 @@ mod tests {
         let acq_a_err = h_acq_a.join().unwrap().unwrap_err();
         assert_eq!(acq_a_err.code, "RESOURCE_DENIED");
 
-        scripted_b.inner.emergency().rearm(emg_gen).unwrap();
+        scripted_b.rearm_after_local_confirmation(emg_gen);
         let acq_b_ok = leases_b
             .handle_lease_acquire(
                 &json_obj(json!({"runId": "run-unlk-b2", "targets": ["target-b"], "waitMs": 0})),
