@@ -174,6 +174,21 @@ fn run() -> io::Result<()> {
         return Err(error);
     }
     let desktop = platform::current_session(bootstrap.wayland_backend.as_deref());
+    #[cfg(feature = "test-authority")]
+    let desktop: std::sync::Arc<dyn deskweave_platform_api::DesktopSession> = if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--test-emergency-desktop")
+    {
+        use deskweave_platform_api::{FakeDesktopSession, PlatformError};
+        std::sync::Arc::new(FakeDesktopSession::new(
+            desktop.capabilities(),
+            Err(PlatformError::capability_not_implemented(
+                "合成急停桌面不提供显示拓扑。",
+            )),
+        ))
+    } else {
+        desktop
+    };
     let initial_session_id = generate_session_id()?;
     let listener = Listener::bind()?;
     {

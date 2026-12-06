@@ -6,19 +6,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deskweave_platform_api::{
     AtomicInputEvent, CapabilitySnapshot, CleanupOutcome, DesktopSession, DisplayTopology,
+    EmergencyConfirmationBinding, EmergencyConfirmationOrigin, EmergencyConfirmationScope,
     EmergencyState, HeldInput, InterruptPolicy, LeaseAcquireResult, LeaseReleaseReason,
     LeaseReleaseResult, LeaseSnapshot, LeaseState, MAX_COORD_F64, MAX_COORD_I64,
     MAX_SEGMENT_EVENTS, MIN_COORD_I64, NativeInputAction, PausePoint, PauseSnapshot, PhysicalPoint,
     PlatformError, ProbeCancel, ProbeDeadline, SegmentCursor, SegmentResult, SegmentState,
     SubmissionOutcome, TargetBindResult, TargetDescriptor, TargetKind, TargetState, TargetStatus,
     TargetToken, TrajectoryRef, compute_segment_payload_hash, expand_input_operation,
-    format_utc_timestamp, parse_utc_timestamp_nanos, sort_target_states,
+    format_utc_timestamp, parse_utc_timestamp_nanos, sha256_bytes, sort_target_states,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::native::StopSignal;
-use crate::protocol::{ConfirmationClaim, is_hex};
+use crate::protocol::{ConfirmationClaim, EmergencyAction, is_hex};
 use crate::server::SessionContext;
 
 pub(crate) const LEASE_TTL_US: u64 = 2_000_000;
@@ -84,6 +85,13 @@ pub(crate) struct EmergencyStatusResult {
 pub(crate) struct EmergencyRearmResult {
     state: EmergencyState,
     generation: u64,
+}
+
+pub(crate) struct EmergencyUnlock<'a> {
+    pub(crate) action: EmergencyAction,
+    pub(crate) expected_generation: u64,
+    pub(crate) grant: &'a str,
+    pub(crate) origin: EmergencyConfirmationOrigin,
 }
 
 #[derive(Clone)]
@@ -396,6 +404,41 @@ impl CoordinatorState {
                 .map_or(CleanupOutcome::Pending, |lease| lease.snapshot.cleanup),
             None => CleanupOutcome::NotRequired,
         }
+    }
+
+    fn emergency_takeover_scope(&self) -> Result<EmergencyConfirmationScope, PlatformError> {
+        let Some(lease) = self.current_lease.as_ref().filter(|lease| {
+            lease.state == LeaseState::Uncertain
+                && self.emergency_lease.as_deref() == Some(lease.lease_id.as_str())
+                && !lease_cleanup_is_scheduled(self, lease)
+                && lease.in_flight.is_none()
+                && !lease.resuming
+                && !lease.pause_probing
+        }) else {
+            return Err(PlatformError::new(
+                "RESOURCE_DENIED",
+                "没有已结束自动清理的人工接管租约。",
+            )
+            .with_retry("afterQuery"));
+        };
+        let receipts: Vec<_> = self
+            .segment_receipts
+            .values()
+            .filter(|receipt| receipt.lease_id == lease.lease_id)
+            .map(|receipt| (receipt.generation, &receipt.payload_hash, &receipt.result))
+            .collect();
+        let snapshot = serde_json::to_vec(&(
+            &lease.lease_id,
+            lease.generation,
+            lease.control_revision,
+            lease.cleanup,
+            &lease.held_inputs,
+            receipts,
+        ))
+        .map_err(|_| PlatformError::new("INTERNAL_ERROR", "无法绑定人工接管租约和输入收据。"))?;
+        Ok(EmergencyConfirmationScope::Takeover {
+            snapshot_hash: sha256_bytes(&snapshot),
+        })
     }
 
     fn record_historical_lease(&mut self, lease: &ActiveLease) {
@@ -1097,48 +1140,114 @@ impl LeaseCoordinator {
         })
     }
 
-    pub(crate) fn handle_emergency_rearm(
+    pub(crate) fn register_emergency_confirmation(
         &self,
-        params: &Map<String, Value>,
+        expected_generation: u64,
+        origin: EmergencyConfirmationOrigin,
+        action: EmergencyAction,
         desktop: &dyn DesktopSession,
-        is_draining: &dyn Fn() -> bool,
+    ) -> Result<(String, u64), PlatformError> {
+        let state = self.state.lock().unwrap();
+        let scope = match action {
+            EmergencyAction::Rearm => EmergencyConfirmationScope::Rearm,
+            EmergencyAction::CompleteTakeover => state.emergency_takeover_scope()?,
+        };
+        desktop.emergency().confirm_locally(
+            expected_generation,
+            EmergencyConfirmationBinding { origin, scope },
+        )
+    }
+
+    pub(crate) fn handle_emergency_unlock(
+        &self,
+        request: EmergencyUnlock<'_>,
+        desktop: &dyn DesktopSession,
+        is_unavailable: &dyn Fn() -> bool,
         deadline: Instant,
     ) -> Result<EmergencyRearmResult, PlatformError> {
-        if params.len() != 2 {
-            return Err(PlatformError::invalid_argument(
-                "emergency.rearm 参数必须仅包含 expectedGeneration 与 confirmationGrant。",
-            ));
-        }
-        let expected = require_u64_in_range(params, "expectedGeneration", 0, MAX_SAFE_INT)?;
-        let grant = require_non_empty_string(params, "confirmationGrant")?;
-        let mut state = self.state.lock().unwrap();
+        let EmergencyUnlock {
+            action,
+            expected_generation,
+            grant,
+            origin,
+        } = request;
+        let state = self.state.lock().unwrap();
         if Instant::now() >= deadline {
             return Err(
                 PlatformError::new("DEADLINE_EXCEEDED", "急停解除请求已超时。")
                     .with_retry("afterQuery"),
             );
         }
-        if is_draining() {
-            return Err(PlatformError::new("RESOURCE_DENIED", "Agent 正在排空。"));
-        }
-        if !self.enforce_emergency_lock_locked(&mut state, desktop) {
+        if is_unavailable() {
             return Err(PlatformError::new(
                 "RESOURCE_DENIED",
-                "桌面当前未处于急停锁定状态。",
+                "当前 Agent 连接不可接受急停解除。",
             ));
         }
-        if state.current_lease.is_some()
-            || !matches!(
-                state.emergency_cleanup(),
-                CleanupOutcome::Succeeded | CleanupOutcome::NotRequired
-            )
-        {
-            return Err(
-                PlatformError::new("RESOURCE_DENIED", "急停输入清理尚未确认。")
-                    .with_retry("afterQuery"),
+        let scope = match action {
+            EmergencyAction::Rearm => {
+                if state.current_lease.is_some()
+                    || !matches!(
+                        state.emergency_cleanup(),
+                        CleanupOutcome::Succeeded | CleanupOutcome::NotRequired
+                    )
+                {
+                    return Err(
+                        PlatformError::new("RESOURCE_DENIED", "急停输入清理尚未确认。")
+                            .with_retry("afterQuery"),
+                    );
+                }
+                EmergencyConfirmationScope::Rearm
+            }
+            EmergencyAction::CompleteTakeover => state.emergency_takeover_scope()?,
+        };
+        let binding = EmergencyConfirmationBinding { origin, scope };
+        let mut state = if action == EmergencyAction::CompleteTakeover {
+            desktop.emergency().check_confirmation(
+                expected_generation,
+                grant,
+                &binding,
+                deadline,
+            )?;
+            drop(state);
+            let probe = ProbeDeadline::new(
+                Some(deadline.min(Instant::now() + MONITOR_PROBE_TIMEOUT)),
+                None,
             );
+            self.run_native_probe(desktop, probe, |d, p| {
+                d.emitter().verify_takeover_input_state(p)
+            })??;
+            let state = self.state.lock().unwrap();
+            if is_unavailable() || state.emergency_takeover_scope()? != binding.scope {
+                return Err(PlatformError::new(
+                    "RESOURCE_DENIED",
+                    "人工接管核验期间急停对象或连接已变化。",
+                )
+                .with_retry("afterQuery"));
+            }
+            state
+        } else {
+            state
+        };
+        let generation =
+            desktop
+                .emergency()
+                .rearm(expected_generation, grant, &binding, deadline)?;
+        if action == EmergencyAction::CompleteTakeover {
+            let mut lease = state.current_lease.take().unwrap();
+            state.generation += 1;
+            lease.generation = state.generation;
+            lease.set_state(LeaseState::Released);
+            lease.held_inputs.clear();
+            if matches!(
+                lease.cleanup,
+                CleanupOutcome::Pending | CleanupOutcome::Failed
+            ) {
+                lease.cleanup = CleanupOutcome::Succeeded;
+            }
+            lease.reason = Some("MANUAL_TAKEOVER_CONFIRMED".to_owned());
+            state.record_historical_lease(&lease);
         }
-        let generation = desktop.emergency().rearm(expected, &grant, deadline)?;
         state.emergency_lease = None;
         self.wait_cv.notify_all();
         Ok(EmergencyRearmResult {

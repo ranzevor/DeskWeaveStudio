@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::capabilities::{BackendKind, CapabilitySnapshot, PlatformArch, PlatformOs};
 use crate::control::PausePoint;
-use crate::emergency::{EmergencyLatch, EmergencySnapshot};
+use crate::emergency::{EmergencyConfirmationBinding, EmergencyLatch, EmergencySnapshot};
 use crate::error::PlatformError;
 use crate::ports::{
     CaptureRoi, CaptureSource, CapturedFrame, CleanupOutcome, CredentialStore, DesktopSession,
@@ -51,6 +51,7 @@ struct FakeState {
     topology: Result<DisplayTopology, PlatformError>,
     submission_outcome: SubmissionOutcome,
     cleanup_outcome: CleanupOutcome,
+    takeover_input_clear: bool,
     pointer: PausePoint,
     pointer_error: Option<PlatformError>,
     targets: HashMap<String, (TargetDescriptor, TargetStatus)>,
@@ -85,6 +86,7 @@ impl FakeDesktopSession {
                 topology,
                 submission_outcome: SubmissionOutcome::Submitted,
                 cleanup_outcome: CleanupOutcome::Succeeded,
+                takeover_input_clear: false,
                 pointer: PausePoint::Physical(PhysicalPoint { x: 0, y: 0 }),
                 pointer_error: None,
                 targets: HashMap::new(),
@@ -118,6 +120,10 @@ impl FakeDesktopSession {
         self.state.lock().unwrap().cleanup_outcome = outcome;
     }
 
+    pub fn set_takeover_input_clear(&self, clear: bool) {
+        self.state.lock().unwrap().takeover_input_clear = clear;
+    }
+
     pub fn set_release_blocked(&self, blocked: bool) {
         let mut gate = self.release_gate.lock().unwrap();
         gate.blocked = blocked;
@@ -149,10 +155,6 @@ impl FakeDesktopSession {
 
     pub fn set_hotkey_ready(&self, ready: bool) {
         self.emergency.set_hotkey_ready(ready);
-    }
-
-    pub fn confirm_rearm_locally(&self, generation: u64) -> Result<String, PlatformError> {
-        self.emergency.confirm_rearm_locally(generation)
     }
 
     pub fn set_pointer(&self, point: PhysicalPoint) {
@@ -518,6 +520,17 @@ impl InputEmitter for FakeDesktopSession {
         state.released.push(held.to_vec());
         Ok(outcome)
     }
+
+    fn verify_takeover_input_state(&self, probe: &ProbeDeadline) -> Result<(), PlatformError> {
+        probe.check()?;
+        if self.state.lock().unwrap().takeover_input_clear {
+            return Ok(());
+        }
+        Err(PlatformError::new(
+            "RESOURCE_DENIED",
+            "当前输入状态尚未核对为可结束人工接管。",
+        ))
+    }
 }
 
 impl EmergencyControl for FakeDesktopSession {
@@ -534,13 +547,34 @@ impl EmergencyControl for FakeDesktopSession {
         Ok(self.emergency.trigger_lock())
     }
 
+    fn confirm_locally(
+        &self,
+        expected_generation: u64,
+        binding: EmergencyConfirmationBinding,
+    ) -> Result<(String, u64), PlatformError> {
+        self.emergency.confirm_locally(expected_generation, binding)
+    }
+
+    fn check_confirmation(
+        &self,
+        expected_generation: u64,
+        grant: &str,
+        binding: &EmergencyConfirmationBinding,
+        deadline: Instant,
+    ) -> Result<(), PlatformError> {
+        self.emergency
+            .check_confirmation(expected_generation, grant, binding, deadline)
+    }
+
     fn rearm(
         &self,
         expected_generation: u64,
         grant: &str,
+        binding: &EmergencyConfirmationBinding,
         deadline: Instant,
     ) -> Result<u64, PlatformError> {
-        self.emergency.rearm(expected_generation, grant, deadline)
+        self.emergency
+            .rearm(expected_generation, grant, binding, deadline)
     }
 }
 

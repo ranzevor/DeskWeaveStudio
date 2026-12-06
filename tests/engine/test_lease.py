@@ -56,6 +56,7 @@ class ExecutionControlContractTests(unittest.TestCase):
             ("armed", "notRequired", False),
             ("locked", "notRequired", False),
             ("locked", "pending", False),
+            ("locked", "pending", True),
             ("locked", "succeeded", False),
             ("locked", "failed", True),
             ("locked", "succeeded", True),
@@ -81,6 +82,40 @@ class ExecutionControlContractTests(unittest.TestCase):
                     validate_emergency_status_result(invalid)
                 with self.assertRaises(DeskWeaveError):
                     validate(service_result, invalid)
+
+    def test_local_emergency_unlock_contract_requires_a_signed_native_origin(self):
+        request = _load_control("agent-emergency-takeover-complete.json")
+        params = request["params"]
+        proof = params["localProof"]
+        claim_uri = "urn:deskweave:agent:1#/$defs/emergencyConfirmationClaim"
+        register = _load_control("agent-emergency-confirmation.json")
+        redeem = loads(proof["claim"])
+        validate(claim_uri, register)
+        validate(claim_uri, redeem)
+        self.assertEqual(register["origin"], redeem["origin"])
+        self.assertEqual(redeem["purpose"], request["method"])
+        self.assertEqual(redeem["expectedGeneration"], params["expectedGeneration"])
+        self.assertEqual(redeem["authorization"]["confirmationGrant"], params["confirmationGrant"])
+        self.assertEqual(redeem["authorization"]["requestId"], request["id"])
+        invalid_origin = {**redeem, "origin": {**redeem["origin"], "clientId": ""}}
+        with self.assertRaises(DeskWeaveError):
+            validate(claim_uri, invalid_origin)
+
+        for protocol in ("agent", "service"):
+            for method in ("emergency.rearm", "emergency.takeover.complete"):
+                with self.subTest(protocol=protocol, method=method):
+                    schema = f"urn:deskweave:{protocol}:1#/$defs/{method}/properties/params"
+                    validate(schema, params)
+                    for invalid in (
+                        {key: value for key, value in params.items() if key != "localProof"},
+                        {**params, "localProof": {**proof, "signature": proof["signature"][:-1]}},
+                    ):
+                        with self.assertRaises(DeskWeaveError):
+                            validate(schema, invalid)
+
+        mcp = loads((_ROOT / "contracts" / "mcp-catalog.json").read_bytes())
+        self.assertIn(request["method"], mcp["authorization"]["localOnlyMethods"])
+        self.assertNotIn(request["method"], {tool["method"] for tool in mcp["tools"]})
 
     def test_golden_pause_and_lease_snapshot_examples(self):
         for valid_pause in (
@@ -375,7 +410,10 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         self.addCleanup(self.stack.close)
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.runtime = self.root / "agent-runtime"
-        self.engine_installation = installation()
+        # Authenticate the lease fixture and its Agent client on each frame.
+        self.engine_installation = installation(
+            component_paths=(Path(agent.__file__), Path(__file__))
+        )
         self.local = self.stack.enter_context(
             ProcessBinding(os.getpid(), self.engine_installation, instance_epoch="engine-lease")
         )
@@ -424,6 +462,10 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         engine_b = Engine(Workspace(self.root / "ws-b", create=True))
         authority_b = agent.AgentAuthority((self.local,), _SignatureRequest)
         process = None
+        stop_renewing = threading.Event()
+        renewal = None
+        renewal_errors = []
+        last_renewal_started = None
         try:
             first = engine_a.start_desktop_agent(
                 self.local,
@@ -460,6 +502,32 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             gen_a = acq_a["generation"]
             self.assertEqual(acq_a["expiresInMs"], 2000)
             self.assertEqual(acq_a["agentEpoch"], first.epoch)
+
+            renewal_interval = acq_a["expiresInMs"] / 4000
+
+            def _keep_lease_alive():
+                nonlocal last_renewal_started
+                while not stop_renewing.is_set():
+                    started = time.monotonic()
+                    try:
+                        first.lease_renew(lease_a, gen_a, cancel=stop_renewing)
+                    except Exception as error:
+                        if stop_renewing.is_set():
+                            return
+                        # A concurrent pause can cancel the probe, and native probes share slots.
+                        if not isinstance(error, DeskWeaveError) or error.code not in {
+                            "SESSION_UNAVAILABLE",
+                            "DESKTOP_BUSY",
+                        }:
+                            renewal_errors.append(error)
+                            return
+                    else:
+                        last_renewal_started = started
+                    # The server extends the lease before the client receives the reply.
+                    stop_renewing.wait(max(0, started + renewal_interval - time.monotonic()))
+
+            renewal = threading.Thread(target=_keep_lease_alive, daemon=True)
+            renewal.start()
 
             with self.assertRaises(DeskWeaveError) as busy_err:
                 second.lease_acquire("run-b", ["target-win-b"], wait_ms=0)
@@ -718,7 +786,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                 "id": "mux-long-text",
                 "title": "并发多路复用测试",
                 "action": "keyboard.text",
-                "params": {"target": "main", "text": "abcde", "intervalMs": 400},
+                "params": {"target": "main", "text": "abcdefghijklmnop", "intervalMs": 400},
                 "on": {},
             }
             long_hash = compute_segment_payload_hash("target-win-a", op_long)
@@ -733,7 +801,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                         "target-win-a",
                         op_long,
                         payload_hash=long_hash,
-                        timeout=8,
+                        timeout=12,
                     )
                 except BaseException as exc:
                     seg_box["error"] = exc
@@ -743,11 +811,16 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             wait_running = time.monotonic() + 3.0
             while time.monotonic() < wait_running:
                 try:
-                    if first.segment_status("seg-mux-1", long_hash)["state"] == "running":
-                        break
-                except DeskWeaveError:
-                    pass
+                    running = first.segment_status("seg-mux-1", long_hash)
+                except DeskWeaveError as error:
+                    if error.code != "INVALID_ARGUMENT":
+                        raise
+                else:
+                    self.assertEqual(running["state"], "running")
+                    break
                 time.sleep(0.01)
+            else:
+                self.fail("The multiplexing segment did not start before the wait deadline.")
             mux_renew = first.lease_renew(lease_a, gen_a)
             self.assertEqual(mux_renew["leaseId"], lease_a)
             mux_pause = first.lease_pause(lease_a, gen_a)
@@ -795,7 +868,11 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             waiter_thread = threading.Thread(target=_acquire_b)
             waiter_thread.start()
             time.sleep(0.08)
+            stop_renewing.set()
             engine_a.close()
+            renewal.join(timeout=2)
+            self.assertFalse(renewal.is_alive())
+            self.assertEqual(renewal_errors, [])
             waiter_thread.join(timeout=5)
             self.assertNotIn("error", waiter_result, waiter_result.get("error"))
             acq_b = waiter_result["lease"]
@@ -869,8 +946,19 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             with self.assertRaises(DeskWeaveError) as locked:
                 second.lease_acquire("run-locked", ["target-win-b"], wait_ms=0)
             self.assertEqual(locked.exception.code, "RESOURCE_DENIED")
+        except DeskWeaveError as error:
+            if error.code == "LEASE_EXPIRED":
+                if last_renewal_started is not None:
+                    age = time.monotonic() - last_renewal_started
+                    error.add_note(f"Last confirmed background renewal started {age:.3f}s ago.")
+                if renewal_errors:
+                    error.add_note(f"Background renewal failed: {renewal_errors[0]!r}")
+            raise
         finally:
+            stop_renewing.set()
             engine_a.close()
+            if renewal is not None:
+                renewal.join(timeout=2)
             engine_b.close()
             if process is not None:
                 self.assertEqual(process.wait(timeout=5), 0)

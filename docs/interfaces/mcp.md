@@ -94,7 +94,7 @@ deskweave_input 映射 input.submit，仅接收一个输入节点，target=main�
 
 ## 管理与授权边界
 
-模型连接的创建、参数修改、读取与连接测试由可信本地设置负责；MCP 观察只使用已授权的固定连接。监听启动停止、令牌签发撤销、目标选择、系统设置、录制和急停解除同属本地管理；草稿和 expression.preview 属于可信本地编辑。目录的 localOnlyMethods 明确这些方法，客户端发现不能将其变成工具。
+模型连接的创建、参数修改、读取与连接测试由可信本地设置负责；MCP 观察只使用已授权的固定连接。监听启动停止、令牌签发撤销、目标选择、系统设置、录制、急停解除和人工接管完成同属本地管理；草稿和 expression.preview 属于可信本地编辑。目录的 localOnlyMethods 明确这些方法，客户端发现不能将其变成工具。
 
 目录 permissions 中列出的能力必须同时满足；工具和资源还执行 objectAuthorization 及来源对象检查。对象目录根据 kind 分别要求 workflow.read、asset.read 或 run.read。作业查询和取消绑定原方法权限与所属客户端；资源读取沿用创建时的来源权限。空 permissions 表示使用上述对象权限策略，不能解释为匿名开放。
 

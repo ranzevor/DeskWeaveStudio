@@ -1370,6 +1370,18 @@
     "expected": "pass"
   },
   {
+    "file": "control/agent-emergency-confirmation.json",
+    "schema": "agent.schema.json#/$defs/emergencyConfirmationClaim",
+    "semantic": "none",
+    "expected": "pass"
+  },
+  {
+    "file": "control/agent-emergency-takeover-complete.json",
+    "schema": "agent.schema.json",
+    "semantic": "none",
+    "expected": "pass"
+  },
+  {
     "file": "control/agent-emergency-status.json",
     "schema": "agent.schema.json",
     "semantic": "none",

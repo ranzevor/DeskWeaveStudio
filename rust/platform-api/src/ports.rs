@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::capabilities::{BackendKind, CapabilitySnapshot, PlatformArch, PlatformOs};
 use crate::control::PausePoint;
-use crate::emergency::{EmergencyLatch, EmergencySnapshot};
+use crate::emergency::{EmergencyConfirmationBinding, EmergencyLatch, EmergencySnapshot};
 use crate::error::PlatformError;
 use crate::topology::{DisplayPoint, DisplayTopology, PhysicalPoint, PhysicalRect};
 use crate::trajectory::{CoordinateMode, PointerButton, TrajectoryEvent};
@@ -579,6 +579,15 @@ pub trait InputEmitter: Send + Sync {
     ) -> Result<SubmissionOutcome, PlatformError>;
 
     fn release_held(&self, held: &[HeldInput]) -> Result<CleanupOutcome, PlatformError>;
+
+    /// Verifies actual keyboard and button state on the current desktop after local takeover.
+    /// Success also confirms that no previously started native release can still change it.
+    fn verify_takeover_input_state(&self, probe: &ProbeDeadline) -> Result<(), PlatformError> {
+        probe.check()?;
+        Err(PlatformError::capability_not_implemented(
+            "原生人工接管输入状态核验尚未实现。",
+        ))
+    }
 }
 
 /// Port 8: Shared monotonic microsecond clock for lease heartbeats, deadlines, and playback.
@@ -651,10 +660,23 @@ pub trait EmergencyControl: Send + Sync {
     }
     fn register_hotkey(&self, hotkey: &EmergencyHotkey) -> Result<(), PlatformError>;
     fn trigger_lock(&self) -> Result<u64, PlatformError>;
+    fn confirm_locally(
+        &self,
+        expected_generation: u64,
+        binding: EmergencyConfirmationBinding,
+    ) -> Result<(String, u64), PlatformError>;
+    fn check_confirmation(
+        &self,
+        expected_generation: u64,
+        confirmation_grant: &str,
+        binding: &EmergencyConfirmationBinding,
+        deadline: Instant,
+    ) -> Result<(), PlatformError>;
     fn rearm(
         &self,
         expected_generation: u64,
         confirmation_grant: &str,
+        binding: &EmergencyConfirmationBinding,
         deadline: Instant,
     ) -> Result<u64, PlatformError>;
 }
@@ -877,14 +899,38 @@ impl EmergencyControl for UnimplementedPorts {
         Ok(self.emergency.trigger_lock())
     }
 
+    fn confirm_locally(
+        &self,
+        expected_generation: u64,
+        binding: EmergencyConfirmationBinding,
+    ) -> Result<(String, u64), PlatformError> {
+        self.emergency.confirm_locally(expected_generation, binding)
+    }
+
+    fn check_confirmation(
+        &self,
+        expected_generation: u64,
+        confirmation_grant: &str,
+        binding: &EmergencyConfirmationBinding,
+        deadline: Instant,
+    ) -> Result<(), PlatformError> {
+        self.emergency.check_confirmation(
+            expected_generation,
+            confirmation_grant,
+            binding,
+            deadline,
+        )
+    }
+
     fn rearm(
         &self,
         expected_generation: u64,
         confirmation_grant: &str,
+        binding: &EmergencyConfirmationBinding,
         deadline: Instant,
     ) -> Result<u64, PlatformError> {
         self.emergency
-            .rearm(expected_generation, confirmation_grant, deadline)
+            .rearm(expected_generation, confirmation_grant, binding, deadline)
     }
 }
 

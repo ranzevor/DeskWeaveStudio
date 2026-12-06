@@ -44,14 +44,16 @@ def installed(path):
     return InstalledFile(path, hashlib.sha256(path.read_bytes()).hexdigest())
 
 
-def installation():
+def installation(*, component_paths=None):
     executable = installed(current_executable())
-    components = [
-        installed(path)
-        for path in Path(deskweave.__file__).parent.rglob("*")
-        if path.is_file() and path.suffix in {".py", ".json"}
-    ]
-    components.append(installed(Path(__file__).with_name("native_helper.py")))
+    if component_paths is None:
+        component_paths = [
+            path
+            for path in Path(deskweave.__file__).parent.rglob("*")
+            if path.is_file() and path.suffix in {".py", ".json"}
+        ]
+        component_paths.append(Path(__file__).with_name("native_helper.py"))
+    components = tuple(map(installed, component_paths))
     requirement = None
     if sys.platform == "darwin":
         result = subprocess.run(
@@ -61,7 +63,7 @@ def installation():
             check=True,
         )
         requirement = (result.stdout + result.stderr).split("designated => ", 1)[1].splitlines()[0]
-    return Installation(executable, tuple(components), requirement)
+    return Installation(executable, components, requirement)
 
 
 class NativeCase(unittest.TestCase):

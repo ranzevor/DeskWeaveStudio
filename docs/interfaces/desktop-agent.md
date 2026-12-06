@@ -10,7 +10,7 @@ workspace 与 run 标识用于所有权核对，不替代连接授权。能力�
 
 ## 方法
 
-公开原生分发共 23 个方法；Schema 的 resolvedValue 是已求值数据的辅助定义，不作为命令派发。
+公开原生分发共 24 个方法。Schema 的 resolvedValue 是已求值数据的辅助定义，不作为命令派发。
 
 | 方法 | 参数 | 结果与处理 |
 |---|---|---|
@@ -35,7 +35,8 @@ workspace 与 run 标识用于所有权核对，不替代连接授权。能力�
 | resource.open | resourceId、offset、length | 限定范围的只读资源连接 |
 | emergency.stop | 空参数 | 全桌面锁定代次与清理状态 |
 | emergency.status | 空参数 | 当前急停状态、代次、清理结果与人工接管标志 |
-| emergency.rearm | 预期代次、本地确认能力 | 就绪代次；不恢复旧租约 |
+| emergency.rearm | 预期代次、本地确认能力、宿主签名 | 清理已确认后的就绪代次 |
+| emergency.takeover.complete | 预期代次、人工接管确认能力、宿主签名 | 核验输入状态并终结不确定租约后的就绪代次 |
 
 结果字段以 Schema 对应方法的 result 为准；接收后状态与最终输入效果分开。record.finish 的 partial=true 表示中断或不完整分段，Engine 保存为可修复草稿，不能自动视为可回放轨迹。
 
@@ -71,7 +72,7 @@ record.start 的 includePointerMotion=false 只省略未按住时的普通运动
 
 Agent 从认证连接直接处理 `emergency.stop`，输入段工作线程达到并发上限时仍可受理。急停先锁定并增加代次，再清空等待队列、取消准备探测并撤销租约。已开始派发的段保留原收据和实际清理结果。原生释放在独立清理工作线程执行。同一次持续锁定期间再次停止会撤销旧解除确认，并保留受影响租约的清理结果。
 
-认证连接通过 `emergency.status` 查询同一桌面会话内的当前 `state`、`generation`、`cleanup` 和 `requiresManualTakeover`。任何工作空间均可查询，结果仅包含这四个字段。查询保留锁定代次及已签发的本地解除确认。清理继续执行时返回 `pending`。释放失败，或释放结束后输入效果仍无法确定时，`requiresManualTakeover` 为 `true`。因此 `cleanup: succeeded` 可与[人工接管](../../examples/control/emergency-status-takeover.json)同时出现。解锁后返回 `armed`、`notRequired` 和 `false`。旧 Agent 对此方法返回 `METHOD_UNAVAILABLE`。
+认证连接通过 `emergency.status` 查询同一桌面会话内的当前 `state`、`generation`、`cleanup` 和 `requiresManualTakeover`。任何工作空间均可查询，结果仅包含这四个字段。查询保留锁定代次及已签发的本地解除确认。清理正在执行时返回 `pending`。释放失败，或 Agent 的释放任务已退出但清理结果或原输入效果仍无法确认时，`requiresManualTakeover` 为 `true`。`pending` 和 `succeeded` 均可与[人工接管](../../examples/control/emergency-status-takeover.json)同时出现。解锁后返回 `armed`、`notRequired` 和 `false`。旧 Agent 对此方法返回 `METHOD_UNAVAILABLE`。
 
 到期或崩溃不自动重放。新 Agent 对旧段只能返回可核实收据或 uncertain；需要人工接管时保留原效果状态。具体运行规则见[执行设计](../design/execution.md)。
 
@@ -89,7 +90,11 @@ Agent 发现与启动以用户、系统会话和交互桌面为互斥边界。�
 
 受限提升先停止派发、释放并确认旧输入，再交接桌面互斥拥有者。新实例取得新的 epoch，旧目标和确认能力重新登记；UAC 拒绝或交接失败保持输入关闭，不能通过启用两个实例恢复。
 
-`emergency.rearm` 在原生急停快捷键就绪、旧租约撤销及输入清理结果已核对后受理。confirmationGrant 由 Agent 的可信本地交互产生，绑定本次锁定代次和用途，有效期为 30 秒，成功解除时消耗。解除请求超时返回 DEADLINE_EXCEEDED，保留锁定状态及尚有效的确认。Agent 重启或再次锁定后旧确认失效。原输入效果无法确定时保持 uncertain，并进入本地接管确认。解除只开放新租约准入，客户端仍需重新核对目标。组件故障、能力和关闭顺序见[生命周期设计](../architecture/lifecycle.md)。
+`emergency.rearm` 在原生急停快捷键就绪、旧租约已撤销且清理结果为 `succeeded` 或 `notRequired` 后受理。`emergency.takeover.complete` 用于 Agent 的释放任务已退出、旧租约仍为 `uncertain` 的情况。当前急停代次对应的原租约、持有台账与输入段回执绑定到本地接管确认。平台核验当前桌面的实际键盘和按钮状态，并确认先前的原生释放已结束。Agent 再检查确认、代次和原对象是否仍匹配，然后一次性消耗确认、将旧租约以 `MANUAL_TAKEOVER_CONFIRMED` 终结至历史并解除锁定。历史租约记录经接管核对的清理结果，输入段回执保留原效果和自动清理结果。当前后端无法核验时返回对应错误，保持锁定。
+
+可信本地宿主在核对窗口、稳定客户端和用户确认后签发登记声明。它通过认证的 Agent 连接取得一次性挑战，在 30 秒内用 `agent.confirmation.register` 提交签名声明。Agent 将确认能力绑定到当前连接、工作空间、Agent epoch、窗口、稳定客户端、急停代次及指定用途。`confirmationGrant` 有效期为 30 秒。兑换时可信本地宿主重新核对发起窗口和客户端，并签发包含同一确认能力及本次请求标识的 `localProof`。Agent 同时检查认证连接、签名和已登记绑定。参见 [Agent Schema](../../contracts/agent.schema.json)、[登记声明](../../examples/control/agent-emergency-confirmation.json)和[接管完成请求](../../examples/control/agent-emergency-takeover-complete.json)。
+
+解除请求超时返回 `DEADLINE_EXCEEDED`，保留锁定状态及尚有效的确认。再次锁定或 Agent 重启后需要取得新确认。解除后可申请新租约，原有输入段和运行的恢复规则见[执行设计](../design/execution.md)。
 
 ## 暂停与继续协议
 

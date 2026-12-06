@@ -175,6 +175,116 @@ class DesktopAgentTests(unittest.TestCase):
             function()
         self.assertEqual(caught.exception.code, code)
 
+    def test_local_emergency_confirmation_round_trips_with_signed_origin(self):
+        claims = []
+
+        def sign_local(claim, budget):
+            claims.append(loads(claim))
+            return _SignatureRequest(claim, budget)
+
+        authority = agent.AgentAuthority(
+            (self.local,), _SignatureRequest, submit_local_emergency_signature=sign_local
+        )
+        spawn = subprocess.Popen
+
+        def spawn_emergency_fixture(command, **kwargs):
+            if command == [str(self.agent_installation.executable.path)]:
+                command = [*command, "--test-emergency-desktop"]
+            return spawn(command, **kwargs)
+
+        # Keep the real native channel and Agent process, with a simulated ready hotkey.
+        with patch.object(agent.subprocess, "Popen", side_effect=spawn_emergency_fixture):
+            first = self._start(authority=authority)
+        with first, self._start(authority=authority) as other:
+            self.assertEqual(first.pid, other.pid)
+            self.assertEqual(first.workspace_id, other.workspace_id)
+            self.assertNotEqual(first.session, other.session)
+
+            purpose = "emergency.rearm"
+            origin = {"window_id": "native-window", "client_id": "local-client"}
+            old_generation = first.call("emergency.stop", {})["generation"]
+            old_grant = first.register_emergency_confirmation(purpose, old_generation, **origin)
+            old_nonce = claims[-1]["authorization"]["nonce"]
+
+            generation = first.call("emergency.stop", {})["generation"]
+            self.assertEqual(generation, old_generation + 1)
+            self._read_error(
+                "RESOURCE_DENIED",
+                lambda: first.redeem_emergency_confirmation(
+                    purpose, old_generation, old_grant, **origin
+                ),
+            )
+
+            grant = first.register_emergency_confirmation(purpose, generation, **origin)
+            registration = claims[-1]
+            self.assertEqual(registration["authorization"]["kind"], "register")
+            self.assertEqual(len(bytes(registration["authorization"]["nonce"])), 32)
+            self.assertNotEqual(registration["authorization"]["nonce"], old_nonce)
+            self.assertEqual(
+                registration["origin"],
+                {
+                    "agentEpoch": first.epoch,
+                    "sessionId": first.session,
+                    "workspaceId": first.workspace_id,
+                    "windowId": origin["window_id"],
+                    "clientId": origin["client_id"],
+                },
+            )
+
+            for case, client, source in (
+                ("different session", other, origin),
+                ("different window", first, {**origin, "window_id": "other-window"}),
+                ("different client", first, {**origin, "client_id": "other-client"}),
+            ):
+                with self.subTest(case=case):
+                    with self.assertRaises(DeskWeaveError) as denied:
+                        client.redeem_emergency_confirmation(purpose, generation, grant, **source)
+                    self.assertEqual(denied.exception.code, "RESOURCE_DENIED")
+
+            exchange = first._call_with_budget
+
+            def with_changed_envelope(*, changed_method=None, changed_id=False):
+                def call(method, params, budget, validator, *, request_id):
+                    wire_id = request_id
+                    if changed_id:
+                        first_digit = "1" if request_id[0] == "0" else "0"
+                        wire_id = first_digit + request_id[1:]
+                    return exchange(
+                        changed_method or method, params, budget, validator, request_id=wire_id
+                    )
+
+                return patch.object(first, "_call_with_budget", side_effect=call)
+
+            # Keep the valid signed claim and change one wire field at a time.
+            for mismatch in (
+                {"changed_method": "emergency.takeover.complete"},
+                {"changed_id": True},
+            ):
+                with self.subTest(mismatch=mismatch), with_changed_envelope(**mismatch):
+                    self._read_error(
+                        "ACCESS_DENIED",
+                        lambda: first.redeem_emergency_confirmation(
+                            purpose, generation, grant, **origin
+                        ),
+                    )
+
+            self.assertEqual(
+                first.emergency_status(),
+                {
+                    "state": "locked",
+                    "generation": generation,
+                    "cleanup": "notRequired",
+                    "requiresManualTakeover": False,
+                },
+            )
+            armed = first.redeem_emergency_confirmation(purpose, generation, grant, **origin)
+            self.assertEqual(armed, {"state": "armed", "generation": generation + 1})
+            self._read_error(
+                "RESOURCE_DENIED",
+                lambda: first.redeem_emergency_confirmation(purpose, generation, grant, **origin),
+            )
+            self.assertEqual(first.emergency_status()["generation"], armed["generation"])
+
     def test_engine_connects_reuses_and_reaps_agent(self):
         engine = Engine(Workspace(self.root / "workspace", create=True))
         try:

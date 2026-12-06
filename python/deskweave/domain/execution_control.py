@@ -385,6 +385,18 @@ def validate_emergency_status_result(
     return value
 
 
+def validate_emergency_unlock_result(
+    value: object, *, checkpoint: Callable[[], None] = lambda: None
+) -> dict:
+    validate(
+        "urn:deskweave:agent:1#/$defs/emergency.rearm/properties/result",
+        value,
+        checkpoint=checkpoint,
+    )
+    assert isinstance(value, dict)
+    return value
+
+
 def compute_segment_payload_hash(
     target_token: str,
     operation: dict,

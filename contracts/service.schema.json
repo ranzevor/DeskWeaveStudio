@@ -3178,6 +3178,25 @@
       ],
       "additionalProperties": true
     },
+    "emergency.takeover.complete": {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "emergency.takeover.complete"
+        },
+        "params": {
+          "$ref": "#/$defs/emergency.rearm/properties/params"
+        },
+        "result": {
+          "$ref": "#/$defs/emergency.rearm/properties/result"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": true
+    },
     "emergency.rearm": {
       "type": "object",
       "properties": {
@@ -3194,13 +3213,42 @@
             },
             "confirmationGrant": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 256
+              "pattern": "^[0-9a-f]{32}$"
+            },
+            "localProof": {
+              "type": "object",
+              "properties": {
+                "claim": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096,
+                  "contentMediaType": "application/json",
+                  "contentSchema": {
+                    "$ref": "urn:deskweave:agent:1#/$defs/emergencyConfirmationClaim"
+                  }
+                },
+                "signature": {
+                  "type": "array",
+                  "minItems": 64,
+                  "maxItems": 64,
+                  "items": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 255
+                  }
+                }
+              },
+              "required": [
+                "claim",
+                "signature"
+              ],
+              "additionalProperties": false
             }
           },
           "required": [
             "expectedGeneration",
-            "confirmationGrant"
+            "confirmationGrant",
+            "localProof"
           ],
           "additionalProperties": false
         },
@@ -6435,6 +6483,9 @@
     },
     {
       "$ref": "#/$defs/emergency.rearm"
+    },
+    {
+      "$ref": "#/$defs/emergency.takeover.complete"
     },
     {
       "$ref": "#/$defs/run.prepare"

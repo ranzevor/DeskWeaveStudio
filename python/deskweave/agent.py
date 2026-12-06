@@ -19,6 +19,7 @@ from deskweave.coordination.startup import InvalidDiscovery, check_idle
 from deskweave.domain.execution_control import (
     compute_segment_payload_hash,
     validate_emergency_status_result,
+    validate_emergency_unlock_result,
     validate_lease_acquire_result,
     validate_lease_release_result,
     validate_lease_snapshot,
@@ -464,9 +465,10 @@ class AgentDiscovery:
 
 
 class AgentAuthority:
-    def __init__(self, engines, submit_signature):
+    def __init__(self, engines, submit_signature, *, submit_local_emergency_signature=None):
         self._engines = {binding.identity.process_id: binding for binding in engines}
         self.submit_signature = submit_signature
+        self.submit_local_emergency_signature = submit_local_emergency_signature
         self._owners = {}
         self._lock = threading.Lock()
         self._namespaces = _linux_namespaces(os.getpid()) if sys.platform == "linux" else None
@@ -583,6 +585,28 @@ class AgentAuthority:
         finally:
             self._lock.release()
 
+    def _confirmation_context(self, engine, peer, owner_identity, budget):
+        registered = self.check_engine(engine, budget)
+        peer.check(budget.check_time)
+        self._check_namespaces(peer.identity)
+        if (
+            registered.identity.platform,
+            registered.identity.user_id,
+            registered.identity.os_session_id,
+        ) != (
+            peer.identity.platform,
+            peer.identity.user_id,
+            peer.identity.os_session_id,
+        ):
+            raise rejected()
+        if (
+            type(owner_identity) not in (list, tuple)
+            or len(owner_identity) != 2
+            or any(type(item) is not str or not 1 <= len(item) <= 128 for item in owner_identity)
+        ):
+            raise ValueError("桌面 Agent 所有权身份无效。")
+        return _scope(registered), tuple(owner_identity)
+
     def confirmation_claim(
         self,
         engine,
@@ -602,27 +626,8 @@ class AgentAuthority:
         budget=None,
     ):
         budget = budget or Budget(5)
-        registered = self.check_engine(engine, budget)
-        peer.check(budget.check_time)
-        self._check_namespaces(peer.identity)
-        if (
-            registered.identity.platform,
-            registered.identity.user_id,
-            registered.identity.os_session_id,
-        ) != (
-            peer.identity.platform,
-            peer.identity.user_id,
-            peer.identity.os_session_id,
-        ):
-            raise rejected()
+        scope, owner_tuple = self._confirmation_context(engine, peer, owner_identity, budget)
         workspace_id = _check_workspace_id(workspace_id)
-        if (
-            type(owner_identity) not in (list, tuple)
-            or len(owner_identity) != 2
-            or any(type(item) is not str or not 1 <= len(item) <= 128 for item in owner_identity)
-        ):
-            raise ValueError("桌面 Agent 所有权身份无效。")
-        owner_tuple = tuple(owner_identity)
         if type(nonce) not in (bytes, bytearray) or len(nonce) != 32:
             raise ValueError("确认声明挑战 nonce 必须为 32 字节。")
         for field_name, ident in (("leaseId", lease_id), ("pauseId", pause_id)):
@@ -642,7 +647,6 @@ class AgentAuthority:
             raise ValueError("字段 pointerToRestore 必须为对象或 null。")
         if type(ttl_ms) is not int or not 1 <= ttl_ms <= 60_000:
             raise ValueError("字段 ttlMs 必须在 1..=60000 之间。")
-        scope = _scope(registered)
         budget.acquire(self._lock)
         try:
             self._match_owner(scope, owner_tuple)
@@ -671,6 +675,57 @@ class AgentAuthority:
             budget.check()
             self._owners[scope] = owner_tuple
             return claim
+        finally:
+            self._lock.release()
+
+    def emergency_confirmation_claim(
+        self,
+        engine,
+        peer,
+        owner_identity,
+        *,
+        session_id,
+        workspace_id,
+        window_id,
+        client_id,
+        purpose,
+        generation,
+        authorization,
+        budget,
+    ):
+        scope, owner = self._confirmation_context(engine, peer, owner_identity, budget)
+        if not _is_session_id(session_id):
+            raise ValueError("急停确认连接身份无效。")
+        for identity in (window_id, client_id):
+            if type(identity) is not str or not 1 <= len(identity) <= 128 or "\x00" in identity:
+                raise ValueError("急停确认窗口或稳定客户端身份无效。")
+        if purpose not in ("emergency.rearm", "emergency.takeover.complete"):
+            raise ValueError("急停确认用途无效。")
+        if type(generation) is not int or not 0 <= generation <= _MAX_SAFE_INT:
+            raise ValueError("急停确认代次无效。")
+        budget.acquire(self._lock)
+        try:
+            self._match_owner(scope, owner)
+            return dumps(
+                {
+                    "kind": "deskweave/agent-emergency-confirmation/v1",
+                    "agentPid": peer.identity.process_id,
+                    "owner": list(owner),
+                    "scope": scope,
+                    "origin": {
+                        "agentEpoch": peer.identity.instance_epoch,
+                        "sessionId": session_id,
+                        "workspaceId": _check_workspace_id(workspace_id),
+                        "windowId": window_id,
+                        "clientId": client_id,
+                    },
+                    "purpose": purpose,
+                    "expectedGeneration": generation,
+                    "authorization": authorization,
+                },
+                max_bytes=_MAX_FRAME,
+                checkpoint=budget.check,
+            )
         finally:
             self._lock.release()
 
@@ -1462,6 +1517,38 @@ class AgentProcess(Resource):
         timeout=10,
         cancel=None,
     ) -> str:
+        def signed_claim(nonce, budget):
+            claim = self.authority.confirmation_claim(
+                self.local,
+                self._peer,
+                self._owner_identity,
+                self.workspace_id,
+                nonce,
+                lease_id=lease_id,
+                pause_id=pause_id,
+                generation=generation,
+                checkpoint_hash=checkpoint_hash,
+                resume_plan_hash=resume_plan_hash,
+                restore_target_token=restore_target_token,
+                pointer_to_restore=pointer_to_restore,
+                ttl_ms=ttl_ms,
+                budget=budget,
+            )
+            return self._sign_confirmation(self.authority.submit_signature, claim, budget)
+
+        return self._register_host_confirmation(
+            signed_claim, _is_hex, timeout=timeout, cancel=cancel
+        )
+
+    @staticmethod
+    def _sign_confirmation(submit_signature, claim, budget):
+        sig_req = submit_signature(claim, budget)
+        try:
+            return claim, _signature_result(sig_req, budget)
+        finally:
+            sig_req.close()
+
+    def _register_host_confirmation(self, signed_claim, grant_matches, *, timeout, cancel):
         if (
             self._stopping.is_set()
             or self.session is None
@@ -1506,27 +1593,7 @@ class AgentProcess(Resource):
             except BaseException as error:
                 self._abort(error)
                 raise
-            claim = self.authority.confirmation_claim(
-                self.local,
-                self._peer,
-                self._owner_identity,
-                self.workspace_id,
-                nonce,
-                lease_id=lease_id,
-                pause_id=pause_id,
-                generation=generation,
-                checkpoint_hash=checkpoint_hash,
-                resume_plan_hash=resume_plan_hash,
-                restore_target_token=restore_target_token,
-                pointer_to_restore=pointer_to_restore,
-                ttl_ms=ttl_ms,
-                budget=budget,
-            )
-            sig_req = self.authority.submit_signature(claim, budget)
-            try:
-                signature = _signature_result(sig_req, budget)
-            finally:
-                sig_req.close()
+            claim, signature = signed_claim(nonce, budget)
             reply = self._exchange_frame(
                 "__confirm_register__",
                 {
@@ -1548,7 +1615,7 @@ class AgentProcess(Resource):
                 exp_ms = reply.get("expiresInMs")
                 if (
                     reply.keys() != {"kind", "confirmationGrant", "expiresInMs"}
-                    or not _is_hex(grant)
+                    or not grant_matches(grant)
                     or type(exp_ms) is not int
                     or exp_ms < 1
                 ):
@@ -1569,6 +1636,97 @@ class AgentProcess(Resource):
         finally:
             self._confirm_lock.release()
 
+    def _sign_emergency_confirmation(
+        self, *, purpose, generation, window_id, client_id, authorization, budget
+    ):
+        if (
+            self._stopping.is_set()
+            or self.session is None
+            or self.epoch is None
+            or self._peer is None
+        ):
+            raise closed()
+        signer = self.authority.submit_local_emergency_signature
+        if signer is None:
+            raise DeskWeaveError("RESOURCE_DENIED", "急停确认需要可信本地控制入口。")
+        claim = self.authority.emergency_confirmation_claim(
+            self.local,
+            self._peer,
+            self._owner_identity,
+            session_id=self.session,
+            workspace_id=self.workspace_id,
+            window_id=window_id,
+            client_id=client_id,
+            purpose=purpose,
+            generation=generation,
+            authorization=authorization,
+            budget=budget,
+        )
+        return self._sign_confirmation(signer, claim, budget)
+
+    def register_emergency_confirmation(
+        self,
+        purpose: str,
+        generation: int,
+        *,
+        window_id: str,
+        client_id: str,
+        timeout=30,
+        cancel=None,
+    ) -> str:
+        def signed_claim(nonce, budget):
+            return self._sign_emergency_confirmation(
+                purpose=purpose,
+                generation=generation,
+                window_id=window_id,
+                client_id=client_id,
+                authorization={"kind": "register", "nonce": list(nonce)},
+                budget=budget,
+            )
+
+        return self._register_host_confirmation(
+            signed_claim, _is_session_id, timeout=timeout, cancel=cancel
+        )
+
+    def redeem_emergency_confirmation(
+        self,
+        purpose: str,
+        generation: int,
+        confirmation_grant: str,
+        *,
+        window_id: str,
+        client_id: str,
+        timeout=10,
+        cancel=None,
+    ) -> dict:
+        if not _is_session_id(confirmation_grant):
+            raise ValueError("急停确认能力格式无效。")
+        budget = Budget(timeout, Cancellation(cancel, self._stopping))
+        request_id = secrets.token_hex(16)
+        claim, signature = self._sign_emergency_confirmation(
+            purpose=purpose,
+            generation=generation,
+            window_id=window_id,
+            client_id=client_id,
+            authorization={
+                "kind": "redeem",
+                "confirmationGrant": confirmation_grant,
+                "requestId": request_id,
+            },
+            budget=budget,
+        )
+        return self._call_with_budget(
+            purpose,
+            {
+                "expectedGeneration": generation,
+                "confirmationGrant": confirmation_grant,
+                "localProof": {"claim": claim.decode("utf-8"), "signature": list(signature)},
+            },
+            budget,
+            validate_emergency_unlock_result,
+            request_id=request_id,
+        )
+
     def call(
         self,
         method: str,
@@ -1586,7 +1744,12 @@ class AgentProcess(Resource):
         if self._stopping.is_set() or self.session is None:
             raise closed()
         budget = Budget(timeout, Cancellation(cancel, self._stopping))
-        request_id = secrets.token_hex(16)
+        return self._call_with_budget(method, payload, budget, validator)
+
+    def _call_with_budget(self, method, payload, budget, validator, *, request_id=None):
+        if self._stopping.is_set() or self.session is None:
+            raise closed()
+        request_id = request_id or secrets.token_hex(16)
         deadline_ms = self._deadline_ms(budget)
         request = {
             "protocolVersion": "1.0",

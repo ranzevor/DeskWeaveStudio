@@ -33,6 +33,7 @@
       "record.resume",
       "record.finish",
       "emergency.rearm",
+      "emergency.takeover.complete",
       "bridge.configure",
       "bridge.start",
       "bridge.stop",
