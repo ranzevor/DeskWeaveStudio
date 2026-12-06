@@ -10,7 +10,7 @@ workspace 与 run 标识用于所有权核对，不替代连接授权。能力�
 
 ## 方法
 
-公开原生分发共 22 个方法；Schema 的 resolvedValue 是已求值数据的辅助定义，不作为命令派发。
+公开原生分发共 23 个方法；Schema 的 resolvedValue 是已求值数据的辅助定义，不作为命令派发。
 
 | 方法 | 参数 | 结果与处理 |
 |---|---|---|
@@ -34,6 +34,7 @@ workspace 与 run 标识用于所有权核对，不替代连接授权。能力�
 | resource.seal | uploadId | 已验证、不可变的资源句柄 |
 | resource.open | resourceId、offset、length | 限定范围的只读资源连接 |
 | emergency.stop | 空参数 | 全桌面锁定代次与清理状态 |
+| emergency.status | 空参数 | 当前急停状态、代次、清理结果与人工接管标志 |
 | emergency.rearm | 预期代次、本地确认能力 | 就绪代次；不恢复旧租约 |
 
 结果字段以 Schema 对应方法的 result 为准；接收后状态与最终输入效果分开。record.finish 的 partial=true 表示中断或不完整分段，Engine 保存为可修复草稿，不能自动视为可回放轨迹。
@@ -68,7 +69,9 @@ record.start 的 includePointerMotion=false 只省略未按住时的普通运动
 
 心跳、到期和回放使用 Agent 单调时钟。每段前验证租约、目标、焦点和显示代次；开始后的失焦、锁屏、会话切换、用户接管和急停均能撤销后续输入。记录/回放互斥，原生控制路径不等待资源上传或图像计算。
 
-Agent 从认证连接直接处理 `emergency.stop`，输入段工作线程达到并发上限时仍可受理。急停先锁定并增加代次，再清空等待队列、取消准备探测并撤销租约。已开始派发的段保留原收据和实际清理结果。原生释放在独立清理工作线程执行，返回 cleanup=pending 或 failed 时，客户端继续显示相应的清理状态。同一次持续锁定期间再次停止会撤销旧解除确认，并保留受影响租约的清理结果。
+Agent 从认证连接直接处理 `emergency.stop`，输入段工作线程达到并发上限时仍可受理。急停先锁定并增加代次，再清空等待队列、取消准备探测并撤销租约。已开始派发的段保留原收据和实际清理结果。原生释放在独立清理工作线程执行。同一次持续锁定期间再次停止会撤销旧解除确认，并保留受影响租约的清理结果。
+
+认证连接通过 `emergency.status` 查询同一桌面会话内的当前 `state`、`generation`、`cleanup` 和 `requiresManualTakeover`。任何工作空间均可查询，结果仅包含这四个字段。查询保留锁定代次及已签发的本地解除确认。清理继续执行时返回 `pending`。释放失败，或释放结束后输入效果仍无法确定时，`requiresManualTakeover` 为 `true`。因此 `cleanup: succeeded` 可与[人工接管](../../examples/control/emergency-status-takeover.json)同时出现。解锁后返回 `armed`、`notRequired` 和 `false`。旧 Agent 对此方法返回 `METHOD_UNAVAILABLE`。
 
 到期或崩溃不自动重放。新 Agent 对旧段只能返回可核实收据或 uncertain；需要人工接管时保留原效果状态。具体运行规则见[执行设计](../design/execution.md)。
 

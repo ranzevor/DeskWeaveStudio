@@ -18,6 +18,7 @@ from deskweave.coordination.directory import Directory, StartupLock, backend, ru
 from deskweave.coordination.startup import InvalidDiscovery, check_idle
 from deskweave.domain.execution_control import (
     compute_segment_payload_hash,
+    validate_emergency_status_result,
     validate_lease_acquire_result,
     validate_lease_release_result,
     validate_lease_snapshot,
@@ -1746,6 +1747,15 @@ class AgentProcess(Resource):
             timeout=timeout,
             cancel=cancel,
             validator=validate_lease_snapshot,
+        )
+
+    def emergency_status(self, *, timeout=10, cancel=None) -> dict:
+        return self.call(
+            "emergency.status",
+            {},
+            timeout=timeout,
+            cancel=cancel,
+            validator=validate_emergency_status_result,
         )
 
     def lease_status(self, lease_id: str, *, timeout=10, cancel=None) -> dict:

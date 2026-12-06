@@ -14,10 +14,12 @@ from unittest.mock import patch
 
 from deskweave import agent
 from deskweave.adapters.workspace import Workspace
+from deskweave.contracts import validate
 from deskweave.domain.execution_control import (
     compute_segment_payload_hash,
     pause_snapshot_errors,
     resume_request_errors,
+    validate_emergency_status_result,
     validate_lease_acquire_result,
     validate_lease_release_result,
     validate_lease_snapshot,
@@ -47,6 +49,39 @@ def _load_control(name: str) -> dict:
 
 
 class ExecutionControlContractTests(unittest.TestCase):
+    def test_emergency_status_uses_the_same_private_snapshot_in_both_protocols(self):
+        service_result = "urn:deskweave:service:1#/$defs/emergency.status/properties/result"
+        takeover_status = _load_control("emergency-status-takeover.json")
+        for state, cleanup, takeover in (
+            ("armed", "notRequired", False),
+            ("locked", "notRequired", False),
+            ("locked", "pending", False),
+            ("locked", "succeeded", False),
+            ("locked", "failed", True),
+            ("locked", "succeeded", True),
+        ):
+            with self.subTest(state=state, cleanup=cleanup, takeover=takeover):
+                status = {
+                    "state": state,
+                    "generation": takeover_status["generation"],
+                    "cleanup": cleanup,
+                    "requiresManualTakeover": takeover,
+                }
+                self.assertEqual(validate_emergency_status_result(status), status)
+                validate(service_result, status)
+
+        for invalid in (
+            {"state": "locked", "generation": 3, "cleanup": "pending"},
+            {**takeover_status, "generation": 2**53},
+            {**takeover_status, "leaseId": "lease-private"},
+            {**takeover_status, "ownerWorkspace": "workspace-private"},
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(DeskWeaveError):
+                    validate_emergency_status_result(invalid)
+                with self.assertRaises(DeskWeaveError):
+                    validate(service_result, invalid)
+
     def test_golden_pause_and_lease_snapshot_examples(self):
         for valid_pause in (
             "pause-held.json",
@@ -825,6 +860,12 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
 
             stopped = second.call("emergency.stop", {})
             self.assertEqual(stopped["state"], "locked")
+            status = second.emergency_status()
+            self.assertEqual(
+                set(status), {"state", "generation", "cleanup", "requiresManualTakeover"}
+            )
+            self.assertEqual(status["state"], stopped["state"])
+            self.assertEqual(status["generation"], stopped["generation"])
             with self.assertRaises(DeskWeaveError) as locked:
                 second.lease_acquire("run-locked", ["target-win-b"], wait_ms=0)
             self.assertEqual(locked.exception.code, "RESOURCE_DENIED")

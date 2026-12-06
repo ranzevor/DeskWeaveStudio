@@ -455,6 +455,28 @@
       }
     },
     {
+      "name": "deskweave_emergency_status",
+      "title": "查询桌面急停状态",
+      "description": "查询当前急停锁定状态、代次、输入清理结果及是否需要人工接管。",
+      "method": "emergency.status",
+      "permissions": [
+        "desktop.stop"
+      ],
+      "objectAuthorization": "只读取桌面全局急停状态。",
+      "inputSchema": {
+        "$ref": "urn:deskweave:service:1#/$defs/emergency.status/properties/params"
+      },
+      "outputSchema": {
+        "$ref": "urn:deskweave:service:1#/$defs/emergency.status/properties/result"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
       "name": "deskweave_template_extract",
       "title": "提取模板候选",
       "description": "提取模板候选。来源帧要求 capture.read；来源资产要求 asset.read。",

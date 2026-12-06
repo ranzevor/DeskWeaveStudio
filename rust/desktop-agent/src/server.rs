@@ -336,6 +336,10 @@ fn execute_validated_request(
     let params = &req.params;
     match req.method.as_str() {
         "emergency.stop" => serialize_result(id, leases.handle_emergency_stop(params, desktop)),
+        "emergency.status" => serialize_result(
+            id,
+            leases.handle_emergency_status(params, desktop, req.deadline),
+        ),
         "emergency.rearm" => serialize_result(
             id,
             leases.handle_emergency_rearm(params, desktop, is_draining, req.deadline),
@@ -3815,6 +3819,231 @@ mod tests {
             None,
         );
         assert_eq!(result.unwrap_err().code, "DEADLINE_EXCEEDED");
+    }
+
+    #[test]
+    fn ipc_emergency_status_reports_cross_workspace_cleanup_and_takeover() {
+        use deskweave_platform_api::{CleanupOutcome, compute_segment_payload_hash};
+
+        enum UncertainInput {
+            BeforeStop,
+            AfterStop(Result<SubmissionOutcome, PlatformError>),
+        }
+
+        for (release_outcome, uncertainty, expected_cleanup, requires_manual_takeover) in [
+            (CleanupOutcome::Succeeded, None, "succeeded", false),
+            (CleanupOutcome::Failed, None, "failed", true),
+            (
+                CleanupOutcome::Succeeded,
+                Some(UncertainInput::BeforeStop),
+                "succeeded",
+                true,
+            ),
+            (
+                CleanupOutcome::Succeeded,
+                Some(UncertainInput::AfterStop(Ok(SubmissionOutcome::Uncertain))),
+                "succeeded",
+                true,
+            ),
+            (
+                CleanupOutcome::Succeeded,
+                Some(UncertainInput::AfterStop(Err(PlatformError::new(
+                    "INPUT_INJECTION_FAILED",
+                    "native dispatch result unknown",
+                )))),
+                "succeeded",
+                true,
+            ),
+        ] {
+            let (topology, capabilities) = macos_topology_and_caps();
+            let desktop = Arc::new(ScriptedDesktop::new(capabilities, Ok(topology)));
+            desktop.inner.register_grant(
+                "grant-status",
+                target_desc("target-a", "2099-01-01T00:00:00Z"),
+            );
+            desktop.inner.set_cleanup_outcome(release_outcome);
+            let leases = Arc::new(LeaseCoordinator::new());
+            leases.attach_desktop(Arc::clone(&desktop) as Arc<dyn DesktopSession>);
+            let owner = make_ctx("owner-session", "owner-workspace");
+            leases
+                .handle_target_bind(
+                    &json_obj(json!({"selectionGrant": "grant-status"})),
+                    &owner,
+                    desktop.as_ref(),
+                )
+                .unwrap();
+            let lease = leases
+                .handle_lease_acquire(
+                    &json_obj(json!({"runId": "run-owner", "targets": ["target-a"], "waitMs": 0})),
+                    &owner,
+                    desktop.as_ref(),
+                    || false,
+                    5000,
+                )
+                .unwrap();
+            let press = |id, key| {
+                let operation = json!({
+                    "id": id, "title": "保持按键", "action": "keyboard.down",
+                    "params": {"target": "main", "key": key}, "on": {}
+                });
+                let hash = compute_segment_payload_hash("target-a", &operation, None).unwrap();
+                leases.handle_segment_submit(
+                    &json_obj(json!({
+                        "leaseId": lease.lease_id, "generation": lease.generation,
+                        "segmentId": id, "payloadHash": hash, "targetToken": "target-a",
+                        "operation": operation
+                    })),
+                    &owner,
+                    desktop.as_ref(),
+                    5000,
+                )
+            };
+            assert_eq!(
+                press("hold-shift", "ShiftLeft").unwrap().state,
+                deskweave_platform_api::SegmentState::Sent
+            );
+            let (server_stream, mut client) = MemStream::pair();
+            let ctx = initial_ctx();
+            let stop = StopSignal::new().unwrap();
+            let server = {
+                let desktop = Arc::clone(&desktop) as Arc<dyn DesktopSession>;
+                let (ctx, stop, leases) = (ctx.clone(), stop.clone(), Arc::clone(&leases));
+                thread::spawn(move || {
+                    let authority = ConfirmationAuthority {
+                        verification_key: SigningKey::from_bytes(&[0_u8; 32]).verifying_key(),
+                        owner_identity: ["test".to_owned(), "test".to_owned()],
+                        scope: "test".to_owned(),
+                    };
+                    serve_session_with_coordinator(
+                        server_stream,
+                        &ctx,
+                        &authority,
+                        desktop,
+                        leases,
+                        Arc::new(|| false),
+                        FRAME_READ_TIMEOUT,
+                        &stop,
+                        None,
+                    )
+                })
+            };
+            let rpc = |client: &mut MemStream, id: &str, method: &str, params| {
+                client_rpc(
+                    client,
+                    &json!({
+                        "protocolVersion": "1.0", "kind": "request", "id": id,
+                        "session": ctx.session_id, "workspace": ctx.workspace_id,
+                        "method": method, "deadlineMs": 5000, "params": params
+                    }),
+                    &stop,
+                )
+            };
+            let (entered, gate) = desktop.hold_all_releases();
+            let stop_rpc =
+                |client: &mut MemStream| rpc(client, "stop", "emergency.stop", json!({}));
+            let (stopped, uncertain) = thread::scope(|scope| match uncertainty {
+                None => (stop_rpc(&mut client), None),
+                Some(UncertainInput::BeforeStop) => {
+                    desktop.push_submit_outcome(Ok(SubmissionOutcome::Uncertain));
+                    let result = press("hold-control", "ControlLeft");
+                    (stop_rpc(&mut client), Some(result))
+                }
+                Some(UncertainInput::AfterStop(outcome)) => {
+                    desktop.push_submit_outcome(outcome);
+                    let (entered, finish) = desktop.gate_submit_on(1);
+                    let worker = scope.spawn(|| press("hold-control", "ControlLeft"));
+                    let submitted = entered.recv_timeout(Duration::from_secs(2));
+                    let stopped = stop_rpc(&mut client);
+                    let unblocked = finish.send(());
+                    submitted.unwrap();
+                    unblocked.unwrap();
+                    (stopped, Some(worker.join().unwrap()))
+                }
+            });
+            let confirmation = desktop
+                .inner
+                .confirm_rearm_locally(desktop.emergency().generation());
+            let release_started = entered.recv_timeout(Duration::from_secs(2));
+            let pending = rpc(&mut client, "pending", "emergency.status", json!({}));
+            let repeated = rpc(&mut client, "repeated", "emergency.status", json!({}));
+            let private = rpc(
+                &mut client,
+                "private",
+                "lease.status",
+                json!({"leaseId": lease.lease_id}),
+            );
+            let invalid = rpc(
+                &mut client,
+                "invalid",
+                "emergency.status",
+                json!({"leaseId": lease.lease_id}),
+            );
+            {
+                let (lock, changed) = &*gate;
+                *lock.lock().unwrap() = true;
+                changed.notify_all();
+            }
+            if let Some(uncertain) = uncertain {
+                let input = uncertain.unwrap();
+                assert_eq!(input.state, deskweave_platform_api::SegmentState::Uncertain);
+                assert_eq!(input.cleanup, CleanupOutcome::Pending);
+            }
+            let stopped = stopped.unwrap();
+            let generation = stopped["result"]["generation"].as_u64().unwrap();
+            assert_eq!(stopped["result"]["cleanup"], "pending");
+            release_started.unwrap();
+            let pending_status = json!({
+                "state": "locked", "generation": generation, "cleanup": "pending",
+                "requiresManualTakeover": false
+            });
+            assert_eq!(pending.unwrap()["result"], pending_status);
+            assert_eq!(repeated.unwrap()["result"], pending_status);
+            assert_eq!(private.unwrap()["error"]["code"], "ACCESS_DENIED");
+            assert_eq!(invalid.unwrap()["error"]["code"], "INVALID_ARGUMENT");
+
+            let until = Instant::now() + Duration::from_secs(2);
+            let mut poll = 0;
+            let settled = loop {
+                let id = format!("settled-{poll}");
+                let reply = rpc(&mut client, id.as_str(), "emergency.status", json!({})).unwrap();
+                let status = &reply["result"];
+                if status["cleanup"] != "pending" {
+                    break status.clone();
+                }
+                assert!(Instant::now() < until, "emergency cleanup stayed pending");
+                poll += 1;
+                thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(
+                settled,
+                json!({
+                    "state": "locked", "generation": generation, "cleanup": expected_cleanup,
+                    "requiresManualTakeover": requires_manual_takeover
+                })
+            );
+            let rearmed = rpc(
+                &mut client,
+                "rearm",
+                "emergency.rearm",
+                json!({"expectedGeneration": generation, "confirmationGrant": confirmation.unwrap()}),
+            )
+            .unwrap();
+            if requires_manual_takeover {
+                assert_eq!(rearmed["error"]["code"], "RESOURCE_DENIED");
+            } else {
+                assert_eq!(rearmed["result"]["state"], "armed");
+                let armed = rpc(&mut client, "armed", "emergency.status", json!({})).unwrap();
+                assert_eq!(
+                    armed["result"],
+                    json!({
+                        "state": "armed", "generation": rearmed["result"]["generation"],
+                        "cleanup": "notRequired", "requiresManualTakeover": false
+                    })
+                );
+            }
+            drop(client);
+            server.join().unwrap().unwrap();
+        }
     }
 
     #[test]

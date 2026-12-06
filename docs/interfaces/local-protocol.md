@@ -81,6 +81,7 @@ Engine 消息结构见 [message.schema.json](../../contracts/message.schema.json
 | input.submit | intentId、targetToken、operation、可选轨迹版本映射 | 输入作业 |
 | event.subscribe/read/unsubscribe | 运行、游标、epoch 或订阅身份 | 一致快照、补拉事件或关闭结果 |
 | emergency.stop/rearm | 空参数或控制代次及本地确认能力 | 急停锁定/就绪状态和代次 |
+| emergency.status | 空参数 | 当前急停状态、代次、清理结果与人工接管标志 |
 
 workspace.open 与 workspace.restore 的启动器连接使用 workspace=bootstrap，实际目录能力决定打开或恢复对象；其余命令必须匹配已认证工作空间。恢复仅写入新目录，成功后再打开，不能覆写当前活动库。目录游标绑定工作空间、筛选与目录快照，过期时重新查询，不把重复条目当作新对象。
 

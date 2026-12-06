@@ -1,0 +1,10 @@
+{
+  "protocolVersion": "1.0",
+  "kind": "request",
+  "id": "agent-emergency.status",
+  "session": "session-demo",
+  "method": "emergency.status",
+  "workspace": "workspace-demo",
+  "deadlineMs": 5000,
+  "params": {}
+}

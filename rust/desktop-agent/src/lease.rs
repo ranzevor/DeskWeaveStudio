@@ -71,6 +71,15 @@ pub(crate) struct EmergencyStopResult {
     cleanup: CleanupOutcome,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EmergencyStatusResult {
+    state: EmergencyState,
+    generation: u64,
+    cleanup: CleanupOutcome,
+    requires_manual_takeover: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct EmergencyRearmResult {
     state: EmergencyState,
@@ -1047,6 +1056,44 @@ impl LeaseCoordinator {
             state: EmergencyState::Locked,
             generation,
             cleanup: state.emergency_cleanup(),
+        })
+    }
+
+    pub(crate) fn handle_emergency_status(
+        &self,
+        params: &Map<String, Value>,
+        desktop: &dyn DesktopSession,
+        deadline: Instant,
+    ) -> Result<EmergencyStatusResult, PlatformError> {
+        if !params.is_empty() {
+            return Err(PlatformError::invalid_argument(
+                "emergency.status 不接受额外参数。",
+            ));
+        }
+        let state = self.state.lock().unwrap();
+        if Instant::now() >= deadline {
+            return Err(
+                PlatformError::new("DEADLINE_EXCEEDED", "急停状态查询已超时。")
+                    .with_retry("afterQuery"),
+            );
+        }
+        let emergency = desktop.emergency().snapshot();
+        let (cleanup, requires_manual_takeover) = if emergency.state == EmergencyState::Locked {
+            let cleanup = state.emergency_cleanup();
+            let requires_manual_takeover = cleanup == CleanupOutcome::Failed
+                || state.current_lease.as_ref().is_some_and(|lease| {
+                    lease.state == LeaseState::Uncertain
+                        && !lease_cleanup_is_scheduled(&state, lease)
+                });
+            (cleanup, requires_manual_takeover)
+        } else {
+            (CleanupOutcome::NotRequired, false)
+        };
+        Ok(EmergencyStatusResult {
+            state: emergency.state,
+            generation: emergency.generation,
+            cleanup,
+            requires_manual_takeover,
         })
     }
 
@@ -6143,6 +6190,7 @@ impl LeaseCoordinator {
                 Ok(SubmissionOutcome::Uncertain) => {
                     if let Some(lease) = state.current_lease.as_mut() {
                         record_potentially_held_press(&mut lease.held_inputs, &event.action);
+                        lease.set_state(LeaseState::Uncertain);
                         lease.in_flight = None;
                         lease.suspended_segment = None;
                     }
@@ -6164,6 +6212,7 @@ impl LeaseCoordinator {
                     if let Some(lease) = state.current_lease.as_mut() {
                         if !is_pre_dispatch_error(&err) {
                             record_potentially_held_press(&mut lease.held_inputs, &event.action);
+                            lease.set_state(LeaseState::Uncertain);
                         }
                         lease.in_flight = None;
                         lease.suspended_segment = None;
@@ -8418,7 +8467,10 @@ fn finish_uncertain_segment_locked(
         payload_hash: payload_hash.clone(),
     };
     let lease = state.current_lease.as_mut().unwrap();
-    let cleanup = if lease_emergency_invalidated(lease, desktop) {
+    // An unconfirmed native effect still needs takeover after the held inputs are released.
+    let revoke_for_emergency =
+        lease.state != LeaseState::Uncertain && lease_emergency_invalidated(lease, desktop);
+    let cleanup = if revoke_for_emergency {
         lease.release_receipt = Some(receipt);
         coordinator
             .revoke_current_lease_locked(state, desktop, "EMERGENCY_LOCKED")
