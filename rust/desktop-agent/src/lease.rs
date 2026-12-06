@@ -14,6 +14,7 @@ use deskweave_platform_api::{
     TargetToken, TrajectoryRef, compute_segment_payload_hash, expand_input_operation,
     format_utc_timestamp, parse_utc_timestamp_nanos, sort_target_states,
 };
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::native::StopSignal;
@@ -63,11 +64,25 @@ pub(crate) struct RegisteredConfirmation {
     pub(crate) expires_at_us: u64,
 }
 
+#[derive(Serialize)]
+pub(crate) struct EmergencyStopResult {
+    state: EmergencyState,
+    generation: u64,
+    cleanup: CleanupOutcome,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct EmergencyRearmResult {
+    state: EmergencyState,
+    generation: u64,
+}
+
 #[derive(Clone)]
 struct BoundTarget {
     descriptor: TargetDescriptor,
     expires_at_ns: i128,
     owner_workspace: String,
+    synthetic: bool,
 }
 
 #[derive(Clone)]
@@ -322,9 +337,10 @@ struct CoordinatorState {
     registered_confirmations: BTreeMap<String, RegisteredConfirmation>,
     bound_targets: BTreeMap<String, BoundTarget>,
     current_lease: Option<ActiveLease>,
+    emergency_lease: Option<String>,
     historical_leases: BTreeMap<String, HistoricalLease>,
     historical_leases_order: VecDeque<String>,
-    acquiring_lease: bool,
+    acquiring_lease: Option<ProbeCancel>,
     binding_grants: BTreeSet<String>,
     wait_queue: VecDeque<WaitEntry>,
     resume_receipts: BTreeMap<(String, String, String), ResumeReceipt>,
@@ -335,6 +351,44 @@ struct CoordinatorState {
 }
 
 impl CoordinatorState {
+    fn require_input_readiness(
+        &self,
+        hotkey_ready: bool,
+        targets: &[String],
+    ) -> Result<(), PlatformError> {
+        if hotkey_ready
+            || (cfg!(feature = "test-authority")
+                && targets.iter().all(|token| {
+                    self.bound_targets
+                        .get(token)
+                        .is_some_and(|bound| bound.synthetic)
+                }))
+        {
+            return Ok(());
+        }
+        Err(PlatformError::new(
+            "RESOURCE_DENIED",
+            "原生急停快捷键未就绪。",
+        ))
+    }
+
+    fn emergency_cleanup(&self) -> CleanupOutcome {
+        if let Some(lease) = &self.current_lease {
+            return if lease.state == LeaseState::Uncertain {
+                lease.cleanup
+            } else {
+                CleanupOutcome::Pending
+            };
+        }
+        match self.emergency_lease.as_ref() {
+            Some(id) => self
+                .historical_leases
+                .get(id)
+                .map_or(CleanupOutcome::Pending, |lease| lease.snapshot.cleanup),
+            None => CleanupOutcome::NotRequired,
+        }
+    }
+
     fn record_historical_lease(&mut self, lease: &ActiveLease) {
         let lease_id = lease.lease_id.clone();
         if !self.historical_leases.contains_key(&lease_id) {
@@ -855,9 +909,10 @@ impl LeaseCoordinator {
                 registered_confirmations: BTreeMap::new(),
                 bound_targets: BTreeMap::new(),
                 current_lease: None,
+                emergency_lease: None,
                 historical_leases: BTreeMap::new(),
                 historical_leases_order: VecDeque::new(),
-                acquiring_lease: false,
+                acquiring_lease: None,
                 binding_grants: BTreeSet::new(),
                 wait_queue: VecDeque::new(),
                 resume_receipts: BTreeMap::new(),
@@ -961,6 +1016,88 @@ impl LeaseCoordinator {
 
     pub(crate) fn notify_all(&self) {
         self.wait_cv.notify_all();
+    }
+
+    pub(crate) fn handle_emergency_stop(
+        &self,
+        params: &Map<String, Value>,
+        desktop: &dyn DesktopSession,
+    ) -> Result<EmergencyStopResult, PlatformError> {
+        if !params.is_empty() {
+            return Err(PlatformError::invalid_argument(
+                "emergency.stop 不接受额外参数。",
+            ));
+        }
+        self.trigger_emergency_stop(desktop)
+    }
+
+    pub(crate) fn trigger_emergency_stop(
+        &self,
+        desktop: &dyn DesktopSession,
+    ) -> Result<EmergencyStopResult, PlatformError> {
+        let mut state = self.state.lock().unwrap();
+        let was_locked = desktop.emergency().state() == EmergencyState::Locked;
+        let generation = desktop.emergency().trigger_lock()?;
+        if !was_locked {
+            state.emergency_lease = None;
+        }
+        self.enforce_emergency_lock_locked(&mut state, desktop);
+        self.wait_cv.notify_all();
+        Ok(EmergencyStopResult {
+            state: EmergencyState::Locked,
+            generation,
+            cleanup: state.emergency_cleanup(),
+        })
+    }
+
+    pub(crate) fn handle_emergency_rearm(
+        &self,
+        params: &Map<String, Value>,
+        desktop: &dyn DesktopSession,
+        is_draining: &dyn Fn() -> bool,
+        deadline: Instant,
+    ) -> Result<EmergencyRearmResult, PlatformError> {
+        if params.len() != 2 {
+            return Err(PlatformError::invalid_argument(
+                "emergency.rearm 参数必须仅包含 expectedGeneration 与 confirmationGrant。",
+            ));
+        }
+        let expected = require_u64_in_range(params, "expectedGeneration", 0, MAX_SAFE_INT)?;
+        let grant = require_non_empty_string(params, "confirmationGrant")?;
+        let mut state = self.state.lock().unwrap();
+        if Instant::now() >= deadline {
+            return Err(
+                PlatformError::new("DEADLINE_EXCEEDED", "急停解除请求已超时。")
+                    .with_retry("afterQuery"),
+            );
+        }
+        if is_draining() {
+            return Err(PlatformError::new("RESOURCE_DENIED", "Agent 正在排空。"));
+        }
+        if !self.enforce_emergency_lock_locked(&mut state, desktop) {
+            return Err(PlatformError::new(
+                "RESOURCE_DENIED",
+                "桌面当前未处于急停锁定状态。",
+            ));
+        }
+        if state.current_lease.is_some()
+            || !matches!(
+                state.emergency_cleanup(),
+                CleanupOutcome::Succeeded | CleanupOutcome::NotRequired
+            )
+        {
+            return Err(
+                PlatformError::new("RESOURCE_DENIED", "急停输入清理尚未确认。")
+                    .with_retry("afterQuery"),
+            );
+        }
+        let generation = desktop.emergency().rearm(expected, &grant, deadline)?;
+        state.emergency_lease = None;
+        self.wait_cv.notify_all();
+        Ok(EmergencyRearmResult {
+            state: EmergencyState::Armed,
+            generation,
+        })
     }
 
     pub(crate) fn drive_expiry_loop(&self, desktop: &dyn DesktopSession, stop: &StopSignal) {
@@ -1075,9 +1212,8 @@ impl LeaseCoordinator {
         state: &mut CoordinatorState,
         desktop: &dyn DesktopSession,
     ) -> bool {
-        let is_locked = desktop.emergency().state() == EmergencyState::Locked;
-        let emg_gen = desktop.emergency().generation();
-        if is_locked {
+        let emergency = desktop.emergency().snapshot();
+        if emergency.state == EmergencyState::Locked {
             let mut changed = false;
             if !state.wait_queue.is_empty() {
                 state.wait_queue.clear();
@@ -1087,8 +1223,14 @@ impl LeaseCoordinator {
                 state.registered_confirmations.clear();
                 changed = true;
             }
+            if let Some(cancel) = &state.acquiring_lease {
+                cancel.cancel();
+            }
             let mut notify_active_work = false;
             if let Some(lease) = state.current_lease.as_ref() {
+                if state.emergency_lease.as_deref() != Some(lease.lease_id.as_str()) {
+                    state.emergency_lease = Some(lease.lease_id.clone());
+                }
                 if lease.in_flight.is_none()
                     && !lease.resuming
                     && !lease.pause_probing
@@ -1114,6 +1256,7 @@ impl LeaseCoordinator {
         }
 
         let mut changed = false;
+        let emg_gen = emergency.generation;
         let prev_waiters = state.wait_queue.len();
         state
             .wait_queue
@@ -1637,9 +1780,9 @@ impl LeaseCoordinator {
         }
 
         let grant_for_probe = selection_grant.clone();
-        let (descriptor, expires_at_ns, topology) =
+        let (descriptor, expires_at_ns, topology, synthetic) =
             self.run_native_probe(desktop, probe_ctx, move |d, p| {
-                let descriptor = bind_target_selection(d, &grant_for_probe, p)?;
+                let (descriptor, synthetic) = bind_target_selection(d, &grant_for_probe, p)?;
                 let expires_at_ns = parse_utc_timestamp_nanos(&descriptor.expires_at)?;
                 if expires_at_ns <= current_utc_nanos() {
                     return Err(PlatformError::new(
@@ -1654,7 +1797,7 @@ impl LeaseCoordinator {
                 } else {
                     None
                 };
-                Ok((descriptor, expires_at_ns, topology))
+                Ok((descriptor, expires_at_ns, topology, synthetic))
             })??;
 
         let result = TargetBindResult {
@@ -1678,17 +1821,23 @@ impl LeaseCoordinator {
             ));
         }
 
-        if let Some(existing) = state.bound_targets.get(&descriptor.token.0)
-            && existing.owner_workspace != ctx.workspace_id
-        {
+        if let Some(existing) = state.bound_targets.get(&descriptor.token.0) {
             let referenced_by_lease = state
                 .current_lease
                 .as_ref()
                 .is_some_and(|lease| lease.targets.contains(&descriptor.token.0));
-            if referenced_by_lease || existing.expires_at_ns > now_ns {
+            if existing.owner_workspace != ctx.workspace_id
+                && (referenced_by_lease || existing.expires_at_ns > now_ns)
+            {
                 return Err(PlatformError::new(
                     "RESOURCE_DENIED",
                     "目标令牌已被其他工作空间占用。",
+                ));
+            }
+            if referenced_by_lease && existing.synthetic != synthetic {
+                return Err(PlatformError::new(
+                    "RESOURCE_DENIED",
+                    "租约持有的目标来源已变化。",
                 ));
             }
         }
@@ -1719,6 +1868,7 @@ impl LeaseCoordinator {
                 descriptor,
                 expires_at_ns,
                 owner_workspace: ctx.workspace_id.clone(),
+                synthetic,
             },
         );
         Ok(result)
@@ -1834,7 +1984,8 @@ impl LeaseCoordinator {
                 "Agent 正在排空，拒绝新租约请求。",
             ));
         }
-        if desktop.emergency().state() == EmergencyState::Locked {
+        let emergency = desktop.emergency().snapshot();
+        if emergency.state == EmergencyState::Locked {
             let mut state = self.state.lock().unwrap();
             self.enforce_emergency_lock_locked(&mut state, desktop);
             return Err(PlatformError::new(
@@ -1849,7 +2000,7 @@ impl LeaseCoordinator {
         let mut acquiring_guard = AcquiringLeaseGuard::inactive(self);
         let mut state = self.state.lock().unwrap();
         probe_ctx.check()?;
-        let expected_emg_gen = desktop.emergency().generation();
+        let expected_emg_gen = emergency.generation;
         if self.enforce_emergency_lock_locked(&mut state, desktop)
             || desktop.emergency().generation() != expected_emg_gen
         {
@@ -1861,6 +2012,7 @@ impl LeaseCoordinator {
         self.refresh_lease_expiry_locked(&mut state, desktop);
         let mut bound_fallbacks =
             collect_acquirable_target_fallbacks_locked(&state, &ctx.workspace_id, &targets)?;
+        state.require_input_readiness(emergency.hotkey_ready, &targets)?;
 
         let unresolved_lease_cleanup = state.current_lease.as_ref().is_some_and(|lease| {
             lease.state == LeaseState::Uncertain
@@ -1874,7 +2026,10 @@ impl LeaseCoordinator {
             .with_retry("afterQuery"));
         }
 
-        if state.current_lease.is_some() || state.acquiring_lease || !state.wait_queue.is_empty() {
+        if state.current_lease.is_some()
+            || state.acquiring_lease.is_some()
+            || !state.wait_queue.is_empty()
+        {
             if wait_ms == 0 {
                 return Err(
                     PlatformError::new("DESKTOP_BUSY", "当前交互桌面已被其他运行占用。")
@@ -1973,7 +2128,7 @@ impl LeaseCoordinator {
                     .wait_queue
                     .front()
                     .is_some_and(|front| front.waiter_id == waiter_id);
-                if state.current_lease.is_none() && !state.acquiring_lease && is_head {
+                if state.current_lease.is_none() && state.acquiring_lease.is_none() && is_head {
                     state.wait_queue.pop_front();
                     break;
                 }
@@ -2021,12 +2176,13 @@ impl LeaseCoordinator {
             .with_retry("afterQuery"));
         }
 
-        state.acquiring_lease = true;
+        let acquisition_probe = probe_ctx.child();
+        state.acquiring_lease = acquisition_probe.cancel.clone();
         acquiring_guard.arm();
         drop(state);
 
         let probe_fallbacks = bound_fallbacks.clone();
-        let probe_res = match self.run_native_probe(desktop, probe_ctx.clone(), move |d, p| {
+        let probe_res = match self.run_native_probe(desktop, acquisition_probe, move |d, p| {
             probe_acquire_targets_unlocked(d, &probe_fallbacks, p)
         }) {
             Ok(inner) => inner,
@@ -2034,7 +2190,7 @@ impl LeaseCoordinator {
         };
 
         state = self.state.lock().unwrap();
-        state.acquiring_lease = false;
+        state.acquiring_lease = None;
         acquiring_guard.disarm();
 
         if session_closing.load(Ordering::Acquire) {
@@ -2069,6 +2225,9 @@ impl LeaseCoordinator {
         }
         if let Err(err) =
             collect_acquirable_target_fallbacks_locked(&state, &ctx.workspace_id, &targets)
+                .and_then(|_| {
+                    state.require_input_readiness(desktop.emergency().hotkey_ready(), &targets)
+                })
         {
             self.wait_cv.notify_all();
             return Err(err);
@@ -2577,13 +2736,12 @@ impl LeaseCoordinator {
         };
 
         let mut state = self.state.lock().unwrap();
-        let emergency_locked = desktop.emergency().state() == EmergencyState::Locked;
-        let emergency_generation = desktop.emergency().generation();
-        if emergency_locked
+        let emergency = desktop.emergency().snapshot();
+        if emergency.state == EmergencyState::Locked
             || state
                 .current_lease
                 .as_ref()
-                .is_some_and(|lease| lease.emergency_generation != emergency_generation)
+                .is_some_and(|lease| lease.emergency_generation != emergency.generation)
         {
             state.wait_queue.clear();
             state.registered_confirmations.clear();
@@ -2712,8 +2870,7 @@ impl LeaseCoordinator {
 
         let (effective_reason, emergency_invalidated) = {
             let lease = require_active_owner_lease_mut(&mut state, &lease_id, generation, ctx)?;
-            let emergency_invalidated = desktop.emergency().state() == EmergencyState::Locked
-                || lease.emergency_generation != desktop.emergency().generation();
+            let emergency_invalidated = lease_emergency_invalidated(lease, desktop);
             let expired = desktop.clock().now_us() >= lease.expires_at_us
                 || lease
                     .pause_expires_at_us
@@ -4627,29 +4784,24 @@ impl LeaseCoordinator {
         MutexGuard<'a, CoordinatorState>,
         Result<SegmentResult, PlatformError>,
     ) {
-        if let Some(lease) = state.current_lease.as_mut() {
-            lease.in_flight = None;
-            lease.suspended_segment = None;
-        }
+        let interrupted =
+            PlatformError::new("RESOURCE_DENIED", "桌面进入急停锁定状态，终止输入段。");
+        let Some(lease) = state
+            .current_lease
+            .as_mut()
+            .filter(|lease| lease.lease_id == run.lease_id && lease.generation == run.generation)
+        else {
+            return (state, Err(interrupted));
+        };
+        lease.in_flight = None;
+        lease.suspended_segment = None;
         if dispatched_count == 0 {
             clear_or_reject_pending_receipt(&mut state, run, ctx);
-            if state
-                .current_lease
-                .as_ref()
-                .is_some_and(|l| l.lease_id == run.lease_id && l.generation == run.generation)
-            {
-                self.revoke_current_lease_locked(&mut state, desktop, "EMERGENCY_LOCKED");
-            }
+            self.revoke_current_lease_locked(&mut state, desktop, "EMERGENCY_LOCKED");
             self.wait_cv.notify_all();
-            return (
-                state,
-                Err(PlatformError::new(
-                    "RESOURCE_DENIED",
-                    "桌面进入急停锁定状态，终止输入段。",
-                )),
-            );
+            return (state, Err(interrupted));
         }
-        let res = finish_uncertain_segment_locked(
+        let result = finish_uncertain_segment_locked(
             self,
             &mut state,
             desktop,
@@ -4661,7 +4813,7 @@ impl LeaseCoordinator {
             run.payload_hash.clone(),
         );
         self.wait_cv.notify_all();
-        (state, res)
+        (state, result)
     }
 
     fn finish_segment_deadline_exceeded_locked<'a>(
@@ -6692,7 +6844,7 @@ impl Drop for AcquiringLeaseGuard<'_> {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        state.acquiring_lease = false;
+        state.acquiring_lease = None;
         self.coordinator.wait_cv.notify_all();
     }
 }
@@ -7800,8 +7952,8 @@ fn probe_active_targets_unlocked(
 }
 
 fn lease_emergency_invalidated(lease: &ActiveLease, desktop: &dyn DesktopSession) -> bool {
-    let emg = desktop.emergency();
-    emg.state() == EmergencyState::Locked || emg.generation() != lease.emergency_generation
+    let emergency = desktop.emergency().snapshot();
+    emergency.state == EmergencyState::Locked || emergency.generation != lease.emergency_generation
 }
 
 type FinalizePauseOutcome<'a> = (
@@ -8260,41 +8412,45 @@ fn finish_uncertain_segment_locked(
     segment_id: String,
     payload_hash: String,
 ) -> Result<SegmentResult, PlatformError> {
-    let cleanup = {
-        let lease = state.current_lease.as_mut().unwrap();
+    let receipt = CleanupReceipt {
+        key: receipt_key.clone(),
+        generation,
+        payload_hash: payload_hash.clone(),
+    };
+    let lease = state.current_lease.as_mut().unwrap();
+    let cleanup = if lease_emergency_invalidated(lease, desktop) {
+        lease.release_receipt = Some(receipt);
+        coordinator
+            .revoke_current_lease_locked(state, desktop, "EMERGENCY_LOCKED")
+            .1
+    } else {
         lease.release_pending = false;
         lease.set_state(LeaseState::Uncertain);
-        lease.cleanup = if lease.held_inputs.is_empty() {
-            CleanupOutcome::NotRequired
-        } else {
-            CleanupOutcome::Pending
-        };
-        lease.cleanup_in_flight = !lease.held_inputs.is_empty();
         lease.pause_snapshot = None;
         lease.paused_held_inputs.clear();
         lease.pending_pause = None;
         lease.suspended_segment = None;
         lease.pause_expires_at_us = None;
         lease.reason = Some("EFFECT_UNCERTAIN".to_owned());
-        lease.cleanup
+        if lease.held_inputs.is_empty() {
+            lease.cleanup = CleanupOutcome::NotRequired;
+            lease.cleanup_in_flight = false;
+            CleanupOutcome::NotRequired
+        } else {
+            lease.cleanup = CleanupOutcome::Pending;
+            lease.cleanup_in_flight = true;
+            let job = PendingLeaseCleanup {
+                lease_id: lease.lease_id.clone(),
+                generation: lease.generation,
+                reason: "EFFECT_UNCERTAIN".to_owned(),
+                held_inputs: lease.held_inputs.clone(),
+                disposition: CleanupDisposition::Uncertain,
+                receipt: Some(receipt),
+            };
+            coordinator.enqueue_pending_cleanup_locked(state, desktop, job);
+            CleanupOutcome::Pending
+        }
     };
-    let cleanup_job = state.current_lease.as_ref().and_then(|lease| {
-        (!lease.held_inputs.is_empty()).then(|| PendingLeaseCleanup {
-            lease_id: lease.lease_id.clone(),
-            generation: lease.generation,
-            reason: "EFFECT_UNCERTAIN".to_owned(),
-            held_inputs: lease.held_inputs.clone(),
-            disposition: CleanupDisposition::Uncertain,
-            receipt: Some(CleanupReceipt {
-                key: receipt_key.clone(),
-                generation,
-                payload_hash: payload_hash.clone(),
-            }),
-        })
-    });
-    if let Some(job) = cleanup_job {
-        coordinator.enqueue_pending_cleanup_locked(state, desktop, job);
-    }
     let uncertain_result = SegmentResult {
         segment_id,
         state: SegmentState::Uncertain,
@@ -8489,7 +8645,8 @@ fn begin_current_lease_release_locked(
     lease.release_receipt = unfinished
         .as_ref()
         .filter(|segment| segment.dispatched_count > 0)
-        .map(|segment| segment.cleanup_receipt(old_generation));
+        .map(|segment| segment.cleanup_receipt(old_generation))
+        .or_else(|| lease.release_receipt.take());
     let held_inputs = lease.held_inputs.clone();
     let cleanup = completed_cleanup.unwrap_or(if held_inputs.is_empty() {
         CleanupOutcome::NotRequired
@@ -8694,6 +8851,11 @@ impl LeaseCoordinator {
         desktop: &dyn DesktopSession,
         reason_str: &str,
     ) -> (u64, CleanupOutcome) {
+        if reason_str == "EMERGENCY_LOCKED"
+            && let Some(lease) = &state.current_lease
+        {
+            state.emergency_lease = Some(lease.lease_id.clone());
+        }
         if let Some(lease) = state
             .current_lease
             .as_mut()
@@ -8999,12 +9161,12 @@ fn bind_target_selection(
     desktop: &dyn DesktopSession,
     selection_grant: &str,
     probe: &ProbeDeadline,
-) -> Result<TargetDescriptor, PlatformError> {
+) -> Result<(TargetDescriptor, bool), PlatformError> {
     match desktop
         .targets()
         .bind_selection_with_deadline(selection_grant, probe)
     {
-        Ok(desc) => Ok(desc),
+        Ok(desc) => Ok((desc, false)),
         #[cfg(feature = "test-authority")]
         Err(err)
             if err.code == "CAPABILITY_NOT_IMPLEMENTED"
@@ -9031,13 +9193,16 @@ fn bind_target_selection(
                 ));
             }
             // Preserve the full suffix in TargetToken so distinct kinds/grants cannot collide.
-            Ok(TargetDescriptor {
-                token: TargetToken(format!("target-{suffix}")),
-                display_name: format!("Test Target ({display_suffix})"),
-                kind,
-                target_version: "1".to_owned(),
-                expires_at: "2099-01-01T00:00:00Z".to_owned(),
-            })
+            Ok((
+                TargetDescriptor {
+                    token: TargetToken(format!("target-{suffix}")),
+                    display_name: format!("Test Target ({display_suffix})"),
+                    kind,
+                    target_version: "1".to_owned(),
+                    expires_at: "2099-01-01T00:00:00Z".to_owned(),
+                },
+                true,
+            ))
         }
         Err(err) => Err(err),
     }
@@ -9397,6 +9562,41 @@ mod tests {
             .unwrap();
         assert_eq!(status.state, LeaseState::Released);
         assert_eq!(status.reason.as_deref(), Some("EMERGENCY_LOCKED"));
+    }
+
+    #[test]
+    fn native_target_with_test_grant_spelling_still_requires_hotkey_readiness() {
+        let (fake, leases, ctx, ..) = setup_synthetic_segment_run(
+            "session",
+            "workspace",
+            "run",
+            "segment",
+            0,
+            LeaseState::Active,
+            false,
+        );
+        fake.register_grant(
+            "test-grant-native",
+            TargetDescriptor {
+                token: TargetToken("target-native".to_owned()),
+                display_name: "native".to_owned(),
+                kind: TargetKind::Window,
+                target_version: "1".to_owned(),
+                expires_at: "2099-01-01T00:00:00Z".to_owned(),
+            },
+        );
+        leases
+            .handle_target_bind(
+                &to_obj(json!({"selectionGrant": "test-grant-native"})),
+                &ctx,
+                fake.as_ref(),
+            )
+            .unwrap();
+        let state = leases.state.lock().unwrap();
+        let error = state
+            .require_input_readiness(false, &["target-native".to_owned()])
+            .unwrap_err();
+        assert_eq!(error.code, "RESOURCE_DENIED");
     }
 
     #[test]

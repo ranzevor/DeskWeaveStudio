@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::capabilities::{BackendKind, CapabilitySnapshot, PlatformArch, PlatformOs};
 use crate::control::PausePoint;
+use crate::emergency::{EmergencyLatch, EmergencySnapshot};
 use crate::error::PlatformError;
 use crate::ports::{
     CaptureRoi, CaptureSource, CapturedFrame, CleanupOutcome, CredentialStore, DesktopSession,
@@ -48,9 +49,6 @@ struct FakeReleaseGate {
 struct FakeState {
     capabilities: CapabilitySnapshot,
     topology: Result<DisplayTopology, PlatformError>,
-    emergency_state: EmergencyState,
-    emergency_generation: u64,
-    hotkey_ready: bool,
     submission_outcome: SubmissionOutcome,
     cleanup_outcome: CleanupOutcome,
     pointer: PausePoint,
@@ -66,6 +64,7 @@ struct FakeState {
 pub struct FakeDesktopSession {
     clock: FakeClock,
     backend_version: String,
+    emergency: EmergencyLatch,
     state: Mutex<FakeState>,
     release_gate: Mutex<FakeReleaseGate>,
     release_cv: Condvar,
@@ -80,12 +79,10 @@ impl FakeDesktopSession {
         Self {
             clock: FakeClock::new(0),
             backend_version,
+            emergency: EmergencyLatch::new(true),
             state: Mutex::new(FakeState {
                 capabilities,
                 topology,
-                emergency_state: EmergencyState::Armed,
-                emergency_generation: 0,
-                hotkey_ready: true,
                 submission_outcome: SubmissionOutcome::Submitted,
                 cleanup_outcome: CleanupOutcome::Succeeded,
                 pointer: PausePoint::Physical(PhysicalPoint { x: 0, y: 0 }),
@@ -151,7 +148,11 @@ impl FakeDesktopSession {
     }
 
     pub fn set_hotkey_ready(&self, ready: bool) {
-        self.state.lock().unwrap().hotkey_ready = ready;
+        self.emergency.set_hotkey_ready(ready);
+    }
+
+    pub fn confirm_rearm_locally(&self, generation: u64) -> Result<String, PlatformError> {
+        self.emergency.confirm_rearm_locally(generation)
     }
 
     pub fn set_pointer(&self, point: PhysicalPoint) {
@@ -469,7 +470,8 @@ impl InputEmitter for FakeDesktopSession {
         action: &NativeInputAction,
     ) -> Result<SubmissionOutcome, PlatformError> {
         let mut state = self.state.lock().unwrap();
-        if state.emergency_state == EmergencyState::Locked {
+        let emergency = self.emergency.snapshot();
+        if emergency.state == EmergencyState::Locked || !emergency.hotkey_ready {
             return Ok(SubmissionOutcome::Rejected);
         }
         if state.submission_outcome == SubmissionOutcome::Submitted {
@@ -519,38 +521,26 @@ impl InputEmitter for FakeDesktopSession {
 }
 
 impl EmergencyControl for FakeDesktopSession {
-    fn state(&self) -> EmergencyState {
-        self.state.lock().unwrap().emergency_state
-    }
-
-    fn generation(&self) -> u64 {
-        self.state.lock().unwrap().emergency_generation
-    }
-
-    fn hotkey_ready(&self) -> bool {
-        self.state.lock().unwrap().hotkey_ready
+    fn snapshot(&self) -> EmergencySnapshot {
+        self.emergency.snapshot()
     }
 
     fn register_hotkey(&self, _hotkey: &EmergencyHotkey) -> Result<(), PlatformError> {
-        self.state.lock().unwrap().hotkey_ready = true;
+        self.emergency.set_hotkey_ready(true);
         Ok(())
     }
 
     fn trigger_lock(&self) -> Result<u64, PlatformError> {
-        let mut state = self.state.lock().unwrap();
-        state.emergency_state = EmergencyState::Locked;
-        state.emergency_generation += 1;
-        Ok(state.emergency_generation)
+        Ok(self.emergency.trigger_lock())
     }
 
-    fn rearm(&self, expected_generation: u64) -> Result<u64, PlatformError> {
-        let mut state = self.state.lock().unwrap();
-        if state.emergency_generation != expected_generation {
-            return Err(PlatformError::invalid_argument("急停代次不匹配。"));
-        }
-        state.emergency_state = EmergencyState::Armed;
-        state.emergency_generation += 1;
-        Ok(state.emergency_generation)
+    fn rearm(
+        &self,
+        expected_generation: u64,
+        grant: &str,
+        deadline: Instant,
+    ) -> Result<u64, PlatformError> {
+        self.emergency.rearm(expected_generation, grant, deadline)
     }
 }
 

@@ -822,6 +822,12 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                 self.assertEqual(st_err.code, "INVALID_ARGUMENT")
             else:
                 self.assertEqual(seg_st["state"], "uncertain")
+
+            stopped = second.call("emergency.stop", {})
+            self.assertEqual(stopped["state"], "locked")
+            with self.assertRaises(DeskWeaveError) as locked:
+                second.lease_acquire("run-locked", ["target-win-b"], wait_ms=0)
+            self.assertEqual(locked.exception.code, "RESOURCE_DENIED")
         finally:
             engine_a.close()
             engine_b.close()
