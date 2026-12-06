@@ -518,6 +518,10 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                         )
                         self.assertEqual(status["reason"], "BACKEND_UNAVAILABLE")
                         self.assertEqual(occupied.emergency_status()["state"], "armed")
+                        with self.assertRaises(DeskWeaveError) as rejected:
+                            occupied.lease_acquire("occupied-hotkey", ["unbound-native"], wait_ms=0)
+                        self.assertEqual(rejected.exception.code, "RESOURCE_DENIED")
+                        self.assertIn("Ctrl+Alt+Pause 已被占用", rejected.exception.message)
                         if key == 0x03:
                             # A conflict on Break must also relinquish the Pause registration.
                             self.assertTrue(user.RegisterHotKey(None, 2, 0x0003, 0x13))

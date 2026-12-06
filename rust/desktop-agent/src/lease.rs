@@ -10,9 +10,9 @@ use deskweave_platform_api::{
     EmergencyState, HeldInput, InterruptPolicy, LeaseAcquireResult, LeaseReleaseReason,
     LeaseReleaseResult, LeaseSnapshot, LeaseState, MAX_COORD_F64, MAX_COORD_I64,
     MAX_SEGMENT_EVENTS, MIN_COORD_I64, NativeInputAction, PausePoint, PauseSnapshot, PhysicalPoint,
-    PlatformError, ProbeCancel, ProbeDeadline, SegmentCursor, SegmentResult, SegmentState,
-    SubmissionOutcome, TargetBindResult, TargetDescriptor, TargetKind, TargetState, TargetStatus,
-    TargetToken, TrajectoryRef, compute_segment_payload_hash, expand_input_operation,
+    PlatformError, PlatformOs, ProbeCancel, ProbeDeadline, SegmentCursor, SegmentResult,
+    SegmentState, SubmissionOutcome, TargetBindResult, TargetDescriptor, TargetKind, TargetState,
+    TargetStatus, TargetToken, TrajectoryRef, compute_segment_payload_hash, expand_input_operation,
     format_utc_timestamp, parse_utc_timestamp_nanos, sha256_bytes, sort_target_states,
 };
 use serde::Serialize;
@@ -2143,14 +2143,6 @@ impl LeaseCoordinator {
             ));
         }
         let emergency = desktop.emergency().snapshot();
-        if emergency.state == EmergencyState::Locked {
-            let mut state = self.state.lock().unwrap();
-            self.enforce_emergency_lock_locked(&mut state, desktop);
-            return Err(PlatformError::new(
-                "RESOURCE_DENIED",
-                "桌面处于急停锁定状态，无法获取租约。",
-            ));
-        }
 
         let wall_start = Instant::now();
         let wall_wait_budget = Duration::from_millis(wait_ms);
@@ -2159,7 +2151,13 @@ impl LeaseCoordinator {
         let mut state = self.state.lock().unwrap();
         probe_ctx.check()?;
         let expected_emg_gen = emergency.generation;
-        if self.enforce_emergency_lock_locked(&mut state, desktop)
+        let locked = self.enforce_emergency_lock_locked(&mut state, desktop);
+        let windows_hotkey = desktop.os() == PlatformOs::Windows;
+        if windows_hotkey {
+            state.require_input_readiness(desktop, &targets)?;
+        }
+        if locked
+            || emergency.state == EmergencyState::Locked
             || desktop.emergency().generation() != expected_emg_gen
         {
             return Err(PlatformError::new(
@@ -2170,7 +2168,9 @@ impl LeaseCoordinator {
         self.refresh_lease_expiry_locked(&mut state, desktop);
         let mut bound_fallbacks =
             collect_acquirable_target_fallbacks_locked(&state, &ctx.workspace_id, &targets)?;
-        state.require_input_readiness(desktop, &targets)?;
+        if !windows_hotkey {
+            state.require_input_readiness(desktop, &targets)?;
+        }
 
         let unresolved_lease_cleanup = state.current_lease.as_ref().is_some_and(|lease| {
             lease.state == LeaseState::Uncertain

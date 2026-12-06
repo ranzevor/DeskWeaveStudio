@@ -72,7 +72,7 @@ record.start 的 includePointerMotion=false 只省略未按住时的普通运动
 
 Agent 从认证连接直接处理 `emergency.stop`，输入段工作线程达到并发上限时仍可受理。急停先锁定并增加代次，再清空等待队列、取消准备探测并撤销租约。已开始派发的段保留原收据和实际清理结果。原生释放在独立清理工作线程执行。同一次持续锁定期间再次停止会撤销旧解除确认，并保留受影响租约的清理结果。
 
-Windows 的全局 `Ctrl+Alt+Pause` 触发同一急停流程。`desktop.capabilities` 中的 `control.globalShortcut` 在注册成功且监听就绪时为 `available`。快捷键冲突时能力返回 `denied` / `BACKEND_UNAVAILABLE`，原生输入租约准入返回 `RESOURCE_DENIED` 和冲突详情。会话或输入桌面失效时能力返回 `sessionUnavailable` / `SESSION_INACTIVE`。已就绪的快捷键失效会锁定急停、撤销租约并启动清理，状态通过 `emergency.status` 查询。
+Windows 的全局 `Ctrl+Alt+Pause` 触发同一急停流程。`desktop.capabilities` 中的 `control.globalShortcut` 在注册成功且监听就绪时为 `available`。快捷键注册失败时能力返回 `denied` / `BACKEND_UNAVAILABLE`。`lease.acquire` 在验证目标绑定前检查快捷键，快捷键冲突时返回 `RESOURCE_DENIED` 并说明 `Ctrl+Alt+Pause` 已被占用。会话或输入桌面失效时能力返回 `sessionUnavailable` / `SESSION_INACTIVE`，租约准入返回 `SESSION_UNAVAILABLE`。已就绪的快捷键失效会锁定急停、撤销租约并启动清理，状态通过 `emergency.status` 查询。
 
 认证连接通过 `emergency.status` 查询同一桌面会话内的当前 `state`、`generation`、`cleanup` 和 `requiresManualTakeover`。任何工作空间均可查询，结果仅包含这四个字段。查询保留锁定代次及已签发的本地解除确认。清理正在执行时返回 `pending`。释放失败，或 Agent 的释放任务已退出但清理结果或原输入效果仍无法确认时，`requiresManualTakeover` 为 `true`。`pending` 和 `succeeded` 均可与[人工接管](../../examples/control/emergency-status-takeover.json)同时出现。解锁后返回 `armed`、`notRequired` 和 `false`。旧 Agent 对此方法返回 `METHOD_UNAVAILABLE`。
 

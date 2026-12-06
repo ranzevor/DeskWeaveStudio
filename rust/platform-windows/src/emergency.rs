@@ -14,6 +14,8 @@ use deskweave_platform_api::{
 
 use super::{WindowsSessionFacts, user_object_name};
 
+mod session;
+
 const MAX_HOTKEY_ID: i32 = 0xbfff;
 const WM_HOTKEY: u32 = 0x0312;
 const WM_QUIT: u32 = 0x0012;
@@ -62,6 +64,7 @@ unsafe extern "system" {
         last: u32,
         remove: u32,
     ) -> i32;
+    fn DispatchMessageW(message: *const Message) -> isize;
     fn GetThreadDesktop(thread: u32) -> *mut c_void;
 }
 
@@ -292,6 +295,9 @@ impl Listening {
     }
 
     fn run(&self) {
+        let Some(_notifications) = session::SessionNotifications::register() else {
+            return;
+        };
         // SAFETY: The thread's desktop handle is borrowed. This thread never switches desktops.
         let thread_desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
         let desktop_name = user_object_name(thread_desktop);
@@ -308,9 +314,7 @@ impl Listening {
     }
 
     fn watch(&self, can_listen: impl Fn() -> bool) {
-        let mut active = None;
-        let mut registration = None;
-        let mut next_id = 1;
+        let mut registration = Registration::new();
         let mut next_message: Option<Message> = None;
         while !self.stop.load(Ordering::Acquire) {
             if next_message
@@ -319,34 +323,14 @@ impl Listening {
             {
                 break;
             }
-            let current = can_listen();
-            if active != Some(current) {
-                active = Some(current);
-                if current {
-                    // A message queued before a session change cannot match the new registration.
-                    let result = register_emergency_hotkeys(next_id);
-                    next_id = if next_id < MAX_HOTKEY_ID - 2 {
-                        next_id + 2
-                    } else {
-                        1
-                    };
-                    self.set_availability(match result.as_ref() {
-                        Ok(_) => Availability::Ready,
-                        Err(error)
-                            if error.raw_os_error() == Some(ERROR_HOTKEY_ALREADY_REGISTERED) =>
-                        {
-                            Availability::Conflict
-                        }
-                        Err(_) => Availability::Failed,
-                    });
-                    registration = result.ok();
-                } else {
-                    self.set_availability(Availability::SessionInactive);
-                    registration = None;
-                }
+            if let Some(message) = next_message.as_ref().filter(|msg| !msg.hwnd.is_null()) {
+                // SAFETY: The message was removed from this thread's window message queue.
+                unsafe { DispatchMessageW(message) };
             }
+            let changes = session::take_changes();
+            registration.observe(self, changes, &can_listen, register_emergency_hotkeys);
             if let Some(message) = next_message.take()
-                && let Some(hotkeys) = &registration
+                && let Some(hotkeys) = &registration.hotkeys
                 && hotkeys.iter().any(|hotkey| hotkey.matches(&message))
             {
                 (self.on_event)(EmergencyHotkeyEvent::Pressed);
@@ -368,23 +352,85 @@ impl Listening {
                 _ => break,
             }
         }
+        self.set_availability(self.exit_availability());
+    }
+
+    fn exit_availability(&self) -> Availability {
+        if self.stop.load(Ordering::Acquire) {
+            Availability::Idle
+        } else {
+            Availability::Failed
+        }
     }
 }
 
 impl Drop for Listening {
     fn drop(&mut self) {
         let mut state = self.shared.readiness.lock().unwrap();
-        let next = if self.stop.load(Ordering::Acquire) {
-            Availability::Idle
-        } else {
-            Availability::Failed
-        };
-        let lost = self.shared.change(&mut state, next);
+        let lost = self.shared.change(&mut state, self.exit_availability());
         state.listening = false;
         drop(state);
         if lost && !thread::panicking() {
             (self.on_event)(EmergencyHotkeyEvent::ReadinessLost);
         }
+    }
+}
+
+struct Registration<T> {
+    eligible: Option<bool>,
+    next_id: i32,
+    hotkeys: Option<T>,
+}
+
+impl<T> Registration<T> {
+    fn new() -> Self {
+        Self {
+            eligible: None,
+            next_id: 1,
+            hotkeys: None,
+        }
+    }
+
+    fn observe(
+        &mut self,
+        listener: &Listening,
+        changes: session::SessionChanges,
+        can_listen: impl FnOnce() -> bool,
+        register: impl FnOnce(i32) -> io::Result<T>,
+    ) {
+        if changes.interrupted {
+            // A loss event invalidates the old generation even when the desktop is active again.
+            listener.set_availability(Availability::SessionInactive);
+            self.hotkeys = None;
+            self.eligible = None;
+        }
+        let eligible = changes.permits_registration() && can_listen();
+        if self.eligible == Some(eligible) {
+            return;
+        }
+        self.eligible = Some(eligible);
+        if !eligible {
+            listener.set_availability(Availability::SessionInactive);
+            self.hotkeys = None;
+            return;
+        }
+
+        // Queued hotkey messages from before the transition use the old registration IDs.
+        let result = register(self.next_id);
+        self.next_id = if self.next_id < MAX_HOTKEY_ID - 2 {
+            self.next_id + 2
+        } else {
+            1
+        };
+        let availability = match result.as_ref() {
+            Ok(_) => Availability::Ready,
+            Err(error) if error.raw_os_error() == Some(ERROR_HOTKEY_ALREADY_REGISTERED) => {
+                Availability::Conflict
+            }
+            Err(_) => Availability::Failed,
+        };
+        self.hotkeys = result.ok();
+        listener.set_availability(availability);
     }
 }
 
@@ -467,7 +513,7 @@ mod tests {
     use crate::WindowsBackend;
 
     #[test]
-    fn session_loss_revokes_hotkey_readiness_and_keeps_returning_session_locked() {
+    fn session_notifications_revoke_hotkeys_even_when_the_desktop_has_returned() {
         let backend = WindowsBackend::from_facts(
             PlatformArch::X64,
             WindowsSessionFacts {
@@ -481,7 +527,12 @@ mod tests {
             stop: Arc::new(AtomicBool::new(true)),
             on_event: Box::new(move |event| send.send(event).unwrap()),
         };
-        worker.set_availability(Availability::Ready);
+        let mut registration = Registration::new();
+        let observe_active_desktop = |registration: &mut Registration<i32>| {
+            registration.observe(&worker, session::take_changes(), || true, Ok);
+        };
+        observe_active_desktop(&mut registration);
+        let original_id = registration.hotkeys.unwrap();
         let armed = backend.emergency().snapshot();
         assert_eq!(armed.state, EmergencyState::Armed);
         assert!(armed.hotkey_ready);
@@ -491,7 +542,9 @@ mod tests {
             FeatureStatus::available()
         );
 
-        worker.set_availability(Availability::SessionInactive);
+        session::send_session_change(session::WTS_SESSION_LOCK);
+        observe_active_desktop(&mut registration);
+        assert!(registration.hotkeys.is_none());
         assert_eq!(
             received.try_recv().unwrap(),
             EmergencyHotkeyEvent::ReadinessLost
@@ -511,13 +564,41 @@ mod tests {
             FeatureStatus::session_unavailable()
         );
 
-        worker.set_availability(Availability::SessionInactive);
+        observe_active_desktop(&mut registration);
         assert!(received.try_recv().is_err());
-        worker.set_availability(Availability::Ready);
+        session::send_session_change(session::WTS_SESSION_UNLOCK);
+        observe_active_desktop(&mut registration);
+        assert_ne!(registration.hotkeys.unwrap(), original_id);
         assert!(backend.emergency().require_hotkey().is_ok());
         let restored = backend.emergency().snapshot();
         assert_eq!(restored.state, EmergencyState::Locked);
         assert_eq!(restored.generation, locked.generation);
         assert!(backend.capabilities().generation > unavailable.generation);
+
+        // Both notification callbacks run before the next observation of the live desktop.
+        session::send_session_change(session::WTS_SESSION_LOCK);
+        session::send_session_change(session::WTS_SESSION_UNLOCK);
+        observe_active_desktop(&mut registration);
+        assert_eq!(
+            received.try_recv().unwrap(),
+            EmergencyHotkeyEvent::ReadinessLost
+        );
+        let after_quick_unlock = backend.emergency().snapshot();
+        assert!(after_quick_unlock.hotkey_ready);
+        assert_eq!(after_quick_unlock.generation, restored.generation + 1);
+
+        session::send_desktop_switch();
+        observe_active_desktop(&mut registration);
+        assert_eq!(
+            received.try_recv().unwrap(),
+            EmergencyHotkeyEvent::ReadinessLost
+        );
+        let after_desktop_switch = backend.emergency().snapshot();
+        assert!(after_desktop_switch.hotkey_ready);
+        assert_eq!(after_desktop_switch.state, EmergencyState::Locked);
+        assert_eq!(
+            after_desktop_switch.generation,
+            after_quick_unlock.generation + 1
+        );
     }
 }
