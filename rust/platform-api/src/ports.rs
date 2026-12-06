@@ -646,6 +646,15 @@ pub enum EmergencyState {
     Locked,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmergencyHotkeyEvent {
+    Pressed,
+    ReadinessLost,
+}
+
+/// Owns the native registration and event loop until dropped.
+pub trait EmergencyHotkeyListener: Send {}
+
 /// Port 9: Independent emergency stop control & native global hotkey boundary.
 pub trait EmergencyControl: Send + Sync {
     fn snapshot(&self) -> EmergencySnapshot;
@@ -658,7 +667,27 @@ pub trait EmergencyControl: Send + Sync {
     fn hotkey_ready(&self) -> bool {
         self.snapshot().hotkey_ready
     }
-    fn register_hotkey(&self, hotkey: &EmergencyHotkey) -> Result<(), PlatformError>;
+    fn require_hotkey(&self) -> Result<(), PlatformError> {
+        if self.hotkey_ready() {
+            Ok(())
+        } else {
+            Err(PlatformError::new(
+                "RESOURCE_DENIED",
+                "原生急停快捷键未就绪。",
+            ))
+        }
+    }
+    /// Starts native registration. The port reports when registration is ready.
+    /// `ReadinessLost` follows locking and invalidating local confirmations.
+    fn listen_for_hotkey(
+        &self,
+        _hotkey: &EmergencyHotkey,
+        _on_event: Box<dyn Fn(EmergencyHotkeyEvent) + Send>,
+    ) -> Result<Box<dyn EmergencyHotkeyListener>, PlatformError> {
+        Err(PlatformError::capability_not_implemented(
+            "原生全局急停快捷键尚未实现。",
+        ))
+    }
     fn trigger_lock(&self) -> Result<u64, PlatformError>;
     fn confirm_locally(
         &self,
@@ -887,12 +916,6 @@ impl InputEmitter for UnimplementedPorts {
 impl EmergencyControl for UnimplementedPorts {
     fn snapshot(&self) -> EmergencySnapshot {
         self.emergency.snapshot()
-    }
-
-    fn register_hotkey(&self, _hotkey: &EmergencyHotkey) -> Result<(), PlatformError> {
-        Err(PlatformError::capability_not_implemented(
-            "原生全局急停快捷键尚未实现。",
-        ))
     }
 
     fn trigger_lock(&self) -> Result<u64, PlatformError> {

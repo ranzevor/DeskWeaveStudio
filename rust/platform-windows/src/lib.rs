@@ -7,6 +7,9 @@ use deskweave_platform_api::{
     ProbeDeadline, TargetBinding, TopologyCoverage, TrajectoryVersion, UnimplementedPorts,
 };
 
+#[cfg(windows)]
+mod emergency;
+
 pub const BACKEND_VERSION: &str = "0.1.0";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +45,6 @@ fn probe_windows_session(probe: &ProbeDeadline) -> Result<WindowsSessionFacts, P
     use std::ffi::c_void;
 
     const UOI_FLAGS: u32 = 1;
-    const UOI_NAME: u32 = 2;
     const WSF_VISIBLE: u32 = 0x0001;
     const DESKTOP_READOBJECTS: u32 = 0x0001;
 
@@ -115,7 +117,7 @@ fn probe_windows_session(probe: &ProbeDeadline) -> Result<WindowsSessionFacts, P
         });
     }
 
-    // Read-only check of the active input desktop; fails on UAC/Winlogon secure desktop or locked/disconnected sessions.
+    // Read-only access to the input desktop. Disconnected sessions can still return a desktop.
     probe.check()?;
     let desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
     let desktop_guard = if desktop.is_null() {
@@ -132,35 +134,55 @@ fn probe_windows_session(probe: &ProbeDeadline) -> Result<WindowsSessionFacts, P
     }
     let desktop_guard = desktop_guard.expect("non-null desktop handle has an owner");
 
-    let mut name_buf = [0_u16; 128];
-    let mut needed = 0_u32;
-    probe.check()?;
-    let ok = unsafe {
-        GetUserObjectInformationW(
-            desktop,
-            UOI_NAME,
-            name_buf.as_mut_ptr().cast(),
-            (name_buf.len() * size_of::<u16>()) as u32,
-            &raw mut needed,
-        )
-    };
+    let desktop_name = user_object_name(desktop);
     drop(desktop_guard);
     probe.check()?;
-
-    let desktop_name = if ok != 0 {
-        let len = name_buf
-            .iter()
-            .position(|&ch| ch == 0)
-            .unwrap_or(name_buf.len());
-        Some(String::from_utf16_lossy(&name_buf[..len]))
-    } else {
-        Some(String::new())
-    };
 
     Ok(WindowsSessionFacts {
         interactive_session: true,
         desktop_name,
     })
+}
+
+#[cfg(windows)]
+fn user_object_name(object: *mut std::ffi::c_void) -> Option<String> {
+    use std::ffi::c_void;
+
+    const UOI_NAME: u32 = 2;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetUserObjectInformationW(
+            object: *mut c_void,
+            index: u32,
+            info: *mut c_void,
+            length: u32,
+            needed: *mut u32,
+        ) -> i32;
+    }
+
+    if object.is_null() {
+        return None;
+    }
+    let mut name = [0_u16; 128];
+    let mut needed = 0;
+    // SAFETY: Both callers pass a live desktop handle; the buffer length is in bytes.
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            object,
+            UOI_NAME,
+            name.as_mut_ptr().cast(),
+            size_of_val(&name) as u32,
+            &raw mut needed,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let len = name.iter().position(|&ch| ch == 0)?;
+    (len != 0)
+        .then(|| String::from_utf16(&name[..len]).ok())
+        .flatten()
 }
 
 pub fn build_capabilities(
@@ -187,7 +209,7 @@ pub fn build_capabilities(
 }
 
 struct TrackedWindowsState {
-    last_facts: Option<WindowsSessionFacts>,
+    last_observation: Option<(WindowsSessionFacts, FeatureStatus)>,
     generation: u64,
     invalidation_revision: u64,
     applied_invalidation_revision: u64,
@@ -247,6 +269,8 @@ pub struct WindowsBackend {
     probe_gate: ProbeGate,
     state: Mutex<TrackedWindowsState>,
     ports: UnimplementedPorts,
+    #[cfg(windows)]
+    emergency: emergency::WindowsEmergency,
 }
 
 impl WindowsBackend {
@@ -281,12 +305,14 @@ impl WindowsBackend {
             probe: Box::new(probe),
             probe_gate: ProbeGate::new(),
             state: Mutex::new(TrackedWindowsState {
-                last_facts: None,
+                last_observation: None,
                 generation: 1,
                 invalidation_revision: 0,
                 applied_invalidation_revision: 0,
             }),
             ports: UnimplementedPorts::new(PlatformOs::Windows),
+            #[cfg(windows)]
+            emergency: emergency::WindowsEmergency::new(),
         }
     }
 
@@ -306,7 +332,7 @@ impl WindowsBackend {
     fn refresh_with_deadline(
         &self,
         probe: &ProbeDeadline,
-    ) -> Result<(WindowsSessionFacts, u64), PlatformError> {
+    ) -> Result<(WindowsSessionFacts, u64, FeatureStatus), PlatformError> {
         let _probe_guard = self.probe_gate.acquire(probe)?;
         loop {
             probe.check()?;
@@ -330,20 +356,32 @@ impl WindowsBackend {
                 continue;
             }
 
+            let shortcut = self.shortcut_status(&facts);
+            let observation = (facts.clone(), shortcut);
             let invalidated = state.applied_invalidation_revision != seen_invalidation_revision;
-            match &state.last_facts {
-                None => {
-                    state.last_facts = Some(facts.clone());
-                }
-                Some(prev) if *prev != facts || invalidated => {
-                    state.generation = state.generation.saturating_add(1).min(MAX_SAFE_INT);
-                    state.last_facts = Some(facts.clone());
-                }
-                Some(_) => {}
+            if state
+                .last_observation
+                .as_ref()
+                .is_some_and(|prev| prev != &observation || invalidated)
+            {
+                state.generation = state.generation.saturating_add(1).min(MAX_SAFE_INT);
             }
+            state.last_observation = Some(observation);
             state.applied_invalidation_revision = seen_invalidation_revision;
-            return Ok((facts, state.generation));
+            return Ok((facts, state.generation, shortcut));
         }
+    }
+
+    fn shortcut_status(&self, facts: &WindowsSessionFacts) -> FeatureStatus {
+        if !facts.interactive_session {
+            return FeatureStatus::session_unavailable();
+        }
+        #[cfg(windows)]
+        {
+            self.emergency.shortcut_status()
+        }
+        #[cfg(not(windows))]
+        FeatureStatus::unimplemented()
     }
 }
 
@@ -365,19 +403,19 @@ impl DesktopSession for WindowsBackend {
     }
 
     fn capabilities(&self) -> CapabilitySnapshot {
-        let (facts, generation) = self
-            .refresh_with_deadline(&ProbeDeadline::unlimited())
-            .expect("unlimited Windows capability probe cannot fail");
-        build_capabilities(self.arch, &facts, generation)
+        self.capabilities_with_deadline(&ProbeDeadline::unlimited())
+            .expect("unlimited Windows capability probe cannot fail")
     }
 
     fn capabilities_with_deadline(
         &self,
         probe: &ProbeDeadline,
     ) -> Result<CapabilitySnapshot, PlatformError> {
-        let (facts, generation) = self.refresh_with_deadline(probe)?;
+        let (facts, generation, shortcut) = self.refresh_with_deadline(probe)?;
         probe.check()?;
-        Ok(build_capabilities(self.arch, &facts, generation))
+        let mut snapshot = build_capabilities(self.arch, &facts, generation);
+        snapshot.features.control_global_shortcut = shortcut;
+        Ok(snapshot)
     }
 
     fn topology(&self) -> Result<DisplayTopology, PlatformError> {
@@ -388,7 +426,7 @@ impl DesktopSession for WindowsBackend {
         &self,
         probe: &ProbeDeadline,
     ) -> Result<DisplayTopology, PlatformError> {
-        let (facts, _) = self.refresh_with_deadline(probe)?;
+        let (facts, _, _) = self.refresh_with_deadline(probe)?;
         probe.check()?;
         if facts.interactive_session {
             Err(PlatformError::capability_not_implemented(
@@ -432,6 +470,11 @@ impl DesktopSession for WindowsBackend {
     }
 
     fn emergency(&self) -> &dyn EmergencyControl {
+        #[cfg(windows)]
+        {
+            &self.emergency
+        }
+        #[cfg(not(windows))]
         &self.ports
     }
 

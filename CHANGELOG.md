@@ -4,6 +4,7 @@
 
 ### 新增
 
+- Windows Agent 在独立控制线程接收全局急停 `Ctrl+Alt+Pause`，沿用租约撤销和输入清理。快捷键被占用时阻止原生输入准入，已就绪的快捷键因会话或输入桌面失效而不可用时锁定并撤销当前租约。
 - Agent 接入急停锁定、全局状态查询、可信本地解除和人工接管完成。确认绑定发起窗口、客户端、认证连接和用途。人工接管核验实际输入状态后终结旧租约并开放新租约准入，保留原输入段回执。
 - 接入桌面租约、暂停检查点与输入段控制（`rust/platform-api`、`rust/desktop-agent`、`python/deskweave`）：提供 RFC 8785 JCS 规范化编码与 FIPS 180-4 SHA-256 摘要、五次最小加加速度平滑指针运动与累计取整守恒、组合键正序按下与逆序释放、会话级单活动租约与有界 FIFO 等待队列、2 秒单调时钟心跳、连接断开自动释放、持有输入台账、实时暂停检查点及 `target.bind`、`lease.acquire`、`lease.renew`、`lease.release`、`lease.pause`、`lease.status`、`lease.resume`、`segment.submit`、`segment.status` 跨进程 RPC。
 - 建立 Rust 平台端口与四类桌面后端边界（`rust/platform-api`、`platform-windows`、`platform-macos`、`platform-linux-x11`、`platform-linux-wayland`）：提供 10 类端口抽象、12 项平台能力语义校验、2D 可逆仿射变换、Trajectory 1.0/1.1 与跨屏回放兼容校验、只读会话探测与可控内存替身；Rust Agent 接入服务端 `session` 绑定、1MiB 严格 JSON 控制信封路由及 `desktop.capabilities` / `desktop.topology`；Engine 扩展 `platform-capabilities-v1` / `display-coordinates-v1` 协商并注册公开方法 `system.capabilities`。

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -456,6 +457,178 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         from deskweave.coordination.directory import runtime_directory
 
         return runtime_directory(local, self.runtime)
+
+    @unittest.skipUnless(
+        sys.platform == "win32" and os.environ.get("DESKWEAVE_WINDOWS_HOTKEY_TEST") == "1",
+        "此回归需要前台 Windows 测试窗口和空闲的 Ctrl+Alt+Pause 组合键。",
+    )
+    def test_windows_native_hotkey_stops_lease_from_another_window(self):
+        import ctypes
+        import tkinter
+        from ctypes import wintypes
+
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        user.RegisterHotKey.argtypes = (wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT)
+        user.UnregisterHotKey.argtypes = (wintypes.HWND, ctypes.c_int)
+        user.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+        user.GetAncestor.restype = wintypes.HWND
+        user.GetForegroundWindow.restype = wintypes.HWND
+        user.SetForegroundWindow.argtypes = (wintypes.HWND,)
+        user.GetAsyncKeyState.argtypes = (ctypes.c_int,)
+        user.GetAsyncKeyState.restype = ctypes.c_short
+
+        spawn = subprocess.Popen
+
+        def spawn_fixture(command, **kwargs):
+            if command == [str(self.agent_installation.executable.path)]:
+                command = [*command, "--test-native-emergency-hotkey"]
+            return spawn(command, **kwargs)
+
+        def start_fixture():
+            with patch.object(agent.subprocess, "Popen", side_effect=spawn_fixture):
+                return agent.AgentProcess(
+                    self.local,
+                    self.agent_installation,
+                    self.authority,
+                    workspace_id="windows-hotkey-fixture",
+                    idle_grace=0.1,
+                )
+
+        def wait_for(read, matches, *, timeout=5):
+            deadline = time.monotonic() + timeout
+            while True:
+                value = read()
+                if matches(value):
+                    return value
+                self.assertLess(time.monotonic(), deadline, value)
+                time.sleep(0.02)
+
+        def shortcut(client):
+            return client.desktop_capabilities()["features"]["control.globalShortcut"]
+
+        for key in (0x13, 0x03):  # VK_PAUSE and VK_CANCEL (Break)
+            with self.subTest(occupied_key=key):
+                if not user.RegisterHotKey(None, 1, 0x0003, key):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                try:
+                    with start_fixture() as occupied:
+                        occupied_process = occupied._process
+                        status = wait_for(
+                            lambda: shortcut(occupied), lambda item: item["state"] == "denied"
+                        )
+                        self.assertEqual(status["reason"], "BACKEND_UNAVAILABLE")
+                        self.assertEqual(occupied.emergency_status()["state"], "armed")
+                        if key == 0x03:
+                            # A conflict on Break must also relinquish the Pause registration.
+                            self.assertTrue(user.RegisterHotKey(None, 2, 0x0003, 0x13))
+                            self.assertTrue(user.UnregisterHotKey(None, 2))
+                    self.assertEqual(occupied_process.wait(timeout=5), 0)
+                finally:
+                    self.assertTrue(user.UnregisterHotKey(None, 1))
+
+        class Keyboard(ctypes.Structure):
+            _fields_ = [
+                ("key", wintypes.WORD),
+                ("scan", wintypes.WORD),
+                ("flags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("extra", ctypes.c_size_t),
+            ]
+
+        class Mouse(ctypes.Structure):
+            _fields_ = [
+                ("dx", wintypes.LONG),
+                ("dy", wintypes.LONG),
+                ("data", wintypes.DWORD),
+                ("flags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("extra", ctypes.c_size_t),
+            ]
+
+        class Payload(ctypes.Union):
+            _fields_ = [("keyboard", Keyboard), ("mouse", Mouse)]
+
+        class Input(ctypes.Structure):
+            _fields_ = [("kind", wintypes.DWORD), ("payload", Payload)]
+
+        user.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(Input), ctypes.c_int)
+        user.SendInput.restype = wintypes.UINT
+
+        window = tkinter.Tk()
+        self.addCleanup(window.destroy)
+        window.title("DeskWeave 急停测试")
+        window.geometry("360x100")
+        tkinter.Label(window, text="请将此窗口置于前台以验证 Windows 急停").pack(expand=True)
+        window.attributes("-topmost", True)
+        window.update()
+        target_window = user.GetAncestor(window.winfo_id(), 2)
+        self.assertTrue(target_window)
+        window.focus_force()
+        user.SetForegroundWindow(target_window)
+
+        def foreground_window():
+            window.update()
+            return user.GetForegroundWindow()
+
+        wait_for(foreground_window, lambda hwnd: hwnd == target_window, timeout=40)
+
+        def send_chord(key, scan, flags):
+            modifiers = ((0x11, 0, 0), (0x12, 0, 0))
+            chord = (*modifiers, (key, scan, flags))
+            events = [Keyboard(vk, code, mode) for vk, code, mode in chord]
+            releases = [Keyboard(vk, code, mode | 2) for vk, code, mode in reversed(chord)]
+            inputs = (Input * 6)(
+                *(Input(1, Payload(keyboard=event)) for event in events + releases)
+            )
+            self.assertEqual(foreground_window(), target_window)
+            self.assertFalse(
+                any(
+                    user.GetAsyncKeyState(vk) & 0x8000
+                    for vk in (0x10, 0x11, 0x12, 0x13, 0x5B, 0x5C)
+                )
+            )
+            count = user.SendInput(len(inputs), inputs, ctypes.sizeof(Input))
+            if 0 < count < len(inputs):
+                keyups = (Input * 3)(*(Input(1, Payload(keyboard=event)) for event in releases))
+                user.SendInput(len(keyups), keyups, ctypes.sizeof(Input))
+            self.assertEqual(count, len(inputs))
+
+        # Windows uses the extended scan code E0 46 for the physical Ctrl+Pause chord.
+        for key, scan, flags in ((0x13, 0, 0), (0, 0x46, 0x0009)):
+            with self.subTest(key=key, scan=scan):
+                with start_fixture() as client:
+                    process = client._process
+                    self.assertNotEqual(client.pid, os.getpid())
+                    wait_for(lambda: shortcut(client), lambda item: item["state"] == "available")
+                    target = client.target_bind("test-grant-win-a")["targetToken"]
+                    acquire = client.lease_acquire("windows-hotkey", [target], wait_ms=0)
+                    lease, generation = acquire["leaseId"], acquire["generation"]
+                    operation = {
+                        "id": "hold-shift",
+                        "title": "合成按键",
+                        "action": "keyboard.down",
+                        "params": {"target": "main", "key": "ShiftLeft"},
+                        "on": {},
+                    }
+                    receipt = client.segment_submit(
+                        lease, generation, "before-hotkey", target, operation
+                    )
+                    self.assertEqual(receipt["state"], "sent")
+                    send_chord(key, scan, flags)
+
+                    status = wait_for(
+                        client.emergency_status,
+                        lambda item: item["state"] == "locked" and item["cleanup"] != "pending",
+                    )
+                    self.assertEqual(status["cleanup"], "succeeded")
+                    status = client.lease_status(lease)
+                    self.assertEqual(
+                        (status["state"], status["reason"]), ("released", "EMERGENCY_LOCKED")
+                    )
+                    with self.assertRaises(DeskWeaveError) as rejected:
+                        client.segment_submit(lease, generation, "after-hotkey", target, operation)
+                    self.assertEqual(rejected.exception.code, "RESOURCE_DENIED")
+                self.assertEqual(process.wait(timeout=5), 0)
 
     def test_cross_process_lease_exclusivity_pause_resume_segment_and_disconnect_release(self):
         engine_a = Engine(Workspace(self.root / "ws-a", create=True))

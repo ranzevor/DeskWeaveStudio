@@ -51,6 +51,8 @@ pixelToNative 为 `[a,b,c,d,tx,ty]`，定义 `nativeX=a*x+c*y+tx`、`nativeY=b*x
 
 ## Windows 后端
 
+Agent 在独立线程通过 [RegisterHotKey](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerhotkey) 注册 `Ctrl+Alt+Pause`，同时接收 Windows 将组合中的 Pause 解释为 Break 的事件。监听就绪后，登录会话或输入桌面失效将撤销注册并触发急停锁定。交互桌面恢复后重新注册快捷键，仍须按急停协议解除锁定。
+
 物理位置从每条低级鼠标事件取得，相对输入保留 Raw Input 原始量。SendInput 连续运动使用 MOVE_NOCOALESCE；绝对输入使用 ABSOLUTE 与 VIRTUALDESK，按整个虚拟桌面归一化。多显示屏坐标在每显示器 DPI 感知的线程中处理。
 
 目标受登录会话、输入桌面、完整性级别与授权约束。UAC 提升仅切换受限 Agent，Studio 和 Engine 保持普通身份；拒绝提升保留编辑和其他已可用功能。受保护桌面不通过普通桌面目标令牌访问。
