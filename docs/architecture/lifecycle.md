@@ -53,7 +53,7 @@ Engine 的功能能力、客户端授权和 Agent 输入租约分别判断。能
 | 导出位置能力 | Host 确认目标目录或文件，固定父目录与允许写入范围 | workflow/template/observation 导出和备份 | 只写本次制品；禁止借链接或重解析点扩大目录 |
 | 目标选择能力 | Host 选择窗口、单屏或全部显示屏，Agent 登记目标、用途及显示拓扑 | Engine 的 target.select 兑换 Agent 的 target.bind | 一次兑换；全部显示屏固定当时活动集合，拓扑变化后重新选择 |
 | 目标令牌 | Agent 固定真实目标、进程创建时间、桌面、用途和期限 | capture、record、输入租约及持续观察 | 到期、目标消失、身份或 Agent epoch 改变即失效 |
-| 本地确认能力 | Agent 的受信本地确认路径登记用户操作 | emergency.rearm | 绑定预期代次，一次使用；旧确认不解除新的锁定 |
+| 急停本地确认能力 | 受信宿主核对原生窗口和稳定客户端后签名，Agent 登记用户操作 | emergency.rearm、emergency.takeover.complete | 绑定 Agent epoch、连接、工作空间、原生窗口、稳定客户端、用途及急停代次。接管确认同时绑定原租约及回执。成功兑换一次 |
 | TLS 文件能力 | Host 确认对应证书与私钥来源和用途 | bridge.configure/start | 只用于当前本地监听配置，不转换为任意文件读取 |
 | MCP 客户端令牌 | 本地管理入口经 bridge.token.issue 签发 | 指定工作空间、目标与权限范围内的 MCP 调用 | 到期或 bridge.token.revoke 后立即失效 |
 

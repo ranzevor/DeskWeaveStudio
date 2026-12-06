@@ -1,5 +1,6 @@
 pub mod capabilities;
 pub mod control;
+pub mod emergency;
 pub mod error;
 pub mod fake;
 pub mod jcs;
@@ -19,6 +20,10 @@ pub use control::{
     compute_segment_payload_hash, expand_input_operation, format_utc_timestamp,
     parse_utc_timestamp, parse_utc_timestamp_nanos, quintic_progress,
     reject_unresolved_expressions, sort_held_inputs, sort_target_states,
+};
+pub use emergency::{
+    EmergencyConfirmationBinding, EmergencyConfirmationOrigin, EmergencyConfirmationScope,
+    EmergencyLatch, EmergencySnapshot,
 };
 pub use error::PlatformError;
 pub use fake::{FakeClock, FakeDesktopSession};
@@ -266,8 +271,32 @@ mod tests {
                 .unwrap(),
             SubmissionOutcome::Rejected
         );
-        assert!(fake.emergency().rearm(gen1 + 1).is_err());
-        assert_eq!(fake.emergency().rearm(gen1).unwrap(), gen1 + 1);
+        let binding = EmergencyConfirmationBinding {
+            origin: EmergencyConfirmationOrigin {
+                agent_epoch: "epoch".to_owned(),
+                session_id: "session".to_owned(),
+                workspace_id: "workspace".to_owned(),
+                window_id: "window".to_owned(),
+                client_id: "client".to_owned(),
+            },
+            scope: EmergencyConfirmationScope::Rearm,
+        };
+        let (grant, _) = fake
+            .emergency()
+            .confirm_locally(gen1, binding.clone())
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        assert!(
+            fake.emergency()
+                .rearm(gen1 + 1, &grant, &binding, deadline)
+                .is_err()
+        );
+        assert_eq!(
+            fake.emergency()
+                .rearm(gen1, &grant, &binding, deadline)
+                .unwrap(),
+            gen1 + 1
+        );
         assert_eq!(fake.emergency().state(), EmergencyState::Armed);
 
         fake.credentials()

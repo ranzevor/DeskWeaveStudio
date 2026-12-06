@@ -45,7 +45,13 @@
           "$ref": "#/$defs/emergency.stop"
         },
         {
+          "$ref": "#/$defs/emergency.status"
+        },
+        {
           "$ref": "#/$defs/emergency.rearm"
+        },
+        {
+          "$ref": "#/$defs/emergency.takeover.complete"
         },
         {
           "$ref": "#/$defs/resource.open"
@@ -1128,6 +1134,220 @@
       ],
       "additionalProperties": true
     },
+    "emergency.status": {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "emergency.status"
+        },
+        "params": {
+          "type": "object",
+          "properties": {},
+          "required": [],
+          "additionalProperties": false
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "state": {
+              "enum": [
+                "armed",
+                "locked"
+              ]
+            },
+            "generation": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "cleanup": {
+              "enum": [
+                "pending",
+                "succeeded",
+                "failed",
+                "notRequired"
+              ]
+            },
+            "requiresManualTakeover": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "state",
+            "generation",
+            "cleanup",
+            "requiresManualTakeover"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": true
+    },
+    "emergency.takeover.complete": {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "emergency.takeover.complete"
+        },
+        "params": {
+          "$ref": "#/$defs/emergency.rearm/properties/params"
+        },
+        "result": {
+          "$ref": "#/$defs/emergency.rearm/properties/result"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": true
+    },
+    "emergencyConfirmationClaim": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "deskweave/agent-emergency-confirmation/v1"
+        },
+        "agentPid": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "owner": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[^\\u0000]+$"
+          }
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[^\\u0000]+$"
+        },
+        "origin": {
+          "type": "object",
+          "properties": {
+            "agentEpoch": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "sessionId": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            },
+            "workspaceId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[^\\u0000]+$"
+            },
+            "windowId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[^\\u0000]+$"
+            },
+            "clientId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[^\\u0000]+$"
+            }
+          },
+          "required": [
+            "agentEpoch",
+            "sessionId",
+            "workspaceId",
+            "windowId",
+            "clientId"
+          ],
+          "additionalProperties": false
+        },
+        "purpose": {
+          "enum": [
+            "emergency.rearm",
+            "emergency.takeover.complete"
+          ]
+        },
+        "expectedGeneration": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "authorization": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "register"
+                },
+                "nonce": {
+                  "type": "array",
+                  "minItems": 32,
+                  "maxItems": 32,
+                  "items": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 255
+                  }
+                }
+              },
+              "required": [
+                "kind",
+                "nonce"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "redeem"
+                },
+                "confirmationGrant": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{32}$"
+                },
+                "requestId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "pattern": "^[^\u0000]+$"
+                }
+              },
+              "required": [
+                "kind",
+                "confirmationGrant",
+                "requestId"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "agentPid",
+        "owner",
+        "scope",
+        "origin",
+        "purpose",
+        "expectedGeneration",
+        "authorization"
+      ],
+      "additionalProperties": false
+    },
     "emergency.rearm": {
       "type": "object",
       "properties": {
@@ -1144,13 +1364,42 @@
             },
             "confirmationGrant": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 256
+              "pattern": "^[0-9a-f]{32}$"
+            },
+            "localProof": {
+              "type": "object",
+              "properties": {
+                "claim": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096,
+                  "contentMediaType": "application/json",
+                  "contentSchema": {
+                    "$ref": "urn:deskweave:agent:1#/$defs/emergencyConfirmationClaim"
+                  }
+                },
+                "signature": {
+                  "type": "array",
+                  "minItems": 64,
+                  "maxItems": 64,
+                  "items": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 255
+                  }
+                }
+              },
+              "required": [
+                "claim",
+                "signature"
+              ],
+              "additionalProperties": false
             }
           },
           "required": [
             "expectedGeneration",
-            "confirmationGrant"
+            "confirmationGrant",
+            "localProof"
           ],
           "additionalProperties": false
         },

@@ -530,6 +530,23 @@
       "fixedParams": {}
     },
     {
+      "name": "emergency status",
+      "method": "emergency.status",
+      "inputSchema": {
+        "$ref": "urn:deskweave:service:1#/$defs/emergency.status/properties/params"
+      },
+      "outputSchema": {
+        "$ref": "urn:deskweave:service:1#/$defs/emergency.status/properties/result"
+      },
+      "permissions": [
+        "desktop.stop"
+      ],
+      "completion": "result",
+      "authorization": "只读取桌面全局急停状态。",
+      "localBindings": {},
+      "fixedParams": {}
+    },
+    {
       "name": "asset list",
       "method": "workspace.catalog",
       "inputSchema": {

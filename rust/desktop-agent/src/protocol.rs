@@ -326,6 +326,59 @@ pub(crate) struct ConfirmationRegistered<'a> {
     pub(crate) expires_in_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub(crate) enum EmergencyAction {
+    #[serde(rename = "emergency.rearm")]
+    Rearm,
+    #[serde(rename = "emergency.takeover.complete")]
+    CompleteTakeover,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(crate) enum EmergencyAuthorization {
+    Register {
+        nonce: [u8; 32],
+    },
+    Redeem {
+        confirmation_grant: String,
+        request_id: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct EmergencyConfirmationClaim {
+    pub(crate) kind: String,
+    pub(crate) agent_pid: u32,
+    pub(crate) owner: [String; 2],
+    pub(crate) scope: String,
+    pub(crate) origin: deskweave_platform_api::EmergencyConfirmationOrigin,
+    pub(crate) purpose: EmergencyAction,
+    pub(crate) expected_generation: u64,
+    pub(crate) authorization: EmergencyAuthorization,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct EmergencyLocalProof {
+    pub(crate) claim: String,
+    pub(crate) signature: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct EmergencyRedemption {
+    pub(crate) expected_generation: u64,
+    pub(crate) confirmation_grant: String,
+    pub(crate) local_proof: EmergencyLocalProof,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ConfirmationError<'a> {

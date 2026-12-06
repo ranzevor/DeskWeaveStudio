@@ -49,6 +49,11 @@ jobs:
       - name: Test Desktop Agent
         run: cargo test --locked --workspace
       - name: Build Desktop Agent integration fixtures
+        # Keep debug assertions for test authority and reduce the image checked on each frame.
+        env:
+          CARGO_PROFILE_DEV_OPT_LEVEL: '2'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_DEV_STRIP: symbols
         run: cargo build --locked --workspace --features test-authority --bins --examples --target-dir target/agent-fixture
       - name: Sign the macOS test binary locally
         if: runner.os == 'macOS'
