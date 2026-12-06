@@ -205,6 +205,12 @@ fn run() -> io::Result<()> {
         session_id: initial_session_id,
         workspace_id: registration.workspace_id,
     };
+    // Test-authority clients only reserve a system shortcut in the explicit native fixture.
+    let native_emergency_hotkey = cfg!(windows)
+        && (!cfg!(feature = "test-authority")
+            || std::env::args_os()
+                .nth(1)
+                .is_some_and(|arg| arg == "--test-native-emergency-hotkey"));
     let config = ServerConfig {
         agent_epoch: bootstrap.agent_epoch.clone(),
         scope: registration.scope,
@@ -215,6 +221,7 @@ fn run() -> io::Result<()> {
         frame_read_timeout: FRAME_READ_TIMEOUT,
         max_clients: MAX_CLIENTS,
         desktop,
+        native_emergency_hotkey,
     };
     let result = server::run(channel, initial_session, listener, config, stop);
     drop(scope);

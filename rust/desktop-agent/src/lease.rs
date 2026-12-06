@@ -10,9 +10,9 @@ use deskweave_platform_api::{
     EmergencyState, HeldInput, InterruptPolicy, LeaseAcquireResult, LeaseReleaseReason,
     LeaseReleaseResult, LeaseSnapshot, LeaseState, MAX_COORD_F64, MAX_COORD_I64,
     MAX_SEGMENT_EVENTS, MIN_COORD_I64, NativeInputAction, PausePoint, PauseSnapshot, PhysicalPoint,
-    PlatformError, ProbeCancel, ProbeDeadline, SegmentCursor, SegmentResult, SegmentState,
-    SubmissionOutcome, TargetBindResult, TargetDescriptor, TargetKind, TargetState, TargetStatus,
-    TargetToken, TrajectoryRef, compute_segment_payload_hash, expand_input_operation,
+    PlatformError, PlatformOs, ProbeCancel, ProbeDeadline, SegmentCursor, SegmentResult,
+    SegmentState, SubmissionOutcome, TargetBindResult, TargetDescriptor, TargetKind, TargetState,
+    TargetStatus, TargetToken, TrajectoryRef, compute_segment_payload_hash, expand_input_operation,
     format_utc_timestamp, parse_utc_timestamp_nanos, sha256_bytes, sort_target_states,
 };
 use serde::Serialize;
@@ -370,23 +370,19 @@ struct CoordinatorState {
 impl CoordinatorState {
     fn require_input_readiness(
         &self,
-        hotkey_ready: bool,
+        desktop: &dyn DesktopSession,
         targets: &[String],
     ) -> Result<(), PlatformError> {
-        if hotkey_ready
-            || (cfg!(feature = "test-authority")
-                && targets.iter().all(|token| {
-                    self.bound_targets
-                        .get(token)
-                        .is_some_and(|bound| bound.synthetic)
-                }))
+        if cfg!(feature = "test-authority")
+            && targets.iter().all(|token| {
+                self.bound_targets
+                    .get(token)
+                    .is_some_and(|bound| bound.synthetic)
+            })
         {
             return Ok(());
         }
-        Err(PlatformError::new(
-            "RESOURCE_DENIED",
-            "原生急停快捷键未就绪。",
-        ))
+        desktop.emergency().require_hotkey()
     }
 
     fn emergency_cleanup(&self) -> CleanupOutcome {
@@ -1100,6 +1096,12 @@ impl LeaseCoordinator {
             generation,
             cleanup: state.emergency_cleanup(),
         })
+    }
+
+    pub(crate) fn on_emergency_hotkey_lost(&self, desktop: &dyn DesktopSession) {
+        let mut state = self.state.lock().unwrap();
+        self.enforce_emergency_lock_locked(&mut state, desktop);
+        self.wait_cv.notify_all();
     }
 
     pub(crate) fn handle_emergency_status(
@@ -2141,14 +2143,6 @@ impl LeaseCoordinator {
             ));
         }
         let emergency = desktop.emergency().snapshot();
-        if emergency.state == EmergencyState::Locked {
-            let mut state = self.state.lock().unwrap();
-            self.enforce_emergency_lock_locked(&mut state, desktop);
-            return Err(PlatformError::new(
-                "RESOURCE_DENIED",
-                "桌面处于急停锁定状态，无法获取租约。",
-            ));
-        }
 
         let wall_start = Instant::now();
         let wall_wait_budget = Duration::from_millis(wait_ms);
@@ -2157,7 +2151,13 @@ impl LeaseCoordinator {
         let mut state = self.state.lock().unwrap();
         probe_ctx.check()?;
         let expected_emg_gen = emergency.generation;
-        if self.enforce_emergency_lock_locked(&mut state, desktop)
+        let locked = self.enforce_emergency_lock_locked(&mut state, desktop);
+        let windows_hotkey = desktop.os() == PlatformOs::Windows;
+        if windows_hotkey {
+            state.require_input_readiness(desktop, &targets)?;
+        }
+        if locked
+            || emergency.state == EmergencyState::Locked
             || desktop.emergency().generation() != expected_emg_gen
         {
             return Err(PlatformError::new(
@@ -2168,7 +2168,9 @@ impl LeaseCoordinator {
         self.refresh_lease_expiry_locked(&mut state, desktop);
         let mut bound_fallbacks =
             collect_acquirable_target_fallbacks_locked(&state, &ctx.workspace_id, &targets)?;
-        state.require_input_readiness(emergency.hotkey_ready, &targets)?;
+        if !windows_hotkey {
+            state.require_input_readiness(desktop, &targets)?;
+        }
 
         let unresolved_lease_cleanup = state.current_lease.as_ref().is_some_and(|lease| {
             lease.state == LeaseState::Uncertain
@@ -2381,9 +2383,7 @@ impl LeaseCoordinator {
         }
         if let Err(err) =
             collect_acquirable_target_fallbacks_locked(&state, &ctx.workspace_id, &targets)
-                .and_then(|_| {
-                    state.require_input_readiness(desktop.emergency().hotkey_ready(), &targets)
-                })
+                .and_then(|_| state.require_input_readiness(desktop, &targets))
         {
             self.wait_cv.notify_all();
             return Err(err);
@@ -9753,9 +9753,10 @@ mod tests {
                 fake.as_ref(),
             )
             .unwrap();
+        fake.set_hotkey_ready(false);
         let state = leases.state.lock().unwrap();
         let error = state
-            .require_input_readiness(false, &["target-native".to_owned()])
+            .require_input_readiness(fake.as_ref(), &["target-native".to_owned()])
             .unwrap_err();
         assert_eq!(error.code, "RESOURCE_DENIED");
     }
@@ -9965,6 +9966,7 @@ mod tests {
     enum AutoRevokeTrigger {
         Ttl,
         Emergency,
+        HotkeyLost,
         Disconnect,
     }
 
@@ -10016,6 +10018,13 @@ mod tests {
                 let mut state = leases.state.lock().unwrap();
                 leases.enforce_emergency_lock_locked(&mut state, fake);
             }
+            AutoRevokeTrigger::HotkeyLost => {
+                fake.set_hotkey_ready(false);
+                let locked = fake.emergency().snapshot();
+                assert_eq!(locked.state, EmergencyState::Locked);
+                leases.on_emergency_hotkey_lost(fake);
+                assert_eq!(fake.emergency().snapshot(), locked);
+            }
             AutoRevokeTrigger::Disconnect => {
                 leases.on_session_closed(&ctx.session_id, fake);
             }
@@ -10036,6 +10045,7 @@ mod tests {
         for (index, trigger) in [
             AutoRevokeTrigger::Ttl,
             AutoRevokeTrigger::Emergency,
+            AutoRevokeTrigger::HotkeyLost,
             AutoRevokeTrigger::Disconnect,
         ]
         .into_iter()
@@ -10104,6 +10114,7 @@ mod tests {
         for (index, trigger) in [
             AutoRevokeTrigger::Ttl,
             AutoRevokeTrigger::Emergency,
+            AutoRevokeTrigger::HotkeyLost,
             AutoRevokeTrigger::Disconnect,
         ]
         .into_iter()

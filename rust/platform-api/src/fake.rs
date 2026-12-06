@@ -9,10 +9,9 @@ use crate::emergency::{EmergencyConfirmationBinding, EmergencyLatch, EmergencySn
 use crate::error::PlatformError;
 use crate::ports::{
     CaptureRoi, CaptureSource, CapturedFrame, CleanupOutcome, CredentialStore, DesktopSession,
-    EmergencyControl, EmergencyHotkey, EmergencyState, HeldInput, InputClock, InputEmitter,
-    InputRecorder, NativeInputAction, ProbeDeadline, RecordedBatch, RecordingConfig,
-    RecordingHandle, SubmissionOutcome, TargetBinding, TargetDescriptor, TargetKind, TargetStatus,
-    TargetToken,
+    EmergencyControl, EmergencyState, HeldInput, InputClock, InputEmitter, InputRecorder,
+    NativeInputAction, ProbeDeadline, RecordedBatch, RecordingConfig, RecordingHandle,
+    SubmissionOutcome, TargetBinding, TargetDescriptor, TargetKind, TargetStatus, TargetToken,
 };
 use crate::topology::{DisplayTopology, MAX_COORD_F64, PhysicalPoint};
 
@@ -536,11 +535,6 @@ impl InputEmitter for FakeDesktopSession {
 impl EmergencyControl for FakeDesktopSession {
     fn snapshot(&self) -> EmergencySnapshot {
         self.emergency.snapshot()
-    }
-
-    fn register_hotkey(&self, _hotkey: &EmergencyHotkey) -> Result<(), PlatformError> {
-        self.emergency.set_hotkey_ready(true);
-        Ok(())
     }
 
     fn trigger_lock(&self) -> Result<u64, PlatformError> {

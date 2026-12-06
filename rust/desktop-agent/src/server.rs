@@ -1,4 +1,6 @@
-use deskweave_platform_api::{DesktopSession, PlatformError};
+use deskweave_platform_api::{
+    DesktopSession, EmergencyHotkey, EmergencyHotkeyEvent, EmergencyHotkeyListener, PlatformError,
+};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -46,6 +48,7 @@ pub(crate) struct ServerConfig {
     pub(crate) frame_read_timeout: Duration,
     pub(crate) max_clients: usize,
     pub(crate) desktop: Arc<dyn DesktopSession>,
+    pub(crate) native_emergency_hotkey: bool,
 }
 
 #[derive(Clone)]
@@ -1302,9 +1305,41 @@ fn run_with_leases<S: SessionStream + 'static, L: SessionListener + 'static>(
         stop,
         leases,
     });
+    let hotkey = start_emergency_hotkey(&shared.config, &shared.leases);
     let result = run_sessions(initial, initial_session, listener, &shared);
+    drop(hotkey);
     shared.leases.drain_cleanups(shared.config.desktop.as_ref());
     result
+}
+
+fn start_emergency_hotkey(
+    config: &ServerConfig,
+    leases: &Arc<LeaseCoordinator>,
+) -> Option<Box<dyn EmergencyHotkeyListener>> {
+    if !config.native_emergency_hotkey {
+        return None;
+    }
+    let active_leases = Arc::downgrade(leases);
+    let desktop = Arc::downgrade(&config.desktop);
+    let on_event = Box::new(move |event| {
+        let (Some(leases), Some(desktop)) = (active_leases.upgrade(), desktop.upgrade()) else {
+            return;
+        };
+        match event {
+            EmergencyHotkeyEvent::Pressed => {
+                let _ = leases.trigger_emergency_stop(desktop.as_ref());
+            }
+            EmergencyHotkeyEvent::ReadinessLost => {
+                leases.on_emergency_hotkey_lost(desktop.as_ref())
+            }
+        }
+    });
+    let hotkey = EmergencyHotkey::default_for(config.desktop.os());
+    config
+        .desktop
+        .emergency()
+        .listen_for_hotkey(&hotkey, on_event)
+        .ok()
 }
 
 fn run_sessions<S: SessionStream + 'static, L: SessionListener + 'static>(
@@ -1703,6 +1738,7 @@ mod tests {
             frame_read_timeout: Duration::from_millis(200),
             max_clients,
             desktop,
+            native_emergency_hotkey: false,
         }
     }
 
