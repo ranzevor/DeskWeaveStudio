@@ -743,6 +743,8 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         window.update()
         window.lift()
         window.focus_force()
+        foreground_f12 = []
+        window.bind("<KeyPress-F12>", lambda event: foreground_f12.append(event.state))
 
         objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
         objc.objc_getClass.argtypes = (ctypes.c_char_p,)
@@ -775,6 +777,10 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         graphics.CGEventCreateKeyboardEvent.restype = ctypes.c_void_p
         graphics.CGEventSetFlags.argtypes = (ctypes.c_void_p, ctypes.c_uint64)
         graphics.CGEventSetFlags.restype = None
+        graphics.CGEventSetType.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+        graphics.CGEventSetType.restype = None
+        graphics.CGEventSourceFlagsState.argtypes = (ctypes.c_int32,)
+        graphics.CGEventSourceFlagsState.restype = ctypes.c_uint64
         graphics.CGEventPost.argtypes = (ctypes.c_uint32, ctypes.c_void_p)
         graphics.CGEventPost.restype = None
 
@@ -802,17 +808,33 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             if manual:
                 text.set("请在此测试窗口处于前台时按 Control + Option + F12")
             else:
+                control = 1 << 18
+                option = 1 << 19
+                held_modifiers = graphics.CGEventSourceFlagsState(0) & (0b1111 << 17)
+                self.assertEqual(held_modifiers, 0, "测试前须释放键盘修饰键。")
+                # Send modifier transitions as well as the flags on the F12 events.
+                strokes = (
+                    (0x3B, True, control, True),
+                    (0x3A, True, control | option, True),
+                    (0x6F, True, control | option, False),
+                    (0x6F, False, control | option, False),
+                    (0x3A, False, control, True),
+                    (0x3B, False, 0, True),
+                )
                 with ExitStack() as events:
                     chord = []
-                    for down in (True, False):
-                        event = graphics.CGEventCreateKeyboardEvent(None, 0x6F, down)
+                    for key, down, flags, modifier in strokes:
+                        event = graphics.CGEventCreateKeyboardEvent(None, key, down)
                         self.assertTrue(event)
                         events.callback(core.CFRelease, event)
-                        graphics.CGEventSetFlags(event, (1 << 18) | (1 << 19))
+                        if modifier:
+                            graphics.CGEventSetType(event, 12)  # kCGEventFlagsChanged
+                        graphics.CGEventSetFlags(event, flags)
                         chord.append(event)
                     self.assertEqual(foreground_pid(), os.getpid())
                     for event in chord:
                         graphics.CGEventPost(0, event)
+                        time.sleep(0.01)
 
             renew_after = time.monotonic() + 0.5
 
@@ -830,11 +852,15 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                     renew_after = time.monotonic() + 0.5
                 return status
 
-            status = self._wait_for_hotkey_test(
-                emergency_status,
-                lambda item: item["state"] == "locked" and item["cleanup"] != "pending",
-                timeout=60 if manual else 5,
-            )
+            try:
+                status = self._wait_for_hotkey_test(
+                    emergency_status,
+                    lambda item: item["state"] == "locked" and item["cleanup"] != "pending",
+                    timeout=60 if manual else 5,
+                )
+            except AssertionError as error:
+                error.add_note(f"前台测试窗口收到 F12 的修饰键状态：{foreground_f12}")
+                raise
             self.assertEqual(status["cleanup"], "succeeded")
             status = client.lease_status(lease)
             self.assertEqual((status["state"], status["reason"]), ("released", "EMERGENCY_LOCKED"))
