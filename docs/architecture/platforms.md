@@ -59,7 +59,7 @@ Agent 在独立线程通过 [RegisterHotKey](https://learn.microsoft.com/en-us/w
 
 ## macOS 后端
 
-Agent 在 AppKit 主事件循环中独占注册 `Ctrl+Alt+F12`，由独立于本机连接和输入调度的控制路径接收。注册状态独立于辅助功能、输入监听和屏幕录制权限。登录会话切换、屏幕锁定或休眠使原急停代次失效。会话恢复后重新注册快捷键，急停保持锁定。 [Apple 会话切换通知](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPMultipleUsers/Concepts/UserSwitchNotifications.html)
+Agent 在 AppKit 主事件循环中独占注册 `Ctrl+Alt+F12`，由独立于本机连接和输入调度的控制路径接收。注册状态独立于辅助功能、输入监听和屏幕录制权限。登录会话切换、屏幕锁定或休眠使原急停代次失效。热键派发与 WindowServer 会话探测各自运行，监听或会话状态过期时撤销就绪。重新注册依赖恢复后的会话探测，急停保持锁定。 [Apple 会话切换通知](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPMultipleUsers/Concepts/UserSwitchNotifications.html)
 
 采用 Quartz event tap 读取事件自身的 location、timestamp、按钮及修饰键状态，覆盖 mouseMoved、leftMouseDragged、rightMouseDragged 和 otherMouseDragged；不能只监听未按住时的移动。[CGEvent](https://developer.apple.com/documentation/coregraphics/cgevent)提供事件、位置、时间和发送入口，[事件类型](https://developer.apple.com/documentation/coregraphics/cgeventtype)区分普通移动和持续按住的拖动。
 

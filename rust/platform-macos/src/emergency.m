@@ -9,6 +9,7 @@ enum {
     HotkeySessionAvailable = 1 << 0,
     HotkeySessionInterrupted = 1 << 1,
     HotkeyPressed = 1 << 2,
+    HotkeyGraphicalSession = 1 << 3,
 };
 
 static const OSType HotkeySignature = 'DsWE';
@@ -24,7 +25,6 @@ static const OSType HotkeySignature = 'DsWE';
     bool sessionSuspended;
     bool screenSleeping;
     bool machineSleeping;
-    bool screenLocked;
     NSMutableArray<id> *workspaceObservers;
 }
 - (void)observeWorkspace:(NSNotificationName)name;
@@ -65,8 +65,9 @@ static const OSType HotkeySignature = 'DsWE';
 }
 
 - (void)screenChanged:(NSNotification *)notification {
-    screenLocked = [notification.name isEqualToString:@"com.apple.screenIsLocked"];
-    interrupted |= screenLocked;
+    (void)notification;
+    // A distributed notice can revoke readiness. Recovery always uses the WindowServer probe.
+    interrupted = true;
 }
 
 - (void)dealloc {
@@ -100,32 +101,27 @@ static OSStatus handleHotkey(EventHandlerCallRef next, EventRef event, void *con
     return noErr;
 }
 
-static bool isInteractiveSession(void) {
+uint32_t dw_macos_hotkey_probe_session(void) {
     CFDictionaryRef session = CGSessionCopyCurrentDictionary();
     if (!session) {
-        return false;
+        return 0;
     }
-    // Confirm the live state before trusting any notification that suggests recovery.
-    bool available = CFDictionaryGetValue(session, kCGSessionOnConsoleKey) == kCFBooleanTrue &&
-                     CFDictionaryGetValue(session, kCGSessionLoginDoneKey) == kCFBooleanTrue &&
-                     CFDictionaryGetValue(session, CFSTR("CGSSessionScreenIsLocked")) != kCFBooleanTrue;
+    bool console = CFDictionaryGetValue(session, kCGSessionOnConsoleKey) == kCFBooleanTrue &&
+                   CFDictionaryGetValue(session, kCGSessionLoginDoneKey) == kCFBooleanTrue;
+    // WindowServer's optional lock property supplements the documented console/session state.
+    CFTypeRef lockState = CFDictionaryGetValue(session, CFSTR("CGSSessionScreenIsLocked"));
+    bool unlocked = !lockState ||
+                    (CFGetTypeID(lockState) == CFBooleanGetTypeID() && lockState == kCFBooleanFalse);
     CFRelease(session);
-    return available;
+    return HotkeyGraphicalSession | ((console && unlocked) ? HotkeySessionAvailable : 0);
 }
 
-void *dw_macos_hotkey_open(bool *noSession) {
+void *dw_macos_hotkey_open(void) {
     static bool finishedLaunching = false;
     @autoreleasepool {
-        *noSession = false;
         if (!NSThread.isMainThread) {
             return NULL;
         }
-        CFDictionaryRef session = CGSessionCopyCurrentDictionary();
-        if (!session) {
-            *noSession = true;
-            return NULL;
-        }
-        CFRelease(session);
 
         @try {
             NSApplication *application = NSApplication.sharedApplication;
@@ -153,13 +149,11 @@ void *dw_macos_hotkey_open(bool *noSession) {
                                                 NSWorkspaceDidWakeNotification ]) {
                 [listener observeWorkspace:name];
             }
-            for (NSNotificationName name in @[ @"com.apple.screenIsLocked", @"com.apple.screenIsUnlocked" ]) {
-                [NSDistributedNotificationCenter.defaultCenter addObserver:listener
-                                                                  selector:@selector(screenChanged:)
-                                                                      name:name
-                                                                    object:nil
-                                                        suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
-            }
+            [NSDistributedNotificationCenter.defaultCenter addObserver:listener
+                                                              selector:@selector(screenChanged:)
+                                                                  name:@"com.apple.screenIsLocked"
+                                                                object:nil
+                                                    suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
             if (!finishedLaunching) {
                 [application finishLaunching];
                 finishedLaunching = true;
@@ -175,8 +169,7 @@ void *dw_macos_hotkey_open(bool *noSession) {
 uint32_t dw_macos_hotkey_sample(void *context) {
     DWMacEmergencyListener *listener = (__bridge DWMacEmergencyListener *)context;
     uint32_t changes = 0;
-    if (!listener->sessionSuspended && !listener->screenSleeping &&
-        !listener->machineSleeping && !listener->screenLocked && isInteractiveSession()) {
+    if (!listener->sessionSuspended && !listener->screenSleeping && !listener->machineSleeping) {
         changes |= HotkeySessionAvailable;
     }
     if (listener->interrupted) {

@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use deskweave_platform_api::{
@@ -20,6 +20,7 @@ enum Availability {
     Conflict,
     RegistrationFailed(i32),
     ListenerFailed,
+    ReadinessExpired,
 }
 
 impl Availability {
@@ -28,7 +29,10 @@ impl Availability {
             Self::Idle => FeatureStatus::unimplemented(),
             Self::Ready => FeatureStatus::available(),
             Self::SessionInactive => FeatureStatus::session_unavailable(),
-            Self::Conflict | Self::RegistrationFailed(_) | Self::ListenerFailed => FeatureStatus {
+            Self::Conflict
+            | Self::RegistrationFailed(_)
+            | Self::ListenerFailed
+            | Self::ReadinessExpired => FeatureStatus {
                 state: FeatureState::Denied,
                 reason: FeatureReason::BackendUnavailable,
                 next_action: NextAction::None,
@@ -52,6 +56,7 @@ impl Availability {
                 format!("macOS 原生急停快捷键注册失败（系统状态 {code}）。")
             }
             Self::ListenerFailed => "macOS 原生急停快捷键监听失败。".to_owned(),
+            Self::ReadinessExpired => "macOS 原生急停快捷键的就绪状态已过期。".to_owned(),
         };
         Err(PlatformError::new("RESOURCE_DENIED", message))
     }
@@ -59,6 +64,7 @@ impl Availability {
 
 struct HotkeyStatus {
     availability: Availability,
+    available_until: Option<Instant>,
     revision: u64,
     listening: bool,
 }
@@ -69,9 +75,43 @@ struct Shared {
 }
 
 impl Shared {
-    fn set_availability(&self, availability: Availability) -> bool {
+    fn current_status(&self) -> MutexGuard<'_, HotkeyStatus> {
         let mut status = self.status.lock().unwrap();
+        if status
+            .available_until
+            .is_some_and(|until| until <= Instant::now())
+        {
+            self.update(&mut status, Availability::ReadinessExpired, None);
+        }
+        status
+    }
+
+    fn set_availability(
+        &self,
+        availability: Availability,
+        available_until: Option<Instant>,
+    ) -> bool {
+        let mut status = self.status.lock().unwrap();
+        self.update(&mut status, availability, available_until)
+    }
+
+    fn refresh_ready(&self, available_until: Instant) -> bool {
+        let mut status = self.current_status();
+        if status.availability != Availability::Ready || available_until <= Instant::now() {
+            return false;
+        }
+        status.available_until = Some(available_until);
+        true
+    }
+
+    fn update(
+        &self,
+        status: &mut HotkeyStatus,
+        availability: Availability,
+        available_until: Option<Instant>,
+    ) -> bool {
         let old = status.availability;
+        status.available_until = available_until;
         if old == availability {
             return false;
         }
@@ -94,6 +134,7 @@ impl MacOsEmergency {
                 latch: EmergencyLatch::new(false),
                 status: Mutex::new(HotkeyStatus {
                     availability: Availability::Idle,
+                    available_until: None,
                     revision: 0,
                     listening: false,
                 }),
@@ -102,7 +143,7 @@ impl MacOsEmergency {
     }
 
     pub(super) fn shortcut_status(&self) -> (FeatureStatus, u64) {
-        let status = self.shared.status.lock().unwrap();
+        let status = self.shared.current_status();
         (status.availability.feature(), status.revision)
     }
 
@@ -123,7 +164,7 @@ impl MacOsEmergency {
         match open() {
             Ok(source) => Ok(Listener::new(self.shared.clone(), source, on_event)),
             Err(availability) => {
-                self.shared.set_availability(availability);
+                self.shared.set_availability(availability, None);
                 self.shared.status.lock().unwrap().listening = false;
                 Err(availability.require_ready().unwrap_err())
             }
@@ -133,16 +174,12 @@ impl MacOsEmergency {
 
 impl EmergencyControl for MacOsEmergency {
     fn snapshot(&self) -> EmergencySnapshot {
+        let _status = self.shared.current_status();
         self.shared.latch.snapshot()
     }
 
     fn require_hotkey(&self) -> Result<(), PlatformError> {
-        self.shared
-            .status
-            .lock()
-            .unwrap()
-            .availability
-            .require_ready()
+        self.shared.current_status().availability.require_ready()
     }
 
     #[cfg(target_os = "macos")]
@@ -170,6 +207,7 @@ impl EmergencyControl for MacOsEmergency {
         expected_generation: u64,
         binding: EmergencyConfirmationBinding,
     ) -> Result<(String, u64), PlatformError> {
+        let _status = self.shared.current_status();
         self.shared
             .latch
             .confirm_locally(expected_generation, binding)
@@ -182,6 +220,7 @@ impl EmergencyControl for MacOsEmergency {
         binding: &EmergencyConfirmationBinding,
         deadline: Instant,
     ) -> Result<(), PlatformError> {
+        let _status = self.shared.current_status();
         self.shared
             .latch
             .check_confirmation(expected_generation, grant, binding, deadline)
@@ -194,6 +233,7 @@ impl EmergencyControl for MacOsEmergency {
         binding: &EmergencyConfirmationBinding,
         deadline: Instant,
     ) -> Result<u64, PlatformError> {
+        let _status = self.shared.current_status();
         self.shared
             .latch
             .rearm(expected_generation, grant, binding, deadline)
@@ -202,7 +242,7 @@ impl EmergencyControl for MacOsEmergency {
 
 #[derive(Clone, Copy, Default)]
 struct DesktopEvents {
-    interactive: bool,
+    available_until: Option<Instant>,
     interrupted: bool,
     pressed: bool,
 }
@@ -219,6 +259,7 @@ struct Listener<S> {
     source: S,
     on_event: Box<dyn Fn(EmergencyHotkeyEvent) + Send>,
     interactive: Option<bool>,
+    registered: bool,
     registration_id: u32,
     failed: bool,
 }
@@ -234,6 +275,7 @@ impl<S: HotkeySource> Listener<S> {
             source,
             on_event,
             interactive: None,
+            registered: false,
             registration_id: 0,
             failed: false,
         }
@@ -241,23 +283,53 @@ impl<S: HotkeySource> Listener<S> {
 
     fn observe(&mut self) {
         let event = self.source.sample();
-        let lost = event.interrupted || self.interactive == Some(true) && !event.interactive;
+        let available_until = event
+            .available_until
+            .filter(|until| *until > Instant::now());
+        let interactive = available_until.is_some();
+        let stale_registration = self.registered
+            && !event.interrupted
+            && available_until.is_some_and(|until| !self.shared.refresh_ready(until));
+        let lost = event.interrupted
+            || stale_registration
+            || self.interactive == Some(true) && !interactive;
         if lost {
-            self.set_availability(Availability::SessionInactive);
+            let was_ready = self
+                .shared
+                .set_availability(Availability::SessionInactive, None);
+            if was_ready || self.registered {
+                (self.on_event)(EmergencyHotkeyEvent::ReadinessLost);
+            }
             self.source.unregister();
+            self.registered = false;
             self.interactive = None;
         }
-        if self.interactive != Some(event.interactive) {
-            self.interactive = Some(event.interactive);
-            let availability = if event.interactive {
+        if self.interactive != Some(interactive) {
+            self.interactive = Some(interactive);
+            if let Some(until) = available_until {
                 self.registration_id = self.registration_id.wrapping_add(1);
-                self.source.register(self.registration_id)
+                let availability = self.source.register(self.registration_id);
+                if availability == Availability::Ready {
+                    if until > Instant::now() {
+                        self.registered = true;
+                        self.shared
+                            .set_availability(Availability::Ready, Some(until));
+                    } else {
+                        self.source.unregister();
+                        self.interactive = None;
+                        self.set_availability(Availability::SessionInactive);
+                    }
+                } else {
+                    self.set_availability(availability);
+                }
             } else {
-                Availability::SessionInactive
-            };
-            self.set_availability(availability);
+                self.set_availability(Availability::SessionInactive);
+            }
         }
-        if event.pressed && !lost && self.shared.latch.snapshot().hotkey_ready {
+        if event.pressed
+            && !lost
+            && self.shared.current_status().availability == Availability::Ready
+        {
             (self.on_event)(EmergencyHotkeyEvent::Pressed);
         }
     }
@@ -265,7 +337,7 @@ impl<S: HotkeySource> Listener<S> {
 
 impl<S> Listener<S> {
     fn set_availability(&self, availability: Availability) {
-        if self.shared.set_availability(availability) {
+        if self.shared.set_availability(availability, None) {
             (self.on_event)(EmergencyHotkeyEvent::ReadinessLost);
         }
     }
@@ -287,7 +359,7 @@ impl<S: HotkeySource> EmergencyHotkeyListener for Listener<S> {
 impl<S> Drop for Listener<S> {
     fn drop(&mut self) {
         if !self.failed
-            && self.shared.set_availability(Availability::Idle)
+            && self.shared.set_availability(Availability::Idle, None)
             && !std::thread::panicking()
         {
             (self.on_event)(EmergencyHotkeyEvent::ReadinessLost);
@@ -342,7 +414,9 @@ mod tests {
                 || {
                     Ok(Fixture {
                         sample: DesktopEvents {
-                            interactive: true,
+                            available_until: Some(
+                                Instant::now() + std::time::Duration::from_secs(2),
+                            ),
                             ..DesktopEvents::default()
                         },
                         result: Availability::Ready,
@@ -399,6 +473,56 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_control_loop_expires_the_gate_and_fences_queued_presses() {
+        let emergency = MacOsEmergency::new();
+        let (sent, received) = mpsc::channel();
+        let mut listener = emergency
+            .start_listener(
+                || {
+                    Ok(Fixture {
+                        sample: DesktopEvents {
+                            available_until: Some(
+                                Instant::now() + std::time::Duration::from_secs(2),
+                            ),
+                            ..DesktopEvents::default()
+                        },
+                        result: Availability::Ready,
+                        id: None,
+                    })
+                },
+                Box::new(move |event| sent.send(event).unwrap()),
+            )
+            .unwrap();
+        listener.observe();
+        let before = emergency.snapshot();
+        let initial_id = listener.source.id;
+        assert!(emergency.require_hotkey().is_ok());
+
+        // Advance the current proof past its deadline without letting the listener run.
+        emergency.shared.status.lock().unwrap().available_until = Some(Instant::now());
+        let error = emergency.require_hotkey().unwrap_err();
+        assert!(error.message.contains("就绪状态已过期"));
+        let expired = emergency.snapshot();
+        assert!(!expired.hotkey_ready);
+        assert_eq!(expired.state, EmergencyState::Locked);
+        assert_eq!(expired.generation, before.generation + 1);
+        assert!(received.try_recv().is_err());
+
+        listener.source.sample.pressed = true;
+        listener.observe();
+        assert_eq!(
+            received.try_recv().unwrap(),
+            EmergencyHotkeyEvent::ReadinessLost
+        );
+        assert!(received.try_recv().is_err());
+        assert_ne!(listener.source.id, initial_id);
+        let restored = emergency.snapshot();
+        assert!(restored.hotkey_ready);
+        assert_eq!(restored.state, EmergencyState::Locked);
+        assert_eq!(restored.generation, expired.generation);
+    }
+
+    #[test]
     fn conflicts_and_listener_failure_leave_the_input_gate_closed() {
         let emergency = MacOsEmergency::new();
         let mut listener = emergency
@@ -406,7 +530,9 @@ mod tests {
                 || {
                     Ok(Fixture {
                         sample: DesktopEvents {
-                            interactive: true,
+                            available_until: Some(
+                                Instant::now() + std::time::Duration::from_secs(2),
+                            ),
                             ..DesktopEvents::default()
                         },
                         result: Availability::Conflict,
