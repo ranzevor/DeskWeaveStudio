@@ -206,7 +206,7 @@ fn run() -> io::Result<()> {
         workspace_id: registration.workspace_id,
     };
     // Test-authority clients only reserve a system shortcut in the explicit native fixture.
-    let native_emergency_hotkey = cfg!(windows)
+    let native_emergency_hotkey = cfg!(any(windows, target_os = "macos"))
         && (!cfg!(feature = "test-authority")
             || std::env::args_os()
                 .nth(1)
