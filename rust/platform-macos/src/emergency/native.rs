@@ -211,6 +211,15 @@ impl HotkeySource for NativeHotkey {
     }
 }
 
+impl Drop for NativeHotkey {
+    fn drop(&mut self) {
+        if let Some(context) = self.context.take() {
+            // SAFETY: The bridge receives ownership of the retained handle exactly once.
+            unsafe { dw_macos_hotkey_close(context.as_ptr()) };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,14 +272,5 @@ mod tests {
         };
         let ready = transitions.observe(SESSION_AVAILABLE, restored, restore_time);
         assert!(!ready.interrupted && ready.available_until.is_some());
-    }
-}
-
-impl Drop for NativeHotkey {
-    fn drop(&mut self) {
-        if let Some(context) = self.context.take() {
-            // SAFETY: The bridge receives ownership of the retained handle exactly once.
-            unsafe { dw_macos_hotkey_close(context.as_ptr()) };
-        }
     }
 }
