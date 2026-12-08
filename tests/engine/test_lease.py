@@ -547,23 +547,24 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         self.assertEqual(rejected.exception.code, "RESOURCE_DENIED")
         return status
 
-    def _assert_x11_hotkey_in_foreground(self, *, grab_keyboard):
+    def _assert_x11_hotkey_in_foreground(self, *, grab_keyboard=False, modifiers_held=False):
         display = self._isolated_x11_display()
-        with (
-            display.connect() as front,
-            self._start_native_hotkey_agent("x11-hotkey-foreground") as client,
-            ExitStack() as keyboard,
-        ):
-            self.assertNotEqual(client.pid, os.getpid())
+        with display.connect() as front, ExitStack() as fixtures:
             window = front.focus_window()
+            if grab_keyboard:
+                fixtures.enter_context(front.grab_keyboard(window))
+            if modifiers_held:
+                fixtures.enter_context(front.hold_shortcut_modifiers())
+            client = fixtures.enter_context(
+                self._start_native_hotkey_agent("x11-hotkey-foreground")
+            )
+            self.assertNotEqual(client.pid, os.getpid())
             ready = self._x11_hotkey_ready(client)
             lease = self._x11_hotkey_lease(client)
             before = client.emergency_status()
             self.assertEqual(before["state"], "armed")
             self.assertEqual(front.focused_window(), window)
-            if grab_keyboard:
-                keyboard.enter_context(front.grab_keyboard(window))
-            front.press_shortcut(caps_lock=True)
+            front.press_shortcut(caps_lock=not modifiers_held, modifiers_held=modifiers_held)
             self._assert_x11_emergency_lease(client, lease, before["generation"])
             after = client.desktop_capabilities()
             self.assertEqual(after["features"]["control.globalShortcut"]["state"], "available")
@@ -572,11 +573,15 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
 
     @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归使用独立的 Xvfb 显示。")
     def test_x11_native_hotkey_stops_lease_from_another_window(self):
-        self._assert_x11_hotkey_in_foreground(grab_keyboard=False)
+        self._assert_x11_hotkey_in_foreground()
 
     @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归使用独立的 Xvfb 显示。")
     def test_x11_native_hotkey_stops_lease_during_foreground_keyboard_grab(self):
         self._assert_x11_hotkey_in_foreground(grab_keyboard=True)
+
+    @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归使用独立的 Xvfb 显示。")
+    def test_x11_native_hotkey_recognizes_modifiers_held_before_listener_start(self):
+        self._assert_x11_hotkey_in_foreground(grab_keyboard=True, modifiers_held=True)
 
     @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归使用独立的 Xvfb 显示。")
     def test_x11_native_hotkey_conflict_blocks_admission_until_released(self):

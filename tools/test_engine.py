@@ -26,6 +26,10 @@ def main():
             if os.environ.get("DESKWEAVE_AGENT_TEST_REQUIRED") == "1"
             else []
         )
+        if os.environ.get("DESKWEAVE_X11_HOTKEY_TEST") == "1":
+            agent_environment.extend(
+                ["--setenv=DESKWEAVE_X11_HOTKEY_TEST=1", "--setenv=XDG_SESSION_TYPE=x11"]
+            )
         command = [
             "sudo",
             "systemd-run",

@@ -67,9 +67,10 @@ jobs:
         env:
           DESKWEAVE_X11_HOTKEY_TEST: '1'
         run: >-
-          uv run --locked python -m unittest
+          uv run --locked python tools/test_engine.py
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_x11_native_hotkey_stops_lease_from_another_window
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_x11_native_hotkey_stops_lease_during_foreground_keyboard_grab
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_x11_native_hotkey_recognizes_modifiers_held_before_listener_start
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_x11_native_hotkey_conflict_blocks_admission_until_released
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_x11_native_hotkey_disconnect_revokes_lease_and_restores_only_shortcut
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_x11_native_hotkey_reports_session_authorization_failure -v

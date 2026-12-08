@@ -7,7 +7,7 @@ import os
 import select
 import struct
 import subprocess
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 
 def write_authority(path):
@@ -174,20 +174,30 @@ class X11Client:
             self.x11.XUngrabKeyboard(self.connection, 0)
             self.x11.XSync(self.connection, False)
 
-    def press_shortcut(self, *, caps_lock=False):
-        def send(keycode, down):
-            if not self.xtest.XTestFakeKeyEvent(self.connection, keycode, down, 0):
-                raise AssertionError("XTEST could not send the shortcut on the private display")
+    def _send_key(self, keycode, down):
+        if not self.xtest.XTestFakeKeyEvent(self.connection, keycode, down, 0):
+            raise AssertionError("XTEST could not send the shortcut on the private display")
 
+    @contextmanager
+    def hold_shortcut_modifiers(self):
+        keys = [self._keycode(symbol) for symbol in (0xFFE3, 0xFFE9)]  # Control and Alt.
+        try:
+            for key in keys:
+                self._send_key(key, True)
+            self.x11.XSync(self.connection, False)
+            yield
+        finally:
+            for key in reversed(keys):
+                self._send_key(key, False)
+            self.x11.XSync(self.connection, False)
+
+    def press_shortcut(self, *, caps_lock=False, modifiers_held=False):
         if caps_lock:
             caps = self._keycode(0xFFE5)
-            send(caps, True)
-            send(caps, False)
-        keys = [
-            self._keycode(symbol) for symbol in (0xFFE3, 0xFFE9, 0xFF13)
-        ]  # Control, Alt, Pause.
-        for key in keys:
-            send(key, True)
-        for key in reversed(keys):
-            send(key, False)
-        self.x11.XSync(self.connection, False)
+            self._send_key(caps, True)
+            self._send_key(caps, False)
+        with nullcontext() if modifiers_held else self.hold_shortcut_modifiers():
+            pause = self._keycode(0xFF13)
+            self._send_key(pause, True)
+            self._send_key(pause, False)
+            self.x11.XSync(self.connection, False)

@@ -15,7 +15,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::net::sockopt::socket_peercred;
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
 use rustix::process::{Uid, geteuid};
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, SequenceNumber};
 use x11rb::errors::{ConnectError, ConnectionError, ReplyError};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
@@ -199,20 +199,24 @@ impl Worker {
             self.unavailable(Availability::SessionUnavailable);
             return;
         };
-        match Registration::open(display, &self.stop) {
-            Ok(active) if self.observe_display() == Some(display) && !self.stopping() => {
-                let mut status = self.shared.current();
-                if status.display_generation == display.generation && !self.stopping() {
-                    self.shared.update(
-                        &mut status,
-                        Availability::Ready(display.display),
-                        Some(Instant::now() + READY_TTL),
-                    );
-                    *registration = Some(active);
-                }
+        let outcome = Registration::open(display, &self.stop);
+        if outcome.is_ok() && self.observe_display() != Some(display) {
+            return;
+        }
+        let mut status = self.shared.current();
+        if status.display_generation != display.generation || self.stopping() {
+            return;
+        }
+        match outcome {
+            Ok(active) => {
+                self.shared.update(
+                    &mut status,
+                    Availability::Ready(display.display),
+                    Some(Instant::now() + READY_TTL),
+                );
+                *registration = Some(active);
             }
-            Ok(_) => self.unavailable(Availability::SessionUnavailable),
-            Err(reason) => self.unavailable(reason),
+            Err(reason) => self.shared.update(&mut status, reason, None),
         }
     }
 
@@ -223,9 +227,9 @@ impl Worker {
         }
         registration.connection.stream().set_budget(PROBE_BUDGET);
         for _ in 0..32 {
-            let Some(event) = registration
+            let Some((event, sequence)) = registration
                 .connection
-                .poll_for_event()
+                .poll_for_event_with_sequence()
                 .map_err(session_error)?
             else {
                 break;
@@ -238,16 +242,21 @@ impl Worker {
                     registration.check_bindings()?;
                 }
                 Event::XinputHierarchy(event) if event.response_type & 0x80 == 0 => {
-                    registration.raw_modifiers.clear();
+                    registration.refresh_keyboards()?;
                     registration.check_bindings()?;
                 }
-                Event::XinputRawKeyPress(event) if event.response_type & 0x80 == 0 => {
-                    if let Some(key) = registration.raw_key(&event, true) {
-                        self.on_press(registration, ready, key, event.time);
+                Event::XkbStateNotify(event) if event.response_type & 0x80 == 0 => {
+                    if let Some(state) =
+                        registration.keyboard_state.get_mut(&event.device_id.into())
+                        && sequence >= state.sampled_at
+                    {
+                        state.modifiers = event.grab_mods.into();
                     }
                 }
-                Event::XinputRawKeyRelease(event) if event.response_type & 0x80 == 0 => {
-                    registration.raw_key(&event, false);
+                Event::XinputRawKeyPress(event) if event.response_type & 0x80 == 0 => {
+                    if let Some(key) = registration.raw_key(&event, sequence) {
+                        self.on_press(registration, ready, key, event.time);
+                    }
                 }
                 Event::KeyPress(event)
                     if event.response_type & 0x80 == 0
@@ -314,8 +323,13 @@ struct Registration {
     connection: X11Connection,
     bindings: Bindings,
     held: BTreeSet<u8>,
-    raw_modifiers: BTreeSet<(xinput::DeviceId, xinput::DeviceId, u8)>,
+    keyboard_state: BTreeMap<xinput::DeviceId, KeyboardState>,
     last_press: Option<(u8, u32)>,
+}
+
+struct KeyboardState {
+    modifiers: u16,
+    sampled_at: SequenceNumber,
 }
 
 impl Registration {
@@ -353,41 +367,75 @@ impl Registration {
         if connection.setup().roots.is_empty() || Bindings::read(&connection)? != bindings {
             return Err(Availability::ShortcutUnavailable);
         }
-        Ok(Self {
+        let mut registration = Self {
             observation,
             connection,
             bindings,
             held: BTreeSet::new(),
-            raw_modifiers: BTreeSet::new(),
+            keyboard_state: BTreeMap::new(),
             last_press: None,
-        })
+        };
+        registration.refresh_keyboards()?;
+        Ok(registration)
     }
 
-    fn raw_key(&mut self, event: &xinput::RawKeyPressEvent, down: bool) -> Option<u8> {
+    fn raw_key(&self, event: &xinput::RawKeyPressEvent, sequence: SequenceNumber) -> Option<u8> {
         let key = u8::try_from(event.detail).ok()?;
-        if self.bindings.modifier_keys.contains_key(&key) {
-            let identity = (event.deviceid, event.sourceid, key);
-            if down {
-                self.raw_modifiers.insert(identity);
-            } else {
-                self.raw_modifiers.remove(&identity);
-            }
-            return None;
-        }
-        if !down
-            || !self.bindings.keys.contains(&key)
-            || u32::from(event.flags & xinput::KeyEventFlags::KEY_REPEAT) != 0
-        {
-            return None;
-        }
-        let modifiers = self
-            .raw_modifiers
+        let state = self.keyboard_state.get(&event.deviceid)?;
+        (sequence >= state.sampled_at
+            && self.bindings.keys.contains(&key)
+            && self.bindings.modifiers.contains(&state.modifiers)
+            && u32::from(event.flags & xinput::KeyEventFlags::KEY_REPEAT) == 0)
+            .then_some(key)
+    }
+
+    fn refresh_keyboards(&mut self) -> Result<(), Availability> {
+        let reply = self
+            .connection
+            .xinput_xi_query_device(xinput::Device::ALL_MASTER)
+            .map_err(session_error)?
+            .reply()
+            .map_err(request_error)?;
+        let keyboards = reply
+            .infos
             .iter()
-            .filter(|(device, ..)| *device == event.deviceid)
-            .fold(0, |mask, (_, _, key)| {
-                mask | self.bindings.modifier_keys[key]
-            });
-        self.bindings.modifiers.contains(&modifiers).then_some(key)
+            .filter(|info| info.enabled && info.type_ == xinput::DeviceType::MASTER_KEYBOARD)
+            .map(|info| info.deviceid)
+            .collect::<BTreeSet<_>>();
+        if keyboards.is_empty() {
+            return Err(Availability::ShortcutUnavailable);
+        }
+        self.keyboard_state
+            .retain(|device, _| keyboards.contains(device));
+        for device in keyboards {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                self.keyboard_state.entry(device)
+            {
+                self.connection
+                    .xkb_select_events(
+                        device,
+                        xkb::EventType::default(),
+                        xkb::EventType::STATE_NOTIFY,
+                        xkb::MapPart::default(),
+                        xkb::MapPart::default(),
+                        &xkb::SelectEventsAux::default(),
+                    )
+                    .map_err(session_error)?
+                    .check()
+                    .map_err(request_error)?;
+                let sample = self
+                    .connection
+                    .xkb_get_state(device)
+                    .map_err(session_error)?;
+                let sampled_at = sample.sequence_number();
+                let state = sample.reply().map_err(request_error)?;
+                entry.insert(KeyboardState {
+                    modifiers: state.grab_mods.into(),
+                    sampled_at,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn ping(&self) -> Result<(), Availability> {
@@ -427,16 +475,14 @@ fn select_raw_hotkey_events(connection: &X11Connection) -> Result<(), Availabili
         .ok_or(Availability::ShortcutUnavailable)?
         .root;
     // XI2 delivers raw keys to the root even while another client has an active keyboard grab.
-    // Keep only current modifier key state and handle Pause; other raw keys are discarded.
+    // Modifier state comes from XKB; raw key events other than Pause are discarded.
     connection
         .xinput_xi_select_events(
             root,
             &[
                 xinput::EventMask {
                     deviceid: xinput::Device::ALL_MASTER.into(),
-                    mask: vec![
-                        xinput::XIEventMask::RAW_KEY_PRESS | xinput::XIEventMask::RAW_KEY_RELEASE,
-                    ],
+                    mask: vec![xinput::XIEventMask::RAW_KEY_PRESS],
                 },
                 xinput::EventMask {
                     deviceid: xinput::Device::ALL.into(),
@@ -452,41 +498,44 @@ fn select_raw_hotkey_events(connection: &X11Connection) -> Result<(), Availabili
 fn enable_keyboard_events(connection: &X11Connection) -> Result<(), Availability> {
     let extension = match connection.xkb_use_extension(1, 0) {
         Ok(cookie) => cookie.reply().map_err(request_error)?,
-        Err(ConnectionError::UnsupportedExtension) => return Ok(()),
+        Err(ConnectionError::UnsupportedExtension) => {
+            return Err(Availability::ShortcutUnavailable);
+        }
         Err(error) => return Err(session_error(error)),
     };
-    if extension.supported {
-        let events = xkb::EventType::NEW_KEYBOARD_NOTIFY | xkb::EventType::MAP_NOTIFY;
-        let map = xkb::MapPart::KEY_TYPES
-            | xkb::MapPart::KEY_SYMS
-            | xkb::MapPart::MODIFIER_MAP
-            | xkb::MapPart::VIRTUAL_MOD_MAP;
-        connection
-            .xkb_select_events(
-                xkb::ID::USE_CORE_KBD.into(),
-                xkb::EventType::default(),
-                events,
-                map,
-                map,
-                &xkb::SelectEventsAux::default(),
-            )
-            .map_err(session_error)?
-            .check()
-            .map_err(request_error)?;
-        let repeat = xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT;
-        connection
-            .xkb_per_client_flags(
-                xkb::ID::USE_CORE_KBD.into(),
-                repeat,
-                repeat,
-                Default::default(),
-                Default::default(),
-                Default::default(),
-            )
-            .map_err(session_error)?
-            .reply()
-            .map_err(request_error)?;
+    if !extension.supported {
+        return Err(Availability::ShortcutUnavailable);
     }
+    let events = xkb::EventType::NEW_KEYBOARD_NOTIFY | xkb::EventType::MAP_NOTIFY;
+    let map = xkb::MapPart::KEY_TYPES
+        | xkb::MapPart::KEY_SYMS
+        | xkb::MapPart::MODIFIER_MAP
+        | xkb::MapPart::VIRTUAL_MOD_MAP;
+    connection
+        .xkb_select_events(
+            xkb::ID::USE_CORE_KBD.into(),
+            xkb::EventType::default(),
+            events,
+            map,
+            map,
+            &xkb::SelectEventsAux::default(),
+        )
+        .map_err(session_error)?
+        .check()
+        .map_err(request_error)?;
+    let repeat = xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT;
+    connection
+        .xkb_per_client_flags(
+            xkb::ID::USE_CORE_KBD.into(),
+            repeat,
+            repeat,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
+        .map_err(session_error)?
+        .reply()
+        .map_err(request_error)?;
     Ok(())
 }
 
@@ -494,7 +543,6 @@ fn enable_keyboard_events(connection: &X11Connection) -> Result<(), Availability
 struct Bindings {
     keys: BTreeSet<u8>,
     modifiers: BTreeSet<u16>,
-    modifier_keys: BTreeMap<u8, u16>,
 }
 
 impl Bindings {
@@ -526,7 +574,6 @@ impl Bindings {
         let mut control = Vec::new();
         let mut alt = Vec::new();
         let mut locks = Vec::new();
-        let mut modifier_keys = BTreeMap::new();
         for (bit, group) in modifiers
             .keycodes
             .chunks_exact(modifiers.keycodes.len() / 8)
@@ -554,10 +601,6 @@ impl Bindings {
             }
             if !symbols.is_empty() && symbols.iter().all(|symbol| LOCK_KEYS.contains(symbol)) {
                 locks.push(mask);
-            } else {
-                for &key in group.iter().filter(|key| **key != 0) {
-                    *modifier_keys.entry(key).or_insert(0) |= mask;
-                }
             }
         }
         // A shared modifier bit cannot distinguish pressing Control from pressing Alt.
@@ -578,7 +621,6 @@ impl Bindings {
         Ok(Self {
             keys,
             modifiers: chords,
-            modifier_keys,
         })
     }
 }
