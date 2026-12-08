@@ -641,7 +641,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                     self.assertEqual(rejected.exception.code, "RESOURCE_DENIED")
                 self.assertEqual(process.wait(timeout=5), 0)
 
-    def _macos_graphics_for_hotkey_test(self):
+    def _require_macos_hotkey_session(self):
         import ctypes
 
         core = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
@@ -650,22 +650,18 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         graphics = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
         graphics.CGSessionCopyCurrentDictionary.restype = ctypes.c_void_p
         session = graphics.CGSessionCopyCurrentDictionary()
-        if not session:
-            if os.environ["DESKWEAVE_MACOS_HOTKEY_TEST"] == "manual":
-                self.fail("当前进程不在交互式 macOS 图形会话中。")
-            self.skipTest("运行器没有 macOS 图形会话。")
+        self.assertTrue(session, "当前进程不在交互式 macOS 图形会话中。")
         core.CFRelease(session)
-        return graphics, core
 
     @unittest.skipUnless(
         sys.platform == "darwin"
-        and os.environ.get("DESKWEAVE_MACOS_HOTKEY_TEST") in {"auto", "manual"},
+        and os.environ.get("DESKWEAVE_MACOS_HOTKEY_TEST") in {"ci", "manual"},
         "此回归需要交互式 macOS 会话和空闲的 Ctrl+Alt+F12 组合键。",
     )
     def test_macos_native_hotkey_reports_registration_conflict(self):
         import ctypes
 
-        self._macos_graphics_for_hotkey_test()
+        self._require_macos_hotkey_session()
         carbon = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
 
         class HotkeyId(ctypes.Structure):
@@ -714,26 +710,14 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             self.assertEqual(carbon.UnregisterEventHotKey(hotkey), 0)
 
     @unittest.skipUnless(
-        sys.platform == "darwin"
-        and os.environ.get("DESKWEAVE_MACOS_HOTKEY_TEST") in {"auto", "manual"},
+        sys.platform == "darwin" and os.environ.get("DESKWEAVE_MACOS_HOTKEY_TEST") == "manual",
         "此回归需要专用前台 macOS 测试窗口。",
     )
     def test_macos_native_hotkey_stops_lease_from_another_window(self):
         import ctypes
+        import tkinter
 
-        graphics, core = self._macos_graphics_for_hotkey_test()
-        manual = os.environ["DESKWEAVE_MACOS_HOTKEY_TEST"] == "manual"
-        graphics.CGPreflightPostEventAccess.restype = ctypes.c_bool
-        if not manual and not graphics.CGPreflightPostEventAccess():
-            self.skipTest("运行器的测试进程没有系统键盘事件发送权限。")
-
-        try:
-            import tkinter
-        except ImportError:
-            if manual:
-                self.fail("此用例需要测试 Python 环境提供 tkinter。")
-            self.skipTest("运行器没有安装可用的 Tk。")
-
+        self._require_macos_hotkey_session()
         window = tkinter.Tk()
         self.addCleanup(window.destroy)
         window.title("DeskWeave 急停测试")
@@ -743,8 +727,6 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         window.update()
         window.lift()
         window.focus_force()
-        foreground_f12 = []
-        window.bind("<KeyPress-F12>", lambda event: foreground_f12.append(event.state))
 
         objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
         objc.objc_getClass.argtypes = (ctypes.c_char_p,)
@@ -769,20 +751,6 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             return send_pid(send_object(workspace, frontmost), process_identifier)
 
         self._wait_for_hotkey_test(foreground_pid, lambda pid: pid == os.getpid(), timeout=40)
-        graphics.CGEventCreateKeyboardEvent.argtypes = (
-            ctypes.c_void_p,
-            ctypes.c_uint16,
-            ctypes.c_bool,
-        )
-        graphics.CGEventCreateKeyboardEvent.restype = ctypes.c_void_p
-        graphics.CGEventSetFlags.argtypes = (ctypes.c_void_p, ctypes.c_uint64)
-        graphics.CGEventSetFlags.restype = None
-        graphics.CGEventSetType.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
-        graphics.CGEventSetType.restype = None
-        graphics.CGEventSourceFlagsState.argtypes = (ctypes.c_int32,)
-        graphics.CGEventSourceFlagsState.restype = ctypes.c_uint64
-        graphics.CGEventPost.argtypes = (ctypes.c_uint32, ctypes.c_void_p)
-        graphics.CGEventPost.restype = None
 
         with self._start_native_hotkey_agent("macos-hotkey-foreground") as client:
             process = client._process
@@ -805,36 +773,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             self.assertEqual(result["state"], "sent")
 
             self.assertEqual(foreground_pid(), os.getpid())
-            if manual:
-                text.set("请在此测试窗口处于前台时按 Control + Option + F12")
-            else:
-                control = 1 << 18
-                option = 1 << 19
-                held_modifiers = graphics.CGEventSourceFlagsState(0) & (0b1111 << 17)
-                self.assertEqual(held_modifiers, 0, "测试前须释放键盘修饰键。")
-                # Send modifier transitions as well as the flags on the F12 events.
-                strokes = (
-                    (0x3B, True, control, True),
-                    (0x3A, True, control | option, True),
-                    (0x6F, True, control | option, False),
-                    (0x6F, False, control | option, False),
-                    (0x3A, False, control, True),
-                    (0x3B, False, 0, True),
-                )
-                with ExitStack() as events:
-                    chord = []
-                    for key, down, flags, modifier in strokes:
-                        event = graphics.CGEventCreateKeyboardEvent(None, key, down)
-                        self.assertTrue(event)
-                        events.callback(core.CFRelease, event)
-                        if modifier:
-                            graphics.CGEventSetType(event, 12)  # kCGEventFlagsChanged
-                        graphics.CGEventSetFlags(event, flags)
-                        chord.append(event)
-                    self.assertEqual(foreground_pid(), os.getpid())
-                    for event in chord:
-                        graphics.CGEventPost(0, event)
-                        time.sleep(0.01)
+            text.set("请在此测试窗口处于前台时按 Control + Option + F12")
 
             renew_after = time.monotonic() + 0.5
 
@@ -842,7 +781,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                 nonlocal renew_after
                 self.assertEqual(foreground_pid(), os.getpid())
                 status = client.emergency_status()
-                if manual and status["state"] == "armed" and time.monotonic() >= renew_after:
+                if status["state"] == "armed" and time.monotonic() >= renew_after:
                     try:
                         client.lease_renew(lease, generation)
                     except DeskWeaveError:
@@ -852,15 +791,11 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                     renew_after = time.monotonic() + 0.5
                 return status
 
-            try:
-                status = self._wait_for_hotkey_test(
-                    emergency_status,
-                    lambda item: item["state"] == "locked" and item["cleanup"] != "pending",
-                    timeout=60 if manual else 5,
-                )
-            except AssertionError as error:
-                error.add_note(f"前台测试窗口收到 F12 的修饰键状态：{foreground_f12}")
-                raise
+            status = self._wait_for_hotkey_test(
+                emergency_status,
+                lambda item: item["state"] == "locked" and item["cleanup"] != "pending",
+                timeout=60,
+            )
             self.assertEqual(status["cleanup"], "succeeded")
             status = client.lease_status(lease)
             self.assertEqual((status["state"], status["reason"]), ("released", "EMERGENCY_LOCKED"))

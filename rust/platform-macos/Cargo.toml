@@ -11,3 +11,7 @@ deskweave-platform-api = { path = "../platform-api" }
 
 [build-dependencies]
 cc = "1.2"
+
+[[test]]
+name = "native_hotkey"
+harness = false

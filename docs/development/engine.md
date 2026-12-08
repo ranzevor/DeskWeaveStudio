@@ -57,7 +57,9 @@ $env:DESKWEAVE_AGENT_TEST_REQUIRED = '1'
 uv run --frozen python -m unittest tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_native_hotkey_stops_lease_from_another_window -v
 ```
 
-在交互式 macOS 桌面构建并按上方说明签名测试 Agent 后，运行以下两项验证。确认 `Ctrl+Alt+F12` 可注册。测试窗口显示按键提示后，将窗口保持在前台并按 Control、Option 和 F12。用例通过已认证连接检查合成租约撤销、清理结果和旧输入拒绝。CI 使用相同用例，当前登录会话和测试进程允许发送系统按键时由系统送出组合键。
+macOS CI 检查真实的快捷键注册冲突，并向 AppKit 的本进程事件队列投递已注册的热键事件，验证系统事件循环将其交给急停监听器。
+
+在交互式 macOS 桌面构建并按上方说明签名测试 Agent 后，运行以下用例验证物理按键。确认 `Ctrl+Alt+F12` 可注册。测试窗口显示按键提示后，将窗口保持在前台并按 Control、Option 和 F12。用例通过已认证连接检查合成租约撤销、清理结果和旧输入拒绝。将顶排用作媒体键的键盘需同时按 Fn 以发送 F12。
 
 ```bash
 DESKWEAVE_MACOS_HOTKEY_TEST=manual DESKWEAVE_AGENT_TEST_REQUIRED=1 \

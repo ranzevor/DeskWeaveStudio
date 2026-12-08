@@ -65,11 +65,10 @@ jobs:
       - name: Test macOS native emergency shortcut
         if: runner.os == 'macOS'
         env:
-          DESKWEAVE_MACOS_HOTKEY_TEST: auto
-        run: >-
-          uv run --locked python -m unittest
-          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_macos_native_hotkey_reports_registration_conflict
-          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_macos_native_hotkey_stops_lease_from_another_window -v
+          DESKWEAVE_MACOS_HOTKEY_TEST: ci
+        run: |
+          cargo test --locked -p deskweave-platform-macos --test native_hotkey
+          uv run --locked python -m unittest tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_macos_native_hotkey_reports_registration_conflict -v
       - name: Test Engine services
         run: uv run --locked python tools/test_engine.py
       - name: Run workspace example
