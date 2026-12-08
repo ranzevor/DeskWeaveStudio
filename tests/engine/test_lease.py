@@ -479,9 +479,9 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         deadline = time.monotonic() + timeout
         while True:
             value = read()
+            self.assertLess(time.monotonic(), deadline, value)
             if matches(value):
                 return value
-            self.assertLess(time.monotonic(), deadline, value)
             time.sleep(0.02)
 
     @staticmethod
@@ -1358,6 +1358,52 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             engine_b.close()
             if process is not None:
                 self.assertEqual(process.wait(timeout=5), 0)
+
+
+class HotkeyWaitTests(unittest.TestCase):
+    def setUp(self):
+        self.wait_for = DesktopLeaseAgentIntegrationTests()._wait_for_hotkey_test
+
+    def test_accepts_match_before_deadline(self):
+        with (
+            patch.object(time, "monotonic", side_effect=(100, 104.99)),
+            patch.object(time, "sleep") as sleep,
+        ):
+            self.assertEqual(
+                self.wait_for(lambda: "ready", lambda value: value == "ready"), "ready"
+            )
+            sleep.assert_not_called()
+
+    def test_rejects_match_at_or_after_deadline(self):
+        for finished in (105, 106):
+            with (
+                self.subTest(finished=finished),
+                patch.object(time, "monotonic", side_effect=(100, finished)),
+                patch.object(time, "sleep") as sleep,
+            ):
+                with self.assertRaises(AssertionError):
+                    self.wait_for(lambda: "ready", lambda value: value == "ready")
+                sleep.assert_not_called()
+
+    def test_retries_until_match_before_deadline(self):
+        values = iter(("pending", "ready"))
+        with (
+            patch.object(time, "monotonic", side_effect=(100, 101, 104)),
+            patch.object(time, "sleep") as sleep,
+        ):
+            self.assertEqual(
+                self.wait_for(lambda: next(values), lambda value: value == "ready"), "ready"
+            )
+            sleep.assert_called_once_with(0.02)
+
+    def test_rejects_unmatched_value_at_deadline(self):
+        with (
+            patch.object(time, "monotonic", side_effect=(100, 105)),
+            patch.object(time, "sleep") as sleep,
+        ):
+            with self.assertRaises(AssertionError):
+                self.wait_for(lambda: "pending", lambda value: value == "ready")
+            sleep.assert_not_called()
 
 
 class MuxChannelRegressionTests(unittest.TestCase):
