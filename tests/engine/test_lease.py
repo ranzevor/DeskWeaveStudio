@@ -458,6 +458,36 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
 
         return runtime_directory(local, self.runtime)
 
+    def _start_native_hotkey_agent(self, workspace_id):
+        spawn = subprocess.Popen
+
+        def spawn_fixture(command, **kwargs):
+            if command == [str(self.agent_installation.executable.path)]:
+                command = [*command, "--test-native-emergency-hotkey"]
+            return spawn(command, **kwargs)
+
+        with patch.object(agent.subprocess, "Popen", side_effect=spawn_fixture):
+            return agent.AgentProcess(
+                self.local,
+                self.agent_installation,
+                self.authority,
+                workspace_id=workspace_id,
+                idle_grace=0.1,
+            )
+
+    def _wait_for_hotkey_test(self, read, matches, *, timeout=5):
+        deadline = time.monotonic() + timeout
+        while True:
+            value = read()
+            self.assertLess(time.monotonic(), deadline, value)
+            if matches(value):
+                return value
+            time.sleep(0.02)
+
+    @staticmethod
+    def _native_shortcut_status(client):
+        return client.desktop_capabilities()["features"]["control.globalShortcut"]
+
     @unittest.skipUnless(
         sys.platform == "win32" and os.environ.get("DESKWEAVE_WINDOWS_HOTKEY_TEST") == "1",
         "此回归需要前台 Windows 测试窗口和空闲的 Ctrl+Alt+Pause 组合键。",
@@ -477,34 +507,11 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         user.GetAsyncKeyState.argtypes = (ctypes.c_int,)
         user.GetAsyncKeyState.restype = ctypes.c_short
 
-        spawn = subprocess.Popen
-
-        def spawn_fixture(command, **kwargs):
-            if command == [str(self.agent_installation.executable.path)]:
-                command = [*command, "--test-native-emergency-hotkey"]
-            return spawn(command, **kwargs)
-
         def start_fixture():
-            with patch.object(agent.subprocess, "Popen", side_effect=spawn_fixture):
-                return agent.AgentProcess(
-                    self.local,
-                    self.agent_installation,
-                    self.authority,
-                    workspace_id="windows-hotkey-fixture",
-                    idle_grace=0.1,
-                )
+            return self._start_native_hotkey_agent("windows-hotkey-fixture")
 
-        def wait_for(read, matches, *, timeout=5):
-            deadline = time.monotonic() + timeout
-            while True:
-                value = read()
-                if matches(value):
-                    return value
-                self.assertLess(time.monotonic(), deadline, value)
-                time.sleep(0.02)
-
-        def shortcut(client):
-            return client.desktop_capabilities()["features"]["control.globalShortcut"]
+        wait_for = self._wait_for_hotkey_test
+        shortcut = self._native_shortcut_status
 
         for key in (0x13, 0x03):  # VK_PAUSE and VK_CANCEL (Break)
             with self.subTest(occupied_key=key):
@@ -633,6 +640,218 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                         client.segment_submit(lease, generation, "after-hotkey", target, operation)
                     self.assertEqual(rejected.exception.code, "RESOURCE_DENIED")
                 self.assertEqual(process.wait(timeout=5), 0)
+
+    def _require_macos_hotkey_session(self):
+        import ctypes
+
+        core = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        core.CFRelease.argtypes = (ctypes.c_void_p,)
+        core.CFRelease.restype = None
+        graphics = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        graphics.CGSessionCopyCurrentDictionary.restype = ctypes.c_void_p
+        session = graphics.CGSessionCopyCurrentDictionary()
+        self.assertTrue(session, "当前进程不在交互式 macOS 图形会话中。")
+        core.CFRelease(session)
+
+    @unittest.skipUnless(
+        sys.platform == "darwin"
+        and os.environ.get("DESKWEAVE_MACOS_HOTKEY_TEST") in {"ci", "manual"},
+        "此回归需要交互式 macOS 会话和空闲的 Ctrl+Alt+F12 组合键。",
+    )
+    def test_macos_native_hotkey_reports_registration_conflict(self):
+        import ctypes
+
+        self._require_macos_hotkey_session()
+        carbon = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
+
+        class HotkeyId(ctypes.Structure):
+            _fields_ = [("signature", ctypes.c_uint32), ("identifier", ctypes.c_uint32)]
+
+        carbon.GetApplicationEventTarget.restype = ctypes.c_void_p
+        carbon.RegisterEventHotKey.argtypes = (
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            HotkeyId,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        carbon.RegisterEventHotKey.restype = ctypes.c_int32
+        carbon.UnregisterEventHotKey.argtypes = (ctypes.c_void_p,)
+        carbon.UnregisterEventHotKey.restype = ctypes.c_int32
+
+        hotkey = ctypes.c_void_p()
+        self.assertEqual(
+            carbon.RegisterEventHotKey(
+                0x6F,
+                0x1800,
+                HotkeyId(0x44575453, 1),
+                carbon.GetApplicationEventTarget(),
+                1,
+                ctypes.byref(hotkey),
+            ),
+            0,
+            "测试需要可以独占注册 Ctrl+Alt+F12 的 macOS 会话。",
+        )
+        try:
+            with self._start_native_hotkey_agent("macos-hotkey-conflict") as client:
+                process = client._process
+                status = self._wait_for_hotkey_test(
+                    lambda: self._native_shortcut_status(client),
+                    lambda item: item["state"] == "denied",
+                )
+                self.assertEqual(status["reason"], "BACKEND_UNAVAILABLE")
+                with self.assertRaises(DeskWeaveError) as rejected:
+                    client.lease_acquire("occupied-hotkey", ["unbound-native"], wait_ms=0)
+                self.assertEqual(rejected.exception.code, "RESOURCE_DENIED")
+                self.assertIn("Ctrl+Alt+F12 已被占用", rejected.exception.message)
+            self.assertEqual(process.wait(timeout=5), 0)
+        finally:
+            self.assertEqual(carbon.UnregisterEventHotKey(hotkey), 0)
+
+    def _send_macos_hotkey_from_test_window(self, read_status):
+        script = f"""
+            tell application "System Events"
+                set activePid to unix id of first application process whose frontmost is true
+                if activePid is not {os.getpid()} then error "DeskWeave test window lost foreground"
+                key code 111 using {{control down, option down}}
+            end tell
+        """
+        with subprocess.Popen(
+            ["/usr/bin/osascript", "-e", script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as sender:
+            deadline = time.monotonic() + 10
+            timeout_message = "未在时限内确认 System Events 按键。"
+            try:
+                while sender.poll() is None:
+                    self.assertLess(time.monotonic(), deadline, timeout_message)
+                    read_status()
+                    time.sleep(0.02)
+                _, error = sender.communicate()
+                self.assertEqual(sender.returncode, 0, error)
+                self.assertLess(time.monotonic(), deadline, timeout_message)
+            finally:
+                if sender.poll() is None:
+                    sender.kill()
+
+    @unittest.skipUnless(
+        sys.platform == "darwin"
+        and os.environ.get("DESKWEAVE_MACOS_HOTKEY_TEST") in {"ci", "manual"},
+        "此回归需要专用前台 macOS 测试窗口。",
+    )
+    def test_macos_native_hotkey_stops_lease_from_another_window(self):
+        import ctypes
+        import tkinter
+
+        self._require_macos_hotkey_session()
+        window = tkinter.Tk()
+        self.addCleanup(window.destroy)
+        window.title("DeskWeave 急停测试")
+        window.geometry("390x110")
+        text = tkinter.StringVar(value="请将此窗口置于前台以验证 macOS 急停")
+        tkinter.Label(window, textvariable=text).pack(expand=True)
+        window.update()
+        window.lift()
+        window.focus_force()
+
+        objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+        objc.objc_getClass.argtypes = (ctypes.c_char_p,)
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = (ctypes.c_char_p,)
+        objc.sel_registerName.restype = ctypes.c_void_p
+        send_object = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(
+            ("objc_msgSend", objc)
+        )
+        send_pid = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(
+            ("objc_msgSend", objc)
+        )
+        workspace = send_object(
+            objc.objc_getClass(b"NSWorkspace"), objc.sel_registerName(b"sharedWorkspace")
+        )
+        self.assertTrue(workspace)
+        frontmost = objc.sel_registerName(b"frontmostApplication")
+        process_identifier = objc.sel_registerName(b"processIdentifier")
+
+        def foreground_pid():
+            window.update()
+            return send_pid(send_object(workspace, frontmost), process_identifier)
+
+        self._wait_for_hotkey_test(foreground_pid, lambda pid: pid == os.getpid(), timeout=40)
+
+        with self._start_native_hotkey_agent("macos-hotkey-foreground") as client:
+            process = client._process
+            self.assertNotEqual(client.pid, os.getpid())
+            ready = self._wait_for_hotkey_test(
+                client.desktop_capabilities,
+                lambda caps: caps["features"]["control.globalShortcut"]["state"] == "available",
+            )
+            target = client.target_bind("test-grant-win-a")["targetToken"]
+            acquired = client.lease_acquire("macos-hotkey", [target], wait_ms=0)
+            lease, generation = acquired["leaseId"], acquired["generation"]
+            operation = {
+                "id": "hold-shift",
+                "title": "合成按键",
+                "action": "keyboard.down",
+                "params": {"target": "main", "key": "ShiftLeft"},
+                "on": {},
+            }
+            result = client.segment_submit(lease, generation, "before-hotkey", target, operation)
+            self.assertEqual(result["state"], "sent")
+
+            foreground_lost = threading.Event()
+            self.assertEqual(foreground_pid(), os.getpid())
+            window.bind("<Deactivate>", lambda _: foreground_lost.set(), add="+")
+
+            def require_foreground():
+                self.assertEqual(foreground_pid(), os.getpid())
+                self.assertFalse(foreground_lost.is_set(), "急停验证期间测试窗口离开了前台。")
+
+            before_press = client.emergency_status()
+            self.assertEqual(before_press["state"], "armed")
+            require_foreground()
+            text.set("请在此测试窗口处于前台时按 Control + Option + F12")
+
+            renew_after = time.monotonic() + 0.5
+
+            def emergency_status():
+                nonlocal renew_after
+                require_foreground()
+                status = client.emergency_status()
+                if status["state"] == "armed" and time.monotonic() >= renew_after:
+                    try:
+                        client.lease_renew(lease, generation)
+                    except DeskWeaveError:
+                        status = client.emergency_status()
+                        if status["state"] != "locked":
+                            raise
+                    renew_after = time.monotonic() + 0.5
+                return status
+
+            automatic = os.environ.get("DESKWEAVE_MACOS_HOTKEY_TEST") == "ci"
+            if automatic:
+                self._send_macos_hotkey_from_test_window(emergency_status)
+            status = self._wait_for_hotkey_test(
+                emergency_status,
+                lambda item: item["state"] == "locked" and item["cleanup"] != "pending",
+                timeout=10 if automatic else 60,
+            )
+            self.assertEqual(status["cleanup"], "succeeded")
+            self.assertEqual(status["generation"], before_press["generation"] + 1)
+            after_press = client.desktop_capabilities()
+            self.assertEqual(
+                after_press["features"]["control.globalShortcut"]["state"], "available"
+            )
+            self.assertEqual(after_press["generation"], ready["generation"])
+            status = client.lease_status(lease)
+            self.assertEqual((status["state"], status["reason"]), ("released", "EMERGENCY_LOCKED"))
+            with self.assertRaises(DeskWeaveError) as rejected:
+                client.segment_submit(lease, generation, "after-hotkey", target, operation)
+            self.assertEqual(rejected.exception.code, "RESOURCE_DENIED")
+            require_foreground()
+        self.assertEqual(process.wait(timeout=5), 0)
 
     def test_cross_process_lease_exclusivity_pause_resume_segment_and_disconnect_release(self):
         engine_a = Engine(Workspace(self.root / "ws-a", create=True))
@@ -1139,6 +1358,52 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             engine_b.close()
             if process is not None:
                 self.assertEqual(process.wait(timeout=5), 0)
+
+
+class HotkeyWaitTests(unittest.TestCase):
+    def setUp(self):
+        self.wait_for = DesktopLeaseAgentIntegrationTests()._wait_for_hotkey_test
+
+    def test_accepts_match_before_deadline(self):
+        with (
+            patch.object(time, "monotonic", side_effect=(100, 104.99)),
+            patch.object(time, "sleep") as sleep,
+        ):
+            self.assertEqual(
+                self.wait_for(lambda: "ready", lambda value: value == "ready"), "ready"
+            )
+            sleep.assert_not_called()
+
+    def test_rejects_match_at_or_after_deadline(self):
+        for finished in (105, 106):
+            with (
+                self.subTest(finished=finished),
+                patch.object(time, "monotonic", side_effect=(100, finished)),
+                patch.object(time, "sleep") as sleep,
+            ):
+                with self.assertRaises(AssertionError):
+                    self.wait_for(lambda: "ready", lambda value: value == "ready")
+                sleep.assert_not_called()
+
+    def test_retries_until_match_before_deadline(self):
+        values = iter(("pending", "ready"))
+        with (
+            patch.object(time, "monotonic", side_effect=(100, 101, 104)),
+            patch.object(time, "sleep") as sleep,
+        ):
+            self.assertEqual(
+                self.wait_for(lambda: next(values), lambda value: value == "ready"), "ready"
+            )
+            sleep.assert_called_once_with(0.02)
+
+    def test_rejects_unmatched_value_at_deadline(self):
+        with (
+            patch.object(time, "monotonic", side_effect=(100, 105)),
+            patch.object(time, "sleep") as sleep,
+        ):
+            with self.assertRaises(AssertionError):
+                self.wait_for(lambda: "pending", lambda value: value == "ready")
+            sleep.assert_not_called()
 
 
 class MuxChannelRegressionTests(unittest.TestCase):

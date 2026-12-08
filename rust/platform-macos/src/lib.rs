@@ -10,6 +10,9 @@ use deskweave_platform_api::{
     TrajectoryVersion, UnimplementedPorts,
 };
 
+#[cfg(any(target_os = "macos", test))]
+mod emergency;
+
 pub const BACKEND_VERSION: &str = "0.1.0";
 const LIVE_SESSION_PROBE_TTL: Duration = Duration::from_millis(50);
 
@@ -278,7 +281,7 @@ pub fn build_capabilities(
             input_pointer_relative: input,
             input_keyboard: input,
             input_unicode_text: input,
-            control_global_shortcut: input,
+            control_global_shortcut: FeatureStatus::unimplemented(),
             control_focus_target: input,
         }
     };
@@ -316,7 +319,7 @@ fn build_backend_unavailable_capabilities(
 }
 
 struct TrackedMacOsState {
-    last_state: Option<MacOsProbeState>,
+    last_observation: Option<(MacOsProbeState, u64)>,
     generation: u64,
     invalidation_revision: u64,
     applied_invalidation_revision: u64,
@@ -642,6 +645,8 @@ pub struct MacOsBackend {
     native_probe_executor: NativeProbeExecutor,
     state: Mutex<TrackedMacOsState>,
     ports: UnimplementedPorts,
+    #[cfg(any(target_os = "macos", test))]
+    emergency: emergency::MacOsEmergency,
 }
 
 impl MacOsBackend {
@@ -696,12 +701,14 @@ impl MacOsBackend {
             session_cache: SessionProbeCache::disabled(),
             native_probe_executor,
             state: Mutex::new(TrackedMacOsState {
-                last_state: None,
+                last_observation: None,
                 generation: 1,
                 invalidation_revision: 0,
                 applied_invalidation_revision: 0,
             }),
             ports: UnimplementedPorts::new(PlatformOs::Macos),
+            #[cfg(any(target_os = "macos", test))]
+            emergency: emergency::MacOsEmergency::new(),
         }
     }
 
@@ -790,7 +797,7 @@ impl MacOsBackend {
     fn refresh_with_deadline(
         &self,
         probe: &ProbeDeadline,
-    ) -> Result<(MacOsProbeState, u64), PlatformError> {
+    ) -> Result<(MacOsProbeState, u64, FeatureStatus), PlatformError> {
         let _probe_guard = self.probe_gate.acquire(probe)?;
         loop {
             probe.check()?;
@@ -818,24 +825,34 @@ impl MacOsBackend {
                 continue;
             }
 
+            let (shortcut, revision) = self.shortcut_status();
+            let observation = (probed, revision);
             let invalidated = state.applied_invalidation_revision != seen_invalidation_revision;
-            match state.last_state {
-                None => {
-                    state.last_state = Some(probed);
-                }
-                Some(prev) if prev != probed || invalidated => {
-                    state.generation = state.generation.saturating_add(1).min(MAX_SAFE_INT);
-                    state.last_state = Some(probed);
-                }
-                Some(_) => {}
+            if state
+                .last_observation
+                .is_some_and(|previous| previous != observation || invalidated)
+            {
+                state.generation = state.generation.saturating_add(1).min(MAX_SAFE_INT);
             }
+            state.last_observation = Some(observation);
             state.applied_invalidation_revision = seen_invalidation_revision;
             // Do not replace a newer session observation committed after this refresh began.
             self.session_cache.record_if_revision(
                 seen_session_cache_revision,
                 probed.session.graphical_session,
             );
-            return Ok((probed, state.generation));
+            return Ok((probed, state.generation, shortcut));
+        }
+    }
+
+    fn shortcut_status(&self) -> (FeatureStatus, u64) {
+        #[cfg(any(target_os = "macos", test))]
+        {
+            self.emergency.shortcut_status()
+        }
+        #[cfg(not(any(target_os = "macos", test)))]
+        {
+            (FeatureStatus::unimplemented(), 0)
         }
     }
 }
@@ -858,10 +875,8 @@ impl DesktopSession for MacOsBackend {
     }
 
     fn capabilities(&self) -> CapabilitySnapshot {
-        match self.refresh_with_deadline(&ProbeDeadline::unlimited()) {
-            Ok((probed, generation)) => {
-                build_capabilities(self.arch, probed.session, probed.permissions, generation)
-            }
+        match self.capabilities_with_deadline(&ProbeDeadline::unlimited()) {
+            Ok(snapshot) => snapshot,
             Err(_) => {
                 let generation = self
                     .state
@@ -877,14 +892,14 @@ impl DesktopSession for MacOsBackend {
         &self,
         probe: &ProbeDeadline,
     ) -> Result<CapabilitySnapshot, PlatformError> {
-        let (probed, generation) = self.refresh_with_deadline(probe)?;
+        let (probed, generation, shortcut) = self.refresh_with_deadline(probe)?;
         probe.check()?;
-        Ok(build_capabilities(
-            self.arch,
-            probed.session,
-            probed.permissions,
-            generation,
-        ))
+        let mut snapshot =
+            build_capabilities(self.arch, probed.session, probed.permissions, generation);
+        if probed.session.graphical_session {
+            snapshot.features.control_global_shortcut = shortcut;
+        }
+        Ok(snapshot)
     }
 
     fn topology(&self) -> Result<DisplayTopology, PlatformError> {
@@ -952,7 +967,14 @@ impl DesktopSession for MacOsBackend {
     }
 
     fn emergency(&self) -> &dyn EmergencyControl {
-        &self.ports
+        #[cfg(any(target_os = "macos", test))]
+        {
+            &self.emergency
+        }
+        #[cfg(not(any(target_os = "macos", test)))]
+        {
+            &self.ports
+        }
     }
 
     fn credentials(&self) -> &dyn CredentialStore {

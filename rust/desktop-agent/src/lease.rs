@@ -2152,8 +2152,8 @@ impl LeaseCoordinator {
         probe_ctx.check()?;
         let expected_emg_gen = emergency.generation;
         let locked = self.enforce_emergency_lock_locked(&mut state, desktop);
-        let windows_hotkey = desktop.os() == PlatformOs::Windows;
-        if windows_hotkey {
+        let has_native_hotkey = matches!(desktop.os(), PlatformOs::Windows | PlatformOs::Macos);
+        if has_native_hotkey {
             state.require_input_readiness(desktop, &targets)?;
         }
         if locked
@@ -2168,7 +2168,7 @@ impl LeaseCoordinator {
         self.refresh_lease_expiry_locked(&mut state, desktop);
         let mut bound_fallbacks =
             collect_acquirable_target_fallbacks_locked(&state, &ctx.workspace_id, &targets)?;
-        if !windows_hotkey {
+        if !has_native_hotkey {
             state.require_input_readiness(desktop, &targets)?;
         }
 

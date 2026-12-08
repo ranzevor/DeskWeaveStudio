@@ -1306,8 +1306,7 @@ fn run_with_leases<S: SessionStream + 'static, L: SessionListener + 'static>(
         leases,
     });
     let hotkey = start_emergency_hotkey(&shared.config, &shared.leases);
-    let result = run_sessions(initial, initial_session, listener, &shared);
-    drop(hotkey);
+    let result = run_sessions_with_hotkey(initial, initial_session, listener, &shared, hotkey);
     shared.leases.drain_cleanups(shared.config.desktop.as_ref());
     result
 }
@@ -1340,6 +1339,34 @@ fn start_emergency_hotkey(
         .emergency()
         .listen_for_hotkey(&hotkey, on_event)
         .ok()
+}
+
+fn run_sessions_with_hotkey<S: SessionStream + 'static, L: SessionListener + 'static>(
+    initial: S,
+    initial_session: SessionContext,
+    listener: L,
+    shared: &Arc<Shared>,
+    hotkey: Option<Box<dyn EmergencyHotkeyListener>>,
+) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    if let Some(mut hotkey) = hotkey {
+        // AppKit owns the process's main thread; IPC and input work use the existing service path.
+        return thread::scope(|scope| {
+            let service = thread::Builder::new()
+                .name("deskweave-agent-ipc".to_owned())
+                .spawn_scoped(scope, move || {
+                    run_sessions(initial, initial_session, listener, shared)
+                })?;
+            hotkey.run_until(&|| service.is_finished() || shared.stop.is_triggered());
+            drop(hotkey);
+            service
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
+    }
+    let result = run_sessions(initial, initial_session, listener, shared);
+    drop(hotkey);
+    result
 }
 
 fn run_sessions<S: SessionStream + 'static, L: SessionListener + 'static>(

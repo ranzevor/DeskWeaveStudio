@@ -653,7 +653,10 @@ pub enum EmergencyHotkeyEvent {
 }
 
 /// Owns the native registration and event loop until dropped.
-pub trait EmergencyHotkeyListener: Send {}
+pub trait EmergencyHotkeyListener {
+    /// Run a caller-thread event loop on platforms that require one.
+    fn run_until(&mut self, _finished: &dyn Fn() -> bool) {}
+}
 
 /// Port 9: Independent emergency stop control & native global hotkey boundary.
 pub trait EmergencyControl: Send + Sync {

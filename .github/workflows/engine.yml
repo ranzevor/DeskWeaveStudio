@@ -62,6 +62,20 @@ jobs:
         run: uv run --locked ruff check python tests examples/engine
       - name: Check Python formatting
         run: uv run --locked ruff format --check python tests examples/engine
+      - name: Test macOS native emergency shortcut
+        if: runner.os == 'macOS'
+        env:
+          DESKWEAVE_MACOS_HOTKEY_TEST: ci
+        run: |
+          cargo test --locked -p deskweave-platform-macos --test native_hotkey
+          uv run --locked python -m unittest tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_macos_native_hotkey_reports_registration_conflict -v
+      - name: Test macOS emergency shortcut from another window
+        if: runner.os == 'macOS'
+        env:
+          DESKWEAVE_MACOS_HOTKEY_TEST: ci
+        run: >-
+          uv run --locked python -m unittest
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_macos_native_hotkey_stops_lease_from_another_window -v
       - name: Test Engine services
         run: uv run --locked python tools/test_engine.py
       - name: Run workspace example

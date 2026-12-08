@@ -37,7 +37,7 @@ Rust 工作空间位于 `rust/`，包含端口与格式模型 `platform-api`、�
 
 启动竞争与共享发现按原生用户和登录会话分组，不用工作空间、显示后端或安装版本分组。Windows 运行目录使用与 ACL 一致的登录 SID；Windows（命名 Mutex）、Linux（抽象域套接字）和 macOS（登录会话 Mach bootstrap 端口）均持有生命周期内不随文件或目录替换而分裂的非文件会话级所有权对象。Linux 准入要求 Engine 与 Agent 使用受信控制面的挂载和网络命名空间，且会话后端按真实登录会话与原生套接字选择，不单凭 `DISPLAY` 环境变量判定。受信控制面在同一桌面授权周期内固定所有权文件身份，不为被替换的文件签发启动或接入登记。后续 Engine 优先读取 `agent.json` 并通过 `ProcessBinding`、原生端点核验以及 Ed25519 `deskweave/agent-attach/v1` + 每次连接随机密钥 HMAC 双向认证共享接入同一 Agent（最多 32 个并发连接，未认证握手限时 10 秒）；就绪帧由服务端签发并认证绑定每次连接的 `session`，认证完成后控制帧预算提升为 1MiB 并接收标准 `requestEnvelope`（现已接入 `desktop.capabilities`、`desktop.topology`、`target.bind`、`lease.acquire`、`lease.renew`、`lease.release`、`lease.pause`、`lease.status`、`lease.resume`、`segment.submit`、`segment.status`、`emergency.stop`、`emergency.status`、`emergency.rearm` 与 `emergency.takeover.complete`，其余未实现方法返回 `METHOD_UNAVAILABLE`）。非法或未共享的第二个候选仍由会话级所有权对象以 `DESKTOP_BUSY` 阻断。父 Engine 在发布就绪后关闭继承的锁句柄，单个 Engine 退出不终止仍在为其他工作空间服务的共享 Agent；拥有活动租约的会话断开或心跳过期（2 秒单调时钟 TTL）时自动撤销该租约、释放其已登记按住输入并唤醒 FIFO 等待队列中的下一请求；最后一个已认证连接断开且经过空闲宽限（`idle_grace` 默认 2 秒，范围 0.05～300 秒）后，Agent 原子转入排空并正常退出，宽限期内的新接入取消退出。重启分配新 `epoch`，旧连接在失联、旧代次请求或所有权对象变化时关闭。
 
-M1 的四类后端提供只读会话和权限探测及能力查询。Windows 先行接入 `Ctrl+Alt+Pause`，在 Agent 的独立控制线程中触发急停、租约撤销和输入清理。原生快捷键与可信本地确认交互就绪后方可开放原生输入。原生输入、采集和录制驱动属于 M3。Engine 运行服务接入后将同步 Agent 急停状态。
+M1 的四类后端提供只读会话和权限探测及能力查询。Windows `Ctrl+Alt+Pause` 和 macOS `Ctrl+Alt+F12` 从独立的控制路径触发急停、租约撤销和输入清理。原生快捷键与可信本地确认交互就绪后方可开放原生输入。原生输入、采集和录制驱动属于 M3。Engine 运行服务接入后将同步 Agent 急停状态。
 
 在仓库根目录构建并验证：
 
@@ -55,6 +55,16 @@ macOS 测试构建后先用 `codesign --force --sign - target/agent-fixture/debu
 $env:DESKWEAVE_WINDOWS_HOTKEY_TEST = '1'
 $env:DESKWEAVE_AGENT_TEST_REQUIRED = '1'
 uv run --frozen python -m unittest tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_native_hotkey_stops_lease_from_another_window -v
+```
+
+macOS CI 检查真实的快捷键注册冲突，并向 AppKit 的本进程事件队列投递已注册的热键事件，验证系统事件循环将其交给急停监听器。跨窗口用例通过 System Events 在专用测试窗口位于前台时发送 Control、Option 和 F12，检查后台 Agent 锁定、清理合成租约并拒绝旧输入段。
+
+在交互式 macOS 桌面构建并按上方说明签名测试 Agent 后，也可以手动运行跨窗口用例。确认 `Ctrl+Alt+F12` 可注册。测试窗口显示按键提示后，将窗口保持在前台并按 Control、Option 和 F12。将顶排用作媒体键的键盘需同时按 Fn 以发送 F12。
+
+```bash
+DESKWEAVE_MACOS_HOTKEY_TEST=manual DESKWEAVE_AGENT_TEST_REQUIRED=1 \
+  uv run --frozen python -m unittest \
+  tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_macos_native_hotkey_stops_lease_from_another_window -v
 ```
 
 ## 测试时钟
