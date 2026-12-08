@@ -79,6 +79,8 @@ XTEST 自带的 delay 会阻塞同一连接的后续请求，不能替代独立�
 
 X11 会话使用其当前授权，不以 root 运行 Studio。XWayland 连接的支持范围限于其可访问的窗口与输入。
 
+Agent 在独立控制线程使用当前本地 X11 会话的授权连接，在各屏幕的根窗口注册 `Ctrl+Alt+Pause`。快捷键按服务器的键盘映射识别 Ctrl、Alt 和 Pause，并支持 Caps Lock 等独立锁定修饰键。X11 会话或连接失效时撤销就绪并锁定急停，恢复后重新登记快捷键，急停保持锁定。Wayland 会话继续由相应的 Wayland 后端识别。 [X11 被动按键抓取](https://xorg.freedesktop.org/archive/X11R7.5/doc/man/man3/XUngrabKey.3.html)
+
 ## Linux Wayland 后端
 
 屏幕采集通过 ScreenCast Portal 选择来源，再使用 PipeWire 读取帧。输入控制通过 RemoteDesktop Portal 的系统选择/授权和 ConnectToEIS 建立 libei sender；当前官方接口推荐 EIS，建立 EIS 后不能同时使用同一会话的 Notify* 路径。依据 [RemoteDesktop](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html)及 [ScreenCast](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html)的 mapping_id 关联图像流和输入区域，不能按数组次序或相同宽高猜测对应关系。

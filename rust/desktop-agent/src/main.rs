@@ -206,11 +206,14 @@ fn run() -> io::Result<()> {
         workspace_id: registration.workspace_id,
     };
     // Test-authority clients only reserve a system shortcut in the explicit native fixture.
-    let native_emergency_hotkey = cfg!(any(windows, target_os = "macos"))
-        && (!cfg!(feature = "test-authority")
-            || std::env::args_os()
-                .nth(1)
-                .is_some_and(|arg| arg == "--test-native-emergency-hotkey"));
+    let allow_native_hotkey = !cfg!(feature = "test-authority")
+        || std::env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "--test-native-emergency-hotkey");
+    let native_emergency_hotkey = allow_native_hotkey
+        && (cfg!(any(windows, target_os = "macos"))
+            || cfg!(target_os = "linux")
+                && desktop.backend() == deskweave_platform_api::BackendKind::LinuxX11);
     let config = ServerConfig {
         agent_epoch: bootstrap.agent_epoch.clone(),
         scope: registration.scope,

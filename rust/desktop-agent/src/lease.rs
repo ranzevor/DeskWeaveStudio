@@ -2152,7 +2152,8 @@ impl LeaseCoordinator {
         probe_ctx.check()?;
         let expected_emg_gen = emergency.generation;
         let locked = self.enforce_emergency_lock_locked(&mut state, desktop);
-        let has_native_hotkey = matches!(desktop.os(), PlatformOs::Windows | PlatformOs::Macos);
+        let has_native_hotkey = matches!(desktop.os(), PlatformOs::Windows | PlatformOs::Macos)
+            || desktop.emergency().native_hotkey_selected();
         if has_native_hotkey {
             state.require_input_readiness(desktop, &targets)?;
         }

@@ -252,6 +252,27 @@ class PlatformContractTests(unittest.TestCase):
 
         x11_clean = agent._sanitize_linux_session_env({"XDG_SESSION_TYPE": "x11", "DISPLAY": ":0"})
         self.assertEqual(x11_clean, {"XDG_SESSION_TYPE": "x11", "DISPLAY": ":0"})
+        authority = "/run/user/1000/desktop authority"
+        self.assertEqual(
+            agent._sanitize_linux_session_env(
+                {"DISPLAY": ":0", "XAUTHORITY": authority, "HOME": "/home/test"}
+            ),
+            {"DISPLAY": ":0", "XAUTHORITY": authority},
+        )
+        self.assertEqual(
+            agent._sanitize_linux_session_env({"DISPLAY": ":0", "HOME": "/home/test"}),
+            {"DISPLAY": ":0", "HOME": "/home/test"},
+        )
+        self.assertEqual(
+            agent._sanitize_linux_session_env({"DISPLAY": ":0", "XAUTHORITY": "/tmp/../invalid"}),
+            {"DISPLAY": ":0"},
+        )
+        self.assertEqual(
+            agent._sanitize_linux_session_env(
+                {"DISPLAY": "remote-host:0", "XAUTHORITY": authority}
+            ),
+            {},
+        )
 
         # Valid multi-address D-Bus lists preserve safe unix:path entries in order.
         multi_dbus = agent._sanitize_linux_session_env(

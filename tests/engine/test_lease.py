@@ -41,6 +41,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 _CONTROL_EXAMPLES = _ROOT / "examples" / "control"
 _MESSAGE_EXAMPLES = _ROOT / "examples" / "messages"
 _INVALID_EXAMPLES = _ROOT / "examples" / "invalid"
+_X11_HOTKEY_TEST = sys.platform == "linux" and os.environ.get("DESKWEAVE_X11_HOTKEY_TEST") == "1"
 
 
 def _load_control(name: str) -> dict:
@@ -487,6 +488,160 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
     @staticmethod
     def _native_shortcut_status(client):
         return client.desktop_capabilities()["features"]["control.globalShortcut"]
+
+    def _isolated_x11_display(self):
+        from tests.engine.x11_hotkey_fixture import XvfbDisplay, write_authority
+
+        authority = self.root / "X11 test authority"
+        write_authority(authority)
+        server = XvfbDisplay(authority)
+        self.stack.callback(server.stop)
+        server.start()
+        self.stack.enter_context(
+            patch.dict(
+                os.environ,
+                {
+                    "DISPLAY": server.display,
+                    "XAUTHORITY": str(authority),
+                    "XDG_SESSION_TYPE": "x11",
+                    "WAYLAND_DISPLAY": "",
+                },
+            )
+        )
+        return server
+
+    def _x11_hotkey_ready(self, client):
+        capabilities = self._wait_for_hotkey_test(
+            client.desktop_capabilities,
+            lambda caps: caps["features"]["control.globalShortcut"]["state"] == "available",
+        )
+        self.assertEqual(capabilities["backend"], "linux-x11")
+        return capabilities
+
+    def _x11_hotkey_lease(self, client):
+        target = client.target_bind("test-grant-win-a")["targetToken"]
+        acquired = client.lease_acquire("x11-hotkey", [target], wait_ms=0)
+        lease, generation = acquired["leaseId"], acquired["generation"]
+        operation = {
+            "id": "hold-shift",
+            "title": "合成按键",
+            "action": "keyboard.down",
+            "params": {"target": "main", "key": "ShiftLeft"},
+            "on": {},
+        }
+        result = client.segment_submit(lease, generation, "before-hotkey", target, operation)
+        self.assertEqual(result["state"], "sent")
+        return lease, generation, target, operation
+
+    def _assert_x11_emergency_lease(self, client, lease_info, emergency_generation):
+        status = self._wait_for_hotkey_test(
+            client.emergency_status,
+            lambda item: item["state"] == "locked" and item["cleanup"] == "succeeded",
+        )
+        self.assertEqual(status["generation"], emergency_generation + 1)
+        lease, generation, target, operation = lease_info
+        terminal = client.lease_status(lease)
+        self.assertEqual((terminal["state"], terminal["reason"]), ("released", "EMERGENCY_LOCKED"))
+        with self.assertRaises(DeskWeaveError) as rejected:
+            client.segment_submit(lease, generation, "after-hotkey", target, operation)
+        self.assertEqual(rejected.exception.code, "RESOURCE_DENIED")
+        return status
+
+    @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归使用独立的 Xvfb 显示。")
+    def test_x11_native_hotkey_stops_lease_from_another_window(self):
+        display = self._isolated_x11_display()
+        with (
+            display.connect() as front,
+            self._start_native_hotkey_agent("x11-hotkey-foreground") as client,
+        ):
+            self.assertNotEqual(client.pid, os.getpid())
+            window = front.focus_window()
+            ready = self._x11_hotkey_ready(client)
+            lease = self._x11_hotkey_lease(client)
+            before = client.emergency_status()
+            self.assertEqual(before["state"], "armed")
+            self.assertEqual(front.focused_window(), window)
+            front.press_shortcut(caps_lock=True)
+            self._assert_x11_emergency_lease(client, lease, before["generation"])
+            after = client.desktop_capabilities()
+            self.assertEqual(after["features"]["control.globalShortcut"]["state"], "available")
+            self.assertEqual(after["generation"], ready["generation"])
+            self.assertEqual(front.focused_window(), window)
+
+    @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归使用独立的 Xvfb 显示。")
+    def test_x11_native_hotkey_conflict_blocks_admission_until_released(self):
+        display = self._isolated_x11_display()
+        with ExitStack() as fixtures:
+            with display.connect() as occupied:
+                occupied.reserve_shortcut()
+                client = fixtures.enter_context(
+                    self._start_native_hotkey_agent("x11-hotkey-conflict")
+                )
+                denied = self._wait_for_hotkey_test(
+                    lambda: self._native_shortcut_status(client),
+                    lambda item: item["state"] == "denied",
+                )
+                self.assertEqual(denied["reason"], "BACKEND_UNAVAILABLE")
+                with self.assertRaises(DeskWeaveError) as blocked:
+                    client.lease_acquire("conflict", ["unbound-native-target"], wait_ms=0)
+                self.assertEqual(blocked.exception.code, "RESOURCE_DENIED")
+                self.assertIn("Ctrl+Alt+Pause 已被占用", str(blocked.exception))
+            self._x11_hotkey_ready(client)
+            self.assertEqual(client.emergency_status()["state"], "armed")
+
+    @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归使用独立的 Xvfb 显示。")
+    def test_x11_native_hotkey_disconnect_revokes_lease_and_restores_only_shortcut(self):
+        display = self._isolated_x11_display()
+        with self._start_native_hotkey_agent("x11-hotkey-disconnect") as client:
+            ready = self._x11_hotkey_ready(client)
+            lease = self._x11_hotkey_lease(client)
+            before = client.emergency_status()
+            display.stop()
+            locked = self._assert_x11_emergency_lease(client, lease, before["generation"])
+            lost = client.desktop_capabilities()
+            self.assertGreater(lost["generation"], ready["generation"])
+            shortcut = lost["features"]["control.globalShortcut"]
+            self.assertEqual(
+                (shortcut["state"], shortcut["reason"]), ("sessionUnavailable", "SESSION_INACTIVE")
+            )
+            with self.assertRaises(DeskWeaveError) as blocked:
+                client.lease_acquire("disconnect", ["unbound-native-target"], wait_ms=0)
+            self.assertEqual(blocked.exception.code, "SESSION_UNAVAILABLE")
+
+            display.start()
+            restored = self._x11_hotkey_ready(client)
+            self.assertGreater(restored["generation"], lost["generation"])
+            self.assertEqual(client.emergency_status(), locked)
+            with self.assertRaises(DeskWeaveError) as still_locked:
+                client.lease_acquire("restored", [lease[2]], wait_ms=0)
+            self.assertEqual(still_locked.exception.code, "RESOURCE_DENIED")
+            with display.connect() as front:
+                front.focus_window()
+                front.press_shortcut()
+                self._wait_for_hotkey_test(
+                    client.emergency_status,
+                    lambda item: item["generation"] == locked["generation"] + 1,
+                )
+
+    @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归使用独立的 Xvfb 显示。")
+    def test_x11_native_hotkey_reports_session_authorization_failure(self):
+        from tests.engine.x11_hotkey_fixture import write_authority
+
+        self._isolated_x11_display()
+        wrong_authority = self.root / "wrong authority"
+        write_authority(wrong_authority)
+        with (
+            patch.dict(os.environ, {"XAUTHORITY": str(wrong_authority)}),
+            self._start_native_hotkey_agent("x11-hotkey-authorization") as client,
+        ):
+            denied = self._wait_for_hotkey_test(
+                lambda: self._native_shortcut_status(client), lambda item: item["state"] == "denied"
+            )
+            self.assertEqual(denied["reason"], "PERMISSION_DENIED")
+            with self.assertRaises(DeskWeaveError) as blocked:
+                client.lease_acquire("authorization", ["unbound-native-target"], wait_ms=0)
+            self.assertEqual(blocked.exception.code, "RESOURCE_DENIED")
+            self.assertIn("X11 会话授权失败", str(blocked.exception))
 
     @unittest.skipUnless(
         sys.platform == "win32" and os.environ.get("DESKWEAVE_WINDOWS_HOTKEY_TEST") == "1",

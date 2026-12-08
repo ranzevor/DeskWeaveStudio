@@ -273,6 +273,16 @@ def _sanitize_linux_session_env(environ) -> dict[str, str]:
     display = environ.get("DISPLAY")
     if type(display) is str and "\x00" not in display and _is_local_x11_display(display):
         result["DISPLAY"] = display.strip()
+        name = "XAUTHORITY" if "XAUTHORITY" in environ else "HOME"
+        path = environ.get(name)
+        if (
+            type(path) is str
+            and 1 <= len(path) <= 4096
+            and path.startswith("/")
+            and "\x00" not in path
+            and ".." not in path.split("/")
+        ):
+            result[name] = path
     return result
 
 
