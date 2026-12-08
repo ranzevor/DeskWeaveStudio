@@ -709,8 +709,37 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         finally:
             self.assertEqual(carbon.UnregisterEventHotKey(hotkey), 0)
 
+    def _send_macos_hotkey_from_test_window(self, read_status):
+        script = f"""
+            tell application "System Events"
+                set activePid to unix id of first application process whose frontmost is true
+                if activePid is not {os.getpid()} then error "DeskWeave test window lost foreground"
+                key code 111 using {{control down, option down}}
+            end tell
+        """
+        with subprocess.Popen(
+            ["/usr/bin/osascript", "-e", script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as sender:
+            deadline = time.monotonic() + 10
+            try:
+                while sender.poll() is None:
+                    self.assertLess(
+                        time.monotonic(), deadline, "System Events 未在时限内完成按键。"
+                    )
+                    read_status()
+                    time.sleep(0.02)
+                _, error = sender.communicate()
+                self.assertEqual(sender.returncode, 0, error)
+            finally:
+                if sender.poll() is None:
+                    sender.kill()
+
     @unittest.skipUnless(
-        sys.platform == "darwin" and os.environ.get("DESKWEAVE_MACOS_HOTKEY_TEST") == "manual",
+        sys.platform == "darwin"
+        and os.environ.get("DESKWEAVE_MACOS_HOTKEY_TEST") in {"ci", "manual"},
         "此回归需要专用前台 macOS 测试窗口。",
     )
     def test_macos_native_hotkey_stops_lease_from_another_window(self):
@@ -793,10 +822,13 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                     renew_after = time.monotonic() + 0.5
                 return status
 
+            automatic = os.environ.get("DESKWEAVE_MACOS_HOTKEY_TEST") == "ci"
+            if automatic:
+                self._send_macos_hotkey_from_test_window(emergency_status)
             status = self._wait_for_hotkey_test(
                 emergency_status,
                 lambda item: item["state"] == "locked" and item["cleanup"] != "pending",
-                timeout=60,
+                timeout=10 if automatic else 60,
             )
             self.assertEqual(status["cleanup"], "succeeded")
             self.assertEqual(status["generation"], before_press["generation"] + 1)
