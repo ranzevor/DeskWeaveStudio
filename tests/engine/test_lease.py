@@ -724,15 +724,15 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             text=True,
         ) as sender:
             deadline = time.monotonic() + 10
+            timeout_message = "未在时限内确认 System Events 按键。"
             try:
                 while sender.poll() is None:
-                    self.assertLess(
-                        time.monotonic(), deadline, "System Events 未在时限内完成按键。"
-                    )
+                    self.assertLess(time.monotonic(), deadline, timeout_message)
                     read_status()
                     time.sleep(0.02)
                 _, error = sender.communicate()
                 self.assertEqual(sender.returncode, 0, error)
+                self.assertLess(time.monotonic(), deadline, timeout_message)
             finally:
                 if sender.poll() is None:
                     sender.kill()
@@ -801,16 +801,24 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             result = client.segment_submit(lease, generation, "before-hotkey", target, operation)
             self.assertEqual(result["state"], "sent")
 
+            foreground_lost = threading.Event()
             self.assertEqual(foreground_pid(), os.getpid())
+            window.bind("<Deactivate>", lambda _: foreground_lost.set(), add="+")
+
+            def require_foreground():
+                self.assertEqual(foreground_pid(), os.getpid())
+                self.assertFalse(foreground_lost.is_set(), "急停验证期间测试窗口离开了前台。")
+
             before_press = client.emergency_status()
             self.assertEqual(before_press["state"], "armed")
+            require_foreground()
             text.set("请在此测试窗口处于前台时按 Control + Option + F12")
 
             renew_after = time.monotonic() + 0.5
 
             def emergency_status():
                 nonlocal renew_after
-                self.assertEqual(foreground_pid(), os.getpid())
+                require_foreground()
                 status = client.emergency_status()
                 if status["state"] == "armed" and time.monotonic() >= renew_after:
                     try:
@@ -842,6 +850,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             with self.assertRaises(DeskWeaveError) as rejected:
                 client.segment_submit(lease, generation, "after-hotkey", target, operation)
             self.assertEqual(rejected.exception.code, "RESOURCE_DENIED")
+            require_foreground()
         self.assertEqual(process.wait(timeout=5), 0)
 
     def test_cross_process_lease_exclusivity_pause_resume_segment_and_disconnect_release(self):

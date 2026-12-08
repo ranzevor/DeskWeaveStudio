@@ -64,7 +64,6 @@ macOS CI 检查真实的快捷键注册冲突，并向 AppKit 的本进程事件
 ```bash
 DESKWEAVE_MACOS_HOTKEY_TEST=manual DESKWEAVE_AGENT_TEST_REQUIRED=1 \
   uv run --frozen python -m unittest \
-  tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_macos_native_hotkey_reports_registration_conflict \
   tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_macos_native_hotkey_stops_lease_from_another_window -v
 ```
 
