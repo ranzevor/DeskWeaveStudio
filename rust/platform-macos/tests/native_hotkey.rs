@@ -55,10 +55,27 @@ mod macos {
             data: *const c_void,
         ) -> i32;
         fn PostEventToQueue(queue: *mut c_void, event: *mut c_void, priority: i16) -> i32;
+        fn IsEventInQueue(queue: *mut c_void, event: *mut c_void) -> u8;
         fn ReleaseEvent(event: *mut c_void);
     }
 
-    fn post_hotkey(kind: u32, id: u32) -> Result<(), i32> {
+    struct QueuedEvent(*mut c_void);
+
+    impl QueuedEvent {
+        fn is_pending(&self) -> bool {
+            // SAFETY: The test owns a reference to the event and runs on the queue's main thread.
+            unsafe { IsEventInQueue(GetMainEventQueue(), self.0) != 0 }
+        }
+    }
+
+    impl Drop for QueuedEvent {
+        fn drop(&mut self) {
+            // SAFETY: This releases the reference returned by CreateEvent.
+            unsafe { ReleaseEvent(self.0) };
+        }
+    }
+
+    fn post_hotkey(kind: u32, id: u32) -> Result<QueuedEvent, i32> {
         // The Agent's first registration uses signature DsWE and ID 1.
         let hotkey = HotkeyId {
             signature: u32::from_be_bytes(*b"DsWE"),
@@ -78,37 +95,32 @@ mod macos {
             if created != 0 {
                 return Err(created);
             }
+            let event = QueuedEvent(event);
             let target = GetApplicationEventTarget();
             let direct_object = SetEventParameter(
-                event,
+                event.0,
                 DIRECT_OBJECT,
                 HOTKEY_ID_TYPE,
                 size_of::<HotkeyId>(),
                 (&raw const hotkey).cast(),
             );
-            let result = if direct_object == 0 {
-                let destination = SetEventParameter(
-                    event,
-                    POST_TARGET,
-                    EVENT_TARGET_TYPE,
-                    size_of::<*mut c_void>(),
-                    (&raw const target).cast(),
-                );
-                if destination == 0 {
-                    PostEventToQueue(GetMainEventQueue(), event, STANDARD_PRIORITY)
-                } else {
-                    destination
-                }
-            } else {
-                direct_object
-            };
-            // On success, the queue owns its own reference to the event.
-            ReleaseEvent(event);
-            if result != 0 {
-                return Err(result);
+            if direct_object != 0 {
+                return Err(direct_object);
             }
+            let destination = SetEventParameter(
+                event.0,
+                POST_TARGET,
+                EVENT_TARGET_TYPE,
+                size_of::<*mut c_void>(),
+                (&raw const target).cast(),
+            );
+            if destination != 0 {
+                return Err(destination);
+            }
+            let result = PostEventToQueue(GetMainEventQueue(), event.0, STANDARD_PRIORITY);
+            // The queue retains a separate reference on success.
+            if result == 0 { Ok(event) } else { Err(result) }
         }
-        Ok(())
     }
 
     pub(super) fn run() {
@@ -130,37 +142,40 @@ mod macos {
             .expect("could not start the native macOS hotkey listener");
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        let post_registered_at = Cell::new(None);
-        let registered_event_posted = Cell::new(false);
+        listener.run_until(&|| emergency.require_hotkey().is_ok() || Instant::now() >= deadline);
+        emergency
+            .require_hotkey()
+            .expect("the native hotkey did not register in time");
+
+        let unregistered =
+            post_hotkey(HOTKEY_PRESSED, 0).expect("could not post an unregistered hotkey");
+        assert!(
+            unregistered.is_pending(),
+            "the unregistered hotkey did not enter the queue"
+        );
+        let drained = Cell::new(false);
         listener.run_until(&|| {
-            let now = Instant::now();
-            let observed = presses.load(Ordering::Relaxed);
-            if registered_event_posted.get() {
-                return observed > 0 || now >= deadline;
-            }
-            assert_eq!(observed, 0, "AppKit dispatched the unregistered hotkey");
-            if now >= deadline {
+            if drained.get() || Instant::now() >= deadline {
                 return true;
             }
-            match post_registered_at.get() {
-                None if emergency.require_hotkey().is_ok() => {
-                    post_hotkey(HOTKEY_PRESSED, 0).expect("could not post an unregistered hotkey");
-                    post_registered_at.set(Some(now + Duration::from_millis(200)));
-                }
-                Some(at) if now >= at => {
-                    post_hotkey(HOTKEY_PRESSED, 1).expect("could not post the registered hotkey");
-                    post_hotkey(HOTKEY_RELEASED, 1).expect("could not post the hotkey release");
-                    registered_event_posted.set(true);
-                }
-                _ => {}
-            }
+            // Let the listener sample once after AppKit removes the event.
+            drained.set(!unregistered.is_pending());
             false
         });
         assert!(
-            registered_event_posted.get(),
-            "the native hotkey did not register in time: {:?}",
-            emergency.require_hotkey()
+            drained.get(),
+            "AppKit did not dequeue the unregistered hotkey"
         );
+        assert_eq!(
+            presses.load(Ordering::Relaxed),
+            0,
+            "the listener accepted the unregistered hotkey"
+        );
+
+        let _pressed =
+            post_hotkey(HOTKEY_PRESSED, 1).expect("could not post the registered hotkey");
+        let _released = post_hotkey(HOTKEY_RELEASED, 1).expect("could not post the hotkey release");
+        listener.run_until(&|| presses.load(Ordering::Relaxed) > 0 || Instant::now() >= deadline);
         assert_eq!(
             presses.load(Ordering::Relaxed),
             1,

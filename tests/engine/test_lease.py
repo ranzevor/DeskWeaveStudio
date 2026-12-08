@@ -755,9 +755,9 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         with self._start_native_hotkey_agent("macos-hotkey-foreground") as client:
             process = client._process
             self.assertNotEqual(client.pid, os.getpid())
-            self._wait_for_hotkey_test(
-                lambda: self._native_shortcut_status(client),
-                lambda item: item["state"] == "available",
+            ready = self._wait_for_hotkey_test(
+                client.desktop_capabilities,
+                lambda caps: caps["features"]["control.globalShortcut"]["state"] == "available",
             )
             target = client.target_bind("test-grant-win-a")["targetToken"]
             acquired = client.lease_acquire("macos-hotkey", [target], wait_ms=0)
@@ -773,6 +773,8 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             self.assertEqual(result["state"], "sent")
 
             self.assertEqual(foreground_pid(), os.getpid())
+            before_press = client.emergency_status()
+            self.assertEqual(before_press["state"], "armed")
             text.set("请在此测试窗口处于前台时按 Control + Option + F12")
 
             renew_after = time.monotonic() + 0.5
@@ -797,6 +799,12 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                 timeout=60,
             )
             self.assertEqual(status["cleanup"], "succeeded")
+            self.assertEqual(status["generation"], before_press["generation"] + 1)
+            after_press = client.desktop_capabilities()
+            self.assertEqual(
+                after_press["features"]["control.globalShortcut"]["state"], "available"
+            )
+            self.assertEqual(after_press["generation"], ready["generation"])
             status = client.lease_status(lease)
             self.assertEqual((status["state"], status["reason"]), ("released", "EMERGENCY_LOCKED"))
             with self.assertRaises(DeskWeaveError) as rejected:
