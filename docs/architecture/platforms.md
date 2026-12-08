@@ -79,7 +79,7 @@ XTEST 自带的 delay 会阻塞同一连接的后续请求，不能替代独立�
 
 X11 会话使用其当前授权，不以 root 运行 Studio。XWayland 连接的支持范围限于其可访问的窗口与输入。
 
-Agent 在独立控制线程使用当前本地 X11 会话的授权连接，在各屏幕的根窗口注册 `Ctrl+Alt+Pause`。快捷键按服务器的键盘映射识别 Ctrl、Alt 和 Pause，并支持 Caps Lock 等独立锁定修饰键。X11 会话或连接失效时撤销就绪并锁定急停，恢复后重新登记快捷键，急停保持锁定。Wayland 会话继续由相应的 Wayland 后端识别。 [X11 被动按键抓取](https://xorg.freedesktop.org/archive/X11R7.5/doc/man/man3/XUngrabKey.3.html)
+Agent 在独立控制线程连接当前本地 X11 会话，在各屏幕的根窗口注册 `Ctrl+Alt+Pause`。使用 X11 授权前核对 Unix 套接字对端属于登录用户或系统 X 服务器。快捷键按服务器的键盘映射识别 Ctrl、Alt 和 Pause，并支持 Caps Lock 等独立锁定修饰键。XInput 2.1 或更高版本同时提供其他客户端主动抓取键盘时所需的按键事件，Agent 只使用急停组合所需的按键状态。X11 会话或连接失效时撤销就绪并锁定急停，恢复后重新登记快捷键，急停保持锁定。 [X11 被动按键抓取](https://xorg.freedesktop.org/archive/X11R7.5/doc/man/man3/XUngrabKey.3.html) · [XInput 2 协议](https://cgit.freedesktop.org/xorg/proto/inputproto/tree/XI2proto.txt?id=617c4a2db48e98d06f728fa6b8caa18fbbfb66fc)
 
 ## Linux Wayland 后端
 

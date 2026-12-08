@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use deskweave_platform_api::{
     BackendKind, CapabilitySnapshot, CaptureSource, CredentialStore, DesktopSession,
@@ -55,6 +55,7 @@ pub struct SocketEndpointId {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LinuxSessionFacts {
     pub logind_session_type: Option<String>,
+    pub logind_session_id: Option<String>,
     pub logind_session_active: Option<bool>,
     pub xdg_session_type: Option<String>,
     pub wayland_display: Option<String>,
@@ -583,6 +584,7 @@ pub fn probe_linux_session_facts_with_mode_and_deadline(
     let wayland_backend_mode = override_mode.unwrap_or_else(WaylandBackendMode::from_env);
 
     Ok(LinuxSessionFacts {
+        logind_session_id: session_id.filter(|_| logind_session_type.is_some()),
         logind_session_type,
         logind_session_active,
         xdg_session_type,
@@ -1211,8 +1213,11 @@ impl EffectiveLinuxSessionState {
         x11_shortcut: None,
     };
 
-    fn from_facts(facts: &LinuxSessionFacts, emergency: &X11Emergency) -> Self {
-        let selection = select_linux_session(facts);
+    fn from_facts(
+        selection: SelectedLinuxBackend,
+        facts: &LinuxSessionFacts,
+        x11_shortcut: (FeatureStatus, u64),
+    ) -> Self {
         match selection {
             SelectedLinuxBackend::WaylandCompositor { .. } => Self {
                 selection,
@@ -1236,7 +1241,7 @@ impl EffectiveLinuxSessionState {
                 compositor_endpoint: None,
                 portal_endpoint: None,
                 x11_endpoint: facts.x11_endpoint,
-                x11_shortcut: Some(emergency.shortcut_status(x11_hotkey_display(facts, selection))),
+                x11_shortcut: Some(x11_shortcut),
             },
             SelectedLinuxBackend::Inactive => Self::INACTIVE,
         }
@@ -1260,6 +1265,22 @@ fn x11_hotkey_display(
             ctime_nsec: endpoint.ctime_nsec,
         },
     )
+}
+
+fn preserve_x11_logind_binding(bound_session: &OnceLock<String>, facts: &mut LinuxSessionFacts) {
+    if facts.logind_session_type.as_deref() == Some("x11")
+        && let Some(session) = &facts.logind_session_id
+    {
+        bound_session.get_or_init(|| session.clone());
+    }
+    if let Some(bound) = bound_session.get()
+        && facts.logind_session_id.as_ref() != Some(bound)
+    {
+        facts.logind_session_active = Some(false);
+        facts
+            .logind_session_type
+            .get_or_insert_with(|| "x11".to_owned());
+    }
 }
 
 type LinuxFactsProbeFn =
@@ -1302,7 +1323,13 @@ impl LinuxDesktopSession {
         + Sync
         + 'static,
     ) -> Self {
-        let probe: LinuxFactsProbeFn = Arc::new(probe);
+        let bound_x11_session = OnceLock::new();
+        let probe: LinuxFactsProbeFn = Arc::new(move |deadline| {
+            let mut facts = probe(deadline)?;
+            deadline.check()?;
+            preserve_x11_logind_binding(&bound_x11_session, &mut facts);
+            Ok(facts)
+        });
         let session_probe = Arc::clone(&probe);
         Self {
             arch,
@@ -1325,10 +1352,14 @@ impl LinuxDesktopSession {
         probe: &ProbeDeadline,
     ) -> Result<(EffectiveLinuxSessionState, u64), PlatformError> {
         self.tracker.refresh_with_deadline(probe, &|p| {
+            let sequence = self.emergency.begin_session_probe();
             let facts = (self.probe)(p)?;
+            let selection = select_linux_session(&facts);
+            let shortcut = self
+                .emergency
+                .observe_shortcut(sequence, x11_hotkey_display(&facts, selection));
             Ok(EffectiveLinuxSessionState::from_facts(
-                &facts,
-                &self.emergency,
+                selection, &facts, shortcut,
             ))
         })
     }
@@ -1923,6 +1954,44 @@ mod tests {
         }
         assert!(resolve_portal_bus_available(None, |_| false, || true));
         assert!(!resolve_portal_bus_available(None, |_| true, || false));
+    }
+
+    #[test]
+    fn a_bound_x11_login_session_cannot_fall_back_to_the_original_environment() {
+        let binding = OnceLock::new();
+        let environment = LinuxSessionFacts {
+            xdg_session_type: Some("x11".to_owned()),
+            x11_display: Some(":0".to_owned()),
+            x11_socket_present: true,
+            ..Default::default()
+        };
+        let active = SelectedLinuxBackend::X11 { active: true };
+        let inactive = SelectedLinuxBackend::X11 { active: false };
+        let mut unmanaged = environment.clone();
+        preserve_x11_logind_binding(&binding, &mut unmanaged);
+        assert_eq!(select_linux_session(&unmanaged), active);
+
+        let original = LinuxSessionFacts {
+            logind_session_type: Some("x11".to_owned()),
+            logind_session_id: Some("original".to_owned()),
+            logind_session_active: Some(true),
+            ..environment.clone()
+        };
+        for (mut sample, expected) in [
+            (original.clone(), active),
+            (environment, inactive),
+            (
+                LinuxSessionFacts {
+                    logind_session_id: Some("replacement".to_owned()),
+                    ..original.clone()
+                },
+                inactive,
+            ),
+            (original, active),
+        ] {
+            preserve_x11_logind_binding(&binding, &mut sample);
+            assert_eq!(select_linux_session(&sample), expected);
+        }
     }
 
     #[test]

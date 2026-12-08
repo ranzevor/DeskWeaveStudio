@@ -547,12 +547,12 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         self.assertEqual(rejected.exception.code, "RESOURCE_DENIED")
         return status
 
-    @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归使用独立的 Xvfb 显示。")
-    def test_x11_native_hotkey_stops_lease_from_another_window(self):
+    def _assert_x11_hotkey_in_foreground(self, *, grab_keyboard):
         display = self._isolated_x11_display()
         with (
             display.connect() as front,
             self._start_native_hotkey_agent("x11-hotkey-foreground") as client,
+            ExitStack() as keyboard,
         ):
             self.assertNotEqual(client.pid, os.getpid())
             window = front.focus_window()
@@ -561,12 +561,22 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             before = client.emergency_status()
             self.assertEqual(before["state"], "armed")
             self.assertEqual(front.focused_window(), window)
+            if grab_keyboard:
+                keyboard.enter_context(front.grab_keyboard(window))
             front.press_shortcut(caps_lock=True)
             self._assert_x11_emergency_lease(client, lease, before["generation"])
             after = client.desktop_capabilities()
             self.assertEqual(after["features"]["control.globalShortcut"]["state"], "available")
             self.assertEqual(after["generation"], ready["generation"])
             self.assertEqual(front.focused_window(), window)
+
+    @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归使用独立的 Xvfb 显示。")
+    def test_x11_native_hotkey_stops_lease_from_another_window(self):
+        self._assert_x11_hotkey_in_foreground(grab_keyboard=False)
+
+    @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归使用独立的 Xvfb 显示。")
+    def test_x11_native_hotkey_stops_lease_during_foreground_keyboard_grab(self):
+        self._assert_x11_hotkey_in_foreground(grab_keyboard=True)
 
     @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归使用独立的 Xvfb 显示。")
     def test_x11_native_hotkey_conflict_blocks_admission_until_released(self):
@@ -630,18 +640,25 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         self._isolated_x11_display()
         wrong_authority = self.root / "wrong authority"
         write_authority(wrong_authority)
-        with (
-            patch.dict(os.environ, {"XAUTHORITY": str(wrong_authority)}),
-            self._start_native_hotkey_agent("x11-hotkey-authorization") as client,
-        ):
-            denied = self._wait_for_hotkey_test(
-                lambda: self._native_shortcut_status(client), lambda item: item["state"] == "denied"
-            )
-            self.assertEqual(denied["reason"], "PERMISSION_DENIED")
-            with self.assertRaises(DeskWeaveError) as blocked:
-                client.lease_acquire("authorization", ["unbound-native-target"], wait_ms=0)
-            self.assertEqual(blocked.exception.code, "RESOURCE_DENIED")
-            self.assertIn("X11 会话授权失败", str(blocked.exception))
+        fifo = self.root / "authority pipe"
+        os.mkfifo(fifo, 0o600)
+        for path in (wrong_authority, fifo):
+            with self.subTest(file=path.name):
+                with (
+                    patch.dict(os.environ, {"XAUTHORITY": str(path)}),
+                    self._start_native_hotkey_agent("x11-hotkey-authorization") as client,
+                ):
+                    process = client._process
+                    denied = self._wait_for_hotkey_test(
+                        lambda: self._native_shortcut_status(client),
+                        lambda item: item["state"] == "denied",
+                    )
+                    self.assertEqual(denied["reason"], "PERMISSION_DENIED")
+                    with self.assertRaises(DeskWeaveError) as blocked:
+                        client.lease_acquire("authorization", ["unbound-native-target"], wait_ms=0)
+                    self.assertEqual(blocked.exception.code, "RESOURCE_DENIED")
+                    self.assertIn("X11 会话授权失败", str(blocked.exception))
+                self.assertEqual(process.wait(timeout=5), 0)
 
     @unittest.skipUnless(
         sys.platform == "win32" and os.environ.get("DESKWEAVE_WINDOWS_HOTKEY_TEST") == "1",

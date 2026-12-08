@@ -85,6 +85,10 @@ struct HotkeyStatus {
     availability: Availability,
     ready_until: Option<Instant>,
     revision: u64,
+    probe_sequence: u64,
+    committed_probe: u64,
+    display: Option<X11HotkeyDisplay>,
+    display_generation: u64,
     #[cfg(target_os = "linux")]
     selected: bool,
     #[cfg(target_os = "linux")]
@@ -128,10 +132,36 @@ impl Shared {
             status.revision = status.revision.saturating_add(1);
         }
     }
+
+    fn begin_session_probe(&self) -> u64 {
+        let mut status = self.current();
+        status.probe_sequence += 1;
+        status.probe_sequence
+    }
+
+    fn observe_session(
+        &self,
+        probe_sequence: u64,
+        display: Option<X11HotkeyDisplay>,
+    ) -> MutexGuard<'_, HotkeyStatus> {
+        let mut status = self.current();
+        if probe_sequence > status.committed_probe {
+            status.committed_probe = probe_sequence;
+            if status.display != display {
+                status.display = display;
+                status.display_generation += 1;
+                #[cfg(target_os = "linux")]
+                if status.selected {
+                    self.update(&mut status, Availability::SessionUnavailable, None);
+                }
+            }
+        }
+        status
+    }
 }
 
 #[cfg(target_os = "linux")]
-type SessionProbe = Box<dyn Fn(&ProbeDeadline) -> Option<X11HotkeyDisplay> + Send + Sync>;
+type SessionProbe = dyn Fn(&ProbeDeadline) -> Option<X11HotkeyDisplay> + Send + Sync;
 
 /// Shares the process-local emergency latch across the Linux session dispatcher.
 pub struct X11Emergency {
@@ -153,6 +183,10 @@ impl X11Emergency {
                     availability: Availability::Idle,
                     ready_until: None,
                     revision: 0,
+                    probe_sequence: 0,
+                    committed_probe: 0,
+                    display: None,
+                    display_generation: 0,
                     #[cfg(target_os = "linux")]
                     selected: false,
                     #[cfg(target_os = "linux")]
@@ -162,14 +196,20 @@ impl X11Emergency {
                 }),
             }),
             #[cfg(target_os = "linux")]
-            probe: Arc::new(Box::new(probe)),
+            probe: Arc::new(probe),
         }
     }
 
-    pub fn shortcut_status(&self, display: Option<X11HotkeyDisplay>) -> (FeatureStatus, u64) {
-        #[cfg(not(target_os = "linux"))]
-        let _ = display;
-        let status = self.shared.current();
+    pub fn begin_session_probe(&self) -> u64 {
+        self.shared.begin_session_probe()
+    }
+
+    pub fn observe_shortcut(
+        &self,
+        probe_sequence: u64,
+        display: Option<X11HotkeyDisplay>,
+    ) -> (FeatureStatus, u64) {
+        let status = self.shared.observe_session(probe_sequence, display);
         #[cfg(target_os = "linux")]
         if let Availability::Ready(registered) = status.availability
             && Some(registered) != display
@@ -243,5 +283,54 @@ impl EmergencyControl for X11Emergency {
         self.shared
             .latch
             .rearm(expected_generation, grant, binding, deadline)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn observing_session_loss_invalidates_emergency_readiness_before_the_worker_polls() {
+        let emergency = X11Emergency::with_session_probe(|_| None);
+        let display = X11HotkeyDisplay::new(
+            ":0",
+            X11SocketIdentity {
+                dev: 1,
+                ino: 2,
+                ctime: 3,
+                ctime_nsec: 4,
+            },
+        )
+        .unwrap();
+        let delayed = emergency.begin_session_probe();
+        emergency.observe_shortcut(emergency.begin_session_probe(), Some(display));
+        {
+            let mut status = emergency.shared.current();
+            status.selected = true;
+            emergency.shared.update(
+                &mut status,
+                Availability::Ready(display),
+                Some(Instant::now() + Duration::from_secs(1)),
+            );
+        }
+        let ready = emergency.snapshot();
+        assert!(ready.hotkey_ready);
+        let (status, revision) = emergency.observe_shortcut(emergency.begin_session_probe(), None);
+        assert_eq!(status, FeatureStatus::session_unavailable());
+        assert_eq!(
+            emergency.require_hotkey().unwrap_err().code,
+            "SESSION_UNAVAILABLE"
+        );
+        let locked = emergency.snapshot();
+        assert_eq!(locked.state, deskweave_platform_api::EmergencyState::Locked);
+        assert_eq!(locked.generation, ready.generation + 1);
+        assert_eq!(
+            emergency.observe_shortcut(delayed, Some(display)),
+            (status, revision)
+        );
+        emergency.observe_shortcut(emergency.begin_session_probe(), Some(display));
+        assert_eq!(emergency.snapshot(), locked);
     }
 }

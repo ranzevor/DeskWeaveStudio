@@ -59,7 +59,7 @@ uv run --frozen python -m unittest tests.engine.test_lease.DesktopLeaseAgentInte
 
 macOS CI 检查真实的快捷键注册冲突，并向 AppKit 的本进程事件队列投递已注册的热键事件，验证系统事件循环将其交给急停监听器。跨窗口用例通过 System Events 在专用测试窗口位于前台时发送 Control、Option 和 F12，检查后台 Agent 锁定、清理合成租约并拒绝旧输入段。
 
-Linux CI 在使用临时 X11 授权的独立 Xvfb 中运行急停用例。另一个 X11 客户端的窗口处于前台时，测试通过 XTEST 发送组合键并核对急停、租约撤销、清理与旧输入段拒绝。用例还覆盖注册冲突、授权失败、X11 服务器关闭及同一显示号重新建立后保留锁定。运行这些用例需要 `Xvfb`、`libX11`、`libXtst` 和上方的测试构建，设置 `DESKWEAVE_X11_HOTKEY_TEST=1` 后运行 `tests.engine.test_lease` 中的 `test_x11_native_hotkey_*` 用例。
+Linux CI 在使用临时 X11 授权的独立 Xvfb 中运行急停用例。另一个 X11 客户端的窗口处于前台或已主动抓取键盘时，测试通过 XTEST 发送组合键并核对急停、租约撤销、清理与旧输入段拒绝。用例还覆盖注册冲突、授权失败、X11 服务器关闭及同一显示号重新建立后保留锁定。运行这些用例需要 `Xvfb`、`libX11`、`libXtst` 和上方的测试构建，设置 `DESKWEAVE_X11_HOTKEY_TEST=1` 后运行 `tests.engine.test_lease` 中的 `test_x11_native_hotkey_*` 用例。
 
 在交互式 macOS 桌面构建并按上方说明签名测试 Agent 后，也可以手动运行跨窗口用例。确认 `Ctrl+Alt+F12` 可注册。测试窗口显示按键提示后，将窗口保持在前台并按 Control、Option 和 F12。将顶排用作媒体键的键盘需同时按 Fn 以发送 F12。
 

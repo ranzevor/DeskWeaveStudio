@@ -118,6 +118,17 @@ class X11Client:
                 integer,
             ),
             (self.x11.XSync, integer, pointer, integer),
+            (
+                self.x11.XGrabKeyboard,
+                integer,
+                pointer,
+                window,
+                integer,
+                integer,
+                integer,
+                c.c_ulong,
+            ),
+            (self.x11.XUngrabKeyboard, integer, pointer, c.c_ulong),
             (self.xtest.XTestFakeKeyEvent, integer, pointer, c.c_uint, integer, c.c_ulong),
         )
         for function, result, *args in functions:
@@ -152,6 +163,16 @@ class X11Client:
             self.connection, self._keycode(0xFF13), control_alt_mask, self.root, False, 1, 1
         )
         self.x11.XSync(self.connection, False)
+
+    @contextmanager
+    def grab_keyboard(self, window):
+        if self.x11.XGrabKeyboard(self.connection, window, False, 1, 1, 0) != 0:
+            raise AssertionError("The foreground fixture could not grab the Xvfb keyboard")
+        try:
+            yield
+        finally:
+            self.x11.XUngrabKeyboard(self.connection, 0)
+            self.x11.XSync(self.connection, False)
 
     def press_shortcut(self, *, caps_lock=False):
         def send(keycode, down):

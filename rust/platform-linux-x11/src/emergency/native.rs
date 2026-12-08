@@ -1,10 +1,10 @@
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, IoSlice};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -12,15 +12,17 @@ use deskweave_platform_api::{
     EmergencyHotkey, EmergencyHotkeyEvent, EmergencyHotkeyListener, PlatformOs,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::net::sockopt::socket_peercred;
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
+use rustix::process::{Uid, geteuid};
 use x11rb::connection::Connection;
 use x11rb::errors::{ConnectError, ConnectionError, ReplyError};
+use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{ConnectionExt as _, GrabMode, Mapping};
 use x11rb::protocol::{ErrorKind, Event};
 use x11rb::rust_connection::{DefaultStream, PollMode, RustConnection, Stream};
 use x11rb::utils::RawFdContainer;
-use x11rb_protocol::xauth;
 
 use super::{
     Availability, PlatformError, ProbeDeadline, SessionProbe, Shared, X11Emergency,
@@ -28,16 +30,25 @@ use super::{
 };
 use crate::x11_socket_path_identity;
 
+mod authority;
+
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
 const SESSION_INTERVAL: Duration = Duration::from_millis(200);
 const PROBE_BUDGET: Duration = Duration::from_millis(120);
 const SETUP_BUDGET: Duration = Duration::from_millis(400);
+const EXIT_BUDGET: Duration = Duration::from_secs(1);
 const READY_TTL: Duration = Duration::from_millis(650);
 
 const PAUSE: u32 = 0xff13;
 const CONTROL: [u32; 2] = [0xffe3, 0xffe4];
 const ALT: [u32; 2] = [0xffe9, 0xffea];
 const LOCK_KEYS: [u32; 4] = [0xff14, 0xff7f, 0xffe5, 0xffe6];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ObservedDisplay {
+    display: X11HotkeyDisplay,
+    generation: u64,
+}
 
 pub(super) fn start(
     emergency: &X11Emergency,
@@ -70,9 +81,14 @@ pub(super) fn start(
             .update(&mut status, Availability::SessionUnavailable, None);
     }
     let stop = Arc::clone(&worker.stop);
+    let shared = Arc::clone(&worker.shared);
+    let (finished, completion) = mpsc::channel();
     let thread = thread::Builder::new()
         .name("deskweave-x11-emergency".to_owned())
-        .spawn(move || worker.run())
+        .spawn(move || {
+            worker.run();
+            let _ = finished.send(());
+        })
         .map_err(|_| {
             let mut status = emergency.shared.current();
             status.listening = false;
@@ -83,13 +99,17 @@ pub(super) fn start(
         })?;
     Ok(Box::new(Listener {
         stop,
+        shared,
         thread: Some(thread),
+        completion,
     }))
 }
 
 struct Listener {
     stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+    completion: mpsc::Receiver<()>,
 }
 
 impl EmergencyHotkeyListener for Listener {}
@@ -97,9 +117,17 @@ impl EmergencyHotkeyListener for Listener {}
 impl Drop for Listener {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        {
+            let mut status = self.shared.current();
+            self.shared
+                .update(&mut status, Availability::SessionUnavailable, None);
+        }
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
-            let _ = thread.join();
+            // File-backed session data can outlive the I/O deadline on a stalled mount.
+            if self.completion.recv_timeout(EXIT_BUDGET).is_ok() {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -141,21 +169,25 @@ impl Worker {
         self.stop.load(Ordering::Acquire)
     }
 
-    fn observe_display(&self) -> Option<X11HotkeyDisplay> {
+    fn observe_display(&self) -> Option<ObservedDisplay> {
+        let sequence = self.shared.begin_session_probe();
         let deadline = ProbeDeadline::new(Some(Instant::now() + PROBE_BUDGET), None);
-        let display = (self.probe)(&deadline)?;
-        deadline.check().ok()?;
-        Some(display)
+        let display = (self.probe)(&deadline).filter(|_| deadline.check().is_ok());
+        let status = self.shared.observe_session(sequence, display);
+        Some(ObservedDisplay {
+            display: status.display?,
+            generation: status.display_generation,
+        })
     }
 
     fn refresh(&self, registration: &mut Option<Registration>) {
         let display = self.observe_display();
         if let Some(current) = registration.as_ref()
-            && Some(current.display) == display
+            && Some(current.observation) == display
             && current.ping().is_ok()
         {
             let mut status = self.shared.current();
-            if status.availability == Availability::Ready(current.display) {
+            if status.availability == Availability::Ready(current.observation.display) {
                 status.ready_until = Some(Instant::now() + READY_TTL);
                 return;
             }
@@ -167,15 +199,17 @@ impl Worker {
             self.unavailable(Availability::SessionUnavailable);
             return;
         };
-        match Registration::open(display) {
+        match Registration::open(display, &self.stop) {
             Ok(active) if self.observe_display() == Some(display) && !self.stopping() => {
                 let mut status = self.shared.current();
-                self.shared.update(
-                    &mut status,
-                    Availability::Ready(display),
-                    Some(Instant::now() + READY_TTL),
-                );
-                *registration = Some(active);
+                if status.display_generation == display.generation && !self.stopping() {
+                    self.shared.update(
+                        &mut status,
+                        Availability::Ready(display.display),
+                        Some(Instant::now() + READY_TTL),
+                    );
+                    *registration = Some(active);
+                }
             }
             Ok(_) => self.unavailable(Availability::SessionUnavailable),
             Err(reason) => self.unavailable(reason),
@@ -183,7 +217,8 @@ impl Worker {
     }
 
     fn dispatch(&self, registration: &mut Registration) -> Result<(), Availability> {
-        if self.shared.current().availability != Availability::Ready(registration.display) {
+        let ready = Availability::Ready(registration.observation.display);
+        if self.shared.current().availability != ready {
             return Err(Availability::SessionUnavailable);
         }
         registration.connection.stream().set_budget(PROBE_BUDGET);
@@ -202,6 +237,18 @@ impl Worker {
                 Event::XkbMapNotify(_) | Event::XkbNewKeyboardNotify(_) => {
                     registration.check_bindings()?;
                 }
+                Event::XinputHierarchy(event) if event.response_type & 0x80 == 0 => {
+                    registration.raw_modifiers.clear();
+                    registration.check_bindings()?;
+                }
+                Event::XinputRawKeyPress(event) if event.response_type & 0x80 == 0 => {
+                    if let Some(key) = registration.raw_key(&event, true) {
+                        self.on_press(registration, ready, key, event.time);
+                    }
+                }
+                Event::XinputRawKeyRelease(event) if event.response_type & 0x80 == 0 => {
+                    registration.raw_key(&event, false);
+                }
                 Event::KeyPress(event)
                     if event.response_type & 0x80 == 0
                         && registration.bindings.keys.contains(&event.detail)
@@ -211,12 +258,7 @@ impl Worker {
                             .contains(&(u16::from(event.state) & 0xff))
                         && registration.held.insert(event.detail) =>
                 {
-                    if self.shared.current().availability
-                        == Availability::Ready(registration.display)
-                        && !self.stopping()
-                    {
-                        (self.on_event)(EmergencyHotkeyEvent::Pressed);
-                    }
+                    self.on_press(registration, ready, event.detail, event.time);
                 }
                 Event::KeyRelease(event) if event.response_type & 0x80 == 0 => {
                     registration.held.remove(&event.detail);
@@ -225,6 +267,17 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    fn on_press(&self, registration: &mut Registration, ready: Availability, key: u8, time: u32) {
+        // A key may arrive through both the passive grab and XI2 on the same connection.
+        if registration.last_press != Some((key, time))
+            && self.shared.current().availability == ready
+            && !self.stopping()
+        {
+            registration.last_press = Some((key, time));
+            (self.on_event)(EmergencyHotkeyEvent::Pressed);
+        }
     }
 
     fn unavailable(&self, reason: Availability) {
@@ -257,16 +310,19 @@ fn request_error(error: ReplyError) -> Availability {
 type X11Connection = RustConnection<BoundedStream>;
 
 struct Registration {
-    display: X11HotkeyDisplay,
+    observation: ObservedDisplay,
     connection: X11Connection,
     bindings: Bindings,
     held: BTreeSet<u8>,
+    raw_modifiers: BTreeSet<(xinput::DeviceId, xinput::DeviceId, u8)>,
+    last_press: Option<(u8, u32)>,
 }
 
 impl Registration {
-    fn open(display: X11HotkeyDisplay) -> Result<Self, Availability> {
-        let connection = open_connection(display)?;
+    fn open(observation: ObservedDisplay, stop: &AtomicBool) -> Result<Self, Availability> {
+        let connection = open_connection(observation.display, stop)?;
         enable_keyboard_events(&connection)?;
+        select_raw_hotkey_events(&connection)?;
         let bindings = Bindings::read(&connection)?;
         for root in &connection.setup().roots {
             for &key in &bindings.keys {
@@ -298,11 +354,40 @@ impl Registration {
             return Err(Availability::ShortcutUnavailable);
         }
         Ok(Self {
-            display,
+            observation,
             connection,
             bindings,
             held: BTreeSet::new(),
+            raw_modifiers: BTreeSet::new(),
+            last_press: None,
         })
+    }
+
+    fn raw_key(&mut self, event: &xinput::RawKeyPressEvent, down: bool) -> Option<u8> {
+        let key = u8::try_from(event.detail).ok()?;
+        if self.bindings.modifier_keys.contains_key(&key) {
+            let identity = (event.deviceid, event.sourceid, key);
+            if down {
+                self.raw_modifiers.insert(identity);
+            } else {
+                self.raw_modifiers.remove(&identity);
+            }
+            return None;
+        }
+        if !down
+            || !self.bindings.keys.contains(&key)
+            || u32::from(event.flags & xinput::KeyEventFlags::KEY_REPEAT) != 0
+        {
+            return None;
+        }
+        let modifiers = self
+            .raw_modifiers
+            .iter()
+            .filter(|(device, ..)| *device == event.deviceid)
+            .fold(0, |mask, (_, _, key)| {
+                mask | self.bindings.modifier_keys[key]
+            });
+        self.bindings.modifiers.contains(&modifiers).then_some(key)
     }
 
     fn ping(&self) -> Result<(), Availability> {
@@ -321,6 +406,47 @@ impl Registration {
         }
         Ok(())
     }
+}
+
+fn select_raw_hotkey_events(connection: &X11Connection) -> Result<(), Availability> {
+    let version = connection
+        .xinput_xi_query_version(2, 1)
+        .map_err(|error| match error {
+            ConnectionError::UnsupportedExtension => Availability::ShortcutUnavailable,
+            error => session_error(error),
+        })?
+        .reply()
+        .map_err(request_error)?;
+    if (version.major_version, version.minor_version) < (2, 1) {
+        return Err(Availability::ShortcutUnavailable);
+    }
+    let root = connection
+        .setup()
+        .roots
+        .first()
+        .ok_or(Availability::ShortcutUnavailable)?
+        .root;
+    // XI2 delivers raw keys to the root even while another client has an active keyboard grab.
+    // Keep only current modifier key state and handle Pause; other raw keys are discarded.
+    connection
+        .xinput_xi_select_events(
+            root,
+            &[
+                xinput::EventMask {
+                    deviceid: xinput::Device::ALL_MASTER.into(),
+                    mask: vec![
+                        xinput::XIEventMask::RAW_KEY_PRESS | xinput::XIEventMask::RAW_KEY_RELEASE,
+                    ],
+                },
+                xinput::EventMask {
+                    deviceid: xinput::Device::ALL.into(),
+                    mask: vec![xinput::XIEventMask::HIERARCHY],
+                },
+            ],
+        )
+        .map_err(session_error)?
+        .check()
+        .map_err(request_error)
 }
 
 fn enable_keyboard_events(connection: &X11Connection) -> Result<(), Availability> {
@@ -368,6 +494,7 @@ fn enable_keyboard_events(connection: &X11Connection) -> Result<(), Availability
 struct Bindings {
     keys: BTreeSet<u8>,
     modifiers: BTreeSet<u16>,
+    modifier_keys: BTreeMap<u8, u16>,
 }
 
 impl Bindings {
@@ -399,6 +526,7 @@ impl Bindings {
         let mut control = Vec::new();
         let mut alt = Vec::new();
         let mut locks = Vec::new();
+        let mut modifier_keys = BTreeMap::new();
         for (bit, group) in modifiers
             .keycodes
             .chunks_exact(modifiers.keycodes.len() / 8)
@@ -426,6 +554,10 @@ impl Bindings {
             }
             if !symbols.is_empty() && symbols.iter().all(|symbol| LOCK_KEYS.contains(symbol)) {
                 locks.push(mask);
+            } else {
+                for &key in group.iter().filter(|key| **key != 0) {
+                    *modifier_keys.entry(key).or_insert(0) |= mask;
+                }
             }
         }
         // A shared modifier bit cannot distinguish pressing Control from pressing Alt.
@@ -446,11 +578,16 @@ impl Bindings {
         Ok(Self {
             keys,
             modifiers: chords,
+            modifier_keys,
         })
     }
 }
 
-fn open_connection(display: X11HotkeyDisplay) -> Result<X11Connection, Availability> {
+fn open_connection(
+    display: X11HotkeyDisplay,
+    stop: &AtomicBool,
+) -> Result<X11Connection, Availability> {
+    let deadline = Instant::now() + SETUP_BUDGET;
     let path = PathBuf::from(format!("/tmp/.X11-unix/X{}", display.number));
     let verify_endpoint = || {
         if x11_socket_path_identity(&path) == Some(display.endpoint) {
@@ -470,13 +607,20 @@ fn open_connection(display: X11HotkeyDisplay) -> Result<X11Connection, Availabil
     .map_err(|_| Availability::SessionUnavailable)?;
     connect(&socket, &address).map_err(|_| Availability::SessionUnavailable)?;
     verify_endpoint()?;
+    let peer = socket_peercred(&socket).map_err(|_| Availability::AuthorizationFailed)?;
+    if !is_x11_peer_authorized(peer.uid, geteuid()) {
+        return Err(Availability::AuthorizationFailed);
+    }
     let (stream, (family, host)) = DefaultStream::from_unix_stream(UnixStream::from(socket))
         .map_err(|_| Availability::SessionUnavailable)?;
-    let (auth_name, auth_data) = load_authority(family, &host, display.number)?;
+    let (auth_name, auth_data) = authority::load(family, &host, display.number, deadline)?;
+    if stop.load(Ordering::Acquire) {
+        return Err(Availability::SessionUnavailable);
+    }
     verify_endpoint()?;
     let stream = BoundedStream {
         stream,
-        deadline: Cell::new(Instant::now() + SETUP_BUDGET),
+        deadline: Cell::new(deadline),
     };
     let connection = RustConnection::connect_to_stream_with_auth_info(
         stream, 0, auth_name, auth_data,
@@ -491,30 +635,8 @@ fn open_connection(display: X11HotkeyDisplay) -> Result<X11Connection, Availabil
     Ok(connection)
 }
 
-fn load_authority(
-    family: xauth::Family,
-    host: &[u8],
-    number: u16,
-) -> Result<(Vec<u8>, Vec<u8>), Availability> {
-    let configured = std::env::var_os("XAUTHORITY");
-    let from_home = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".Xauthority"));
-    let Some(path) = configured
-        .as_deref()
-        .map(Path::new)
-        .or(from_home.as_deref())
-    else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-    match path.metadata() {
-        Ok(metadata) if metadata.is_file() => xauth::get_auth(family, host, number)
-            .map_err(|_| Availability::AuthorizationFailed)?
-            .or_else(|| configured.is_none().then(|| (Vec::new(), Vec::new())))
-            .ok_or(Availability::AuthorizationFailed),
-        Err(error) if error.kind() == io::ErrorKind::NotFound && configured.is_none() => {
-            Ok((Vec::new(), Vec::new()))
-        }
-        _ => Err(Availability::AuthorizationFailed),
-    }
+fn is_x11_peer_authorized(peer: Uid, current: Uid) -> bool {
+    peer == current || peer.is_root()
 }
 
 struct BoundedStream {
@@ -582,5 +704,18 @@ impl Stream for BoundedStream {
     ) -> io::Result<usize> {
         self.remaining()?;
         self.stream.write_vectored(bufs, fds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xauthority_is_only_used_with_the_login_user_or_system_x_server() {
+        let login_user = Uid::from_raw(1000);
+        assert!(is_x11_peer_authorized(login_user, login_user));
+        assert!(is_x11_peer_authorized(Uid::ROOT, login_user));
+        assert!(!is_x11_peer_authorized(Uid::from_raw(1001), login_user));
     }
 }
