@@ -1,6 +1,8 @@
 """Win32 input records and foreground window shared by isolated native tests."""
 
 import ctypes
+import json
+import subprocess
 import tkinter
 from ctypes import wintypes
 
@@ -32,6 +34,40 @@ class Payload(ctypes.Union):
 
 class Input(ctypes.Structure):
     _fields_ = [("kind", wintypes.DWORD), ("payload", Payload)]
+
+
+def native_test_binary(root):
+    """Get the test executable Cargo built for this checkout and toolchain."""
+    build = subprocess.run(
+        [
+            "cargo",
+            "test",
+            "--locked",
+            "-p",
+            "deskweave-platform-windows",
+            "--lib",
+            "--no-run",
+            "--message-format=json",
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    messages = (json.loads(line) for line in build.stdout.splitlines() if line)
+    binaries = [
+        message["executable"]
+        for message in messages
+        if message.get("reason") == "compiler-artifact"
+        and message["target"]["name"] == "deskweave_platform_windows"
+        and message["profile"]["test"]
+        and message.get("executable")
+    ]
+    if len(binaries) != 1:
+        raise RuntimeError("Cargo 未返回唯一的 Windows 平台测试程序。")
+    return binaries[0]
 
 
 def input_api():

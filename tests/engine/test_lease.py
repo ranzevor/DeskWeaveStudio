@@ -797,8 +797,10 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             Payload,
             foreground_fixture,
             input_api,
+            native_test_binary,
         )
 
+        native_tests = native_test_binary(_ROOT)
         user = input_api()
         window, hwnd, foreground = foreground_fixture(self, user, "DeskWeave 人工接管测试")
         key_events = []
@@ -813,6 +815,44 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             self.assertEqual(foreground(), hwnd)
             self.assertTrue(user.GetCursorPos(ctypes.byref(point)))
             self.assertEqual(user.GetAncestor(user.WindowFromPoint(point), 2), hwnd)
+
+        for test in (
+            "takeover::live_tests::same_timestamp_keyboard_and_button_handoffs_keep_takeover_locked",
+            "takeover::tests::check_cross_process_access_in_disposable_child",
+        ):
+            assert_target()
+            with subprocess.Popen(
+                [
+                    native_tests,
+                    "--exact",
+                    test,
+                    "--ignored",
+                    "--nocapture",
+                ],
+                env={
+                    **os.environ,
+                    "DESKWEAVE_TAKEOVER_TEST_PARENT": str(os.getpid()),
+                    "DESKWEAVE_TAKEOVER_TEST_WINDOW": str(hwnd),
+                },
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            ) as child:
+                deadline = time.monotonic() + 15
+                try:
+                    while child.poll() is None:
+                        window.update()
+                        self.assertLess(time.monotonic(), deadline, test)
+                        time.sleep(0.002)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                output, _ = child.communicate(timeout=5)
+                self.assertEqual(child.returncode, 0, output)
+                self.assertIn("1 passed", output)
 
         self.authority = agent.AgentAuthority(
             (self.local,), _SignatureRequest, submit_local_emergency_signature=_SignatureRequest

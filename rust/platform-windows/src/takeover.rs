@@ -6,7 +6,7 @@ use deskweave_platform_api::{
     CleanupOutcome, HeldInput, InputEmitter, NativeInputAction, PlatformError, ProbeDeadline,
     SubmissionOutcome, TargetToken,
 };
-use windows_sys::Win32::Foundation::{HANDLE, HWND};
+use windows_sys::Win32::Foundation::{ERROR_NO_TOKEN, GetLastError, HANDLE, HWND};
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, SECURITY_MAX_SID_SIZE,
     TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
@@ -17,19 +17,22 @@ use windows_sys::Win32::System::RemoteDesktop::{
     WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
-    DESKTOP_HOOKCONTROL, DESKTOP_JOURNALRECORD, GetThreadDesktop, GetUserObjectInformationW, UOI_IO,
+    DESKTOP_HOOKCONTROL, DESKTOP_JOURNALRECORD, GetThreadDesktop, GetUserObjectInformationW,
+    SetThreadDesktop, UOI_IO,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, OpenProcess,
+    OpenProcessToken, OpenThreadToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::System::WindowsProgramming::PUBLIC_OBJECT_BASIC_INFORMATION;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO,
-};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::{WindowsBackend, user_object_name};
+
+mod activity;
+#[cfg(test)]
+mod live_tests;
 
 impl InputEmitter for WindowsBackend {
     fn submit_event(
@@ -51,7 +54,38 @@ impl InputEmitter for WindowsBackend {
     }
 
     fn verify_takeover_input_state(&self, probe: &ProbeDeadline) -> Result<(), PlatformError> {
-        self.verify_with(probe, InputContext::read, InputContext::key_state)
+        probe.check()?;
+        let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+        require_input_desktop(desktop)?;
+        // A fresh, non-impersonating worker must never gain the caller's missing rights.
+        let mut token = null_mut();
+        if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &raw mut token) } != 0 {
+            drop(unsafe { OwnedHandle::from_raw_handle(token) });
+            return Err(denied());
+        }
+        if unsafe { GetLastError() } != ERROR_NO_TOKEN {
+            return Err(denied());
+        }
+        // The caller lends its exact desktop handle until this one-shot worker exits.
+        // Its lifetime bounds both hooks even if an explicit Unhook fails.
+        let desktop = desktop.addr();
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("deskweave-takeover".into())
+                .spawn_scoped(scope, move || {
+                    if unsafe { SetThreadDesktop(desktop as HANDLE) } == 0 {
+                        return Err(unavailable());
+                    }
+                    self.verify_with(probe, InputContext::read, |context, probe| {
+                        activity::observe(probe, |check| {
+                            scan_keys(context, probe, check, InputContext::key_state)
+                        })
+                    })
+                })
+                .map_err(|_| unavailable())?
+                .join()
+                .map_err(|_| unavailable())?
+        })
     }
 }
 
@@ -71,22 +105,12 @@ impl WindowsBackend {
         &self,
         probe: &ProbeDeadline,
         mut context: impl FnMut() -> Result<T, PlatformError>,
-        mut key_state: impl FnMut(&T, i32) -> Result<i16, PlatformError>,
+        scan: impl FnOnce(&T, &ProbeDeadline) -> Result<(), PlatformError>,
     ) -> Result<(), PlatformError> {
         probe.check()?;
         let release_revision = self.idle_release_revision()?;
         let before = context()?;
-        // Includes physical L/R/M/X1/X2 buttons and both sides of each modifier.
-        // The low bit is shared press history; only the sign bit represents a current hold.
-        for vk in 1..=0xfe {
-            probe.check()?;
-            if key_state(&before, vk)? < 0 {
-                return Err(PlatformError::new(
-                    "RESOURCE_DENIED",
-                    "Windows 输入桌面仍有按键或鼠标按钮按下。",
-                ));
-            }
-        }
+        scan(&before, probe)?;
         let after = context()?;
         probe.check()?;
         if after != before {
@@ -102,6 +126,27 @@ impl WindowsBackend {
         }
         Ok(())
     }
+}
+
+fn scan_keys<T>(
+    context: &T,
+    probe: &ProbeDeadline,
+    check_activity: &mut dyn FnMut() -> Result<(), PlatformError>,
+    mut key_state: impl FnMut(&T, i32) -> Result<i16, PlatformError>,
+) -> Result<(), PlatformError> {
+    // Includes physical L/R/M/X1/X2 buttons and both sides of each modifier.
+    // Only the sign bit describes a current hold.
+    for vk in 1..=0xfe {
+        probe.check()?;
+        check_activity()?;
+        if key_state(context, vk)? < 0 {
+            return Err(PlatformError::new(
+                "RESOURCE_DENIED",
+                "Windows 输入桌面仍有按键或鼠标按钮按下。",
+            ));
+        }
+    }
+    check_activity()
 }
 
 fn unavailable() -> PlatformError {
@@ -123,7 +168,6 @@ struct InputContext {
     foreground: HWND,
     thread: u32,
     process: u32,
-    last_input: u32,
 }
 
 impl InputContext {
@@ -156,31 +200,9 @@ impl InputContext {
         if foreground.is_null() || thread == 0 || process == 0 {
             return Err(unavailable());
         }
+        require_foreground_access(desktop, process)?;
         require_input_desktop(unsafe { GetThreadDesktop(thread) })?;
-        if process != unsafe { GetCurrentProcessId() } {
-            // Zero from GetAsyncKeyState also means inaccessible. Check the rights
-            // of the assigned handle (a separately opened handle could have more).
-            if granted_access(desktop)? & (DESKTOP_HOOKCONTROL | DESKTOP_JOURNALRECORD) == 0 {
-                return Err(denied());
-            }
-            let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process) };
-            if raw.is_null() {
-                return Err(denied());
-            }
-            let foreground_process = unsafe { OwnedHandle::from_raw_handle(raw) };
-            if integrity_level(foreground_process.as_raw_handle())?
-                > integrity_level(unsafe { GetCurrentProcess() })?
-            {
-                return Err(denied());
-            }
-        }
-        let mut last = LASTINPUTINFO {
-            cbSize: size_of::<LASTINPUTINFO>() as u32,
-            dwTime: 0,
-        };
-        if unsafe { GetLastInputInfo(&raw mut last) } == 0
-            || unsafe { GetForegroundWindow() } != foreground
-        {
+        if unsafe { GetForegroundWindow() } != foreground {
             return Err(unavailable());
         }
         Ok(Self {
@@ -190,7 +212,6 @@ impl InputContext {
             foreground,
             thread,
             process,
-            last_input: last.dwTime,
         })
     }
 }
@@ -281,6 +302,28 @@ fn granted_access(desktop: HANDLE) -> Result<u32, PlatformError> {
     Ok(info.GrantedAccess)
 }
 
+fn require_foreground_access(desktop: HANDLE, process: u32) -> Result<(), PlatformError> {
+    if process == unsafe { GetCurrentProcessId() } {
+        return Ok(());
+    }
+    // Zero from GetAsyncKeyState also means inaccessible. Check the rights
+    // of the assigned handle (a separately opened handle could have more).
+    if granted_access(desktop)? & (DESKTOP_HOOKCONTROL | DESKTOP_JOURNALRECORD) == 0 {
+        return Err(denied());
+    }
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process) };
+    if raw.is_null() {
+        return Err(denied());
+    }
+    let foreground_process = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if integrity_level(foreground_process.as_raw_handle())?
+        > integrity_level(unsafe { GetCurrentProcess() })?
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
 fn integrity_level(process: HANDLE) -> Result<u32, PlatformError> {
     let mut token = null_mut();
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) } == 0 {
@@ -324,33 +367,44 @@ mod tests {
     use deskweave_platform_api::{DesktopSession, ProbeCancel};
     use std::time::Instant;
     use windows_sys::Win32::System::StationsAndDesktops::{
-        CloseDesktop, CreateDesktopW, DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, SetThreadDesktop,
+        CloseDesktop, CreateDesktopW, DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS,
     };
+
+    fn verify_synthetic<T: PartialEq>(
+        backend: &WindowsBackend,
+        probe: &ProbeDeadline,
+        context: impl FnMut() -> Result<T, PlatformError>,
+        key_state: impl FnMut(&T, i32) -> Result<i16, PlatformError>,
+    ) -> Result<(), PlatformError> {
+        backend.verify_with(probe, context, |ctx, probe| {
+            scan_keys(ctx, probe, &mut || Ok(()), key_state)
+        })
+    }
 
     #[test]
     fn verifies_only_the_down_bit_across_the_virtual_keyboard_and_physical_mouse() {
         let backend = WindowsBackend::detect();
         let probe = ProbeDeadline::unlimited();
         let mut seen = Vec::new();
-        backend
-            .verify_with(
-                &probe,
-                || Ok(1),
-                |_, vk| {
-                    seen.push(vk);
-                    Ok(1) // A past press of a released key.
-                },
-            )
-            .unwrap();
+        verify_synthetic(
+            &backend,
+            &probe,
+            || Ok(1),
+            |_, vk| {
+                seen.push(vk);
+                Ok(1) // A past press of a released key.
+            },
+        )
+        .unwrap();
         assert_eq!(seen, (1..=0xfe).collect::<Vec<_>>());
         for held in [0x01, 0x02, 0x04, 0x05, 0x06, 0x14, 0x41, 0xa3, 0xfe] {
-            let error = backend
-                .verify_with(
-                    &probe,
-                    || Ok(1),
-                    |_, vk| Ok(if vk == held { i16::MIN } else { 0 }),
-                )
-                .unwrap_err();
+            let error = verify_synthetic(
+                &backend,
+                &probe,
+                || Ok(1),
+                |_, vk| Ok(if vk == held { i16::MIN } else { 0 }),
+            )
+            .unwrap_err();
             assert_eq!(error.code, "RESOURCE_DENIED");
         }
     }
@@ -360,7 +414,8 @@ mod tests {
         let backend = WindowsBackend::detect();
         let probe = ProbeDeadline::unlimited();
         let mut context = 1;
-        let stale = backend.verify_with(
+        let stale = verify_synthetic(
+            &backend,
             &probe,
             || {
                 context += 1;
@@ -371,7 +426,8 @@ mod tests {
         assert_eq!(stale.unwrap_err().code, "SESSION_UNAVAILABLE");
 
         let release = backend.release_revision.lock().unwrap();
-        let busy = backend.verify_with(
+        let busy = verify_synthetic(
+            &backend,
             &probe,
             || -> Result<(), PlatformError> { panic!("busy release must stop the probe") },
             |_, _| Ok(0),
@@ -379,7 +435,8 @@ mod tests {
         assert_eq!(busy.unwrap_err().code, "RESOURCE_DENIED");
         drop(release);
 
-        let changed = backend.verify_with(
+        let changed = verify_synthetic(
+            &backend,
             &probe,
             || Ok(()),
             |_, vk| {
@@ -393,9 +450,7 @@ mod tests {
             },
         );
         assert_eq!(changed.unwrap_err().code, "RESOURCE_DENIED");
-        backend
-            .verify_with(&probe, || Ok(()), |_, _| Ok(0))
-            .unwrap();
+        verify_synthetic(&backend, &probe, || Ok(()), |_, _| Ok(0)).unwrap();
     }
 
     #[test]
@@ -410,19 +465,142 @@ mod tests {
 
         let cancel = ProbeCancel::new();
         let probe = ProbeDeadline::new(None, Some(cancel.clone()));
-        let error = backend
-            .verify_with(
-                &probe,
-                || Ok(()),
-                |_, vk| {
-                    if vk == 0x20 {
-                        cancel.cancel();
-                    }
-                    Ok(0)
-                },
-            )
-            .unwrap_err();
+        let error = verify_synthetic(
+            &backend,
+            &probe,
+            || Ok(()),
+            |_, vk| {
+                if vk == 0x20 {
+                    cancel.cancel();
+                }
+                Ok(0)
+            },
+        )
+        .unwrap_err();
         assert_eq!(error.code, "SESSION_UNAVAILABLE");
+    }
+
+    #[test]
+    fn foreground_access_rejects_restricted_desktop_rights_and_a_lower_integrity_process() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "takeover::tests::check_cross_process_access_in_disposable_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(
+                "DESKWEAVE_TAKEOVER_TEST_PARENT",
+                std::process::id().to_string(),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    #[ignore = "starts only as a disposable child of the cross-process access test"]
+    fn check_cross_process_access_in_disposable_child() {
+        use windows_sys::Win32::Security::{
+            CreateWellKnownSid, SetTokenInformation, TOKEN_ADJUST_DEFAULT, WinLowLabelSid,
+        };
+        use windows_sys::Win32::System::StationsAndDesktops::OpenDesktopW;
+        let parent: u32 = std::env::var("DESKWEAVE_TAKEOVER_TEST_PARENT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+        let parent_raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, parent) };
+        assert!(!parent_raw.is_null());
+        let parent_process = unsafe { OwnedHandle::from_raw_handle(parent_raw) };
+        let normal_level = integrity_level(parent_process.as_raw_handle()).unwrap();
+        assert_eq!(
+            normal_level,
+            integrity_level(unsafe { GetCurrentProcess() }).unwrap()
+        );
+        require_foreground_access(desktop, parent).unwrap();
+        let foreground = std::env::var("DESKWEAVE_TAKEOVER_TEST_WINDOW")
+            .ok()
+            .map(|v| v.parse::<usize>().unwrap() as HWND);
+        if let Some(window) = foreground {
+            let context = InputContext::read().unwrap();
+            assert_eq!(context.foreground, window);
+            assert_eq!(context.process, parent);
+        }
+
+        let name: Vec<_> = user_object_name(desktop)
+            .unwrap()
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let limited = unsafe { OpenDesktopW(name.as_ptr(), 0, 0, DESKTOP_READOBJECTS) };
+        assert!(!limited.is_null());
+        let insufficient = require_foreground_access(limited, parent);
+        unsafe { CloseDesktop(limited) };
+        assert_eq!(insufficient.unwrap_err().code, "RESOURCE_DENIED");
+
+        let mut token = null_mut();
+        assert_ne!(
+            unsafe {
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
+                    &raw mut token,
+                )
+            },
+            0
+        );
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        #[repr(C)]
+        #[derive(Default)]
+        struct LowLabel {
+            header: TOKEN_MANDATORY_LABEL,
+            sid: [u32; SECURITY_MAX_SID_SIZE as usize / size_of::<u32>()],
+        }
+        let mut label = LowLabel::default();
+        let mut length = size_of_val(&label.sid) as u32;
+        assert_ne!(
+            unsafe {
+                CreateWellKnownSid(
+                    WinLowLabelSid,
+                    null_mut(),
+                    label.sid.as_mut_ptr().cast(),
+                    &raw mut length,
+                )
+            },
+            0
+        );
+        label.header.Label.Sid = label.sid.as_mut_ptr().cast();
+        label.header.Label.Attributes = 0x20; // SE_GROUP_INTEGRITY.
+        assert_ne!(
+            unsafe {
+                SetTokenInformation(
+                    token.as_raw_handle(),
+                    TokenIntegrityLevel,
+                    (&raw const label).cast(),
+                    size_of_val(&label) as u32,
+                )
+            },
+            0
+        );
+        assert!(integrity_level(unsafe { GetCurrentProcess() }).unwrap() < normal_level);
+        assert_eq!(
+            require_foreground_access(desktop, parent).unwrap_err().code,
+            "RESOURCE_DENIED"
+        );
+        if let Some(window) = foreground {
+            assert_eq!(unsafe { GetForegroundWindow() }, window);
+            assert_eq!(InputContext::read().err().unwrap().code, "RESOURCE_DENIED");
+            let result = WindowsBackend::detect()
+                .emitter()
+                .verify_takeover_input_state(&ProbeDeadline::unlimited());
+            assert_eq!(result.unwrap_err().code, "RESOURCE_DENIED");
+        }
     }
 
     #[test]
