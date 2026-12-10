@@ -57,6 +57,8 @@ Agent 在独立线程通过 [RegisterHotKey](https://learn.microsoft.com/en-us/w
 
 目标受登录会话、输入桌面、完整性级别与授权约束。UAC 提升仅切换受限 Agent，Studio 和 Engine 保持普通身份；拒绝提升保留编辑和其他已可用功能。受保护桌面不通过普通桌面目标令牌访问。
 
+Windows Agent 在当前活动输入桌面读取键盘和五个物理鼠标按钮的按下状态。发现仍有输入按住、前台权限不足或桌面失效时，人工接管请求返回具体原因。逐键采样发生在不同时刻，全部读取为松开也无法证明它们曾同时松开。当前后端返回 `CAPABILITY_NOT_IMPLEMENTED` 并保留不确定租约及原输入段回执。清理已确认且无需人工接管的急停仍可通过 `emergency.rearm` 解除。 [Win32 异步键状态](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getasynckeystate)
+
 ## macOS 后端
 
 Agent 在 AppKit 主事件循环中独占注册 `Ctrl+Alt+F12`，由独立于本机连接和输入调度的控制路径接收。注册状态独立于辅助功能、输入监听和屏幕录制权限。登录会话切换、屏幕锁定或休眠使原急停代次失效。热键派发与 WindowServer 会话探测各自运行，监听或会话状态过期时撤销就绪。重新注册依赖恢复后的会话探测，急停保持锁定。 [Apple 会话切换通知](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPMultipleUsers/Concepts/UserSwitchNotifications.html)
