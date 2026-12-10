@@ -4,7 +4,6 @@ import ctypes
 import json
 import subprocess
 import tkinter
-from contextlib import contextmanager
 from ctypes import wintypes
 
 
@@ -35,39 +34,6 @@ class Payload(ctypes.Union):
 
 class Input(ctypes.Structure):
     _fields_ = [("kind", wintypes.DWORD), ("payload", Payload)]
-
-
-@contextmanager
-def handoff_inputs(test, user):
-    """Recover the live test's inputs after the child has exited, including forced termination."""
-    releases = {
-        0x76: Input(1, Payload(keyboard=Keyboard(0x76, 0, 2))),  # F7
-        0x86: Input(1, Payload(keyboard=Keyboard(0x86, 0, 2))),  # F23
-        0x04: Input(0, Payload(mouse=Mouse(0, 0, 0, 0x40))),  # Middle
-        0x06: Input(0, Payload(mouse=Mouse(0, 0, 2, 0x100))),  # X2
-    }
-
-    def pressed():
-        return [key for key in releases if user.GetAsyncKeyState(key) < 0]
-
-    test.assertFalse(pressed(), "测试开始时已有交接用键或鼠标按钮按住。")
-    try:
-        yield
-        test.assertFalse(pressed(), "测试子进程退出后仍有交接输入按住。")
-    except BaseException:
-        # A down submitted by the terminated child may still be ahead of us in the input queue.
-        # Queue an up for every input this fixture could own, even if the async state is still up.
-        pending = releases.copy()
-
-        def queue_releases():
-            for key, event in list(pending.items()):
-                if user.SendInput(1, ctypes.byref(event), ctypes.sizeof(Input)) == 1:
-                    del pending[key]
-            return not pending
-
-        test._wait_for_hotkey_test(queue_releases, bool)
-        test._wait_for_hotkey_test(pressed, lambda held: not held)
-        raise
 
 
 def native_test_binary(root):

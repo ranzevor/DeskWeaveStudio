@@ -17,8 +17,7 @@ use windows_sys::Win32::System::RemoteDesktop::{
     WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
-    DESKTOP_HOOKCONTROL, DESKTOP_JOURNALRECORD, GetThreadDesktop, GetUserObjectInformationW,
-    SetThreadDesktop, UOI_IO,
+    DESKTOP_HOOKCONTROL, DESKTOP_JOURNALRECORD, GetThreadDesktop, GetUserObjectInformationW, UOI_IO,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, OpenProcess,
@@ -30,10 +29,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 
 use super::{WindowsBackend, user_object_name};
 
-mod activity;
-#[cfg(test)]
-mod live_tests;
-
 impl InputEmitter for WindowsBackend {
     fn submit_event(
         &self,
@@ -44,109 +39,49 @@ impl InputEmitter for WindowsBackend {
     }
 
     fn release_held(&self, held: &[HeldInput]) -> Result<CleanupOutcome, PlatformError> {
-        // All Windows releases return synchronously through this boundary.
-        let mut revision = self
-            .release_revision
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *revision = revision.saturating_add(1);
         self.ports.release_held(held)
     }
 
     fn verify_takeover_input_state(&self, probe: &ProbeDeadline) -> Result<(), PlatformError> {
-        probe.check()?;
-        let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
-        require_input_desktop(desktop)?;
-        // A fresh, non-impersonating worker must never gain the caller's missing rights.
-        let mut token = null_mut();
-        if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &raw mut token) } != 0 {
-            drop(unsafe { OwnedHandle::from_raw_handle(token) });
-            return Err(denied());
-        }
-        if unsafe { GetLastError() } != ERROR_NO_TOKEN {
-            return Err(denied());
-        }
-        // The caller lends its exact desktop handle until this one-shot worker exits.
-        // Its lifetime bounds both hooks even if an explicit Unhook fails.
-        let desktop = desktop.addr();
-        std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .name("deskweave-takeover".into())
-                .spawn_scoped(scope, move || {
-                    if unsafe { SetThreadDesktop(desktop as HANDLE) } == 0 {
-                        return Err(unavailable());
-                    }
-                    self.verify_with(probe, InputContext::read, |context, probe| {
-                        activity::observe(probe, |check| {
-                            scan_keys(context, probe, check, InputContext::key_state)
-                        })
-                    })
-                })
-                .map_err(|_| unavailable())?
-                .join()
-                .map_err(|_| unavailable())?
-        })
+        verify_inputs(probe, InputContext::read, InputContext::key_state)
     }
 }
 
-impl WindowsBackend {
-    fn idle_release_revision(&self) -> Result<u64, PlatformError> {
-        self.release_revision
-            .try_lock()
-            .ok()
-            .map(|revision| *revision)
-            .filter(|revision| *revision < u64::MAX)
-            .ok_or_else(|| {
-                PlatformError::new("RESOURCE_DENIED", "无法确认 Windows 原生输入释放已结束。")
-            })
-    }
-
-    fn verify_with<T: PartialEq>(
-        &self,
-        probe: &ProbeDeadline,
-        mut context: impl FnMut() -> Result<T, PlatformError>,
-        scan: impl FnOnce(&T, &ProbeDeadline) -> Result<(), PlatformError>,
-    ) -> Result<(), PlatformError> {
-        probe.check()?;
-        let release_revision = self.idle_release_revision()?;
-        let before = context()?;
-        scan(&before, probe)?;
-        let after = context()?;
-        probe.check()?;
-        if after != before {
-            return Err(PlatformError::session_unavailable(
-                "人工接管核验期间 Windows 会话、前台窗口或输入发生变化。",
-            ));
-        }
-        if self.idle_release_revision()? != release_revision {
-            return Err(PlatformError::new(
-                "RESOURCE_DENIED",
-                "人工接管核验期间 Windows 原生输入释放发生变化。",
-            ));
-        }
-        Ok(())
-    }
-}
-
-fn scan_keys<T>(
-    context: &T,
+fn verify_inputs<T: PartialEq>(
     probe: &ProbeDeadline,
-    check_activity: &mut dyn FnMut() -> Result<(), PlatformError>,
+    mut context: impl FnMut() -> Result<T, PlatformError>,
     mut key_state: impl FnMut(&T, i32) -> Result<i16, PlatformError>,
 ) -> Result<(), PlatformError> {
-    // Includes physical L/R/M/X1/X2 buttons and both sides of each modifier.
-    // Only the sign bit describes a current hold.
+    probe.check()?;
+    let before = context()?;
+    let mut held = false;
+    // Includes the five physical mouse buttons and both sides of each modifier.
     for vk in 1..=0xfe {
         probe.check()?;
-        check_activity()?;
-        if key_state(context, vk)? < 0 {
-            return Err(PlatformError::new(
-                "RESOURCE_DENIED",
-                "Windows 输入桌面仍有按键或鼠标按钮按下。",
-            ));
+        if key_state(&before, vk)? < 0 {
+            held = true;
+            break;
         }
     }
-    check_activity()
+    probe.check()?;
+    let after = context()?;
+    probe.check()?;
+    if after != before {
+        return Err(PlatformError::session_unavailable(
+            "人工接管核验期间 Windows 会话或前台窗口发生变化。",
+        ));
+    }
+    if held {
+        return Err(PlatformError::new(
+            "RESOURCE_DENIED",
+            "Windows 输入桌面仍有按键或鼠标按钮按下。",
+        ));
+    }
+    // Each GetAsyncKeyState reports one instant. All-zero reads cannot establish
+    // that every key and button was up together.
+    Err(PlatformError::capability_not_implemented(
+        "当前 Windows 后端无法取得同一时刻的全桌面键盘和鼠标按钮状态，无法确认全部输入已释放。",
+    ))
 }
 
 fn unavailable() -> PlatformError {
@@ -186,6 +121,15 @@ impl InputContext {
     }
 
     fn read() -> Result<Self, PlatformError> {
+        // The foreground integrity check uses the Agent's primary process token.
+        let mut token = null_mut();
+        if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &raw mut token) } != 0 {
+            drop(unsafe { OwnedHandle::from_raw_handle(token) });
+            return Err(denied());
+        }
+        if unsafe { GetLastError() } != ERROR_NO_TOKEN {
+            return Err(denied());
+        }
         let (session_id, connect_time) = active_session()?;
         // SAFETY: Both desktop handles below are borrowed from their threads.
         let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
@@ -367,97 +311,82 @@ mod tests {
     use deskweave_platform_api::{DesktopSession, ProbeCancel};
     use std::time::Instant;
     use windows_sys::Win32::System::StationsAndDesktops::{
-        CloseDesktop, CreateDesktopW, DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS,
+        CloseDesktop, CreateDesktopW, DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, SetThreadDesktop,
     };
 
-    fn verify_synthetic<T: PartialEq>(
-        backend: &WindowsBackend,
-        probe: &ProbeDeadline,
-        context: impl FnMut() -> Result<T, PlatformError>,
-        key_state: impl FnMut(&T, i32) -> Result<i16, PlatformError>,
-    ) -> Result<(), PlatformError> {
-        backend.verify_with(probe, context, |ctx, probe| {
-            scan_keys(ctx, probe, &mut || Ok(()), key_state)
-        })
-    }
-
     #[test]
-    fn verifies_only_the_down_bit_across_the_virtual_keyboard_and_physical_mouse() {
-        let backend = WindowsBackend::detect();
+    fn distinguishes_observed_holds_from_unverified_all_up_reads() {
         let probe = ProbeDeadline::unlimited();
-        let mut seen = Vec::new();
-        verify_synthetic(
-            &backend,
-            &probe,
-            || Ok(1),
-            |_, vk| {
-                seen.push(vk);
-                Ok(1) // A past press of a released key.
-            },
-        )
-        .unwrap();
-        assert_eq!(seen, (1..=0xfe).collect::<Vec<_>>());
-        for held in [0x01, 0x02, 0x04, 0x05, 0x06, 0x14, 0x41, 0xa3, 0xfe] {
-            let error = verify_synthetic(
-                &backend,
+        for released in [0, 1] {
+            let mut seen = Vec::new();
+            let error = verify_inputs(
                 &probe,
-                || Ok(1),
+                || Ok(()),
+                |_, vk| {
+                    seen.push(vk);
+                    Ok(released) // The low bit only reports a past press.
+                },
+            )
+            .unwrap_err();
+            assert_eq!(seen, (1..=0xfe).collect::<Vec<_>>());
+            assert_eq!(error.code, "CAPABILITY_NOT_IMPLEMENTED");
+        }
+        for held in [0x01, 0x02, 0x04, 0x05, 0x06, 0x14, 0x41, 0xa3, 0xfe] {
+            let error = verify_inputs(
+                &probe,
+                || Ok(()),
                 |_, vk| Ok(if vk == held { i16::MIN } else { 0 }),
             )
             .unwrap_err();
             assert_eq!(error.code, "RESOURCE_DENIED");
+            assert_eq!(error.message, "Windows 输入桌面仍有按键或鼠标按钮按下。");
         }
     }
 
     #[test]
-    fn refuses_a_changed_context_an_active_release_and_a_release_during_sampling() {
-        let backend = WindowsBackend::detect();
-        let probe = ProbeDeadline::unlimited();
-        let mut context = 1;
-        let stale = verify_synthetic(
-            &backend,
-            &probe,
-            || {
-                context += 1;
-                Ok(context)
-            },
-            |_, _| Ok(0),
-        );
-        assert_eq!(stale.unwrap_err().code, "SESSION_UNAVAILABLE");
-
-        let release = backend.release_revision.lock().unwrap();
-        let busy = verify_synthetic(
-            &backend,
-            &probe,
-            || -> Result<(), PlatformError> { panic!("busy release must stop the probe") },
-            |_, _| Ok(0),
-        );
-        assert_eq!(busy.unwrap_err().code, "RESOURCE_DENIED");
-        drop(release);
-
-        let changed = verify_synthetic(
-            &backend,
-            &probe,
+    fn unobserved_handoff_cannot_prove_that_all_inputs_were_released() {
+        // Once the lower-numbered button has been read, it is pressed before the
+        // higher-numbered key is released. The native reader sees zero every time.
+        let mut early_button = false;
+        let mut late_key = true;
+        let mut visited = 0;
+        let error = verify_inputs(
+            &ProbeDeadline::unlimited(),
             || Ok(()),
             |_, vk| {
-                if vk == 7 {
-                    let result = backend.emitter().release_held(&[HeldInput::Key {
-                        key: "ShiftLeft".into(),
-                    }]);
-                    assert_eq!(result.unwrap_err().code, "CAPABILITY_NOT_IMPLEMENTED");
+                if vk == 0x05 {
+                    early_button = true;
+                    assert!(late_key);
+                    late_key = false;
                 }
-                Ok(0)
+                assert!(early_button || late_key);
+                let down = (vk == 0x04 && early_button) || (vk == 0x86 && late_key);
+                assert!(!down);
+                visited += 1;
+                Ok(if down { i16::MIN } else { 0 })
             },
-        );
-        assert_eq!(changed.unwrap_err().code, "RESOURCE_DENIED");
-        verify_synthetic(&backend, &probe, || Ok(()), |_, _| Ok(0)).unwrap();
+        )
+        .unwrap_err();
+        assert_eq!(visited, 254);
+        assert_eq!(error.code, "CAPABILITY_NOT_IMPLEMENTED");
     }
 
     #[test]
-    fn checks_deadline_and_cancellation_without_accepting_a_partial_scan() {
-        let backend = WindowsBackend::detect();
+    fn rejects_changed_contexts_deadlines_and_cancelled_observations() {
+        let probe = ProbeDeadline::unlimited();
+        let mut sequence = 0;
+        let changed = verify_inputs(
+            &probe,
+            || {
+                sequence += 1;
+                Ok(sequence)
+            },
+            |_, _| Ok(i16::MIN),
+        );
+        assert_eq!(changed.unwrap_err().code, "SESSION_UNAVAILABLE");
+
         let expired = ProbeDeadline::new(Some(Instant::now()), None);
-        let error = backend
+        let error = WindowsBackend::detect()
             .emitter()
             .verify_takeover_input_state(&expired)
             .unwrap_err();
@@ -465,8 +394,7 @@ mod tests {
 
         let cancel = ProbeCancel::new();
         let probe = ProbeDeadline::new(None, Some(cancel.clone()));
-        let error = verify_synthetic(
-            &backend,
+        let error = verify_inputs(
             &probe,
             || Ok(()),
             |_, vk| {

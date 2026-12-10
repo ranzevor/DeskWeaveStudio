@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -786,7 +786,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         sys.platform == "win32" and os.environ.get("DESKWEAVE_WINDOWS_TAKEOVER_TEST") == "ci",
         "此回归需显式启用独立 Windows 会话中的前台输入测试。",
     )
-    def test_windows_native_takeover_requires_released_keyboard_and_mouse(self):
+    def test_windows_native_takeover_rejects_held_and_unverified_input(self):
         import ctypes
         from ctypes import wintypes
 
@@ -796,7 +796,6 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             Mouse,
             Payload,
             foreground_fixture,
-            handoff_inputs,
             input_api,
             native_test_binary,
         )
@@ -817,49 +816,34 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             self.assertTrue(user.GetCursorPos(ctypes.byref(point)))
             self.assertEqual(user.GetAncestor(user.WindowFromPoint(point), 2), hwnd)
 
-        for test, inputs in (
-            (
-                "takeover::live_tests::same_timestamp_keyboard_and_button_handoffs_keep_takeover_locked",
-                handoff_inputs(self, user),
-            ),
-            ("takeover::tests::check_cross_process_access_in_disposable_child", nullcontext()),
-        ):
-            assert_target()
-            with (
-                inputs,
-                subprocess.Popen(
-                    [
-                        native_tests,
-                        "--exact",
-                        test,
-                        "--ignored",
-                        "--nocapture",
-                    ],
-                    env={
-                        **os.environ,
-                        "DESKWEAVE_TAKEOVER_TEST_PARENT": str(os.getpid()),
-                        "DESKWEAVE_TAKEOVER_TEST_WINDOW": str(hwnd),
-                    },
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                ) as child,
-            ):
-                deadline = time.monotonic() + 15
-                try:
-                    while child.poll() is None:
-                        window.update()
-                        self.assertLess(time.monotonic(), deadline, test)
-                        time.sleep(0.002)
-                finally:
-                    if child.poll() is None:
-                        child.kill()
-                output, _ = child.communicate(timeout=5)
-                self.assertEqual(child.returncode, 0, output)
-                self.assertIn("1 passed", output)
+        assert_target()
+        test = "takeover::tests::check_cross_process_access_in_disposable_child"
+        with subprocess.Popen(
+            [native_tests, "--exact", test, "--ignored", "--nocapture"],
+            env={
+                **os.environ,
+                "DESKWEAVE_TAKEOVER_TEST_PARENT": str(os.getpid()),
+                "DESKWEAVE_TAKEOVER_TEST_WINDOW": str(hwnd),
+            },
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        ) as child:
+            deadline = time.monotonic() + 15
+            try:
+                while child.poll() is None:
+                    window.update()
+                    self.assertLess(time.monotonic(), deadline, test)
+                    time.sleep(0.002)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+            output, _ = child.communicate(timeout=5)
+            self.assertEqual(child.returncode, 0, output)
+            self.assertIn("1 passed", output)
 
         self.authority = agent.AgentAuthority(
             (self.local,), _SignatureRequest, submit_local_emergency_signature=_SignatureRequest
@@ -870,15 +854,41 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             wait_for(
                 lambda: self._native_shortcut_status(client), lambda s: s["state"] == "available"
             )
-            target = client.target_bind("test-grant-win-takeover-uncertain")["targetToken"]
-            lease = client.lease_acquire("windows-takeover", [target], wait_ms=0)
+            origin = {"window_id": "takeover-test-window", "client_id": "takeover-test-client"}
             operation = {
-                "id": "uncertain-down",
+                "id": "held-key",
                 "title": "合成按键",
                 "action": "keyboard.down",
                 "params": {"target": "main", "key": "ShiftLeft"},
                 "on": {},
             }
+            clean_target = client.target_bind("test-grant-win-a")["targetToken"]
+            clean_lease = client.lease_acquire("windows-rearm", [clean_target], wait_ms=0)
+            sent = client.segment_submit(
+                clean_lease["leaseId"],
+                clean_lease["generation"],
+                "clean-down",
+                clean_target,
+                operation,
+            )
+            self.assertEqual(sent["state"], "sent")
+            clean_generation = client.call("emergency.stop", {})["generation"]
+            cleaned = wait_for(
+                client.emergency_status, lambda status: status["cleanup"] == "succeeded"
+            )
+            self.assertFalse(cleaned["requiresManualTakeover"])
+            rearm = "emergency.rearm"
+            rearm_grant = client.register_emergency_confirmation(rearm, clean_generation, **origin)
+            self.assertEqual(
+                client.redeem_emergency_confirmation(
+                    rearm, clean_generation, rearm_grant, **origin
+                ),
+                {"state": "armed", "generation": clean_generation + 1},
+            )
+            self.assertEqual(client.lease_status(clean_lease["leaseId"])["state"], "released")
+
+            target = client.target_bind("test-grant-win-takeover-uncertain")["targetToken"]
+            lease = client.lease_acquire("windows-takeover", [target], wait_ms=0)
             receipt = client.segment_submit(
                 lease["leaseId"], lease["generation"], "down", target, operation
             )
@@ -894,7 +904,6 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             self.assertEqual((original["state"], original["cleanup"]), ("uncertain", "succeeded"))
 
             purpose = "emergency.takeover.complete"
-            origin = {"window_id": "takeover-test-window", "client_id": "takeover-test-client"}
             grant = client.register_emergency_confirmation(purpose, generation, **origin)
 
             def complete():
@@ -934,16 +943,19 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             self.assertGreaterEqual(len(key_events), 2)
             self.assertTrue(all(event == "down" for event in key_events[:-1]))
             self.assertEqual(key_events[-1], "up")
-            self.assertEqual(complete(), {"state": "armed", "generation": generation + 1})
-            historical = client.lease_status(lease["leaseId"])
-            self.assertEqual(
-                (historical["state"], historical["reason"]),
-                ("released", "MANUAL_TAKEOVER_CONFIRMED"),
-            )
-            self.assertEqual(client.segment_status("down", payload_hash), original)
-            with self.assertRaises(DeskWeaveError) as replay:
+            with self.assertRaises(DeskWeaveError) as unverified:
                 complete()
-            self.assertEqual(replay.exception.code, "RESOURCE_DENIED")
+            self.assertEqual(unverified.exception.code, "CAPABILITY_NOT_IMPLEMENTED")
+            self.assertIn("无法确认全部输入已释放", unverified.exception.message)
+            self.assertEqual(client.emergency_status(), locked)
+            self.assertEqual(client.lease_status(lease["leaseId"])["state"], "uncertain")
+            self.assertEqual(client.segment_status("down", payload_hash), original)
+
+            rearm_grant = client.register_emergency_confirmation(rearm, generation, **origin)
+            with self.assertRaises(DeskWeaveError) as blocked:
+                client.redeem_emergency_confirmation(rearm, generation, rearm_grant, **origin)
+            self.assertEqual(blocked.exception.code, "RESOURCE_DENIED")
+            self.assertEqual(client.emergency_status(), locked)
 
     def _require_macos_hotkey_session(self):
         import ctypes
@@ -1662,54 +1674,6 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             engine_b.close()
             if process is not None:
                 self.assertEqual(process.wait(timeout=5), 0)
-
-
-@unittest.skipUnless(sys.platform == "win32", "此用例核对 Windows 测试输入记录。")
-class WindowsHandoffCleanupTests(unittest.TestCase):
-    def test_child_abort_releases_its_inputs_and_preserves_preexisting_holds(self):
-        import ctypes
-        from unittest.mock import Mock
-
-        from tests.engine.windows_input_fixture import Input, handoff_inputs
-
-        pressed = set()
-        queued = set()
-        released = []
-        user = Mock()
-        user.GetAsyncKeyState.side_effect = lambda key: -32768 if key in pressed else 0
-
-        def send_up(count, record, size):
-            self.assertEqual((count, size), (1, ctypes.sizeof(Input)))
-            event = ctypes.cast(record, ctypes.POINTER(Input)).contents
-            if event.kind == 1:
-                self.assertEqual(event.payload.keyboard.flags, 2)
-                key = event.payload.keyboard.key
-            else:
-                mouse = event.payload.mouse
-                key = {(0x40, 0): 0x04, (0x100, 2): 0x06}[mouse.flags, mouse.data]
-            pressed.update(queued)
-            queued.clear()
-            pressed.discard(key)
-            released.append(key)
-            return 1
-
-        user.SendInput.side_effect = send_up
-        case = DesktopLeaseAgentIntegrationTests()
-        keys = {0x76, 0x86, 0x04, 0x06}
-        for states in (pressed, queued):
-            released.clear()
-            with self.assertRaises(TimeoutError), handoff_inputs(case, user):
-                states.update(keys)
-                raise TimeoutError
-            self.assertCountEqual(released, keys)
-            self.assertFalse(pressed)
-            self.assertFalse(queued)
-
-        pressed.add(0x76)
-        with self.assertRaises(AssertionError), handoff_inputs(case, user):
-            raise RuntimeError("不应在起始输入仍按住时启动子进程。")
-        self.assertEqual(pressed, {0x76})
-        self.assertCountEqual(released, keys)
 
 
 class HotkeyWaitTests(unittest.TestCase):

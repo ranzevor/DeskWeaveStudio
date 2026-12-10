@@ -96,6 +96,8 @@ Agent 发现与启动以用户、系统会话和交互桌面为互斥边界。�
 
 人工接管同时核对当前桌面上较早租约的释放任务。任务排队或正在执行时，`emergency.status` 的 `cleanup` 为 `pending`，接管保持锁定。签发确认后又有原生释放任务执行并返回时，需要重新取得接管确认。
 
+Windows 共享桌面上，Agent 观察到键或鼠标按钮仍按住时返回 `RESOURCE_DENIED`。逐键均读到松开时，由于没有同一时刻的全桌面键鼠状态证明，`emergency.takeover.complete` 返回 `CAPABILITY_NOT_IMPLEMENTED`。不确定租约、锁定代次和原输入段回执继续保留。
+
 可信本地宿主在核对窗口、稳定客户端和用户确认后签发登记声明。它通过认证的 Agent 连接取得一次性挑战，在 30 秒内用 `agent.confirmation.register` 提交签名声明。Agent 将确认能力绑定到当前连接、工作空间、Agent epoch、窗口、稳定客户端、急停代次及指定用途。`confirmationGrant` 有效期为 30 秒。兑换时可信本地宿主重新核对发起窗口和客户端，并签发包含同一确认能力及本次请求标识的 `localProof`。Agent 同时检查认证连接、签名和已登记绑定。参见 [Agent Schema](../../contracts/agent.schema.json)、[登记声明](../../examples/control/agent-emergency-confirmation.json)和[接管完成请求](../../examples/control/agent-emergency-takeover-complete.json)。
 
 解除请求超时返回 `DEADLINE_EXCEEDED`，保留锁定状态及尚有效的确认。再次锁定或 Agent 重启后需要取得新确认。解除后可申请新租约，原有输入段和运行的恢复规则见[执行设计](../design/execution.md)。

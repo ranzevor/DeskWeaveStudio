@@ -273,8 +273,6 @@ pub struct WindowsBackend {
     ports: UnimplementedPorts,
     #[cfg(windows)]
     emergency: emergency::WindowsEmergency,
-    #[cfg(windows)]
-    release_revision: Mutex<u64>,
 }
 
 impl WindowsBackend {
@@ -317,8 +315,6 @@ impl WindowsBackend {
             ports: UnimplementedPorts::new(PlatformOs::Windows),
             #[cfg(windows)]
             emergency: emergency::WindowsEmergency::new(),
-            #[cfg(windows)]
-            release_revision: Mutex::new(0),
         }
     }
 

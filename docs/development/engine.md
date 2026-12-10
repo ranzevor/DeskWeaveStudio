@@ -57,11 +57,11 @@ $env:DESKWEAVE_AGENT_TEST_REQUIRED = '1'
 uv run --frozen python -m unittest tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_native_hotkey_stops_lease_from_another_window -v
 ```
 
-Windows CI 在独立的前台窗口中按住键盘和鼠标按钮，通过已签名的 `emergency.takeover.complete` 请求验证 Agent 保持锁定。全部松开后，同一个确认可终结原租约，原输入段继续保留 `uncertain` 回执。构建测试 Agent 后，在专用 Windows 测试桌面运行以下命令。
+Windows CI 在独立前台窗口验证两种解除请求。合成租约的清理已确认时，签名的 `emergency.rearm` 恢复就绪。需要人工接管的不确定租约在 F8 或任一物理鼠标按钮按住时返回 `RESOURCE_DENIED`。全部松开后，Windows 后端缺少一致输入证明，`emergency.takeover.complete` 返回 `CAPABILITY_NOT_IMPLEMENTED`，状态、原租约和输入段回执均可继续查询。构建测试 Agent 后，在专用 Windows 测试桌面运行以下命令。
 
 ```powershell
 $env:DESKWEAVE_WINDOWS_TAKEOVER_TEST = 'ci'
-uv run --frozen python -m unittest tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_native_takeover_requires_released_keyboard_and_mouse -v
+uv run --frozen python -m unittest tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_native_takeover_rejects_held_and_unverified_input -v
 ```
 
 macOS CI 检查真实的快捷键注册冲突，并向 AppKit 的本进程事件队列投递已注册的热键事件，验证系统事件循环将其交给急停监听器。跨窗口用例通过 System Events 在专用测试窗口位于前台时发送 Control、Option 和 F12，检查后台 Agent 锁定、清理合成租约并拒绝旧输入段。

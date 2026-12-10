@@ -57,7 +57,7 @@ Agent 在独立线程通过 [RegisterHotKey](https://learn.microsoft.com/en-us/w
 
 目标受登录会话、输入桌面、完整性级别与授权约束。UAC 提升仅切换受限 Agent，Studio 和 Engine 保持普通身份；拒绝提升保留编辑和其他已可用功能。受保护桌面不通过普通桌面目标令牌访问。
 
-Windows 完成人工接管时，Agent 核验当前交互输入桌面的键盘和鼠标按钮是否均已松开。Agent 只在这次核验期间监听输入是否发生变化。任一输入仍按住、采样时发生输入或桌面切换、无法可靠读取状态，或先前的释放操作仍可能改变输入时，急停保持锁定。核验通过后，Agent 再核对本地确认与急停代次，终结原租约。
+Windows Agent 在当前活动输入桌面读取键盘和五个物理鼠标按钮的按下状态。发现仍有输入按住、前台权限不足或桌面失效时，人工接管请求返回具体原因。逐键采样发生在不同时刻，全部读取为松开也无法证明它们曾同时松开。当前后端返回 `CAPABILITY_NOT_IMPLEMENTED` 并保留不确定租约及原输入段回执。清理已确认且无需人工接管的急停仍可通过 `emergency.rearm` 解除。 [Win32 异步键状态](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getasynckeystate)
 
 ## macOS 后端
 
