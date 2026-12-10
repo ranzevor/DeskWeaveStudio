@@ -129,6 +129,17 @@ class X11Client:
                 c.c_ulong,
             ),
             (self.x11.XUngrabKeyboard, integer, pointer, c.c_ulong),
+            (
+                self.x11.XkbSetIgnoreLockMods,
+                integer,
+                pointer,
+                c.c_uint,
+                c.c_uint,
+                c.c_uint,
+                c.c_uint,
+                c.c_uint,
+            ),
+            (self.x11.XkbLockModifiers, integer, pointer, c.c_uint, c.c_uint, c.c_uint),
             (self.xtest.XTestFakeKeyEvent, integer, pointer, c.c_uint, integer, c.c_ulong),
         )
         for function, result, *args in functions:
@@ -162,6 +173,14 @@ class X11Client:
         self.x11.XGrabKey(
             self.connection, self._keycode(0xFF13), control_alt_mask, self.root, False, 1, 1
         )
+        self.x11.XSync(self.connection, False)
+
+    def ignore_locked_mod4(self):
+        keyboard, mod4 = 0x100, 1 << 6  # XkbUseCoreKbd and Mod4Mask.
+        if not self.x11.XkbSetIgnoreLockMods(self.connection, keyboard, mod4, mod4, 0, 0):
+            raise AssertionError("Could not configure IgnoreLockMods on the private Xvfb")
+        if not self.x11.XkbLockModifiers(self.connection, keyboard, mod4, mod4):
+            raise AssertionError("Could not lock Mod4 on the private Xvfb")
         self.x11.XSync(self.connection, False)
 
     @contextmanager

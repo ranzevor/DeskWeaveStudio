@@ -246,11 +246,12 @@ impl Worker {
                     registration.check_bindings()?;
                 }
                 Event::XkbStateNotify(event) if event.response_type & 0x80 == 0 => {
+                    // The queued notifications preserve state changes made while sampling.
                     if let Some(state) =
                         registration.keyboard_state.get_mut(&event.device_id.into())
-                        && sequence >= state.sampled_at
+                        && sequence >= state.subscribed_at
                     {
-                        state.modifiers = event.mods.into();
+                        state.modifiers = event.grab_mods.into();
                     }
                 }
                 Event::XinputRawKeyPress(event) if event.response_type & 0x80 == 0 => {
@@ -329,6 +330,7 @@ struct Registration {
 
 struct KeyboardState {
     modifiers: u16,
+    subscribed_at: SequenceNumber,
     sampled_at: SequenceNumber,
 }
 
@@ -411,7 +413,8 @@ impl Registration {
             if let std::collections::btree_map::Entry::Vacant(entry) =
                 self.keyboard_state.entry(device)
             {
-                self.connection
+                let subscription = self
+                    .connection
                     .xkb_select_events(
                         device,
                         xkb::EventType::default(),
@@ -420,8 +423,14 @@ impl Registration {
                         xkb::MapPart::default(),
                         &xkb::SelectEventsAux::default(),
                     )
+                    .map_err(session_error)?;
+                let subscribed_at = subscription.sequence_number();
+                subscription.check().map_err(request_error)?;
+                let controls = self
+                    .connection
+                    .xkb_get_controls(device)
                     .map_err(session_error)?
-                    .check()
+                    .reply()
                     .map_err(request_error)?;
                 let sample = self
                     .connection
@@ -429,9 +438,16 @@ impl Registration {
                     .map_err(session_error)?;
                 let sampled_at = sample.sequence_number();
                 let state = sample.reply().map_err(request_error)?;
+                // Derive the initial grab mask from the modifier components and active controls.
+                let depressed_or_latched = u16::from(state.base_mods | state.latched_mods);
+                let effective = depressed_or_latched | u16::from(state.locked_mods);
+                let internal = u16::from(controls.internal_mods_mask);
+                let ignore_lock = u16::from(controls.ignore_lock_mods_mask);
+                let modifiers =
+                    (effective & !internal & !ignore_lock) | (depressed_or_latched & ignore_lock);
                 entry.insert(KeyboardState {
-                    // Xorg fills the effective modifiers in GetState and leaves grabMods zero.
-                    modifiers: state.mods.into(),
+                    modifiers,
+                    subscribed_at,
                     sampled_at,
                 });
             }
