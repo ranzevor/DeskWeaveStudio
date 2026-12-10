@@ -14,6 +14,9 @@ use super::bus::{
 };
 use super::{Availability, Target};
 
+mod membership;
+use membership::Membership;
+
 const LOGIN: &str = "org.freedesktop.login1";
 const MANAGER: &str = "org.freedesktop.login1.Manager";
 const SESSION: &str = "org.freedesktop.login1.Session";
@@ -34,27 +37,72 @@ pub(super) struct DesktopProcesses {
 }
 
 impl DesktopProcesses {
-    fn fully_scoped(
-        &self,
+    fn pids(self) -> impl Iterator<Item = u32> {
+        [
+            Some(std::process::id()),
+            Some(self.listener),
+            self.compositor,
+            Some(self.portal),
+            Some(self.bus_listener),
+            self.bus_server,
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn direct_login(self, members: &[(u32, Membership)]) -> Option<&OwnedObjectPath> {
+        [
+            Some(std::process::id()),
+            Some(self.listener),
+            self.compositor,
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|pid| {
+            members
+                .iter()
+                .find(|(member, _)| *member == pid)
+                .and_then(|(_, role)| role.login())
+        })
+    }
+
+    fn manager_desktop(
+        self,
+        members: &[(u32, Membership)],
+        audit: Option<AuditLogin>,
         path: &OwnedObjectPath,
-        members: &[(u32, Option<OwnedObjectPath>)],
     ) -> bool {
         self.compositor.is_some()
-            && self.bus_server.is_some()
             && [
                 Some(std::process::id()),
                 Some(self.listener),
                 self.compositor,
                 Some(self.portal),
-                Some(self.bus_listener),
-                self.bus_server,
             ]
             .into_iter()
             .flatten()
             .all(|pid| {
+                members.iter().any(|(member, role)| {
+                    *member == pid
+                        && (matches!(role, Membership::UserManager { .. })
+                            || role.login() == Some(path))
+                })
+            })
+            && audit.is_none_or(|kernel| {
+                members.iter().any(|(_, role)| match role {
+                    Membership::UserManager { audit, .. } => *audit == Some(kernel.session),
+                    _ => false,
+                })
+            })
+    }
+
+    fn fully_scoped(self, path: &OwnedObjectPath, members: &[(u32, Membership)]) -> bool {
+        self.compositor.is_some()
+            && self.bus_server.is_some()
+            && self.pids().all(|pid| {
                 members
                     .iter()
-                    .any(|(member, login)| *member == pid && login.as_ref() == Some(path))
+                    .any(|(member, role)| *member == pid && role.login() == Some(path))
             })
     }
 }
@@ -123,9 +171,10 @@ pub(super) struct Login {
     path: OwnedObjectPath,
     id: String,
     pub(super) kde: bool,
-    members: Vec<(u32, Option<OwnedObjectPath>)>,
+    members: Vec<(u32, Membership)>,
+    processes: DesktopProcesses,
     seat_bus: Option<SeatBus>,
-    audit: Option<AuditLogin>,
+    source: LoginSource,
 }
 
 fn string<'a>(fields: &'a Fields, key: &str) -> Option<&'a str> {
@@ -185,6 +234,29 @@ async fn session_for_pid(
     }
 }
 
+async fn property(
+    bus: &Connection,
+    owner: &str,
+    path: &OwnedObjectPath,
+    interface: &str,
+    key: &str,
+) -> Result<OwnedValue, Availability> {
+    reply(
+        owner,
+        bus.call_method(
+            Some(owner),
+            path.as_str(),
+            Some(PROPERTIES),
+            "Get",
+            &(interface, key),
+        ),
+    )
+    .await?
+    .body()
+    .deserialize()
+    .map_err(|_| Availability::SessionUnavailable)
+}
+
 async fn fields(
     bus: &Connection,
     owner: &str,
@@ -224,14 +296,30 @@ async fn has_other_graphical(
 ) -> Result<bool, Availability> {
     let uid = geteuid().as_raw();
     for (_, other_uid, _, _, path) in sessions(bus, owner).await? {
-        if other_uid == uid
-            && &path != own
-            && competing_graphical(&fields(bus, owner, &path).await?)?
-        {
+        if other_uid == uid && &path != own {
+            let other = fields(bus, owner, &path).await?;
+            if !graphical_session(bus, owner, &other).await? {
+                continue;
+            }
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+async fn graphical_session(
+    bus: &Connection,
+    owner: &str,
+    data: &Fields,
+) -> Result<bool, Availability> {
+    if !competing_graphical(data)? {
+        return Ok(false);
+    }
+    if membership::manager_class(data) {
+        membership::verify_manager(bus, owner, data).await?;
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 fn competing_graphical(other: &Fields) -> Result<bool, Availability> {
@@ -261,10 +349,45 @@ struct AuditLogin {
 
 impl AuditLogin {
     fn read() -> Option<Self> {
-        Self::parse(
-            &std::fs::read_to_string("/proc/self/loginuid").ok()?,
-            &std::fs::read_to_string("/proc/self/sessionid").ok()?,
+        Self::for_pid(std::process::id(), geteuid().as_raw())
+    }
+
+    fn user_service() -> Result<Option<Self>, Availability> {
+        let uid = std::fs::read_to_string("/proc/self/loginuid");
+        let session = std::fs::read_to_string("/proc/self/sessionid");
+        Self::service_audit(
+            uid.as_deref().ok(),
+            session.as_deref().ok(),
             geteuid().as_raw(),
+        )
+    }
+
+    fn service_audit(
+        uid: Option<&str>,
+        session: Option<&str>,
+        current_uid: u32,
+    ) -> Result<Option<Self>, Availability> {
+        let Some(uid) = uid else {
+            return Ok(None);
+        };
+        let login_uid = uid
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| Availability::SessionUnavailable)?;
+        if login_uid == u32::MAX {
+            return Ok(None);
+        }
+        if login_uid != current_uid {
+            return Err(Availability::SessionUnavailable);
+        }
+        Ok(session.and_then(|session| Self::parse(uid, session, current_uid)))
+    }
+
+    fn for_pid(pid: u32, uid: u32) -> Option<Self> {
+        Self::parse(
+            &std::fs::read_to_string(format!("/proc/{pid}/loginuid")).ok()?,
+            &std::fs::read_to_string(format!("/proc/{pid}/sessionid")).ok()?,
+            uid,
         )
     }
 
@@ -290,6 +413,7 @@ fn unique_audited_login(
         return Err(Availability::SessionUnavailable);
     };
     if !same_compositor
+        || !membership::login_class(own)
         || !audit.matches(own)
         || !active_unlocked(own)
         || !string(own, "Type").is_some_and(graphical)
@@ -299,28 +423,77 @@ fn unique_audited_login(
     Ok(path.clone())
 }
 
-async fn audited_path(
+#[derive(Clone)]
+enum LoginSource {
+    Direct,
+    Audit(AuditLogin),
+    PrimaryDisplay(OwnedObjectPath),
+}
+
+async fn primary_display(
     bus: &Connection,
     owner: &str,
-    same_compositor: bool,
-) -> Result<(OwnedObjectPath, AuditLogin), Availability> {
-    let audit = AuditLogin::read().ok_or(Availability::SessionUnavailable)?;
-    if !same_compositor {
+    own: &Fields,
+) -> Result<(String, OwnedObjectPath), Availability> {
+    let (_, user) = session_user(own)?;
+    <(String, OwnedObjectPath)>::try_from(
+        property(bus, owner, &user, "org.freedesktop.login1.User", "Display").await?,
+    )
+    .map_err(|_| Availability::SessionUnavailable)
+}
+
+fn service_display_matches(
+    candidates: &[(OwnedObjectPath, Fields)],
+    display: &(String, OwnedObjectPath),
+    uid: u32,
+) -> bool {
+    let [(path, own)] = candidates else {
+        return false;
+    };
+    path == &display.1
+        && string(own, "Id") == Some(display.0.as_str())
+        && session_uid(own).ok() == Some(uid)
+        && membership::login_class(own)
+        && active_unlocked(own)
+        && string(own, "Type").is_some_and(graphical)
+}
+
+async fn graphical_path(
+    bus: &Connection,
+    owner: &str,
+    processes: DesktopProcesses,
+    members: &[(u32, Membership)],
+) -> Result<(OwnedObjectPath, LoginSource), Availability> {
+    if processes.compositor.is_none() {
         return Err(Availability::SessionUnavailable);
     }
+    let uid = geteuid().as_raw();
     let mut candidates = Vec::new();
-    for (_, uid, _, _, path) in sessions(bus, owner).await? {
-        if uid == audit.uid {
+    for (_, other_uid, _, _, path) in sessions(bus, owner).await? {
+        if uid == other_uid {
             let own = fields(bus, owner, &path).await?;
-            if competing_graphical(&own)? {
+            if graphical_session(bus, owner, &own).await? {
                 candidates.push((path, own));
             }
         }
     }
-    Ok((
-        unique_audited_login(audit, same_compositor, &candidates)?,
-        audit,
-    ))
+    let audit = AuditLogin::user_service()?;
+    if let Some(audit) = audit
+        && let Ok(path) = unique_audited_login(audit, true, &candidates)
+    {
+        return Ok((path, LoginSource::Audit(audit)));
+    }
+    let [(candidate, own)] = candidates.as_slice() else {
+        return Err(Availability::SessionUnavailable);
+    };
+    if !processes.manager_desktop(members, audit, candidate) {
+        return Err(Availability::SessionUnavailable);
+    }
+    let display = primary_display(bus, owner, own).await?;
+    if !service_display_matches(&candidates, &display, uid) {
+        return Err(Availability::SessionUnavailable);
+    }
+    Ok((display.1, LoginSource::PrimaryDisplay(session_user(own)?.1)))
 }
 
 impl Login {
@@ -366,55 +539,38 @@ impl Login {
         let changes = MessageStream::for_match_rule(rules, &bus, Some(256))
             .await
             .map_err(|_| Availability::SessionUnavailable)?;
-        let mut members = Vec::new();
-        for pid in [
-            Some(std::process::id()),
-            Some(processes.listener),
-            processes.compositor,
-            Some(processes.portal),
-            Some(processes.bus_listener),
-            processes.bus_server,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if !members.iter().any(|(known, _)| *known == pid) {
-                members.push((pid, session_for_pid(&bus, &owner, pid).await?));
-            }
-        }
-        let membership = |pid: u32| {
+        let members = membership::observe(&bus, &owner, processes.pids()).await?;
+        let login_for = |pid| {
             members
                 .iter()
                 .find(|(member, _)| *member == pid)
-                .and_then(|(_, path)| path.as_ref())
+                .and_then(|(_, role)| role.login())
         };
-        let listener = membership(processes.listener);
-        let portal = membership(processes.portal);
+        let listener = login_for(processes.listener);
+        let portal = login_for(processes.portal);
         let same_compositor = processes.compositor.is_some();
-        let (path, audit) = if let Some(path) = membership(std::process::id())
-            .or(listener)
-            .or_else(|| processes.compositor.and_then(membership))
-        {
-            (path.clone(), None)
+        let (path, source) = if let Some(path) = processes.direct_login(&members) {
+            (path.clone(), LoginSource::Direct)
         } else {
-            let (path, audit) = audited_path(&bus, &owner, same_compositor).await?;
-            (path, Some(audit))
+            graphical_path(&bus, &owner, processes, &members).await?
         };
-        if members
-            .iter()
-            .any(|(_, membership)| membership.as_ref().is_some_and(|known| known != &path))
-        {
+        if !members.iter().all(|(_, role)| role.permits(&path)) {
             return Err(Availability::SessionUnavailable);
         }
         let own = fields(&bus, &owner, &path).await?;
         let id = string(&own, "Id")
             .ok_or(Availability::SessionUnavailable)?
             .to_owned();
+        let expected_login = target.login_id.as_deref().is_none_or(|expected| {
+            expected == id
+                || members.iter().any(|(_, role)| match role {
+                    Membership::UserManager { id, .. } => id.as_deref() == Some(expected),
+                    _ => false,
+                })
+        });
         if session_uid(&own)? != geteuid().as_raw()
-            || target
-                .login_id
-                .as_ref()
-                .is_some_and(|expected| *expected != id)
+            || !membership::login_class(&own)
+            || !expected_login
             || !active_unlocked(&own)
             || bound_login.get_or_init(|| id.clone()) != &id
         {
@@ -446,7 +602,8 @@ impl Login {
             kde,
             members,
             seat_bus,
-            audit,
+            processes,
+            source,
         };
         login.check().await?;
         // Account for changes that were already queued during the initial property reads.
@@ -528,23 +685,43 @@ impl Login {
     async fn check(&mut self) -> Result<(), Availability> {
         let own = fields(&self.bus, &self.owner, &self.path).await?;
         if !active_unlocked(&own)
-            || self
-                .audit
-                .is_some_and(|audit| !audit.matches(&own) || AuditLogin::read() != Some(audit))
+            || !membership::login_class(&own)
             || string(&own, "Id") != Some(&self.id)
             || session_uid(&own)? != geteuid().as_raw()
         {
             return Err(Availability::SessionUnavailable);
         }
-        for (pid, original) in &self.members {
-            let membership = session_for_pid(&self.bus, &self.owner, *pid).await?;
-            if membership
-                .as_ref()
-                .is_some_and(|current| current != &self.path)
-                || (original.is_some() && membership.is_none())
+        let current = membership::observe(
+            &self.bus,
+            &self.owner,
+            self.members.iter().map(|(pid, _)| *pid),
+        )
+        .await?;
+        if !current
+            .iter()
+            .zip(&self.members)
+            .all(|((pid, now), (old_pid, original))| {
+                pid == old_pid && now.continues(original, &self.path)
+            })
+        {
+            return Err(Availability::SessionUnavailable);
+        }
+        match &self.source {
+            LoginSource::Audit(audit)
+                if !audit.matches(&own) || AuditLogin::read() != Some(*audit) =>
             {
                 return Err(Availability::SessionUnavailable);
             }
+            LoginSource::PrimaryDisplay(_) => {
+                let audit = AuditLogin::user_service()?.filter(|audit| !audit.matches(&own));
+                if !self.processes.manager_desktop(&current, audit, &self.path)
+                    || primary_display(&self.bus, &self.owner, &own).await?
+                        != (self.id.clone(), self.path.clone())
+                {
+                    return Err(Availability::SessionUnavailable);
+                }
+            }
+            _ => {}
         }
         if has_other_graphical(&self.bus, &self.owner, &self.path).await? {
             if !self.seat_bus.as_ref().is_some_and(SeatBus::still_separate) {
@@ -558,6 +735,11 @@ impl Login {
     }
 
     async fn changed(&self, msg: &Message) -> Result<bool, Availability> {
+        if let LoginSource::PrimaryDisplay(user) = &self.source
+            && service_display_event(&self.owner, user, &self.id, &self.path, msg)?
+        {
+            return Ok(true);
+        }
         let update = activity(&self.owner, &self.path, &self.id, msg)?;
         match update {
             Change::Ignore => Ok(false),
@@ -571,7 +753,7 @@ impl Login {
                 // An activation can already have ended by the time the next inventory is read.
                 let foreign = fields(&self.bus, &self.owner, &path).await?;
                 if session_uid(&foreign)? == geteuid().as_raw()
-                    && graphical(string(&foreign, "Type").ok_or(Availability::SessionUnavailable)?)
+                    && graphical_session(&self.bus, &self.owner, &foreign).await?
                 {
                     return Err(Availability::SessionUnavailable);
                 }
@@ -629,6 +811,40 @@ fn arriving_client(msg: &Message) -> Option<String> {
     }
     let (name, old, new) = msg.body().deserialize::<(String, String, String)>().ok()?;
     (name.starts_with(':') && old.is_empty() && name == new).then_some(name)
+}
+
+fn service_display_event(
+    owner: &str,
+    user: &OwnedObjectPath,
+    id: &str,
+    path: &OwnedObjectPath,
+    msg: &Message,
+) -> Result<bool, Availability> {
+    if !signal(msg, owner, user.as_str(), PROPERTIES, "PropertiesChanged") {
+        return Ok(false);
+    }
+    let (interface, values, invalidated): (String, Fields, Vec<String>) = msg
+        .body()
+        .deserialize()
+        .map_err(|_| Availability::SessionUnavailable)?;
+    if interface != "org.freedesktop.login1.User" {
+        return Ok(false);
+    }
+    if invalidated.iter().any(|key| key == "Display") {
+        return Err(Availability::SessionUnavailable);
+    }
+    let Some(value) = values.get("Display") else {
+        return Ok(false);
+    };
+    let (reported_id, reported_path) = value
+        .try_clone()
+        .ok()
+        .and_then(|value| <(String, OwnedObjectPath)>::try_from(value).ok())
+        .ok_or(Availability::SessionUnavailable)?;
+    if reported_id != id || &reported_path != path {
+        return Err(Availability::SessionUnavailable);
+    }
+    Ok(true)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -726,6 +942,10 @@ mod tests {
 
     fn properties(active: bool, locked: bool, kind: &str) -> Fields {
         Fields::from([
+            (
+                "Class".into(),
+                Value::from("user").try_into_owned().unwrap(),
+            ),
             ("Active".into(), OwnedValue::from(active)),
             ("LockedHint".into(), OwnedValue::from(locked)),
             (
@@ -762,6 +982,18 @@ mod tests {
     fn audited_user_service_needs_a_unique_matching_graphical_login_and_kernel_identity() {
         let audit = AuditLogin::parse("1000\n", "19\n", 1000).unwrap();
         assert_eq!(AuditLogin::parse("1001", "19", 1000), None);
+        assert_eq!(
+            AuditLogin::service_audit(Some("1001"), Some("19"), 1000),
+            Err(Availability::SessionUnavailable)
+        );
+        assert_eq!(
+            AuditLogin::service_audit(Some("4294967295"), Some("19"), 1000),
+            Ok(None)
+        );
+        assert_eq!(
+            AuditLogin::service_audit(Some("1000"), Some("19"), 1000),
+            Ok(Some(audit))
+        );
         assert_eq!(AuditLogin::parse("1000", "4294967295", 1000), None);
         let session = OwnedObjectPath::try_from("/org/freedesktop/login1/session/c1").unwrap();
         let candidate = |audit_id: u32, active: bool| {
@@ -789,6 +1021,96 @@ mod tests {
                 Err(Availability::SessionUnavailable)
             );
         }
+    }
+
+    #[test]
+    fn manager_infrastructure_never_supplies_a_desktop_or_private_seat() {
+        let b = OwnedObjectPath::try_from("/session/b").unwrap();
+        let a = OwnedObjectPath::try_from("/session/a").unwrap();
+        let roles = DesktopProcesses {
+            listener: 10,
+            compositor: Some(11),
+            portal: 12,
+            bus_listener: 13,
+            bus_server: Some(14),
+        };
+        let manager = Membership::UserManager {
+            id: Some("m".into()),
+            audit: Some(7),
+        };
+        let mut members: Vec<_> = roles.pids().map(|pid| (pid, manager.clone())).collect();
+        assert!(roles.direct_login(&members).is_none());
+        assert!(roles.manager_desktop(&members, None, &b));
+        assert!(!roles.fully_scoped(&b, &members));
+        assert!(!roles.manager_desktop(
+            &members,
+            Some(AuditLogin {
+                uid: 1000,
+                session: 9
+            }),
+            &b
+        ));
+        members[0].1 = Membership::Login(b.clone());
+        assert_eq!(roles.direct_login(&members), Some(&b));
+        assert!(members.iter().all(|(_, role)| role.permits(&b)));
+        assert!(manager.continues(&manager, &b));
+        assert!(!manager.continues(&Membership::Login(b.clone()), &b));
+        members[1].1 = Membership::Login(a);
+        assert!(!members.iter().all(|(_, role)| role.permits(&b)));
+        assert!(!roles.manager_desktop(&members, None, &b));
+    }
+
+    #[test]
+    fn primary_display_for_user_services_requires_a_unique_real_unlocked_graphical_login() {
+        let b = OwnedObjectPath::try_from("/session/b").unwrap();
+        let user = OwnedObjectPath::try_from("/user/me").unwrap();
+        let owner = ":1.10";
+        let display = ("b".to_owned(), b.clone());
+        let make = |class, active, uid| {
+            let mut f = properties(active, false, "wayland");
+            f.insert("Class".into(), Value::from(class).try_into_owned().unwrap());
+            f.insert("Id".into(), Value::from("b").try_into_owned().unwrap());
+            f.insert(
+                "User".into(),
+                Value::from((uid, user.clone())).try_into_owned().unwrap(),
+            );
+            (b.clone(), f)
+        };
+        assert!(service_display_matches(
+            &[make("user", true, 1000_u32)],
+            &display,
+            1000
+        ));
+        assert!(!service_display_matches(
+            &[make("user", true, 1000), make("user", false, 1000)],
+            &display,
+            1000
+        ));
+        assert!(!service_display_matches(
+            &[make("manager", true, 1000)],
+            &display,
+            1000
+        ));
+        assert!(!service_display_matches(
+            &[make("user", true, 1001)],
+            &display,
+            1000
+        ));
+        let replacement = OwnedObjectPath::try_from("/session/a").unwrap();
+        let fields = Fields::from([(
+            "Display".into(),
+            Value::from(("a", replacement)).try_into_owned().unwrap(),
+        )]);
+        let msg = Message::signal(user.as_str(), PROPERTIES, "PropertiesChanged")
+            .unwrap()
+            .sender(owner)
+            .unwrap()
+            .build(&("org.freedesktop.login1.User", fields, Vec::<String>::new()))
+            .unwrap();
+        assert_eq!(
+            service_display_event(owner, &user, "b", &b, &msg),
+            Err(Availability::SessionUnavailable)
+        );
     }
 
     #[test]
@@ -821,14 +1143,14 @@ mod tests {
         };
         let all: Vec<_> = [std::process::id(), 10, 11, 12, 13, 14]
             .into_iter()
-            .map(|pid| (pid, Some(b.clone())))
+            .map(|pid| (pid, Membership::Login(b.clone())))
             .collect();
         assert!(roles.fully_scoped(&b, &all));
         for index in 0..all.len() {
             let mut unknown = all.clone();
-            unknown[index].1 = None;
+            unknown[index].1 = Membership::Unscoped;
             assert!(!roles.fully_scoped(&b, &unknown));
-            unknown[index].1 = Some(a.clone());
+            unknown[index].1 = Membership::Login(a.clone());
             assert!(!roles.fully_scoped(&b, &unknown));
         }
         assert!(

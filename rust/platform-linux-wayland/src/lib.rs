@@ -193,6 +193,19 @@ fn parse_systemd_session(body: &str, expected_uid: u32) -> (Option<String>, Opti
     }
 }
 
+// The manager's state describes the per-user service, not the desktop served over Wayland.
+#[cfg(any(target_os = "linux", test))]
+fn login_desktop_hint(record: &str, uid: u32, wayland: bool) -> (Option<String>, Option<bool>) {
+    if wayland
+        && record
+            .lines()
+            .any(|line| matches!(line.trim(), "CLASS=manager" | "CLASS=manager-early"))
+    {
+        return (None, None);
+    }
+    parse_systemd_session(record, uid)
+}
+
 /// Validates a relative `WAYLAND_DISPLAY` socket name (single normal filename, no traversal).
 pub fn is_safe_relative_wayland_display(display: &str) -> bool {
     !display.is_empty()
@@ -559,21 +572,19 @@ pub fn probe_linux_session_facts_with_mode_and_deadline(
         .filter(|s| !s.is_empty() && s != "0" && s != "4294967295")
         .or_else(|| read_env("XDG_SESSION_ID"));
 
-    let (logind_session_type, logind_session_active) = current_euid
-        .and_then(|euid| {
-            session_id
-                .as_deref()
-                .filter(|id| {
-                    !id.is_empty()
-                        && id.len() <= 64
-                        && id
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                })
-                .and_then(|id| fs::read_to_string(format!("/run/systemd/sessions/{id}")).ok())
-                .map(|body| parse_systemd_session(&body, euid))
-        })
-        .unwrap_or_default();
+    let logind_record = current_euid.and_then(|euid| {
+        session_id
+            .as_deref()
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 64
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+            .and_then(|id| fs::read_to_string(format!("/run/systemd/sessions/{id}")).ok())
+            .map(|body| (body, euid))
+    });
 
     probe.check()?;
 
@@ -588,6 +599,10 @@ pub fn probe_linux_session_facts_with_mode_and_deadline(
     };
 
     probe.check()?;
+
+    let (logind_session_type, logind_session_active) = logind_record
+        .map(|(record, uid)| login_desktop_hint(&record, uid, wayland_endpoint.is_some()))
+        .unwrap_or_default();
 
     // Preserve any non-empty DBUS_SESSION_BUS_ADDRESS verbatim (including whitespace-only or
     // sentinel values) so explicit configuration never silently falls back to $XDG_RUNTIME_DIR/bus.
@@ -1932,6 +1947,18 @@ mod tests {
         // 5. Explicit invalidation bumps generation to 5.
         session.invalidate();
         assert_eq!(session.capabilities().generation, 5);
+    }
+
+    #[test]
+    fn user_manager_record_does_not_set_wayland_desktop_activity() {
+        for class in ["manager", "manager-early"] {
+            let record = format!("UID=1000\nTYPE=unspecified\nACTIVE=no\nCLASS={class}\n");
+            assert_eq!(login_desktop_hint(&record, 1000, true), (None, None));
+            assert_eq!(
+                login_desktop_hint(&record, 1000, false),
+                (Some("unspecified".into()), Some(false))
+            );
+        }
     }
 
     #[test]

@@ -51,6 +51,22 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: '0'
           CARGO_PROFILE_DEV_STRIP: symbols
         run: cargo build --locked -p deskweave-agent --features test-authority --bins --examples --target-dir target/agent-fixture
+      - name: Test the logind user manager on the system bus
+        env:
+          CARGO_PROFILE_DEV_OPT_LEVEL: '2'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_DEV_STRIP: symbols
+        run: |
+          set -o pipefail
+          binary=$(cargo test --locked -p deskweave-platform-linux-wayland --lib --no-run \
+            --target-dir target/agent-fixture --message-format=json | jq -ers '
+            [.[] | select(.reason == "compiler-artifact" and .profile.test and
+                          .target.name == "deskweave_platform_linux_wayland" and .executable) | .executable]
+            | if length == 1 then first else error("expected one Wayland library test binary") end')
+          case_name=portal_emergency::login::membership::tests::reads_live_logind_user_service_and_its_systemd_main_pid
+          "$binary" --ignored --list | grep -Fx "$case_name: test"
+          sudo systemd-run --quiet --wait --pipe --collect --uid="$(id -u)" --property=PAMName=login \
+            "$binary" --exact "$case_name" --ignored
       - name: Test Wayland Portal emergency shortcut
         env:
           DESKWEAVE_WAYLAND_HOTKEY_TEST: '1'

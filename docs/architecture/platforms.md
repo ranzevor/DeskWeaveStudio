@@ -83,7 +83,7 @@ Agent 在独立控制线程连接当前本地 X11 会话，在各屏幕的根窗
 
 ## Linux Wayland 后端
 
-`linux-wayland-portal` 通过桌面的 GlobalShortcuts Portal 建立急停会话。KDE 首选 `Ctrl+Shift+F9`，其他 Wayland 桌面首选 `Ctrl+Alt+Pause`。用户可在桌面设置中选择其他组合，Agent 以系统确认的实际绑定判定就绪。其他应用处于前台时，该会话的急停事件直接触发锁定和租约清理。已就绪的绑定被移除或 Portal 会话失效时，同样锁定急停。Agent 定期向当前 Portal 会话核对已生效的绑定，并监视所属登录会话的锁屏和切换。一个用户有多个图形会话且无法确定快捷键属于当前桌面时，原生输入保持关闭。重新取得绑定后仍须按急停协议解除锁定。 [GlobalShortcuts Portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html)
+`linux-wayland-portal` 通过桌面的 GlobalShortcuts Portal 建立急停会话。KDE 首选 `Ctrl+Shift+F9`，其他 Wayland 桌面首选 `Ctrl+Alt+Pause`。用户可在桌面设置中选择其他组合，Agent 以系统确认的实际绑定判定就绪。其他应用处于前台时，该会话的急停事件直接触发锁定和租约清理。已就绪的绑定被移除或 Portal 会话失效时，同样锁定急停。Agent 定期向当前 Portal 会话核对已生效的绑定，并通过 systemd-logind 监视所属图形登录的锁屏和切换。用户服务管理器可以承载此用户的总线。存在多个图形登录时，Agent 还需核实快捷键与总线均属于当前桌面。无法确定归属或观察锁屏状态时，原生输入保持关闭。重新取得绑定后仍须按急停协议解除锁定。 [GlobalShortcuts Portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html)
 
 屏幕采集通过 ScreenCast Portal 选择来源，再使用 PipeWire 读取帧。输入控制通过 RemoteDesktop Portal 的系统选择/授权和 ConnectToEIS 建立 libei sender；当前官方接口推荐 EIS，建立 EIS 后不能同时使用同一会话的 Notify* 路径。依据 [RemoteDesktop](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html)及 [ScreenCast](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html)的 mapping_id 关联图像流和输入区域，不能按数组次序或相同宽高猜测对应关系。
 
