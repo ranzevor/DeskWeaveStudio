@@ -1673,6 +1673,7 @@ class WindowsHandoffCleanupTests(unittest.TestCase):
         from tests.engine.windows_input_fixture import Input, handoff_inputs
 
         pressed = set()
+        queued = set()
         released = []
         user = Mock()
         user.GetAsyncKeyState.side_effect = lambda key: -32768 if key in pressed else 0
@@ -1686,18 +1687,23 @@ class WindowsHandoffCleanupTests(unittest.TestCase):
             else:
                 mouse = event.payload.mouse
                 key = {(0x40, 0): 0x04, (0x100, 2): 0x06}[mouse.flags, mouse.data]
-            pressed.remove(key)
+            pressed.update(queued)
+            queued.clear()
+            pressed.discard(key)
             released.append(key)
             return 1
 
         user.SendInput.side_effect = send_up
         case = DesktopLeaseAgentIntegrationTests()
         keys = {0x76, 0x86, 0x04, 0x06}
-        with self.assertRaises(TimeoutError), handoff_inputs(case, user):
-            pressed.update(keys)
-            raise TimeoutError
-        self.assertCountEqual(released, keys)
-        self.assertFalse(pressed)
+        for states in (pressed, queued):
+            released.clear()
+            with self.assertRaises(TimeoutError), handoff_inputs(case, user):
+                states.update(keys)
+                raise TimeoutError
+            self.assertCountEqual(released, keys)
+            self.assertFalse(pressed)
+            self.assertFalse(queued)
 
         pressed.add(0x76)
         with self.assertRaises(AssertionError), handoff_inputs(case, user):

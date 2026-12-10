@@ -50,18 +50,24 @@ def handoff_inputs(test, user):
     def pressed():
         return [key for key in releases if user.GetAsyncKeyState(key) < 0]
 
-    def release_remaining():
-        held = pressed()
-        for key in held:
-            user.SendInput(1, ctypes.byref(releases[key]), ctypes.sizeof(Input))
-        return not held
-
     test.assertFalse(pressed(), "测试开始时已有交接用键或鼠标按钮按住。")
     try:
         yield
         test.assertFalse(pressed(), "测试子进程退出后仍有交接输入按住。")
-    finally:
-        test._wait_for_hotkey_test(release_remaining, bool)
+    except BaseException:
+        # A down submitted by the terminated child may still be ahead of us in the input queue.
+        # Queue an up for every input this fixture could own, even if the async state is still up.
+        pending = releases.copy()
+
+        def queue_releases():
+            for key, event in list(pending.items()):
+                if user.SendInput(1, ctypes.byref(event), ctypes.sizeof(Input)) == 1:
+                    del pending[key]
+            return not pending
+
+        test._wait_for_hotkey_test(queue_releases, bool)
+        test._wait_for_hotkey_test(pressed, lambda held: not held)
+        raise
 
 
 def native_test_binary(root):
