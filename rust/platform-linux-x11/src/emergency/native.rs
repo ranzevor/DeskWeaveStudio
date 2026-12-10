@@ -1,41 +1,28 @@
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, IoSlice};
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use deskweave_platform_api::{
-    EmergencyHotkey, EmergencyHotkeyEvent, EmergencyHotkeyListener, PlatformOs,
+    EmergencyHotkey, EmergencyHotkeyEvent, EmergencyHotkeyListener, PlatformOs, ProbeCancel,
 };
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::net::sockopt::socket_peercred;
-use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
-use rustix::process::{Uid, geteuid};
 use x11rb::connection::{Connection, SequenceNumber};
-use x11rb::errors::{ConnectError, ConnectionError, ReplyError};
+use x11rb::errors::{ConnectionError, ReplyError};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{ConnectionExt as _, GrabMode, Mapping};
 use x11rb::protocol::{ErrorKind, Event};
-use x11rb::rust_connection::{DefaultStream, PollMode, RustConnection, Stream};
-use x11rb::utils::RawFdContainer;
 
 use super::{
     Availability, PlatformError, ProbeDeadline, SessionProbe, Shared, X11Emergency,
     X11HotkeyDisplay,
 };
-use crate::x11_socket_path_identity;
 
-mod authority;
+use crate::connection::{self, OpenError, X11Connection};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
 const SESSION_INTERVAL: Duration = Duration::from_millis(200);
 const PROBE_BUDGET: Duration = Duration::from_millis(120);
-const SETUP_BUDGET: Duration = Duration::from_millis(400);
 const EXIT_BUDGET: Duration = Duration::from_secs(1);
 const READY_TTL: Duration = Duration::from_millis(650);
 
@@ -63,7 +50,7 @@ pub(super) fn start(
     let worker = Worker {
         shared: Arc::clone(&emergency.shared),
         probe: Arc::clone(&emergency.probe),
-        stop: Arc::new(AtomicBool::new(false)),
+        stop: ProbeCancel::new(),
         on_event,
     };
     {
@@ -80,7 +67,7 @@ pub(super) fn start(
             .shared
             .update(&mut status, Availability::SessionUnavailable, None);
     }
-    let stop = Arc::clone(&worker.stop);
+    let stop = worker.stop.clone();
     let shared = Arc::clone(&worker.shared);
     let (finished, completion) = mpsc::channel();
     let thread = thread::Builder::new()
@@ -106,7 +93,7 @@ pub(super) fn start(
 }
 
 struct Listener {
-    stop: Arc<AtomicBool>,
+    stop: ProbeCancel,
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
     completion: mpsc::Receiver<()>,
@@ -116,7 +103,7 @@ impl EmergencyHotkeyListener for Listener {}
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.cancel();
         {
             let mut status = self.shared.current();
             self.shared
@@ -135,7 +122,7 @@ impl Drop for Listener {
 struct Worker {
     shared: Arc<Shared>,
     probe: Arc<SessionProbe>,
-    stop: Arc<AtomicBool>,
+    stop: ProbeCancel,
     on_event: Box<dyn Fn(EmergencyHotkeyEvent) + Send>,
 }
 
@@ -166,7 +153,7 @@ impl Worker {
     }
 
     fn stopping(&self) -> bool {
-        self.stop.load(Ordering::Acquire)
+        self.stop.is_cancelled()
     }
 
     fn observe_display(&self) -> Option<ObservedDisplay> {
@@ -317,8 +304,6 @@ fn request_error(error: ReplyError) -> Availability {
     }
 }
 
-type X11Connection = RustConnection<BoundedStream>;
-
 struct Registration {
     observation: ObservedDisplay,
     connection: X11Connection,
@@ -335,8 +320,13 @@ struct KeyboardState {
 }
 
 impl Registration {
-    fn open(observation: ObservedDisplay, stop: &AtomicBool) -> Result<Self, Availability> {
-        let connection = open_connection(observation.display, stop)?;
+    fn open(observation: ObservedDisplay, stop: &ProbeCancel) -> Result<Self, Availability> {
+        let probe = ProbeDeadline::new(None, Some(stop.clone()));
+        let connection =
+            connection::open(observation.display, &probe).map_err(|err| match err {
+                OpenError::SessionUnavailable => Availability::SessionUnavailable,
+                OpenError::AuthorizationFailed => Availability::AuthorizationFailed,
+            })?;
         enable_keyboard_events(&connection)?;
         select_raw_hotkey_events(&connection)?;
         let bindings = Bindings::read(&connection)?;
@@ -639,142 +629,5 @@ impl Bindings {
             keys,
             modifiers: chords,
         })
-    }
-}
-
-fn open_connection(
-    display: X11HotkeyDisplay,
-    stop: &AtomicBool,
-) -> Result<X11Connection, Availability> {
-    let deadline = Instant::now() + SETUP_BUDGET;
-    let path = PathBuf::from(format!("/tmp/.X11-unix/X{}", display.number));
-    let verify_endpoint = || {
-        if x11_socket_path_identity(&path) == Some(display.endpoint) {
-            Ok(())
-        } else {
-            Err(Availability::SessionUnavailable)
-        }
-    };
-    verify_endpoint()?;
-    let address = SocketAddrUnix::new(&path).map_err(|_| Availability::SessionUnavailable)?;
-    let socket = socket_with(
-        AddressFamily::UNIX,
-        SocketType::STREAM,
-        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
-        None,
-    )
-    .map_err(|_| Availability::SessionUnavailable)?;
-    connect(&socket, &address).map_err(|_| Availability::SessionUnavailable)?;
-    verify_endpoint()?;
-    let peer = socket_peercred(&socket).map_err(|_| Availability::AuthorizationFailed)?;
-    if !is_x11_peer_authorized(peer.uid, geteuid()) {
-        return Err(Availability::AuthorizationFailed);
-    }
-    let (stream, (family, host)) = DefaultStream::from_unix_stream(UnixStream::from(socket))
-        .map_err(|_| Availability::SessionUnavailable)?;
-    let (auth_name, auth_data) = authority::load(family, &host, display.number, deadline)?;
-    if stop.load(Ordering::Acquire) {
-        return Err(Availability::SessionUnavailable);
-    }
-    verify_endpoint()?;
-    let stream = BoundedStream {
-        stream,
-        deadline: Cell::new(deadline),
-    };
-    let connection = RustConnection::connect_to_stream_with_auth_info(
-        stream, 0, auth_name, auth_data,
-    )
-    .map_err(|error| match error {
-        ConnectError::SetupFailed(_) | ConnectError::SetupAuthenticate(_) => {
-            Availability::AuthorizationFailed
-        }
-        _ => Availability::SessionUnavailable,
-    })?;
-    verify_endpoint()?;
-    Ok(connection)
-}
-
-fn is_x11_peer_authorized(peer: Uid, current: Uid) -> bool {
-    peer == current || peer.is_root()
-}
-
-struct BoundedStream {
-    stream: DefaultStream,
-    deadline: Cell<Instant>,
-}
-
-impl BoundedStream {
-    fn set_budget(&self, budget: Duration) {
-        self.deadline.set(Instant::now() + budget);
-    }
-
-    fn remaining(&self) -> io::Result<Duration> {
-        let remaining = self
-            .deadline
-            .get()
-            .saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            Err(io::ErrorKind::TimedOut.into())
-        } else {
-            Ok(remaining)
-        }
-    }
-}
-
-impl Stream for BoundedStream {
-    fn poll(&self, mode: PollMode) -> io::Result<()> {
-        let mut events = PollFlags::empty();
-        if mode.readable() {
-            events |= PollFlags::IN;
-        }
-        if mode.writable() {
-            events |= PollFlags::OUT;
-        }
-        let mut fds = [PollFd::new(&self.stream, events)];
-        loop {
-            let remaining = self.remaining()?;
-            let timeout = Timespec {
-                tv_sec: 0,
-                tv_nsec: remaining.subsec_nanos().into(),
-            };
-            match poll(&mut fds, Some(&timeout)) {
-                Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
-                Ok(_) => return Ok(()),
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-    }
-
-    fn read(&self, buf: &mut [u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
-        self.remaining()?;
-        self.stream.read(buf, fds)
-    }
-
-    fn write(&self, buf: &[u8], fds: &mut Vec<RawFdContainer>) -> io::Result<usize> {
-        self.remaining()?;
-        self.stream.write(buf, fds)
-    }
-
-    fn write_vectored(
-        &self,
-        bufs: &[IoSlice<'_>],
-        fds: &mut Vec<RawFdContainer>,
-    ) -> io::Result<usize> {
-        self.remaining()?;
-        self.stream.write_vectored(bufs, fds)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn xauthority_is_only_used_with_the_login_user_or_system_x_server() {
-        let login_user = Uid::from_raw(1000);
-        assert!(is_x11_peer_authorized(login_user, login_user));
-        assert!(is_x11_peer_authorized(Uid::ROOT, login_user));
-        assert!(!is_x11_peer_authorized(Uid::from_raw(1001), login_user));
     }
 }

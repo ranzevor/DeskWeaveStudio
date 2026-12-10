@@ -9427,7 +9427,10 @@ fn submit_native_action(
         #[cfg(feature = "test-authority")]
         Err(err)
             if err.code == "CAPABILITY_NOT_IMPLEMENTED"
-                && target_token == "target-win-takeover-uncertain" =>
+                && matches!(
+                    target_token,
+                    "target-win-takeover-uncertain" | "target-x11-takeover-uncertain"
+                ) =>
         {
             Ok(SubmissionOutcome::Uncertain)
         }

@@ -141,6 +141,7 @@ class X11Client:
             ),
             (self.x11.XkbLockModifiers, integer, pointer, c.c_uint, c.c_uint, c.c_uint),
             (self.xtest.XTestFakeKeyEvent, integer, pointer, c.c_uint, integer, c.c_ulong),
+            (self.xtest.XTestFakeButtonEvent, integer, pointer, c.c_uint, integer, c.c_ulong),
         )
         for function, result, *args in functions:
             function.restype = result
@@ -204,6 +205,30 @@ class X11Client:
         for code in reversed(keycodes):
             self._send_key(code, False)
         self.x11.XSync(self.connection, False)
+
+    @contextmanager
+    def hold_key(self, keysym):
+        keycode = self._keycode(keysym)
+        self._send_key(keycode, True)
+        try:
+            self.x11.XSync(self.connection, False)
+            yield
+        finally:
+            self._send_key(keycode, False)
+            self.x11.XSync(self.connection, False)
+
+    @contextmanager
+    def hold_button(self, button):
+        send = self.xtest.XTestFakeButtonEvent
+        if not send(self.connection, button, True, 0):
+            raise AssertionError("XTEST could not press the button on the private display")
+        try:
+            self.x11.XSync(self.connection, False)
+            yield
+        finally:
+            if not send(self.connection, button, False, 0):
+                raise AssertionError("XTEST could not release the button on the private display")
+            self.x11.XSync(self.connection, False)
 
     @contextmanager
     def hold_shortcut_modifiers(self):

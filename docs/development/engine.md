@@ -81,6 +81,8 @@ macOS CI 检查真实的快捷键注册冲突，并向 AppKit 的本进程事件
 
 Linux CI 在 PAM 登录会话内启动使用临时 X11 授权的独立 Xvfb。另一个 X11 客户端的窗口处于前台或已主动抓取键盘时，测试通过 XTEST 发送按键并核对急停、租约撤销、清理与旧输入段拒绝。用例覆盖监听前已按住修饰键、注册冲突、授权失败、X11 服务器关闭及同一显示号重新建立后保留锁定。运行这些用例需要 `Xvfb`、`libX11`、`libXtst` 和上方的测试构建，设置 `DESKWEAVE_X11_HOTKEY_TEST=1` 后用 `tools/test_engine.py` 运行 `tests.engine.test_lease` 中的 `test_x11_native_hotkey_*` 用例。
 
+同一 Xvfb 环境中的 `test_x11_native_takeover_rejects_held_and_unverified_input` 先解除清理成功的租约，再用另一个租约验证不确定输入。前台客户端按住普通键，在松键前按下鼠标侧键，最后松开侧键。每次由已认证的 Agent 核验，并查询锁定代次、原租约和输入段回执。
+
 Wayland Portal 根据 XDG 应用条目识别 DeskWeave Studio。在开发会话中，用 `desktop-file-utils` 登记上方构建的 Agent，并将 `Exec` 指向该映像的绝对路径。按安装清单启动正式 Agent 时，应用条目对应清单中的实际安装位置。
 
 ```sh
