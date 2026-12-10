@@ -213,7 +213,11 @@ fn run() -> io::Result<()> {
     let native_emergency_hotkey = allow_native_hotkey
         && (cfg!(any(windows, target_os = "macos"))
             || cfg!(target_os = "linux")
-                && desktop.backend() == deskweave_platform_api::BackendKind::LinuxX11);
+                && matches!(
+                    desktop.backend(),
+                    deskweave_platform_api::BackendKind::LinuxX11
+                        | deskweave_platform_api::BackendKind::LinuxWaylandPortal
+                ));
     let config = ServerConfig {
         agent_epoch: bootstrap.agent_epoch.clone(),
         scope: registration.scope,

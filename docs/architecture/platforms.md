@@ -83,6 +83,8 @@ Agent 在独立控制线程连接当前本地 X11 会话，在各屏幕的根窗
 
 ## Linux Wayland 后端
 
+`linux-wayland-portal` 通过桌面的 GlobalShortcuts Portal 建立急停会话，以 `Ctrl+Alt+Pause` 为首选组合。用户可在桌面设置中选择其他组合，Agent 以系统确认的实际绑定判定就绪。其他应用处于前台时，该会话的急停事件直接触发锁定和租约清理。已就绪的绑定被移除或 Portal 会话失效时，同样锁定急停。重新取得绑定后仍须按急停协议解除锁定。 [GlobalShortcuts Portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html)
+
 屏幕采集通过 ScreenCast Portal 选择来源，再使用 PipeWire 读取帧。输入控制通过 RemoteDesktop Portal 的系统选择/授权和 ConnectToEIS 建立 libei sender；当前官方接口推荐 EIS，建立 EIS 后不能同时使用同一会话的 Notify* 路径。依据 [RemoteDesktop](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html)及 [ScreenCast](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html)的 mapping_id 关联图像流和输入区域，不能按数组次序或相同宽高猜测对应关系。
 
 PipeWire 帧的像素尺寸、Portal 的布局尺寸和 EI region 的输入坐标分别保存。region、设备或流变化后重建映射并增加拓扑代次。输入只有在设备已恢复可用、会话仍授权且映射完整时发送；每个到期事件通过 libei 的事件及 frame 边界提交，不能在整段结束后才 flush。

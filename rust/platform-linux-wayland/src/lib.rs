@@ -9,6 +9,9 @@ use deskweave_platform_api::{
 };
 use deskweave_platform_linux_x11::{X11Emergency, X11HotkeyDisplay, X11SocketIdentity};
 
+#[cfg(target_os = "linux")]
+mod portal_emergency;
+
 pub const BACKEND_VERSION: &str = "0.1.0";
 
 /// Explicit or automatic selection between `linux-wayland-portal` and `linux-wayland-compositor`.
@@ -63,6 +66,7 @@ pub struct LinuxSessionFacts {
     pub wayland_endpoint: Option<SocketEndpointId>,
     pub portal_available: bool,
     pub portal_endpoint: Option<SocketEndpointId>,
+    pub portal_bus_path: Option<std::path::PathBuf>,
     pub x11_display: Option<String>,
     pub x11_socket_present: bool,
     pub x11_endpoint: Option<SocketEndpointId>,
@@ -110,14 +114,15 @@ pub fn select_linux_session(facts: &LinuxSessionFacts) -> SelectedLinuxBackend {
     let session_type = normalized_type(facts.logind_session_type.as_deref())
         .or_else(|| normalized_type(facts.xdg_session_type.as_deref()));
 
-    let wayland_active = facts.wayland_socket_present || facts.wayland_endpoint.is_some();
+    let wayland_present = facts.wayland_socket_present || facts.wayland_endpoint.is_some();
+    let wayland_active = wayland_present && facts.logind_session_active != Some(false);
     let portal_available = facts.portal_available || facts.portal_endpoint.is_some();
     let compositor_present =
         facts.compositor_endpoint_present || facts.compositor_endpoint.is_some();
     let x11_active = (facts.x11_socket_present || facts.x11_endpoint.is_some())
         && facts.logind_session_active != Some(false);
 
-    let wayland_selected = matches!(session_type, Some("wayland")) || wayland_active;
+    let wayland_selected = matches!(session_type, Some("wayland")) || wayland_present;
     if wayland_selected {
         let use_compositor = match facts.wayland_backend_mode {
             WaylandBackendMode::Compositor => true,
@@ -547,15 +552,27 @@ pub fn probe_linux_session_facts_with_mode_and_deadline(
     let dbus_address = env::var("DBUS_SESSION_BUS_ADDRESS")
         .ok()
         .filter(|v| !v.is_empty());
-    let portal_endpoint = match current_euid {
+    let bus = match current_euid {
         Some(euid) => resolve_portal_bus_endpoint_with_deadline(
             dbus_address.as_deref(),
             probe,
-            |path, p| verify_wayland_socket_with_deadline(path, None, euid, p),
-            |p| verify_wayland_socket_with_deadline("bus", xdg_runtime_dir.as_deref(), euid, p),
+            |path, p| {
+                Ok(verify_wayland_socket_with_deadline(path, None, euid, p)?
+                    .map(|id| (id, std::path::PathBuf::from(path))))
+            },
+            |p| {
+                let Some(runtime) = xdg_runtime_dir.as_deref() else {
+                    return Ok(None);
+                };
+                Ok(
+                    verify_wayland_socket_with_deadline("bus", Some(runtime), euid, p)?
+                        .map(|id| (id, std::path::Path::new(runtime).join("bus"))),
+                )
+            },
         )?,
         None => None,
     };
+    let (portal_endpoint, portal_bus_path) = bus.unzip();
 
     probe.check()?;
 
@@ -593,6 +610,7 @@ pub fn probe_linux_session_facts_with_mode_and_deadline(
         wayland_endpoint,
         portal_available: portal_endpoint.is_some(),
         portal_endpoint,
+        portal_bus_path,
         x11_display,
         x11_socket_present: x11_endpoint.is_some(),
         x11_endpoint,
@@ -750,12 +768,17 @@ impl<S: Copy + Eq> VersionedProbeTracker<S> {
         inner.invalidate_seq = inner.invalidate_seq.wrapping_add(1);
     }
 
-    fn current_or(&self, fallback: S) -> (S, u64) {
+    fn current(&self) -> (Option<S>, u64) {
         let inner = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (inner.last_state.unwrap_or(fallback), inner.generation)
+        (inner.last_state, inner.generation)
+    }
+
+    fn current_or(&self, fallback: S) -> (S, u64) {
+        let (observed, generation) = self.current();
+        (observed.unwrap_or(fallback), generation)
     }
 
     fn refresh_with_deadline(
@@ -1200,7 +1223,7 @@ struct EffectiveLinuxSessionState {
     compositor_endpoint: Option<SocketEndpointId>,
     portal_endpoint: Option<SocketEndpointId>,
     x11_endpoint: Option<SocketEndpointId>,
-    x11_shortcut: Option<(FeatureStatus, u64)>,
+    shortcut: Option<(FeatureStatus, u64)>,
 }
 
 impl EffectiveLinuxSessionState {
@@ -1210,13 +1233,13 @@ impl EffectiveLinuxSessionState {
         compositor_endpoint: None,
         portal_endpoint: None,
         x11_endpoint: None,
-        x11_shortcut: None,
+        shortcut: None,
     };
 
     fn from_facts(
         selection: SelectedLinuxBackend,
         facts: &LinuxSessionFacts,
-        x11_shortcut: (FeatureStatus, u64),
+        shortcut: (FeatureStatus, u64),
     ) -> Self {
         match selection {
             SelectedLinuxBackend::WaylandCompositor { .. } => Self {
@@ -1225,7 +1248,7 @@ impl EffectiveLinuxSessionState {
                 compositor_endpoint: facts.compositor_endpoint,
                 portal_endpoint: None,
                 x11_endpoint: None,
-                x11_shortcut: None,
+                shortcut: None,
             },
             SelectedLinuxBackend::WaylandPortal { .. } => Self {
                 selection,
@@ -1233,7 +1256,7 @@ impl EffectiveLinuxSessionState {
                 compositor_endpoint: None,
                 portal_endpoint: facts.portal_endpoint,
                 x11_endpoint: None,
-                x11_shortcut: None,
+                shortcut: Some(shortcut),
             },
             SelectedLinuxBackend::X11 { .. } => Self {
                 selection,
@@ -1241,7 +1264,7 @@ impl EffectiveLinuxSessionState {
                 compositor_endpoint: None,
                 portal_endpoint: None,
                 x11_endpoint: facts.x11_endpoint,
-                x11_shortcut: Some(x11_shortcut),
+                shortcut: Some(shortcut),
             },
             SelectedLinuxBackend::Inactive => Self::INACTIVE,
         }
@@ -1267,19 +1290,24 @@ fn x11_hotkey_display(
     )
 }
 
-fn preserve_x11_logind_binding(bound_session: &OnceLock<String>, facts: &mut LinuxSessionFacts) {
-    if facts.logind_session_type.as_deref() == Some("x11")
-        && let Some(session) = &facts.logind_session_id
-    {
-        bound_session.get_or_init(|| session.clone());
+fn preserve_logind_binding(
+    bound_session: &OnceLock<(String, String)>,
+    facts: &mut LinuxSessionFacts,
+) {
+    if let (Some(kind @ ("x11" | "wayland")), Some(id)) = (
+        facts.logind_session_type.as_deref(),
+        facts.logind_session_id.as_ref(),
+    ) {
+        bound_session.get_or_init(|| (id.clone(), kind.to_owned()));
     }
-    if let Some(bound) = bound_session.get()
-        && facts.logind_session_id.as_ref() != Some(bound)
+    if let Some((id, kind)) = bound_session.get()
+        && (facts.logind_session_id.as_ref() != Some(id)
+            || facts.logind_session_type.as_ref() != Some(kind))
     {
         facts.logind_session_active = Some(false);
         facts
             .logind_session_type
-            .get_or_insert_with(|| "x11".to_owned());
+            .get_or_insert_with(|| kind.clone());
     }
 }
 
@@ -1295,6 +1323,10 @@ pub struct LinuxDesktopSession {
     tracker: VersionedProbeTracker<EffectiveLinuxSessionState>,
     ports: UnimplementedPorts,
     emergency: X11Emergency,
+    #[cfg(target_os = "linux")]
+    portal_emergency: portal_emergency::PortalEmergency,
+    #[cfg(target_os = "linux")]
+    portal_hotkey: OnceLock<bool>,
 }
 
 impl LinuxDesktopSession {
@@ -1323,15 +1355,21 @@ impl LinuxDesktopSession {
         + Sync
         + 'static,
     ) -> Self {
-        let bound_x11_session = OnceLock::new();
+        let bound_session = OnceLock::new();
         let probe: LinuxFactsProbeFn = Arc::new(move |deadline| {
             let mut facts = probe(deadline)?;
             deadline.check()?;
-            preserve_x11_logind_binding(&bound_x11_session, &mut facts);
+            preserve_logind_binding(&bound_session, &mut facts);
             Ok(facts)
         });
         let session_probe = Arc::clone(&probe);
+        #[cfg(target_os = "linux")]
+        let portal_emergency = portal_emergency::PortalEmergency::new(Arc::clone(&probe));
         Self {
+            #[cfg(target_os = "linux")]
+            portal_emergency,
+            #[cfg(target_os = "linux")]
+            portal_hotkey: OnceLock::new(),
             arch,
             probe,
             tracker: VersionedProbeTracker::new(),
@@ -1353,11 +1391,28 @@ impl LinuxDesktopSession {
     ) -> Result<(EffectiveLinuxSessionState, u64), PlatformError> {
         self.tracker.refresh_with_deadline(probe, &|p| {
             let sequence = self.emergency.begin_session_probe();
+            #[cfg(target_os = "linux")]
+            let portal_sequence = self.portal_emergency.begin_session_probe();
             let facts = (self.probe)(p)?;
             let selection = select_linux_session(&facts);
             let shortcut = self
                 .emergency
                 .observe_shortcut(sequence, x11_hotkey_display(&facts, selection));
+            #[cfg(target_os = "linux")]
+            let shortcut = {
+                let portal = self.portal_emergency.observe(portal_sequence, &facts);
+                if matches!(selection, SelectedLinuxBackend::WaylandPortal { .. }) {
+                    portal
+                } else {
+                    shortcut
+                }
+            };
+            #[cfg(not(target_os = "linux"))]
+            let shortcut = if matches!(selection, SelectedLinuxBackend::WaylandPortal { .. }) {
+                (FeatureStatus::unimplemented(), 0)
+            } else {
+                shortcut
+            };
             Ok(EffectiveLinuxSessionState::from_facts(
                 selection, &facts, shortcut,
             ))
@@ -1373,14 +1428,24 @@ impl LinuxDesktopSession {
             SelectedLinuxBackend::WaylandPortal {
                 active,
                 portal_available,
-            } => build_portal_capabilities(self.arch, active, portal_available, generation),
+            } => {
+                let mut capabilities =
+                    build_portal_capabilities(self.arch, active, portal_available, generation);
+                if active
+                    && portal_available
+                    && let Some((status, _)) = state.shortcut
+                {
+                    capabilities.features.control_global_shortcut = status;
+                }
+                capabilities
+            }
             SelectedLinuxBackend::WaylandCompositor { active } => {
                 build_compositor_capabilities(self.arch, active, generation)
             }
             SelectedLinuxBackend::X11 { active } => {
                 let mut capabilities =
                     deskweave_platform_linux_x11::build_capabilities(self.arch, active, generation);
-                if active && let Some((status, _)) = state.x11_shortcut {
+                if active && let Some((status, _)) = state.shortcut {
                     capabilities.features.control_global_shortcut = status;
                 }
                 capabilities
@@ -1518,6 +1583,28 @@ impl DesktopSession for LinuxDesktopSession {
     }
 
     fn emergency(&self) -> &dyn EmergencyControl {
+        // Keep the same latch for the Agent's entire lifetime, including login/session loss.
+        #[cfg(target_os = "linux")]
+        if *self.portal_hotkey.get_or_init(|| {
+            let observed = self.tracker.current().0.or_else(|| {
+                let probe = ProbeDeadline::new(
+                    Some(std::time::Instant::now() + portal_emergency::PROBE_BUDGET),
+                    None,
+                );
+                self.refresh_with_deadline(&probe)
+                    .ok()
+                    .map(|(state, _)| state)
+            });
+            !matches!(
+                observed.map(|state| state.selection),
+                Some(
+                    SelectedLinuxBackend::X11 { .. }
+                        | SelectedLinuxBackend::WaylandCompositor { .. }
+                )
+            )
+        }) {
+            return &self.portal_emergency;
+        }
         &self.emergency
     }
 
@@ -1968,7 +2055,7 @@ mod tests {
         let active = SelectedLinuxBackend::X11 { active: true };
         let inactive = SelectedLinuxBackend::X11 { active: false };
         let mut unmanaged = environment.clone();
-        preserve_x11_logind_binding(&binding, &mut unmanaged);
+        preserve_logind_binding(&binding, &mut unmanaged);
         assert_eq!(select_linux_session(&unmanaged), active);
 
         let original = LinuxSessionFacts {
@@ -1989,7 +2076,7 @@ mod tests {
             ),
             (original, active),
         ] {
-            preserve_x11_logind_binding(&binding, &mut sample);
+            preserve_logind_binding(&binding, &mut sample);
             assert_eq!(select_linux_session(&sample), expected);
         }
     }
