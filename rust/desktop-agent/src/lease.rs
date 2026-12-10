@@ -365,6 +365,8 @@ struct CoordinatorState {
     segment_receipts: BTreeMap<(String, String), SegmentReceipt>,
     segment_receipts_order: VecDeque<(String, String)>,
     pending_cleanups: VecDeque<PendingLeaseCleanup>,
+    running_cleanups: usize,
+    cleanup_revision: u64,
 }
 
 impl CoordinatorState {
@@ -385,7 +387,14 @@ impl CoordinatorState {
         desktop.emergency().require_hotkey()
     }
 
+    fn has_native_cleanup(&self) -> bool {
+        self.running_cleanups != 0 || !self.pending_cleanups.is_empty()
+    }
+
     fn emergency_cleanup(&self) -> CleanupOutcome {
+        if self.has_native_cleanup() {
+            return CleanupOutcome::Pending;
+        }
         if let Some(lease) = &self.current_lease {
             return if lease.state == LeaseState::Uncertain {
                 lease.cleanup
@@ -406,6 +415,8 @@ impl CoordinatorState {
         let Some(lease) = self.current_lease.as_ref().filter(|lease| {
             lease.state == LeaseState::Uncertain
                 && self.emergency_lease.as_deref() == Some(lease.lease_id.as_str())
+                && !self.has_native_cleanup()
+                && self.cleanup_revision < u64::MAX
                 && !lease_cleanup_is_scheduled(self, lease)
                 && lease.in_flight.is_none()
                 && !lease.resuming
@@ -430,6 +441,7 @@ impl CoordinatorState {
             lease.cleanup,
             &lease.held_inputs,
             receipts,
+            self.cleanup_revision,
         ))
         .map_err(|_| PlatformError::new("INTERNAL_ERROR", "无法绑定人工接管租约和输入收据。"))?;
         Ok(EmergencyConfirmationScope::Takeover {
@@ -968,6 +980,8 @@ impl LeaseCoordinator {
                 segment_receipts: BTreeMap::new(),
                 segment_receipts_order: VecDeque::new(),
                 pending_cleanups: VecDeque::new(),
+                running_cleanups: 0,
+                cleanup_revision: 0,
             })),
             wait_cv: Arc::new(Condvar::new()),
             condvar_cushion_us: AtomicU64::new(BASE_CONDVAR_CUSHION_US),
@@ -1128,6 +1142,7 @@ impl LeaseCoordinator {
             let requires_manual_takeover = cleanup == CleanupOutcome::Failed
                 || state.current_lease.as_ref().is_some_and(|lease| {
                     lease.state == LeaseState::Uncertain
+                        && !state.has_native_cleanup()
                         && !lease_cleanup_is_scheduled(&state, lease)
                 });
             (cleanup, requires_manual_takeover)
@@ -2948,8 +2963,7 @@ impl LeaseCoordinator {
                     CleanupOutcome::Pending,
                 );
             }
-            drop(state);
-            return self.schedule_pending_lease_cleanup(desktop, job);
+            return self.schedule_pending_lease_cleanup(&mut state, desktop, job);
         }
 
         let mut registered_waiter = false;
@@ -3049,10 +3063,9 @@ impl LeaseCoordinator {
         let (new_generation, cleanup_job) =
             begin_current_lease_release_locked(&mut state, effective_reason, None);
         self.wait_cv.notify_all();
-        drop(state);
 
         if let Some(job) = cleanup_job {
-            self.schedule_pending_lease_cleanup(desktop, job)
+            self.schedule_pending_lease_cleanup(&mut state, desktop, job)
         } else {
             Ok(LeaseReleaseResult {
                 generation: new_generation,
@@ -3062,24 +3075,17 @@ impl LeaseCoordinator {
     }
 
     fn dispatch_next_pending_cleanup(&self, desktop: &dyn DesktopSession) -> bool {
-        let job = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.pending_cleanups.pop_front()
-        };
-        let Some(job) = job else {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(job) = state.pending_cleanups.pop_front() else {
             return false;
         };
         if self
-            .spawn_pending_lease_cleanup(desktop, job.clone())
+            .spawn_pending_lease_cleanup(&mut state, desktop, job.clone())
             .is_err()
         {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.pending_cleanups.push_front(job);
         }
         true
@@ -3087,11 +3093,12 @@ impl LeaseCoordinator {
 
     fn schedule_pending_lease_cleanup(
         &self,
+        state: &mut CoordinatorState,
         desktop: &dyn DesktopSession,
         job: PendingLeaseCleanup,
     ) -> Result<LeaseReleaseResult, PlatformError> {
-        if let Err(err) = self.spawn_pending_lease_cleanup(desktop, job.clone()) {
-            self.mark_cleanup_not_scheduled(&job);
+        if let Err(err) = self.spawn_pending_lease_cleanup(state, desktop, job.clone()) {
+            self.mark_cleanup_not_scheduled(state, &job);
             return Err(err);
         }
         Ok(LeaseReleaseResult {
@@ -3102,6 +3109,7 @@ impl LeaseCoordinator {
 
     fn spawn_pending_lease_cleanup(
         &self,
+        state: &mut CoordinatorState,
         desktop: &dyn DesktopSession,
         job: PendingLeaseCleanup,
     ) -> Result<(), PlatformError> {
@@ -3111,36 +3119,38 @@ impl LeaseCoordinator {
                 "桌面会话未附加到租约协调器，无法调度原生输入清理。",
             )
         })?;
-        let state = Arc::clone(&self.state);
+        let shared_state = Arc::clone(&self.state);
         let wait_cv = Arc::clone(&self.wait_cv);
         self.cleanup_executor
             .spawn(desktop_arc, move |worker_desktop| {
-                run_native_cleanup(&state, &wait_cv, worker_desktop, &job);
-            })
+                run_native_cleanup(&shared_state, &wait_cv, worker_desktop, &job);
+            })?;
+        state.running_cleanups += 1;
+        Ok(())
     }
 
     pub(crate) fn drain_cleanups(&self, desktop: &dyn DesktopSession) {
         // The server has joined every producer. Workers only commit their own result.
         loop {
-            let job = self.state.lock().unwrap().pending_cleanups.pop_front();
-            let Some(job) = job else { break };
             self.cleanup_executor.wait_for_capacity();
+            let mut state = self.state.lock().unwrap();
+            let Some(job) = state.pending_cleanups.pop_front() else {
+                break;
+            };
             if self
-                .spawn_pending_lease_cleanup(desktop, job.clone())
+                .spawn_pending_lease_cleanup(&mut state, desktop, job.clone())
                 .is_err()
             {
-                // If the OS cannot start a worker, use the available slot on the shutdown thread.
+                // If the OS cannot start a worker, run this release on the shutdown thread.
+                state.running_cleanups += 1;
+                drop(state);
                 run_native_cleanup(&self.state, &self.wait_cv, desktop, &job);
             }
         }
         self.cleanup_executor.shutdown_and_wait();
     }
 
-    fn mark_cleanup_not_scheduled(&self, job: &PendingLeaseCleanup) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn mark_cleanup_not_scheduled(&self, state: &mut CoordinatorState, job: &PendingLeaseCleanup) {
         if let Some(lease) = state.current_lease.as_mut()
             && lease.lease_id == job.lease_id
             && lease.generation == job.generation
@@ -8907,6 +8917,9 @@ fn run_native_cleanup(
     let mut state = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A stale generation can still have released real inputs on this desktop.
+    state.running_cleanups -= 1;
+    state.cleanup_revision = state.cleanup_revision.saturating_add(1);
     complete_pending_lease_cleanup(&mut state, job, cleanup, remaining);
     changed.notify_all();
 }
@@ -8999,7 +9012,7 @@ impl LeaseCoordinator {
         job: PendingLeaseCleanup,
     ) {
         if self
-            .spawn_pending_lease_cleanup(desktop, job.clone())
+            .spawn_pending_lease_cleanup(state, desktop, job.clone())
             .is_err()
         {
             queue_pending_lease_cleanup(state, job);
@@ -9409,6 +9422,15 @@ fn submit_native_action(
     .unwrap_or(Ok(SubmissionOutcome::Uncertain));
     match submission {
         Ok(outcome) => Ok(outcome),
+        // The signed integration fixture exercises uncertain effects through the
+        // normal takeover RPC while the platform's native emitter is unimplemented.
+        #[cfg(feature = "test-authority")]
+        Err(err)
+            if err.code == "CAPABILITY_NOT_IMPLEMENTED"
+                && target_token == "target-win-takeover-uncertain" =>
+        {
+            Ok(SubmissionOutcome::Uncertain)
+        }
         #[cfg(feature = "test-authority")]
         Err(err) if err.code == "CAPABILITY_NOT_IMPLEMENTED" => Ok(SubmissionOutcome::Submitted),
         Err(err) => Err(err),
@@ -9684,6 +9706,106 @@ mod tests {
         };
 
         (fake, leases, ctx, acq, receipt_key, run)
+    }
+
+    #[test]
+    fn takeover_waits_for_stale_generation_releases_and_invalidates_their_old_grant() {
+        let (desktop, coordinator, ctx, lease, ..) = setup_synthetic_segment_run(
+            "session",
+            "workspace",
+            "takeover",
+            "uncertain",
+            0,
+            LeaseState::Uncertain,
+            false,
+        );
+        coordinator.attach_desktop(Arc::clone(&desktop) as Arc<dyn DesktopSession>);
+        coordinator
+            .state
+            .lock()
+            .unwrap()
+            .current_lease
+            .as_mut()
+            .unwrap()
+            .in_flight = None;
+        let generation = coordinator
+            .trigger_emergency_stop(desktop.as_ref())
+            .unwrap()
+            .generation;
+        let origin = EmergencyConfirmationOrigin {
+            agent_epoch: ctx.agent_epoch,
+            session_id: ctx.session_id,
+            workspace_id: ctx.workspace_id,
+            window_id: "window".into(),
+            client_id: "client".into(),
+        };
+        let register = || {
+            coordinator.register_emergency_confirmation(
+                generation,
+                origin.clone(),
+                EmergencyAction::CompleteTakeover,
+                desktop.as_ref(),
+            )
+        };
+        let unlock = |grant: &str| {
+            coordinator.handle_emergency_unlock(
+                EmergencyUnlock {
+                    action: EmergencyAction::CompleteTakeover,
+                    expected_generation: generation,
+                    grant,
+                    origin: origin.clone(),
+                },
+                desktop.as_ref(),
+                &|| false,
+                Instant::now() + Duration::from_secs(2),
+            )
+        };
+        desktop.set_takeover_input_clear(true);
+        let (prior, _) = register().unwrap();
+        desktop.set_release_blocked(true);
+        {
+            let mut state = coordinator.state.lock().unwrap();
+            queue_pending_lease_cleanup(
+                &mut state,
+                PendingLeaseCleanup {
+                    lease_id: lease.lease_id.clone(),
+                    generation: lease.generation - 1,
+                    reason: "RESUME_ROLLBACK".into(),
+                    held_inputs: vec![HeldInput::Key {
+                        key: "ShiftLeft".into(),
+                    }],
+                    disposition: CleanupDisposition::Uncertain,
+                    receipt: None,
+                },
+            );
+            assert_eq!(state.emergency_cleanup(), CleanupOutcome::Pending);
+        }
+        assert_eq!(register().unwrap_err().code, "RESOURCE_DENIED");
+        assert_eq!(unlock(&prior).unwrap_err().code, "RESOURCE_DENIED");
+        assert!(coordinator.dispatch_next_pending_cleanup(desktop.as_ref()));
+        let started = desktop.wait_for_release_started(Duration::from_secs(2));
+        let in_progress = unlock(&prior);
+        desktop.set_release_blocked(false);
+        assert!(started);
+        assert_eq!(in_progress.unwrap_err().code, "RESOURCE_DENIED");
+
+        let (state, _) = coordinator
+            .wait_cv
+            .wait_timeout_while(
+                coordinator.state.lock().unwrap(),
+                Duration::from_secs(2),
+                |s| s.has_native_cleanup(),
+            )
+            .unwrap();
+        assert!(!state.has_native_cleanup());
+        assert_eq!(
+            state.current_lease.as_ref().unwrap().generation,
+            lease.generation
+        );
+        drop(state);
+        assert_eq!(unlock(&prior).unwrap_err().code, "RESOURCE_DENIED");
+        let (fresh, _) = register().unwrap();
+        assert_eq!(unlock(&fresh).unwrap().state, EmergencyState::Armed);
     }
 
     #[test]

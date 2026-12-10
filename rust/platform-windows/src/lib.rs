@@ -9,6 +9,8 @@ use deskweave_platform_api::{
 
 #[cfg(windows)]
 mod emergency;
+#[cfg(windows)]
+mod takeover;
 
 pub const BACKEND_VERSION: &str = "0.1.0";
 
@@ -466,6 +468,11 @@ impl DesktopSession for WindowsBackend {
     }
 
     fn emitter(&self) -> &dyn InputEmitter {
+        #[cfg(windows)]
+        {
+            self
+        }
+        #[cfg(not(windows))]
         &self.ports
     }
 
