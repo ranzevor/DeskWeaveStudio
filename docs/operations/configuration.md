@@ -11,7 +11,7 @@
 | 设置类别 | 作用域 | 默认与范围 | 生效 |
 |---|---|---|---|
 | 外观与工作台 | 用户 | 系统主题、简体中文、标准密度、遵循系统动态效果；恢复文档与后台询问开启 | immediate |
-| 全局热键 | 用户 | Windows/Linux 急停 Ctrl+Alt+Pause，macOS 急停 Ctrl+Alt+F12；录制 Ctrl+Alt+R、暂停/继续 Ctrl+Alt+P | immediate，完整注册成功后切换 |
+| 全局热键 | 用户 | Windows/Linux 急停 Ctrl+Alt+Pause，KDE Wayland 首选 Ctrl+Shift+F9，macOS 急停 Ctrl+Alt+F12。录制 Ctrl+Alt+R、暂停/继续 Ctrl+Alt+P | immediate，完整注册成功后切换 |
 | 排队上限 | 用户/工作空间 | 16，0..128 | nextRun |
 | 物理操作接管 | 用户/工作空间 | pause；可选 ignore | nextRun |
 | 图像/模型并发 | 用户/工作空间 | 各 2，1..8 | nextRun |

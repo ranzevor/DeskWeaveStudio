@@ -16,6 +16,68 @@ env:
   DESKWEAVE_AGENT_TEST_REQUIRED: '1'
 
 jobs:
+  wayland-shortcut:
+    name: Wayland Portal emergency shortcut
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: '0.8.2'
+          enable-cache: false
+      - name: Install isolated KDE Wayland desktop dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            kwin-wayland xdg-desktop-portal xdg-desktop-portal-kde qt6-wayland libgl1-mesa-dri \
+            qml6-module-org-kde-kcmutils qml6-module-org-kde-kirigami qml6-module-org-kde-kquickcontrols \
+            qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtqml-workerscript \
+            qml6-module-qtquick-templates qml6-module-qtquick-window qml6-module-qt5compat-graphicaleffects \
+            desktop-file-utils \
+            xvfb xdotool dbus-daemon libglib2.0-bin at-spi2-core python3-gi python3-dbus \
+            gir1.2-atspi-2.0 gir1.2-gtk-3.0
+      - name: Build Desktop Agent and test authority
+        env:
+          CARGO_PROFILE_DEV_OPT_LEVEL: '2'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_DEV_STRIP: symbols
+        run: cargo build --locked -p deskweave-agent --features test-authority --bins --examples --target-dir target/agent-fixture
+      - name: Test the logind user manager on the system bus
+        env:
+          CARGO_PROFILE_DEV_OPT_LEVEL: '2'
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_DEV_STRIP: symbols
+        run: |
+          set -o pipefail
+          binary=$(cargo test --locked -p deskweave-platform-linux-wayland --lib --no-run \
+            --target-dir target/agent-fixture --message-format=json | jq -ers '
+            [.[] | select(.reason == "compiler-artifact" and .profile.test and
+                          .target.name == "deskweave_platform_linux_wayland" and .executable) | .executable]
+            | if length == 1 then first else error("expected one Wayland library test binary") end')
+          case_name=portal_emergency::login::membership::tests::reads_live_logind_user_service_and_its_systemd_main_pid
+          "$binary" --ignored --list | grep -Fx "$case_name: test"
+          sudo systemd-run --quiet --wait --pipe --collect --uid="$(id -u)" --property=PAMName=login \
+            "$binary" --exact "$case_name" --ignored
+      - name: Test Wayland Portal emergency shortcut
+        env:
+          DESKWEAVE_WAYLAND_HOTKEY_TEST: '1'
+        run: >-
+          uv run --locked python tools/test_engine.py
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_wayland_portal_hotkey_stops_lease_from_another_window
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_wayland_portal_honors_user_rebinding_after_restart
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_wayland_portal_denial_and_empty_binding_keep_lease_closed
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_wayland_portal_explicit_retry_rebinds_once_and_preserves_lock
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_wayland_portal_withdrawal_and_session_close_revoke_the_lease -v
+
   engine:
     name: Engine (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

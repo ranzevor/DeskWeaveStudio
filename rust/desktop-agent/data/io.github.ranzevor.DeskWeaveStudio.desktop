@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=DeskWeave Studio
+Name[zh_CN]=织序工作台
+Exec=deskweave-agent
+NoDisplay=true
