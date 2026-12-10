@@ -528,7 +528,9 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         self.assertEqual(capabilities["backend"], backend)
         return capabilities
 
-    def _hotkey_lease(self, client, *, grant="test-grant-win-a", expected="sent"):
+    def _hotkey_lease(
+        self, client, *, grant="test-grant-win-a", segment_id="before-hotkey", expected="sent"
+    ):
         target = client.target_bind(grant)["targetToken"]
         acquired = client.lease_acquire("native-hotkey", [target], wait_ms=0)
         lease, generation = acquired["leaseId"], acquired["generation"]
@@ -539,7 +541,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             "params": {"target": "main", "key": "ShiftLeft"},
             "on": {},
         }
-        result = client.segment_submit(lease, generation, "before-hotkey", target, operation)
+        result = client.segment_submit(lease, generation, segment_id, target, operation)
         self.assertEqual(result["state"], expected)
         return lease, generation, target, operation
 
@@ -1525,8 +1527,12 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         self.assertEqual(client.lease_status(previous[0])["state"], "released")
         claims.clear()
 
+        segment_id = "uncertain-after-rearm"
         lease, _, target, operation = self._hotkey_lease(
-            client, grant="test-grant-win-takeover-uncertain", expected="uncertain"
+            client,
+            grant="test-grant-win-takeover-uncertain",
+            segment_id=segment_id,
+            expected="uncertain",
         )
         generation = client.call("emergency.stop", {})["generation"]
         locked = self._wait_for_hotkey_test(
@@ -1534,7 +1540,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             lambda s: s["requiresManualTakeover"] and s["cleanup"] == "succeeded",
         )
         payload = compute_segment_payload_hash(target, operation)
-        original = client.segment_status("before-hotkey", payload)
+        original = client.segment_status(segment_id, payload)
         self.assertEqual(original["state"], "uncertain")
         with engine.bind_windows_emergency_window(session, hwnd) as window:
             with self.assertRaises(DeskWeaveError) as refused:
@@ -1543,7 +1549,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         self.assertEqual(claims, [])
         self.assertEqual(client.emergency_status(), locked)
         self.assertEqual(client.lease_status(lease)["state"], "uncertain")
-        self.assertEqual(client.segment_status("before-hotkey", payload), original)
+        self.assertEqual(client.segment_status(segment_id, payload), original)
 
     @unittest.skipUnless(_WINDOWS_REARM_TEST, "此回归使用专用 Windows CI 前台测试窗口。")
     def test_windows_native_confirmation_rejects_software_click_dismissal_and_focus_loss(self):
