@@ -83,7 +83,7 @@ Agent 在独立控制线程连接当前本地 X11 会话，在各屏幕的根窗
 
 ## Linux Wayland 后端
 
-`linux-wayland-portal` 通过桌面的 GlobalShortcuts Portal 建立急停会话，以 `Ctrl+Alt+Pause` 为首选组合。用户可在桌面设置中选择其他组合，Agent 以系统确认的实际绑定判定就绪。其他应用处于前台时，该会话的急停事件直接触发锁定和租约清理。已就绪的绑定被移除或 Portal 会话失效时，同样锁定急停。重新取得绑定后仍须按急停协议解除锁定。 [GlobalShortcuts Portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html)
+`linux-wayland-portal` 通过桌面的 GlobalShortcuts Portal 建立急停会话。KDE 首选 `Ctrl+Shift+F9`，其他 Wayland 桌面首选 `Ctrl+Alt+Pause`。用户可在桌面设置中选择其他组合，Agent 以系统确认的实际绑定判定就绪。其他应用处于前台时，该会话的急停事件直接触发锁定和租约清理。已就绪的绑定被移除或 Portal 会话失效时，同样锁定急停。Agent 定期向当前 Portal 会话核对已生效的绑定，并监视所属登录会话的锁屏和切换。一个用户有多个图形会话且无法确定快捷键属于当前桌面时，原生输入保持关闭。重新取得绑定后仍须按急停协议解除锁定。 [GlobalShortcuts Portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html)
 
 屏幕采集通过 ScreenCast Portal 选择来源，再使用 PipeWire 读取帧。输入控制通过 RemoteDesktop Portal 的系统选择/授权和 ConnectToEIS 建立 libei sender；当前官方接口推荐 EIS，建立 EIS 后不能同时使用同一会话的 Notify* 路径。依据 [RemoteDesktop](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html)及 [ScreenCast](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html)的 mapping_id 关联图像流和输入区域，不能按数组次序或相同宽高猜测对应关系。
 
@@ -99,7 +99,7 @@ PipeWire 帧的像素尺寸、Portal 的布局尺寸和 EI region 的输入坐�
 
 物理键符号与 Unicode 文本保持分离；扫描码、Quartz keycode、XKB/evdev keycode 只在对应后端解释。Ctrl、Command、Alt、Super 不做隐式替换；跨平台流程使用显式参数或平台分支表达不同快捷键。文本发送预检目标后端和当前输入法可表达的字符，不能逐个把 Unicode 码点当成本机键码。剪贴板粘贴只由显式选择的操作触发。
 
-全局快捷键按当前平台默认值和用户覆盖解析：Windows/Linux 急停默认为 Ctrl+Alt+Pause，macOS 为 Ctrl+Alt+F12；Meta 映射当前系统的 Meta 键，Win 仅用于 Windows 兼容。全局快捷键在各平台原生注册，Wayland 使用合成器/Portal 提供的对应机制。急停能力未就绪时阻止原生输入；不能以依赖窗口焦点的 React 按键事件代替。暂停、失焦、授权撤销、设备暂停和会话关闭均停止后续发送并释放已登记输入；来源无法可靠区分时，录制与回放互斥，不按坐标巧合去除物理事件。
+全局快捷键按当前平台默认值和用户覆盖解析：KDE Wayland 的急停首选为 Ctrl+Shift+F9，Windows、X11 和其他 Wayland 桌面为 Ctrl+Alt+Pause，macOS 为 Ctrl+Alt+F12。Meta 映射当前系统的 Meta 键，Win 仅用于 Windows 兼容。全局快捷键在各平台原生注册，Wayland 使用合成器/Portal 提供的对应机制。急停能力未就绪时阻止原生输入；不能以依赖窗口焦点的 React 按键事件代替。暂停、失焦、授权撤销、设备暂停和会话关闭均停止后续发送并释放已登记输入；来源无法可靠区分时，录制与回放互斥，不按坐标巧合去除物理事件。
 
 截图和窗口选择按平台能力提供。被遮挡、最小化、受保护内容、Portal 源关闭、远程会话断开分别返回实际状态，不回退成未经选择的全屏。capture/window 结果统一保留实际帧像素尺寸和来源映射。
 

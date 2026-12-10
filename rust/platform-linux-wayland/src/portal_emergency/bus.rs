@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::Shutdown;
@@ -13,7 +12,7 @@ use zbus::message::Type;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, MatchRule, Message, MessageStream};
 
-use super::{Availability, Target, Worker};
+use super::{Availability, Target, Worker, login::Login};
 
 const DBUS: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
@@ -31,7 +30,7 @@ const HEARTBEAT: Duration = Duration::from_millis(500);
 type Properties = HashMap<String, OwnedValue>;
 type Shortcuts = Vec<(String, Properties)>;
 
-async fn timeout<T>(
+pub(super) async fn timeout<T>(
     budget: Duration,
     task: impl Future<Output = Result<T, Availability>>,
 ) -> Result<T, Availability> {
@@ -65,7 +64,7 @@ fn error_reason(error: zbus::Error) -> Availability {
     }
 }
 
-async fn reply(
+pub(super) async fn reply(
     sender: &str,
     call: impl Future<Output = zbus::Result<Message>>,
 ) -> Result<Message, Availability> {
@@ -90,14 +89,58 @@ async fn reply(
     .await
 }
 
-async fn owner(connection: &Connection) -> Result<String, Availability> {
-    let lookup = || {
-        reply(
-            DBUS,
-            connection.call_method(Some(DBUS), DBUS_PATH, Some(DBUS), "GetNameOwner", &PORTAL),
-        )
-    };
-    let message = match lookup().await {
+pub(super) async fn name_owner(
+    connection: &Connection,
+    name: &str,
+) -> Result<String, Availability> {
+    reply(
+        DBUS,
+        connection.call_method(Some(DBUS), DBUS_PATH, Some(DBUS), "GetNameOwner", &name),
+    )
+    .await?
+    .body()
+    .deserialize::<zbus::names::OwnedUniqueName>()
+    .map(|name| name.to_string())
+    .map_err(|_| Availability::Failed)
+}
+
+async fn owner_pid(connection: &Connection, name: &str) -> Result<u32, Availability> {
+    reply(
+        DBUS,
+        connection.call_method(
+            Some(DBUS),
+            DBUS_PATH,
+            Some(DBUS),
+            "GetConnectionUnixProcessID",
+            &name,
+        ),
+    )
+    .await?
+    .body()
+    .deserialize()
+    .map_err(|_| Availability::SessionUnavailable)
+}
+
+pub(super) async fn owner_watch(
+    connection: &Connection,
+    name: &str,
+) -> Result<MessageStream, Availability> {
+    let rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender(DBUS)
+        .and_then(|r| r.path(DBUS_PATH))
+        .and_then(|r| r.interface(DBUS))
+        .and_then(|r| r.member("NameOwnerChanged"))
+        .and_then(|r| r.add_arg(name))
+        .map_err(error_reason)?
+        .build();
+    MessageStream::for_match_rule(rule, connection, Some(16))
+        .await
+        .map_err(error_reason)
+}
+
+async fn portal_owner(connection: &Connection) -> Result<String, Availability> {
+    match name_owner(connection, PORTAL).await {
         Err(Availability::Unsupported) => {
             reply(
                 DBUS,
@@ -110,21 +153,14 @@ async fn owner(connection: &Connection) -> Result<String, Availability> {
                 ),
             )
             .await?;
-            lookup().await?
+            name_owner(connection, PORTAL).await
         }
-        result => result?,
-    };
-    message
-        .body()
-        .deserialize::<zbus::names::OwnedUniqueName>()
-        .map(|name| name.to_string())
-        .map_err(|_| Availability::Failed)
+        result => result,
+    }
 }
 
-// Closing this dedicated peer also cancels outstanding Portal requests and closes its sessions,
-// including when the worker is stopped in the middle of authentication or user interaction.
+// A dedicated peer disappearing also closes its Portal sessions and unfinished requests.
 struct Peer(UnixStream);
-
 impl Drop for Peer {
     fn drop(&mut self) {
         let _ = self.0.shutdown(Shutdown::Both);
@@ -132,10 +168,83 @@ impl Drop for Peer {
 }
 
 #[derive(PartialEq, Eq)]
-pub(super) struct Attempt {
-    target_generation: u64,
-    bus_guid: String,
+struct Authority {
+    target: Target,
+    guid: String,
     owner: String,
+}
+
+pub(super) struct Attempt {
+    authority: Authority,
+    requested: bool,
+    refused: bool,
+}
+
+fn matches_guid(expected: Option<&str>, actual: &str) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    // GUID bytes in an explicit D-Bus address may be percent-escaped.
+    let mut bytes = expected.as_bytes().iter().copied();
+    for hex in actual.bytes() {
+        let Some(mut byte) = bytes.next() else {
+            return false;
+        };
+        if byte == b'%' {
+            let Some(a) = bytes.next().and_then(|b| char::from(b).to_digit(16)) else {
+                return false;
+            };
+            let Some(b) = bytes.next().and_then(|b| char::from(b).to_digit(16)) else {
+                return false;
+            };
+            byte = (a * 16 + b) as u8;
+        }
+        if !byte.eq_ignore_ascii_case(&hex) {
+            return false;
+        }
+    }
+    bytes.next().is_none()
+}
+
+struct Compositor {
+    kde: bool,
+    name: &'static str,
+    owner: String,
+    changes: MessageStream,
+}
+
+impl Compositor {
+    async fn identify(
+        connection: &Connection,
+        display_pid: u32,
+    ) -> Result<Option<Self>, Availability> {
+        for (name, kde) in [
+            ("org.kde.KWin", true),
+            ("org.gnome.Mutter.DisplayConfig", false),
+        ] {
+            let changes = owner_watch(connection, name).await?;
+            match name_owner(connection, name).await {
+                Ok(owner) if owner_pid(connection, &owner).await? == display_pid => {
+                    return Ok(Some(Self {
+                        kde,
+                        name,
+                        owner,
+                        changes,
+                    }));
+                }
+                Ok(_) | Err(Availability::Unsupported) => {}
+                Err(reason) => return Err(reason),
+            }
+        }
+        // A socket-activating display manager may own the FD. In that case logind must
+        // independently establish membership and the absence of another active graphical login.
+        Ok(None)
+    }
+
+    async fn watch(mut self) -> Result<(), Availability> {
+        owner_changed(&mut self.changes, self.name, Some(&self.owner)).await?;
+        Err(Availability::SessionUnavailable)
+    }
 }
 
 pub(super) async fn listen(
@@ -144,15 +253,19 @@ pub(super) async fn listen(
     target: Target,
     last: &mut Option<Attempt>,
 ) -> Result<(), Availability> {
-    let (connection, _peer) = timeout(RPC_BUDGET, async {
+    let (connection, _peer, display_pid) = timeout(RPC_BUDGET, async {
         let socket = Async::<UnixStream>::connect(&target.bus_path)
             .await
             .map_err(|_| Availability::SessionUnavailable)?;
+        let display = Async::<UnixStream>::connect(&target.display_path)
+            .await
+            .map_err(|_| Availability::SessionUnavailable)?;
         let credentials = socket_peercred(&socket).map_err(|_| Availability::SessionUnavailable)?;
-        if credentials.uid != geteuid() {
+        let compositor = socket_peercred(&display).map_err(|_| Availability::SessionUnavailable)?;
+        if credentials.uid != geteuid() || compositor.uid != geteuid() {
             return Err(Availability::Denied);
         }
-        if worker.observe_target() != (Some(target), generation) {
+        if worker.observe_target() != (Some(target.clone()), generation) {
             return Err(Availability::SessionUnavailable);
         }
         let stream = socket
@@ -169,54 +282,93 @@ pub(super) async fn listen(
             .build()
             .await
             .map_err(error_reason)?;
-        Ok((connection, peer))
+        if !matches_guid(
+            target.bus_guid.as_deref(),
+            connection.server_guid().as_str(),
+        ) {
+            return Err(Availability::SessionUnavailable);
+        }
+        Ok((connection, peer, compositor.pid.as_raw_pid() as u32))
     })
     .await?;
-    let changes = MatchRule::builder()
-        .msg_type(Type::Signal)
-        .sender(DBUS)
-        .and_then(|r| r.path(DBUS_PATH))
-        .and_then(|r| r.interface(DBUS))
-        .and_then(|r| r.member("NameOwnerChanged"))
-        .and_then(|r| r.add_arg(PORTAL))
-        .map_err(error_reason)?
-        .build();
-    let mut changes = MessageStream::for_match_rule(changes, &connection, Some(8))
-        .await
-        .map_err(error_reason)?;
-    let owner = match owner(&connection).await {
+    let mut changes = owner_watch(&connection, PORTAL).await?;
+    let owner = match portal_owner(&connection).await {
         Ok(owner) => owner,
         Err(reason @ (Availability::Unsupported | Availability::Denied)) => {
             worker.publish(generation, reason)?;
-            owner_changed(&mut changes, None).await?;
+            owner_changed(&mut changes, PORTAL, None).await?;
             return Err(Availability::SessionUnavailable);
         }
         Err(reason) => return Err(reason),
     };
-    let attempt = Attempt {
-        target_generation: generation,
-        bus_guid: connection.server_guid().to_string(),
+    let authority = Authority {
+        target: target.clone(),
+        guid: connection.server_guid().to_string(),
         owner: owner.clone(),
     };
-    // BindShortcuts permits one attempt per session. A capability read, cancellation, or a
-    // backend that keeps closing its sessions must not keep opening new authorization dialogs.
-    let outcome = if last.as_ref() == Some(&attempt) {
-        owner_changed(&mut changes, Some(&owner)).await
-    } else {
-        *last = Some(attempt);
-        future::or(
-            owner_changed(&mut changes, Some(&owner)),
-            register_and_listen(worker, generation, &connection, &owner),
+    if last.as_ref().is_none_or(|last| last.authority != authority) {
+        *last = Some(Attempt {
+            authority,
+            requested: false,
+            refused: false,
+        });
+    }
+    let attempt = last.as_mut().unwrap();
+    let run = async {
+        if attempt.refused {
+            return future::pending().await;
+        }
+        let compositor = Compositor::identify(&connection, display_pid).await?;
+        let portal_pid = owner_pid(&connection, &owner).await?;
+        let logind = timeout(
+            Duration::from_secs(3),
+            Login::open(
+                worker,
+                &target,
+                display_pid,
+                portal_pid,
+                compositor.is_some(),
+            ),
         )
         .await
+        .map_err(|_| Availability::SessionUnavailable)?;
+        let kde = logind.as_ref().is_some_and(|login| login.kde)
+            || compositor.as_ref().is_some_and(|c| c.kde);
+        let login_watch = async {
+            match logind {
+                Some(login) => login.watch().await,
+                None => future::pending().await,
+            }
+        };
+        let compositor_watch = async {
+            match compositor {
+                Some(c) => c.watch().await,
+                None => future::pending().await,
+            }
+        };
+        let preferred = if kde {
+            "CTRL+SHIFT+F9"
+        } else {
+            "CTRL+ALT+Pause"
+        };
+        let registration =
+            register_and_listen(worker, generation, &connection, &owner, preferred, attempt);
+        let result = future::or(login_watch, future::or(compositor_watch, registration)).await;
+        if !attempt.requested
+            && matches!(result, Err(Availability::Denied | Availability::Cancelled))
+        {
+            attempt.refused = true;
+        }
+        result
     };
-    if outcome.is_ok() {
+    let result = future::or(owner_changed(&mut changes, PORTAL, Some(&owner)), run).await;
+    if result.is_ok() {
         *last = None;
     }
-    outcome.and(Err(Availability::SessionUnavailable))
+    result.and(Err(Availability::SessionUnavailable))
 }
 
-async fn next(stream: &mut MessageStream) -> Result<Message, Availability> {
+pub(super) async fn next(stream: &mut MessageStream) -> Result<Message, Availability> {
     stream
         .next()
         .await
@@ -224,8 +376,9 @@ async fn next(stream: &mut MessageStream) -> Result<Message, Availability> {
         .map_err(error_reason)
 }
 
-async fn owner_changed(
+pub(super) async fn owner_changed(
     stream: &mut MessageStream,
+    watched: &str,
     expected: Option<&str>,
 ) -> Result<(), Availability> {
     loop {
@@ -233,7 +386,7 @@ async fn owner_changed(
         if signal(&message, DBUS, DBUS_PATH, DBUS, "NameOwnerChanged")
             && let Ok((name, previous, new)) =
                 message.body().deserialize::<(String, String, String)>()
-            && name == PORTAL
+            && name == watched
             && expected.map_or(!new.is_empty(), |owner| previous == owner)
         {
             return Ok(());
@@ -241,8 +394,13 @@ async fn owner_changed(
         future::yield_now().await;
     }
 }
-
-fn signal(message: &Message, owner: &str, path: &str, interface: &str, member: &str) -> bool {
+pub(super) fn signal(
+    message: &Message,
+    owner: &str,
+    path: &str,
+    interface: &str,
+    member: &str,
+) -> bool {
     let header = message.header();
     header.message_type() == Type::Signal
         && header.sender().is_some_and(|name| name.as_str() == owner)
@@ -259,60 +417,187 @@ fn token() -> Result<String, Availability> {
     Ok(format!("deskweave_{:032x}", u128::from_be_bytes(bytes)))
 }
 
+#[derive(Default)]
+struct Binding {
+    published: bool,
+    revision: u64,
+    changed: Option<bool>,
+    pressed_during_setup: bool,
+}
+
+// The signal stream is shared by requests and idle dispatch. Its order is preserved even when
+// Response or a binding change arrives before the corresponding method returns a request handle.
 struct Session<'a> {
     owner: &'a str,
     handle: OwnedObjectPath,
     sender_path: String,
     signals: MessageStream,
+    worker: &'a Worker,
+    generation: u64,
+    binding: Binding,
 }
 
 impl Session<'_> {
+    fn apply(&mut self, bound: bool) -> Result<(), Availability> {
+        self.worker.publish(
+            self.generation,
+            if bound {
+                Availability::Ready
+            } else {
+                Availability::Unbound
+            },
+        )?;
+        self.binding.published = true;
+        if std::mem::take(&mut self.binding.pressed_during_setup) && bound {
+            self.worker.press(self.generation);
+        }
+        Ok(())
+    }
+
+    fn dispatch(&mut self, message: &Message) -> Result<(), Availability> {
+        match event(self.owner, &self.handle, message)? {
+            Event::Pressed if self.binding.published => self.worker.press(self.generation),
+            Event::Pressed => self.binding.pressed_during_setup = true,
+            Event::Bound(bound) => {
+                self.binding.revision += 1;
+                self.binding.changed = Some(bound);
+                if self.binding.published {
+                    self.apply(bound)?;
+                }
+            }
+            Event::Ignored => {}
+        }
+        Ok(())
+    }
+
     async fn response(
         &mut self,
         token: &str,
-        mut pending: Option<&mut PendingEvents>,
         call: impl Future<Output = zbus::Result<Message>>,
     ) -> Result<Properties, Availability> {
-        let path = format!("{DESKTOP}/request/{}/{token}", self.sender_path);
-        let handle = reply(self.owner, call)
-            .await?
-            .body()
-            .deserialize::<OwnedObjectPath>()
-            .map_err(|_| Availability::Failed)?;
-        if handle.as_str() != path {
-            return Err(Availability::Failed);
+        enum Traffic {
+            Handle(Result<Message, Availability>),
+            Signal(Result<Message, Availability>),
         }
-        // The subscription precedes the method call, so a fast Response is already queued.
-        // The user's decision can take longer than an RPC. Owner loss, logout and shutdown
-        // cancel this future and close the dedicated peer while the dialog is open.
+        let path = format!("{DESKTOP}/request/{}/{token}", self.sender_path);
+        let mut call = std::pin::pin!(reply(self.owner, call));
+        let mut accepted = false;
+        let mut response = None;
         loop {
-            let msg = next(&mut self.signals).await?;
-            if signal(&msg, self.owner, self.handle.as_str(), SESSION, "Closed") {
-                return Err(Availability::SessionUnavailable);
+            if accepted && let Some(result) = response.take() {
+                return result;
             }
-            if signal(&msg, self.owner, &path, REQUEST, "Response") {
-                let (code, values) = msg
-                    .body()
-                    .deserialize::<(u32, Properties)>()
-                    .map_err(|_| Availability::Failed)?;
-                return match code {
-                    0 => Ok(values),
-                    1 => Err(Availability::Cancelled),
-                    _ => Err(Availability::Failed),
-                };
-            }
-            if let Some(events) = pending.as_deref_mut() {
-                match event(self.owner, &self.handle, &msg)? {
-                    Event::Pressed => events.pressed = true,
-                    Event::Bound(bound) => events.changed = Some(bound),
-                    Event::Ignored => {}
+            let traffic = if accepted {
+                Traffic::Signal(next(&mut self.signals).await)
+            } else {
+                future::or(async { Traffic::Handle(call.as_mut().await) }, async {
+                    Traffic::Signal(next(&mut self.signals).await)
+                })
+                .await
+            };
+            match traffic {
+                Traffic::Handle(result) => {
+                    let handle = result?
+                        .body()
+                        .deserialize::<OwnedObjectPath>()
+                        .map_err(|_| Availability::Failed)?;
+                    if handle.as_str() != path {
+                        return Err(Availability::Failed);
+                    }
+                    accepted = true;
+                }
+                Traffic::Signal(result) => {
+                    let msg = result?;
+                    if signal(&msg, self.owner, &path, REQUEST, "Response") {
+                        let (code, values) = msg
+                            .body()
+                            .deserialize::<(u32, Properties)>()
+                            .map_err(|_| Availability::Failed)?;
+                        if response.is_some() {
+                            return Err(Availability::Failed);
+                        }
+                        response = Some(match code {
+                            0 => Ok(values),
+                            1 => Err(Availability::Cancelled),
+                            _ => Err(Availability::Failed),
+                        });
+                    } else {
+                        self.dispatch(&msg)?;
+                    }
                 }
             }
             future::yield_now().await;
         }
     }
+
+    // A conflicting Changed signal is authoritative for immediate revocation/restoration. The
+    // ambiguous List result is discarded in either direction and another read verifies the state.
+    async fn list(
+        &mut self,
+        connection: &Connection,
+        budget: Duration,
+    ) -> Result<bool, Availability> {
+        timeout(budget, async {
+            loop {
+                let before = self.binding.revision;
+                let token = token()?;
+                let options = HashMap::from([("handle_token", Value::from(token.as_str()))]);
+                let args = (self.handle.clone(), options);
+                let values = self
+                    .response(
+                        &token,
+                        connection.call_method(
+                            Some(self.owner),
+                            DESKTOP,
+                            Some(GLOBAL),
+                            "ListShortcuts",
+                            &args,
+                        ),
+                    )
+                    .await?;
+                let bound = result_binding(values)?;
+                if self.binding.agrees(before, bound) {
+                    return Ok(bound);
+                }
+            }
+        })
+        .await
+    }
+
+    async fn monitor(&mut self, connection: &Connection) -> Result<(), Availability> {
+        loop {
+            let wake = std::time::Instant::now() + HEARTBEAT;
+            while let Some(msg) = future::or(
+                async {
+                    Timer::at(wake).await;
+                    Ok(None)
+                },
+                async { next(&mut self.signals).await.map(Some) },
+            )
+            .await?
+            {
+                self.dispatch(&msg)?;
+            }
+            // ListShortcuts reaches the backend for this session, unlike a ping of the frontend.
+            let bound = self.list(connection, Duration::from_millis(1100)).await?;
+            self.apply(bound)?;
+        }
+    }
 }
 
+impl Binding {
+    fn agrees(&self, before: u64, result: bool) -> bool {
+        self.revision == before || self.changed == Some(result)
+    }
+}
+
+fn result_binding(mut result: Properties) -> Result<bool, Availability> {
+    let shortcuts = result
+        .remove("shortcuts")
+        .and_then(|value| Shortcuts::try_from(value).ok())
+        .ok_or(Availability::Failed)?;
+    Ok(has_binding(&shortcuts))
+}
 fn event(owner: &str, handle: &OwnedObjectPath, message: &Message) -> Result<Event, Availability> {
     if signal(message, owner, handle.as_str(), SESSION, "Closed") {
         return Err(Availability::SessionUnavailable);
@@ -356,33 +641,13 @@ fn has_binding(shortcuts: &Shortcuts) -> bool {
     }) && ours.next().is_none()
 }
 
-#[derive(Default)]
-struct PendingEvents {
-    pressed: bool,
-    changed: Option<bool>,
-}
-
-fn result_binding(mut result: Properties) -> Result<bool, Availability> {
-    let shortcuts = result
-        .remove("shortcuts")
-        .and_then(|value| Shortcuts::try_from(value).ok())
-        .ok_or(Availability::Failed)?;
-    Ok(has_binding(&shortcuts))
-}
-
-fn binding_state(bound: bool) -> Availability {
-    if bound {
-        Availability::Ready
-    } else {
-        Availability::Unbound
-    }
-}
-
 async fn register_and_listen(
     worker: &Worker,
     generation: u64,
     connection: &Connection,
     owner: &str,
+    preferred: &str,
+    attempt: &mut Attempt,
 ) -> Result<(), Availability> {
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
@@ -393,21 +658,26 @@ async fn register_and_listen(
     let signals = MessageStream::for_match_rule(rule, connection, Some(64))
         .await
         .map_err(error_reason)?;
-    let unique = connection
+    let sender_path = connection
         .unique_name()
-        .ok_or(Availability::SessionUnavailable)?;
-    let sender_path = unique.as_str().trim_start_matches(':').replace('.', "_");
+        .ok_or(Availability::SessionUnavailable)?
+        .as_str()
+        .trim_start_matches(':')
+        .replace('.', "_");
     let session_token = token()?;
-    let session_handle = format!("{DESKTOP}/session/{sender_path}/{session_token}");
-    let handle = OwnedObjectPath::try_from(session_handle).map_err(|_| Availability::Failed)?;
+    let handle =
+        OwnedObjectPath::try_from(format!("{DESKTOP}/session/{sender_path}/{session_token}"))
+            .map_err(|_| Availability::Failed)?;
     let mut session = Session {
         owner,
         handle,
         signals,
         sender_path,
+        worker,
+        generation,
+        binding: Binding::default(),
     };
     let empty = HashMap::<&str, Value>::new();
-    // Host registration must be the first Portal method on this peer. Older Portals infer the app ID.
     match reply(
         owner,
         connection.call_method(
@@ -423,16 +693,15 @@ async fn register_and_listen(
         Ok(_) | Err(Availability::Unsupported) => {}
         Err(reason) => return Err(reason),
     }
-    worker.publish(generation, Availability::Pending)?;
     let create_token = token()?;
     let options = HashMap::from([
         ("handle_token", Value::from(create_token.as_str())),
         ("session_handle_token", Value::from(session_token.as_str())),
     ]);
-    let created = session
-        .response(
+    let created = timeout(
+        RPC_BUDGET,
+        session.response(
             &create_token,
-            None,
             connection.call_method(
                 Some(owner),
                 DESKTOP,
@@ -440,9 +709,9 @@ async fn register_and_listen(
                 "CreateSession",
                 &options,
             ),
-        )
-        .await?;
-    // GlobalShortcuts specifies the historical string encoding of the session object path.
+        ),
+    )
+    .await?;
     if created
         .get("session_handle")
         .and_then(|value| <&str>::try_from(value).ok())
@@ -450,97 +719,79 @@ async fn register_and_listen(
     {
         return Err(Availability::Failed);
     }
-
-    let bind_token = token()?;
-    let options = HashMap::from([("handle_token", Value::from(bind_token.as_str()))]);
-    let shortcuts = [(
-        SHORTCUT,
-        HashMap::from([
-            ("description", Value::from("DeskWeave Studio · 全局急停")),
-            ("preferred_trigger", Value::from("CTRL+ALT+Pause")),
-        ]),
-    )];
-    let handle = session.handle.clone();
-    let args = (&handle, shortcuts.as_slice(), "", &options);
-    let mut pending = PendingEvents::default();
-    let result = session
-        .response(
-            &bind_token,
-            Some(&mut pending),
-            connection.call_method(Some(owner), DESKTOP, Some(GLOBAL), "BindShortcuts", &args),
-        )
-        .await?;
-    let mut bound = result_binding(result)?;
-    if pending.changed.take().is_some() {
-        // Changes may precede the Bind response. Query the authoritative session on this peer
-        // without another Bind or dialog. A new withdrawal during this query still takes priority.
-        let list_token = token()?;
-        let options = HashMap::from([("handle_token", Value::from(list_token.as_str()))]);
-        let args = (&handle, options);
-        let listed = timeout(
-            RPC_BUDGET,
-            session.response(
-                &list_token,
-                Some(&mut pending),
-                connection.call_method(Some(owner), DESKTOP, Some(GLOBAL), "ListShortcuts", &args),
-            ),
-        )
-        .await?;
-        bound = result_binding(listed)? && pending.changed != Some(false);
-    }
-    let bound = Cell::new(bound);
-    worker.publish(generation, binding_state(bound.get()))?;
-    if pending.pressed && bound.get() {
-        worker.press(generation);
-    }
-    let dispatch = async {
-        loop {
-            let message = next(&mut session.signals).await?;
-            match event(owner, &session.handle, &message)? {
-                Event::Pressed if bound.get() => worker.press(generation),
-                Event::Bound(current) => {
-                    bound.set(current);
-                    worker.publish(generation, binding_state(current))?;
-                }
-                _ => {}
-            }
-            future::yield_now().await;
-        }
-    };
-    let heartbeat = async {
-        loop {
-            Timer::after(HEARTBEAT).await;
-            let response = timeout(
-                Duration::from_millis(900),
-                reply(
-                    owner,
-                    connection.call_method(
-                        Some(owner),
-                        DESKTOP,
-                        Some("org.freedesktop.DBus.Peer"),
-                        "Ping",
-                        &(),
-                    ),
-                ),
+    let mut bound = session.list(connection, RPC_BUDGET).await?;
+    if bound {
+        attempt.requested = true;
+    } else if !attempt.requested {
+        attempt.requested = true;
+        worker.publish(generation, Availability::Pending)?;
+        let bind_token = token()?;
+        let options = HashMap::from([("handle_token", Value::from(bind_token.as_str()))]);
+        let shortcuts = [(
+            SHORTCUT,
+            HashMap::from([
+                ("description", Value::from("DeskWeave Studio · 全局急停")),
+                ("preferred_trigger", Value::from(preferred)),
+            ]),
+        )];
+        let args = (session.handle.clone(), shortcuts.as_slice(), "", &options);
+        let before = session.binding.revision;
+        let values = match session
+            .response(
+                &bind_token,
+                connection.call_method(Some(owner), DESKTOP, Some(GLOBAL), "BindShortcuts", &args),
             )
-            .await;
-            match response {
-                Ok(_) => worker.publish(generation, binding_state(bound.get()))?,
-                // Keep the existing session and subscription across a stalled peer. Restoring
-                // communication never needs a second consent dialog and never rearms the latch.
-                Err(Availability::SessionUnavailable) => {
-                    worker.publish(generation, Availability::SessionUnavailable)?
-                }
-                Err(reason) => return Err(reason),
+            .await
+        {
+            Err(reason @ (Availability::Cancelled | Availability::Denied)) => {
+                attempt.refused = true;
+                return Err(reason);
             }
+            result => result?,
+        };
+        bound = result_binding(values)?;
+        if !session.binding.agrees(before, bound) {
+            bound = session.list(connection, RPC_BUDGET).await?;
         }
-    };
-    future::or(dispatch, heartbeat).await
+    }
+    session.apply(bound)?;
+    session.monitor(connection).await
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn address_guid_is_pinned_to_the_authenticated_bus() {
+        let guid = "a0b1c2d3e4f50123456789abcdef1234";
+        assert!(matches_guid(None, guid));
+        assert!(matches_guid(Some(guid), guid));
+        assert!(matches_guid(
+            Some("%610b1c2d3e4f50123456789abcdef1234"),
+            guid
+        ));
+        assert!(!matches_guid(
+            Some("a0b1c2d3e4f50123456789abcdef1235"),
+            guid
+        ));
+        assert!(!matches_guid(Some("a0b1"), guid));
+        assert!(!matches_guid(Some("%2g"), guid));
+    }
+
+    #[test]
+    fn a_withdrawal_or_restoration_conflicting_with_a_list_requires_another_read() {
+        for latest in [false, true] {
+            let binding = Binding {
+                published: true,
+                revision: 7,
+                changed: Some(latest),
+                ..Default::default()
+            };
+            assert!(!binding.agrees(6, !latest));
+            assert!(binding.agrees(6, latest));
+            assert!(binding.agrees(7, !latest));
+        }
+    }
 
     fn session(name: &'static str) -> OwnedObjectPath {
         OwnedObjectPath::try_from(format!("{DESKTOP}/session/1_20/{name}")).unwrap()

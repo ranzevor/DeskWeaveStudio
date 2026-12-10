@@ -67,6 +67,8 @@ pub struct LinuxSessionFacts {
     pub portal_available: bool,
     pub portal_endpoint: Option<SocketEndpointId>,
     pub portal_bus_path: Option<std::path::PathBuf>,
+    pub portal_bus_guid: Option<String>,
+    pub wayland_socket_path: Option<std::path::PathBuf>,
     pub x11_display: Option<String>,
     pub x11_socket_present: bool,
     pub x11_endpoint: Option<SocketEndpointId>,
@@ -248,6 +250,19 @@ fn is_safe_dbus_param_value(item: &str) -> bool {
 /// or `..` traversal. Accepts a single trailing `;` and parameterless non-unix fallback transports
 /// (such as `autolaunch:`).
 pub fn parse_dbus_unix_socket_paths(address: &str) -> Vec<&str> {
+    parse_bus_addresses(address)
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct BusAddress<'a> {
+    path: &'a str,
+    guid: Option<&'a str>,
+}
+
+fn parse_bus_addresses(address: &str) -> Vec<BusAddress<'_>> {
     if address.is_empty() || address.len() > 4096 || address.chars().any(char::is_control) {
         return Vec::new();
     }
@@ -280,6 +295,7 @@ pub fn parse_dbus_unix_socket_paths(address: &str) -> Vec<&str> {
             continue;
         }
         let mut entry_path: Option<&str> = None;
+        let mut guid = None;
         let mut seen_other_locator = false;
         for pair in rest.split(',') {
             let Some((key, item)) = pair.split_once('=') else {
@@ -297,6 +313,9 @@ pub fn parse_dbus_unix_socket_paths(address: &str) -> Vec<&str> {
                 if !is_safe_dbus_param_value(item) {
                     return Vec::new();
                 }
+                if transport == "unix" && key == "guid" && guid.replace(item).is_some() {
+                    return Vec::new();
+                }
                 if transport == "unix" && matches!(key, "abstract" | "tmpdir" | "dir" | "runtime") {
                     seen_other_locator = true;
                 }
@@ -306,7 +325,7 @@ pub fn parse_dbus_unix_socket_paths(address: &str) -> Vec<&str> {
             return Vec::new();
         }
         if let Some(path) = entry_path {
-            paths.push(path);
+            paths.push(BusAddress { path, guid });
         }
     }
     paths
@@ -330,10 +349,27 @@ pub fn resolve_portal_bus_endpoint_with_deadline<T>(
     mut check_explicit_path: impl FnMut(&str, &ProbeDeadline) -> Result<Option<T>, PlatformError>,
     check_runtime_bus: impl FnOnce(&ProbeDeadline) -> Result<Option<T>, PlatformError>,
 ) -> Result<Option<T>, PlatformError> {
+    resolve_bus_address(
+        dbus_address,
+        probe,
+        |entry, p| check_explicit_path(entry.path, p),
+        check_runtime_bus,
+    )
+}
+
+fn resolve_bus_address<T>(
+    dbus_address: Option<&str>,
+    probe: &ProbeDeadline,
+    mut check_explicit_path: impl FnMut(
+        BusAddress<'_>,
+        &ProbeDeadline,
+    ) -> Result<Option<T>, PlatformError>,
+    check_runtime_bus: impl FnOnce(&ProbeDeadline) -> Result<Option<T>, PlatformError>,
+) -> Result<Option<T>, PlatformError> {
     probe.check()?;
     match dbus_address {
         Some(addr) => {
-            for path in parse_dbus_unix_socket_paths(addr) {
+            for path in parse_bus_addresses(addr) {
                 probe.check()?;
                 if let Some(found) = check_explicit_path(path, probe)? {
                     return Ok(Some(found));
@@ -553,12 +589,19 @@ pub fn probe_linux_session_facts_with_mode_and_deadline(
         .ok()
         .filter(|v| !v.is_empty());
     let bus = match current_euid {
-        Some(euid) => resolve_portal_bus_endpoint_with_deadline(
+        Some(euid) => resolve_bus_address(
             dbus_address.as_deref(),
             probe,
-            |path, p| {
-                Ok(verify_wayland_socket_with_deadline(path, None, euid, p)?
-                    .map(|id| (id, std::path::PathBuf::from(path))))
+            |entry, p| {
+                Ok(
+                    verify_wayland_socket_with_deadline(entry.path, None, euid, p)?.map(|id| {
+                        (
+                            id,
+                            std::path::PathBuf::from(entry.path),
+                            entry.guid.map(str::to_owned),
+                        )
+                    }),
+                )
             },
             |p| {
                 let Some(runtime) = xdg_runtime_dir.as_deref() else {
@@ -566,13 +609,24 @@ pub fn probe_linux_session_facts_with_mode_and_deadline(
                 };
                 Ok(
                     verify_wayland_socket_with_deadline("bus", Some(runtime), euid, p)?
-                        .map(|id| (id, std::path::Path::new(runtime).join("bus"))),
+                        .map(|id| (id, std::path::Path::new(runtime).join("bus"), None)),
                 )
             },
         )?,
         None => None,
     };
-    let (portal_endpoint, portal_bus_path) = bus.unzip();
+    let (portal_endpoint, portal_bus_path, portal_bus_guid) = match bus {
+        Some((endpoint, path, guid)) => (Some(endpoint), Some(path), guid),
+        None => (None, None, None),
+    };
+    let wayland_socket_path = wayland_endpoint.and_then(|_| {
+        let display = std::path::Path::new(wayland_display.as_deref()?);
+        if display.is_absolute() {
+            Some(display.to_owned())
+        } else {
+            Some(std::path::Path::new(xdg_runtime_dir.as_deref()?).join(display))
+        }
+    });
 
     probe.check()?;
 
@@ -611,6 +665,8 @@ pub fn probe_linux_session_facts_with_mode_and_deadline(
         portal_available: portal_endpoint.is_some(),
         portal_endpoint,
         portal_bus_path,
+        portal_bus_guid,
+        wayland_socket_path,
         x11_display,
         x11_socket_present: x11_endpoint.is_some(),
         x11_endpoint,
@@ -2041,6 +2097,20 @@ mod tests {
         }
         assert!(resolve_portal_bus_available(None, |_| false, || true));
         assert!(!resolve_portal_bus_available(None, |_| true, || false));
+    }
+
+    #[test]
+    fn portal_bus_preserves_the_selected_address_guid() {
+        let addresses = Some("unix:path=/missing,guid=1111;unix:path=/selected,guid=2222");
+        let selected = resolve_bus_address(
+            addresses,
+            &ProbeDeadline::unlimited(),
+            |entry, _| Ok((entry.path == "/selected").then(|| entry.guid.unwrap().to_owned())),
+            |_| panic!("explicit address must not use the runtime fallback"),
+        )
+        .unwrap();
+        assert_eq!(selected.as_deref(), Some("2222"));
+        assert!(parse_bus_addresses("unix:path=/bus,guid=aaaa,guid=bbbb").is_empty());
     }
 
     #[test]

@@ -42,6 +42,9 @@ _CONTROL_EXAMPLES = _ROOT / "examples" / "control"
 _MESSAGE_EXAMPLES = _ROOT / "examples" / "messages"
 _INVALID_EXAMPLES = _ROOT / "examples" / "invalid"
 _X11_HOTKEY_TEST = sys.platform == "linux" and os.environ.get("DESKWEAVE_X11_HOTKEY_TEST") == "1"
+_WAYLAND_HOTKEY_TEST = (
+    sys.platform == "linux" and os.environ.get("DESKWEAVE_WAYLAND_HOTKEY_TEST") == "1"
+)
 
 
 def _load_control(name: str) -> dict:
@@ -433,6 +436,10 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             wl_sock.bind(str(wayland_path))
             wl_sock.listen(1)
             self.stack.callback(wl_sock.close)
+            if _WAYLAND_HOTKEY_TEST:
+                from tests.engine.wayland_hotkey_fixture import accept_display_probes
+
+                self.stack.enter_context(accept_display_probes(wl_sock))
             self.stack.enter_context(patch.dict(os.environ, {}, clear=False))
             for key in (
                 "DISPLAY",
@@ -510,17 +517,18 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         )
         return server
 
-    def _x11_hotkey_ready(self, client):
+    def _hotkey_ready(self, client, backend="linux-x11"):
         capabilities = self._wait_for_hotkey_test(
             client.desktop_capabilities,
             lambda caps: caps["features"]["control.globalShortcut"]["state"] == "available",
+            timeout=10,
         )
-        self.assertEqual(capabilities["backend"], "linux-x11")
+        self.assertEqual(capabilities["backend"], backend)
         return capabilities
 
-    def _x11_hotkey_lease(self, client):
+    def _hotkey_lease(self, client):
         target = client.target_bind("test-grant-win-a")["targetToken"]
-        acquired = client.lease_acquire("x11-hotkey", [target], wait_ms=0)
+        acquired = client.lease_acquire("native-hotkey", [target], wait_ms=0)
         lease, generation = acquired["leaseId"], acquired["generation"]
         operation = {
             "id": "hold-shift",
@@ -533,7 +541,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         self.assertEqual(result["state"], "sent")
         return lease, generation, target, operation
 
-    def _assert_x11_emergency_lease(self, client, lease_info, emergency_generation):
+    def _assert_emergency_lease(self, client, lease_info, emergency_generation):
         status = self._wait_for_hotkey_test(
             client.emergency_status,
             lambda item: item["state"] == "locked" and item["cleanup"] == "succeeded",
@@ -563,13 +571,13 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                 self._start_native_hotkey_agent("x11-hotkey-foreground")
             )
             self.assertNotEqual(client.pid, os.getpid())
-            ready = self._x11_hotkey_ready(client)
-            lease = self._x11_hotkey_lease(client)
+            ready = self._hotkey_ready(client)
+            lease = self._hotkey_lease(client)
             before = client.emergency_status()
             self.assertEqual(before["state"], "armed")
             self.assertEqual(front.focused_window(), window)
             front.press_shortcut(caps_lock=not modifiers_held, modifiers_held=modifiers_held)
-            self._assert_x11_emergency_lease(client, lease, before["generation"])
+            self._assert_emergency_lease(client, lease, before["generation"])
             after = client.desktop_capabilities()
             self.assertEqual(after["features"]["control.globalShortcut"]["state"], "available")
             self.assertEqual(after["generation"], ready["generation"])
@@ -611,18 +619,18 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                     client.lease_acquire("conflict", ["unbound-native-target"], wait_ms=0)
                 self.assertEqual(blocked.exception.code, "RESOURCE_DENIED")
                 self.assertIn("Ctrl+Alt+Pause 已被占用", str(blocked.exception))
-            self._x11_hotkey_ready(client)
+            self._hotkey_ready(client)
             self.assertEqual(client.emergency_status()["state"], "armed")
 
     @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归使用独立的 Xvfb 显示。")
     def test_x11_native_hotkey_disconnect_revokes_lease_and_restores_only_shortcut(self):
         display = self._isolated_x11_display()
         with self._start_native_hotkey_agent("x11-hotkey-disconnect") as client:
-            ready = self._x11_hotkey_ready(client)
-            lease = self._x11_hotkey_lease(client)
+            ready = self._hotkey_ready(client)
+            lease = self._hotkey_lease(client)
             before = client.emergency_status()
             display.stop()
-            locked = self._assert_x11_emergency_lease(client, lease, before["generation"])
+            locked = self._assert_emergency_lease(client, lease, before["generation"])
             lost = client.desktop_capabilities()
             self.assertGreater(lost["generation"], ready["generation"])
             shortcut = lost["features"]["control.globalShortcut"]
@@ -634,7 +642,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             self.assertEqual(blocked.exception.code, "SESSION_UNAVAILABLE")
 
             display.start()
-            restored = self._x11_hotkey_ready(client)
+            restored = self._hotkey_ready(client)
             self.assertGreater(restored["generation"], lost["generation"])
             self.assertEqual(client.emergency_status(), locked)
             with self.assertRaises(DeskWeaveError) as still_locked:
@@ -674,6 +682,127 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                     self.assertEqual(blocked.exception.code, "RESOURCE_DENIED")
                     self.assertIn("X11 会话授权失败", str(blocked.exception))
                 self.assertEqual(process.wait(timeout=5), 0)
+
+    @unittest.skipUnless(_WAYLAND_HOTKEY_TEST, "此回归使用私有 D-Bus 和 Portal 故障夹具。")
+    def test_wayland_portal_denial_and_empty_binding_keep_lease_closed(self):
+        from tests.engine.wayland_hotkey_fixture import fault_portal, private_bus
+
+        with private_bus(self.root) as bus, ExitStack() as clients:
+            with fault_portal(bus, "deny") as change:
+                client = clients.enter_context(self._start_native_hotkey_agent("portal-denied"))
+                change("wait-bound")
+                denied = self._wait_for_hotkey_test(
+                    lambda: self._native_shortcut_status(client),
+                    lambda state: state["state"] == "permissionRequired",
+                )
+                self.assertEqual(denied["reason"], "PERMISSION_MISSING")
+
+                def try_lease():
+                    with self.assertRaises(DeskWeaveError) as blocked:
+                        client.lease_acquire("denied", ["unbound-native-target"], wait_ms=0)
+                    return blocked.exception
+
+                blocked = self._wait_for_hotkey_test(try_lease, lambda exc: "已取消" in str(exc))
+                self.assertEqual(blocked.code, "RESOURCE_DENIED")
+            with fault_portal(bus, "empty") as change:
+                change("wait-bound")
+                unavailable = self._wait_for_hotkey_test(
+                    lambda: self._native_shortcut_status(client),
+                    lambda state: state["state"] == "denied",
+                )
+                self.assertEqual(unavailable["reason"], "PERMISSION_DENIED")
+                with self.assertRaises(DeskWeaveError) as blocked:
+                    client.lease_acquire("unbound", ["unbound-native-target"], wait_ms=0)
+                self.assertEqual(blocked.exception.code, "RESOURCE_DENIED")
+                change("ready")
+                self._hotkey_ready(client, "linux-wayland-portal")
+                self.assertEqual(client.emergency_status()["state"], "armed")
+
+    @unittest.skipUnless(_WAYLAND_HOTKEY_TEST, "此回归使用私有 D-Bus 和 Portal 故障夹具。")
+    def test_wayland_portal_withdrawal_and_session_close_revoke_the_lease(self):
+        from tests.engine.wayland_hotkey_fixture import fault_portal, private_bus
+
+        for failure in ("empty", "close"):
+            with (
+                self.subTest(failure=failure),
+                private_bus(self.root) as bus,
+                ExitStack() as clients,
+            ):
+                with fault_portal(bus, "ready") as change:
+                    client = clients.enter_context(self._start_native_hotkey_agent("portal-loss"))
+                    ready = self._hotkey_ready(client, "linux-wayland-portal")
+                    change("wait-bound")
+                    change("unrelated")
+                    before = client.emergency_status()
+                    self.assertEqual(before["state"], "armed")
+                    lease = self._hotkey_lease(client)
+                    change(failure)
+                    locked = self._assert_emergency_lease(client, lease, before["generation"])
+                    if failure == "empty":
+                        lost = client.desktop_capabilities()
+                        self.assertGreater(lost["generation"], ready["generation"])
+                        self.assertEqual(
+                            lost["features"]["control.globalShortcut"]["state"], "denied"
+                        )
+                        change("ready")
+                    else:
+                        change("wait-restored")
+                    self._hotkey_ready(client, "linux-wayland-portal")
+                    self.assertEqual(client.emergency_status(), locked)
+                    with self.assertRaises(DeskWeaveError) as blocked:
+                        client.lease_acquire("restored", [lease[2]], wait_ms=0)
+                    self.assertEqual(blocked.exception.code, "RESOURCE_DENIED")
+                    change("activate")
+                    self._wait_for_hotkey_test(
+                        client.emergency_status,
+                        lambda item, prev=locked["generation"]: item["generation"] == prev + 1,
+                    )
+
+    def _confirm_kde_hotkey(self, client):
+        from tests.engine import wayland_hotkey_fixture as desktop
+
+        subprocess.run(
+            ["/usr/bin/python3", "-I", desktop.__file__, "confirm"], check=True, timeout=25
+        )
+        self._hotkey_ready(client, "linux-wayland-portal")
+
+    def _assert_kde_shortcut(self, client, display, function_key):
+        from tests.engine.wayland_hotkey_fixture import focused_wayland_target
+
+        ready = self._hotkey_ready(client, "linux-wayland-portal")
+        with display.connect() as keyboard, focused_wayland_target(keyboard) as check_marker:
+            before = client.emergency_status()
+            self.assertEqual(before["state"], "armed")
+            check_marker("a")
+            lease = self._hotkey_lease(client)
+            keyboard.press_keys(0xFFE3, 0xFFE1, function_key)  # Left Control and Left Shift.
+            self._assert_emergency_lease(client, lease, before["generation"])
+            check_marker("b")
+        self.assertEqual(client.desktop_capabilities()["generation"], ready["generation"])
+
+    @unittest.skipUnless(_WAYLAND_HOTKEY_TEST, "此回归使用私有 KWin、Portal 和 Wayland 窗口。")
+    def test_wayland_portal_hotkey_stops_lease_from_another_window(self):
+        from tests.engine.wayland_hotkey_fixture import kwin_portal
+
+        with (
+            kwin_portal(self.root) as display,
+            self._start_native_hotkey_agent("kde-key") as client,
+        ):
+            self._confirm_kde_hotkey(client)
+            self._assert_kde_shortcut(client, display, 0xFFC6)  # F9
+
+    @unittest.skipUnless(_WAYLAND_HOTKEY_TEST, "此回归使用私有 KWin 和已保存的系统快捷键。")
+    def test_wayland_portal_honors_user_rebinding_after_restart(self):
+        from tests.engine.wayland_hotkey_fixture import change_kde_shortcut_to_f10, kwin_portal
+
+        with kwin_portal(self.root) as display:
+            with self._start_native_hotkey_agent("kde-settings") as first:
+                self._confirm_kde_hotkey(first)
+                change_kde_shortcut_to_f10()
+                first_process = first._process
+            self.assertEqual(first_process.wait(timeout=5), 0)
+            with self._start_native_hotkey_agent("kde-restart") as second:
+                self._assert_kde_shortcut(second, display, 0xFFC7)  # F10
 
     @unittest.skipUnless(
         sys.platform == "win32" and os.environ.get("DESKWEAVE_WINDOWS_HOTKEY_TEST") == "1",

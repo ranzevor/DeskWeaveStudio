@@ -30,6 +30,10 @@ def main():
             agent_environment.extend(
                 ["--setenv=DESKWEAVE_X11_HOTKEY_TEST=1", "--setenv=XDG_SESSION_TYPE=x11"]
             )
+        if os.environ.get("DESKWEAVE_WAYLAND_HOTKEY_TEST") == "1":
+            agent_environment.extend(
+                ["--setenv=DESKWEAVE_WAYLAND_HOTKEY_TEST=1", "--setenv=XDG_SESSION_TYPE=wayland"]
+            )
         command = [
             "sudo",
             "systemd-run",

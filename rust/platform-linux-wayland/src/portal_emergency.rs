@@ -18,6 +18,7 @@ use crate::{
 };
 
 mod bus;
+mod login;
 
 const SESSION_INTERVAL: Duration = Duration::from_millis(200);
 pub(super) const PROBE_BUDGET: Duration = Duration::from_millis(150);
@@ -28,6 +29,9 @@ struct Target {
     display: SocketEndpointId,
     bus: SocketEndpointId,
     bus_path: PathBuf,
+    bus_guid: Option<String>,
+    display_path: PathBuf,
+    login_id: Option<String>,
 }
 
 impl Target {
@@ -44,6 +48,9 @@ impl Target {
             display: facts.wayland_endpoint?,
             bus: facts.portal_endpoint?,
             bus_path: facts.portal_bus_path.clone()?,
+            bus_guid: facts.portal_bus_guid.clone(),
+            display_path: facts.wayland_socket_path.clone()?,
+            login_id: facts.logind_session_id.clone(),
         })
     }
 }
@@ -264,7 +271,7 @@ impl EmergencyControl for PortalEmergency {
     ) -> Result<Box<dyn EmergencyHotkeyListener>, PlatformError> {
         if *hotkey != EmergencyHotkey::default_for(PlatformOs::Linux) {
             return Err(PlatformError::invalid_argument(
-                "当前 Wayland 急停入口使用 Ctrl+Alt+Pause。",
+                "当前 Wayland 急停入口使用桌面默认组合，可在系统授权界面更改绑定。",
             ));
         }
         {
@@ -283,6 +290,7 @@ impl EmergencyControl for PortalEmergency {
         let stop = Arc::new(AtomicBool::new(false));
         let (finished, completion) = mpsc::channel();
         let worker = Worker {
+            login_id: std::sync::OnceLock::new(),
             shared: self.shared.clone(),
             probe: self.probe.clone(),
             stop: stop.clone(),
@@ -333,6 +341,7 @@ impl Drop for Listener {
 }
 
 struct Worker {
+    login_id: std::sync::OnceLock<String>,
     shared: Arc<Shared>,
     probe: LinuxFactsProbeFn,
     stop: Arc<AtomicBool>,
@@ -344,6 +353,7 @@ impl Worker {
         let mut last_attempt = None;
         while !self.stop.load(Ordering::Acquire) {
             let (target, generation) = self.observe_target();
+            let reconnect = target.is_some();
             if let Some(target) = target {
                 // Stop/session checks continue while the bus authenticates or a user answers the dialog.
                 let outcome = async_io::block_on(future::or(
@@ -355,7 +365,11 @@ impl Worker {
                 }
             }
             self.notify_lost();
-            thread::park_timeout(SESSION_INTERVAL);
+            thread::park_timeout(if reconnect {
+                Duration::from_secs(1)
+            } else {
+                SESSION_INTERVAL
+            });
         }
         let mut state = self.shared.current();
         self.shared
@@ -435,6 +449,7 @@ mod tests {
             wayland_endpoint: Some(endpoint),
             portal_endpoint: Some(SocketEndpointId { ino: 5, ..endpoint }),
             portal_bus_path: Some(PathBuf::from("/test/bus")),
+            wayland_socket_path: Some(PathBuf::from("/test/display")),
             ..Default::default()
         }
     }
@@ -446,6 +461,7 @@ mod tests {
         let losses = Arc::new(AtomicUsize::new(0));
         let observed = losses.clone();
         let worker = Worker {
+            login_id: std::sync::OnceLock::new(),
             probe,
             shared: port.shared.clone(),
             stop: Arc::new(AtomicBool::new(false)),

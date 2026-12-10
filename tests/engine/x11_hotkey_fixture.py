@@ -197,6 +197,14 @@ class X11Client:
         if not self.xtest.XTestFakeKeyEvent(self.connection, keycode, down, 0):
             raise AssertionError("XTEST could not send the shortcut on the private display")
 
+    def press_keys(self, *keysyms):
+        keycodes = [self._keycode(symbol) for symbol in keysyms]
+        for code in keycodes:
+            self._send_key(code, True)
+        for code in reversed(keycodes):
+            self._send_key(code, False)
+        self.x11.XSync(self.connection, False)
+
     @contextmanager
     def hold_shortcut_modifiers(self):
         keys = [self._keycode(symbol) for symbol in (0xFFE3, 0xFFE9)]  # Control and Alt.

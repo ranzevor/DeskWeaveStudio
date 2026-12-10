@@ -74,7 +74,7 @@ Agent 从认证连接直接处理 `emergency.stop`，输入段工作线程达到
 
 Windows 和 Linux X11 的全局 `Ctrl+Alt+Pause` 与 macOS 的全局 `Ctrl+Alt+F12` 触发同一急停流程。`desktop.capabilities` 中的 `control.globalShortcut` 在注册成功且监听就绪时为 `available`。快捷键注册冲突时能力返回 `denied` / `BACKEND_UNAVAILABLE`，X11 授权失败时返回 `denied` / `PERMISSION_DENIED`。`lease.acquire` 在验证目标绑定前检查快捷键，冲突或 X11 授权失败时返回 `RESOURCE_DENIED` 并说明具体原因。会话或输入桌面失效时能力返回 `sessionUnavailable` / `SESSION_INACTIVE`，租约准入返回 `SESSION_UNAVAILABLE`。已就绪的快捷键失效会锁定急停、撤销租约并启动清理，状态通过 `emergency.status` 查询。X11 会话恢复后重新注册快捷键，解除锁定仍须使用急停解除流程。
 
-Wayland Portal 后端请求 `Ctrl+Alt+Pause` 作为首选组合。`control.globalShortcut` 仅在桌面返回实际急停绑定后报告 `available`。等待或取消授权时为 `permissionRequired`，明确拒绝或未分配快捷键时为 `denied`，缺少全局快捷键协议时为 `unsupported`。移除已生效的绑定或关闭 Portal 会话会撤销就绪并触发急停。重新取得有效绑定后，原租约仍已撤销，解除锁定沿用同一套本地确认协议。
+Wayland Portal 后端在 KDE 上请求 `Ctrl+Shift+F9`，在其他桌面请求 `Ctrl+Alt+Pause`。用户可在系统授权界面选择或更改组合。`control.globalShortcut` 仅在桌面返回实际急停绑定后报告 `available`。等待或取消授权时为 `permissionRequired`，明确拒绝或未分配快捷键时为 `denied`，缺少全局快捷键协议时为 `unsupported`。移除已生效的绑定或关闭 Portal 会话会撤销就绪并触发急停。重新取得有效绑定后，原租约仍已撤销，解除锁定沿用同一套本地确认协议。
 
 认证连接通过 `emergency.status` 查询同一桌面会话内的当前 `state`、`generation`、`cleanup` 和 `requiresManualTakeover`。任何工作空间均可查询，结果仅包含这四个字段。查询保留锁定代次及已签发的本地解除确认。清理正在执行时返回 `pending`。释放失败，或 Agent 的释放任务已退出但清理结果或原输入效果仍无法确认时，`requiresManualTakeover` 为 `true`。`pending` 和 `succeeded` 均可与[人工接管](../../examples/control/emergency-status-takeover.json)同时出现。解锁后返回 `armed`、`notRequired` 和 `false`。旧 Agent 对此方法返回 `METHOD_UNAVAILABLE`。
 
