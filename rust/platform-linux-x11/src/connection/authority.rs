@@ -1,13 +1,13 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
+use deskweave_platform_api::ProbeDeadline;
 use rustix::fs::{Mode, OFlags, open};
 use rustix::io::Errno;
 use x11rb_protocol::xauth::Family;
 
-use super::Availability;
+use super::OpenError;
 
 type Authority = (Vec<u8>, Vec<u8>);
 
@@ -15,8 +15,8 @@ pub(super) fn load(
     family: Family,
     host: &[u8],
     display: u16,
-    deadline: Instant,
-) -> Result<Authority, Availability> {
+    probe: &ProbeDeadline,
+) -> Result<Authority, OpenError> {
     let configured = std::env::var_os("XAUTHORITY");
     let home = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".Xauthority"));
     let Some(path) = configured.as_deref().map(Path::new).or(home.as_deref()) else {
@@ -26,21 +26,24 @@ pub(super) fn load(
     let file = match open(path, flags, Mode::empty()) {
         Ok(fd) => File::from(fd),
         Err(Errno::NOENT) if configured.is_none() => return Ok(Authority::default()),
-        Err(_) => return Err(Availability::AuthorizationFailed),
+        Err(_) => return Err(OpenError::AuthorizationFailed),
     };
     if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
-        return Err(Availability::AuthorizationFailed);
+        return Err(OpenError::AuthorizationFailed);
     }
     find_cookie(
         BufReader::new(file),
         family,
         host,
         &display.to_string(),
-        deadline,
+        probe,
     )
-    .map_err(|_| Availability::AuthorizationFailed)?
+    .map_err(|error| match error.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::ConnectionAborted => OpenError::SessionUnavailable,
+        _ => OpenError::AuthorizationFailed,
+    })?
     .or_else(|| configured.is_none().then(Authority::default))
-    .ok_or(Availability::AuthorizationFailed)
+    .ok_or(OpenError::AuthorizationFailed)
 }
 
 fn find_cookie(
@@ -48,10 +51,13 @@ fn find_cookie(
     family: Family,
     host: &[u8],
     display: &str,
-    deadline: Instant,
+    probe: &ProbeDeadline,
 ) -> io::Result<Option<Authority>> {
     loop {
-        if Instant::now() >= deadline {
+        if probe.is_cancelled() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        if probe.is_expired() {
             return Err(io::ErrorKind::TimedOut.into());
         }
         if reader.fill_buf()?.is_empty() {
