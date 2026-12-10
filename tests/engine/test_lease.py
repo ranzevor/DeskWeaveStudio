@@ -683,6 +683,15 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                     self.assertIn("X11 会话授权失败", str(blocked.exception))
                 self.assertEqual(process.wait(timeout=5), 0)
 
+    def _assert_no_portal_reprompt(self, change, binds):
+        first = change("stats")
+        self.assertEqual(first["binds"], binds)
+        observed = self._wait_for_hotkey_test(
+            lambda: change("stats"), lambda stats: stats["lists"] >= first["lists"] + 2
+        )
+        self.assertEqual(observed["binds"], binds)
+        return observed
+
     def _check_portal_initial_failure(self, client, change, mode, state, reason, message):
         def try_lease():
             with self.assertRaises(DeskWeaveError) as blocked:
@@ -699,12 +708,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             # Repair the same backend without an external grant or a new bus owner.
             change("repair")
         else:
-            first = change("stats")
-            self.assertEqual(first["binds"], 1)
-            observed = self._wait_for_hotkey_test(
-                lambda: change("stats"), lambda stats: stats["lists"] >= first["lists"] + 2
-            )
-            self.assertEqual(observed["binds"], 1)
+            observed = self._assert_no_portal_reprompt(change, 1)
             expected = "Ctrl+Alt+F9" if mode == "cancel-saved" else None
             self.assertEqual(observed["trigger"], expected)
             change("grant")
@@ -743,6 +747,73 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                 with self._start_native_hotkey_agent("portal-permission") as client:
                     process = client._process
                     self._check_portal_initial_failure(client, change, mode, state, reason, message)
+                self.assertEqual(process.wait(timeout=5), 0)
+
+    def _check_portal_local_retry(self, client, change, close_mode):
+        import signal
+
+        process = client._process
+        self.assertEqual(process.pid, client.pid)
+        self._hotkey_ready(client, "linux-wayland-portal")
+        before = client.emergency_status()
+        lease = self._hotkey_lease(client)
+        change(close_mode)
+        locked = self._assert_emergency_lease(client, lease, before["generation"])
+        self._wait_for_hotkey_test(lambda: change("stats"), lambda stats: stats["binds"] == 2)
+        unchanged = change("repair")
+        cancelled = close_mode == "cancel-on-close"
+        self.assertEqual(unchanged["trigger"], "Ctrl+Alt+F9" if cancelled else None)
+        self._assert_no_portal_reprompt(change, 2)
+        state = self._native_shortcut_status(client)
+        expected = (
+            ("permissionRequired", "PERMISSION_MISSING")
+            if cancelled
+            else ("denied", "PERMISSION_DENIED")
+        )
+        self.assertEqual((state["state"], state["reason"]), expected)
+
+        bind_count = 2
+        if cancelled:
+            change("hold-next")
+            process.send_signal(signal.SIGUSR1)
+            pending = self._wait_for_hotkey_test(
+                lambda: change("stats"), lambda stats: stats["pending"]
+            )
+            bind_count += 1
+            self.assertEqual(pending["binds"], bind_count)
+            process.send_signal(signal.SIGUSR1)
+            self.assertEqual(client.emergency_status(), locked)
+            self.assertTrue(change("stats")["pending"])
+            change("cancel-pending")
+            self._assert_no_portal_reprompt(change, bind_count)
+
+        process.send_signal(signal.SIGUSR1)
+        self._hotkey_ready(client, "linux-wayland-portal")
+        process.send_signal(signal.SIGUSR1)  # An already active binding needs no new request.
+        recovered = self._assert_no_portal_reprompt(change, bind_count + 1)
+        self.assertTrue(recovered["bound"])
+        self.assertEqual(client.emergency_status(), locked)
+        with self.assertRaises(DeskWeaveError) as blocked:
+            client.lease_acquire("after-user-retry", [lease[2]], wait_ms=0)
+        self.assertEqual(blocked.exception.code, "RESOURCE_DENIED")
+        change("activate")
+        self._wait_for_hotkey_test(
+            client.emergency_status, lambda status: status["generation"] == locked["generation"] + 1
+        )
+
+    @unittest.skipUnless(_WAYLAND_HOTKEY_TEST, "此回归仅向隔离会话的测试 Agent 发送重试信号。")
+    def test_wayland_portal_explicit_retry_rebinds_once_and_preserves_lock(self):
+        from tests.engine.wayland_hotkey_fixture import fault_portal, private_bus
+
+        for close_mode in ("cancel-on-close", "deny-on-close"):
+            with (
+                self.subTest(failure=close_mode),
+                private_bus(self.root) as bus,
+                fault_portal(bus, "ready") as change,
+            ):
+                with self._start_native_hotkey_agent("portal-user-retry") as client:
+                    process = client._process
+                    self._check_portal_local_retry(client, change, close_mode)
                 self.assertEqual(process.wait(timeout=5), 0)
 
     @unittest.skipUnless(_WAYLAND_HOTKEY_TEST, "此回归使用私有 D-Bus 和 Portal 故障夹具。")
@@ -820,7 +891,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         from tests.engine.wayland_hotkey_fixture import kwin_portal
 
         with (
-            kwin_portal(self.root) as display,
+            kwin_portal(self.root, via_wrapper=True) as display,
             self._start_native_hotkey_agent("kde-key") as client,
         ):
             self._confirm_kde_hotkey(client)
@@ -830,14 +901,26 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
     def test_wayland_portal_honors_user_rebinding_after_restart(self):
         from tests.engine.wayland_hotkey_fixture import change_kde_shortcut_to_f10, kwin_portal
 
-        with kwin_portal(self.root) as display:
-            with self._start_native_hotkey_agent("kde-settings") as first:
-                self._confirm_kde_hotkey(first)
-                change_kde_shortcut_to_f10()
-                first_process = first._process
-            self.assertEqual(first_process.wait(timeout=5), 0)
-            with self._start_native_hotkey_agent("kde-restart") as second:
-                self._assert_kde_shortcut(second, display, 0xFFC7)  # F10
+        for launcher in ("direct", "wrapper"):
+            root = self.root / launcher
+            root.mkdir(mode=0o700)
+            runtime = root / "agent"
+            scope = hashlib.sha256(os.fsencode(runtime)).hexdigest()
+            with (
+                self.subTest(launcher=launcher),
+                patch.object(self, "runtime", runtime),
+                patch.object(agent, "_scope", return_value=scope),
+                kwin_portal(root, via_wrapper=launcher == "wrapper") as display,
+            ):
+                with self._start_native_hotkey_agent("kde-settings") as first:
+                    self._confirm_kde_hotkey(first)
+                    change_kde_shortcut_to_f10()
+                    first_process = first._process
+                self.assertEqual(first_process.wait(timeout=5), 0)
+                with self._start_native_hotkey_agent("kde-restart") as second:
+                    self._assert_kde_shortcut(second, display, 0xFFC7)  # F10
+                    second_process = second._process
+                self.assertEqual(second_process.wait(timeout=5), 0)
 
     @unittest.skipUnless(
         sys.platform == "win32" and os.environ.get("DESKWEAVE_WINDOWS_HOTKEY_TEST") == "1",

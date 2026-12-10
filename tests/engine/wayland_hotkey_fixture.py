@@ -6,6 +6,8 @@ import json
 import os
 import select
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -133,7 +135,7 @@ def fault_portal(bus, mode):
 
 
 @contextmanager
-def kwin_portal(root):
+def kwin_portal(root, *, via_wrapper=False):
     from tests.engine.x11_hotkey_fixture import XvfbDisplay, write_authority
 
     authority = root / "Xauthority"
@@ -170,7 +172,7 @@ def kwin_portal(root):
                 "DISPLAY": display.display,
                 "XAUTHORITY": str(authority),
                 "XDG_RUNTIME_DIR": str(runtime),
-                "WAYLAND_DISPLAY": "wayland-portal-test",
+                "WAYLAND_DISPLAY": "wayland-0",
                 "XDG_CURRENT_DESKTOP": "KDE",
                 "KDE_SESSION_VERSION": "6",
                 "GDK_BACKEND": "wayland",
@@ -187,21 +189,21 @@ def kwin_portal(root):
                 "DBUS_STARTER_ADDRESS",
             ):
                 os.environ.pop(key, None)
+            arguments = ["--x11-display", display.display, "--no-lockscreen"]
+            if via_wrapper:
+                # The Plasma wrapper picks wayland-0 in this empty runtime directory.
+                command = ["/usr/bin/kwin_wayland_wrapper", *arguments]
+            else:
+                command = ["/usr/bin/kwin_wayland", "--socket", "wayland-0", *arguments]
             with (
                 private_bus(root, system_services=True),
                 child(
-                    [
-                        "kwin_wayland",
-                        "--x11-display",
-                        display.display,
-                        "--socket",
-                        os.environ["WAYLAND_DISPLAY"],
-                        "--no-lockscreen",
-                    ],
-                    env={**os.environ, "QT_QPA_PLATFORM": "xcb"},
-                ),
+                    command, env={**os.environ, "QT_QPA_PLATFORM": "xcb", "PATH": "/usr/bin:/bin"}
+                ) as launcher,
             ):
                 focus_kwin_window()
+                if via_wrapper:
+                    check_kwin_socket_handoff(launcher.pid, runtime / "wayland-0")
                 subprocess.run(
                     [
                         "gdbus",
@@ -223,6 +225,55 @@ def kwin_portal(root):
                 yield display
     finally:
         display.stop()
+
+
+def check_kwin_socket_handoff(wrapper_pid, endpoint):
+    def owner_pid(name):
+        subprocess.run(
+            ["gdbus", "wait", "--session", "--timeout", "10", name], check=True, timeout=12
+        )
+        result = subprocess.check_output(
+            [
+                "busctl",
+                f"--address={os.environ['DBUS_SESSION_BUS_ADDRESS']}",
+                "--json=short",
+                "call",
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetConnectionUnixProcessID",
+                "s",
+                name,
+            ],
+            timeout=5,
+        )
+        return json.loads(result)["data"][0]
+
+    kwin_pid = owner_pid("org.kde.KWin")
+    if owner_pid("org.kde.KWinWrapper") != wrapper_pid:
+        raise AssertionError("The launched wrapper does not own org.kde.KWinWrapper")
+    status = Path(f"/proc/{kwin_pid}/status").read_text()
+    if f"PPid:\t{wrapper_pid}" not in status.splitlines():
+        raise AssertionError("The KWin bus owner is not the wrapper's child")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(3)
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        client.connect(str(endpoint))
+        credentials = struct.Struct("iII")
+        peer = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, credentials.size)
+        # A fresh wl_display.sync(new_id=2) makes the serving process write to this connection.
+        client.sendall(struct.pack("=III", 1, 12 << 16, 2))
+        data, controls, _, _ = client.recvmsg(1, socket.CMSG_SPACE(credentials.size))
+    pid, uid, _ = credentials.unpack(peer)
+    if (pid, uid) != (wrapper_pid, os.getuid()):
+        raise AssertionError("The Wayland listener does not belong to the launched wrapper")
+    senders = [
+        credentials.unpack(value)[:2]
+        for level, kind, value in controls
+        if (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS)
+    ]
+    if not data or senders != [(kwin_pid, os.getuid())]:
+        raise AssertionError("The KWin child did not answer on the wrapper's Wayland socket")
 
 
 def focus_kwin_window():

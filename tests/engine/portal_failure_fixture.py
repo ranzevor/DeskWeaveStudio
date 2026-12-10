@@ -26,8 +26,11 @@ def main(address, initial):
         message.append(*values, signature=signature)
         bus.send_message(message)
 
+    def request_path(owner, options):
+        return f"{desktop}/request/{owner[1:].replace('.', '_')}/{options['handle_token']}"
+
     def reply(owner, options, code, results):
-        path = f"{desktop}/request/{owner[1:].replace('.', '_')}/{options['handle_token']}"
+        path = request_path(owner, options)
         # A fast frontend may signal completion before returning the request handle.
         signal(owner, path, "org.freedesktop.portal.Request", "Response", "ua{sv}", code, results)
         return path
@@ -53,6 +56,8 @@ def main(address, initial):
         binds = 0
         lists = 0
         list_unavailable = False
+        hold_next_bind = False
+        pending = None
 
         def __init__(self):
             super().__init__(name, desktop)
@@ -112,6 +117,11 @@ def main(address, initial):
             [(identifier, properties)] = shortcuts
             assert identifier == shortcut_id and properties["preferred_trigger"] == "CTRL+ALT+Pause"
             assert properties["description"]
+            if self.hold_next_bind:
+                self.hold_next_bind = False
+                assert self.pending is None
+                self.pending = (sender, options)
+                return request_path(sender, options)
             if self.mode in ("cancel", "cancel-saved"):
                 return reply(sender, options, 1, {})
             if self.mode in ("not-allowed", "access-denied"):
@@ -149,6 +159,14 @@ def main(address, initial):
                 self.mode = "ready"
                 self.list_unavailable = False
                 return
+            if command == "hold-next":
+                self.hold_next_bind = True
+                return
+            if command == "cancel-pending":
+                assert self.pending is not None
+                reply(*self.pending, 1, {})
+                self.pending = None
+                return
             path = self.session.path
             owner = self.session.owner
             if command in ("grant", "withdraw"):
@@ -164,7 +182,12 @@ def main(address, initial):
                         path,
                         self.shortcuts(),
                     )
-            elif command == "close":
+            elif command in ("close", "cancel-on-close", "deny-on-close"):
+                if command == "cancel-on-close":
+                    self.mode = "cancel"
+                elif command == "deny-on-close":
+                    self.mode = "not-allowed"
+                    self.trigger = None
                 signal(owner, path, session_interface, "Closed", "a{sv}", {})
                 self.session.Close()
             elif command == "activate":
@@ -221,6 +244,7 @@ def main(address, initial):
                 "binds": portal.binds,
                 "lists": portal.lists,
                 "bound": portal.session is not None and portal.session.bound,
+                "pending": portal.pending is not None,
                 "trigger": portal.trigger,
             }
         except (AssertionError, ValueError) as error:

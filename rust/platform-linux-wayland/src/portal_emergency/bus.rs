@@ -14,8 +14,8 @@ use zbus::{Connection, MatchRule, Message, MessageStream};
 
 use super::{Availability, Target, Worker, login::Login};
 
-const DBUS: &str = "org.freedesktop.DBus";
-const DBUS_PATH: &str = "/org/freedesktop/DBus";
+pub(super) const DBUS: &str = "org.freedesktop.DBus";
+pub(super) const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const DESKTOP: &str = "/org/freedesktop/portal/desktop";
 const GLOBAL: &str = "org.freedesktop.portal.GlobalShortcuts";
@@ -104,7 +104,7 @@ pub(super) async fn name_owner(
     .map_err(|_| Availability::Failed)
 }
 
-async fn owner_pid(connection: &Connection, name: &str) -> Result<u32, Availability> {
+pub(super) async fn owner_pid(connection: &Connection, name: &str) -> Result<u32, Availability> {
     reply(
         DBUS,
         connection.call_method(
@@ -232,35 +232,56 @@ fn verified_owner(
 
 struct CompositorOwner {
     name: &'static str,
-    owner: Option<String>,
+    peer: Option<(String, u32)>,
     changes: MessageStream,
 }
 
 impl CompositorOwner {
-    async fn identify(
-        connection: &Connection,
-        name: &'static str,
-        display_pid: u32,
-    ) -> Result<Self, Availability> {
+    async fn observe(connection: &Connection, name: &'static str) -> Result<Self, Availability> {
         let changes = owner_watch(connection, name).await?;
-        let candidate = match name_owner(connection, name).await {
+        let peer = match name_owner(connection, name).await {
             Ok(owner) => {
+                let uid: u32 = reply(
+                    DBUS,
+                    connection.call_method(
+                        Some(DBUS),
+                        DBUS_PATH,
+                        Some(DBUS),
+                        "GetConnectionUnixUser",
+                        &owner,
+                    ),
+                )
+                .await?
+                .body()
+                .deserialize()
+                .map_err(|_| Availability::SessionUnavailable)?;
+                if uid != geteuid().as_raw() {
+                    return Err(Availability::SessionUnavailable);
+                }
                 let pid = owner_pid(connection, &owner).await?;
                 Some((owner, pid))
             }
             Err(Availability::Unsupported) => None,
             Err(reason) => return Err(reason),
         };
-        let owner = verified_owner(candidate, display_pid)?;
         Ok(Self {
             name,
-            owner,
+            peer,
             changes,
         })
     }
 
+    fn pid(&self) -> Option<u32> {
+        self.peer.as_ref().map(|(_, pid)| *pid)
+    }
+
     async fn watch(mut self) -> Result<(), Availability> {
-        owner_changed(&mut self.changes, self.name, self.owner.as_deref()).await?;
+        owner_changed(
+            &mut self.changes,
+            self.name,
+            self.peer.as_ref().map(|(owner, _)| owner.as_str()),
+        )
+        .await?;
         Err(Availability::SessionUnavailable)
     }
 }
@@ -271,7 +292,7 @@ pub(super) async fn listen(
     target: Target,
     last: &mut Option<Attempt>,
 ) -> Result<(), Availability> {
-    let (connection, _peer, display_pid) = timeout(RPC_BUDGET, async {
+    let (connection, _peer, display, display_pid, bus_pid) = timeout(RPC_BUDGET, async {
         let socket = Async::<UnixStream>::connect(&target.bus_path)
             .await
             .map_err(|_| Availability::SessionUnavailable)?;
@@ -306,13 +327,20 @@ pub(super) async fn listen(
         ) {
             return Err(Availability::SessionUnavailable);
         }
-        Ok((connection, peer, compositor.pid.as_raw_pid() as u32))
+        Ok((
+            connection,
+            peer,
+            display,
+            compositor.pid.as_raw_pid() as u32,
+            credentials.pid.as_raw_pid() as u32,
+        ))
     })
     .await?;
     let mut changes = owner_watch(&connection, PORTAL).await?;
     let owner = match portal_owner(&connection).await {
         Ok(owner) => owner,
         Err(reason @ (Availability::Unsupported | Availability::Denied)) => {
+            drop(display);
             worker.publish(generation, reason)?;
             owner_changed(&mut changes, PORTAL, None).await?;
             return Err(Availability::SessionUnavailable);
@@ -325,6 +353,7 @@ pub(super) async fn listen(
         owner: owner.clone(),
     };
     if last.as_ref().is_none_or(|last| last.authority != authority) {
+        super::LOCAL_RETRY.disable();
         *last = Some(Attempt {
             authority,
             refusal: None,
@@ -332,32 +361,49 @@ pub(super) async fn listen(
     }
     let attempt = last.as_mut().unwrap();
     let run = async {
-        let kwin = CompositorOwner::identify(&connection, "org.kde.KWin", display_pid).await?;
+        let wrapper = CompositorOwner::observe(&connection, "org.kde.KWinWrapper").await?;
+        let kwin = CompositorOwner::observe(&connection, "org.kde.KWin").await?;
         let mutter =
-            CompositorOwner::identify(&connection, "org.gnome.Mutter.DisplayConfig", display_pid)
-                .await?;
-        let same_compositor = kwin.owner.is_some() || mutter.owner.is_some();
+            CompositorOwner::observe(&connection, "org.gnome.Mutter.DisplayConfig").await?;
+        verified_owner(mutter.peer.clone(), display_pid)?;
+        timeout(
+            Duration::from_secs(1),
+            super::kwin::verify(&display, display_pid, wrapper.pid(), kwin.pid()),
+        )
+        .await?;
+        drop(display);
         let portal_pid = owner_pid(&connection, &owner).await?;
+        let bus_server = match owner_pid(&connection, DBUS).await {
+            Ok(pid) => Some(pid),
+            // Older buses may have no PID for the bus driver's special name. They can only
+            // use the single-login path unless a later connection supplies that evidence.
+            Err(Availability::Unsupported | Availability::Failed | Availability::Denied) => None,
+            Err(reason) => return Err(reason),
+        };
+        let processes = super::login::DesktopProcesses {
+            listener: display_pid,
+            compositor: kwin.pid().or(mutter.pid()),
+            portal: portal_pid,
+            bus_listener: bus_pid,
+            bus_server,
+        };
         let logind = timeout(
             Duration::from_secs(3),
-            Login::open(
-                &worker.login_id,
-                target.login_id.as_deref(),
-                display_pid,
-                portal_pid,
-                same_compositor,
-            ),
+            Login::open(&worker.login_id, &target, processes, &connection),
         )
         .await
         .map_err(|_| Availability::SessionUnavailable)?;
-        let preferred = if logind.kde || kwin.owner.is_some() {
+        let preferred = if logind.kde || kwin.pid().is_some() {
             "CTRL+SHIFT+F9"
         } else {
             "CTRL+ALT+Pause"
         };
         let registration =
             register_and_listen(worker, generation, &connection, &owner, preferred, attempt);
-        let monitor = future::or(logind.watch(), future::or(kwin.watch(), mutter.watch()));
+        let monitor = future::or(
+            logind.watch(),
+            future::or(wrapper.watch(), future::or(kwin.watch(), mutter.watch())),
+        );
         future::or(monitor, registration).await
     };
     let result = future::or(owner_changed(&mut changes, PORTAL, Some(&owner)), run).await;
@@ -648,11 +694,27 @@ fn shortcut_trigger(shortcuts: &Shortcuts) -> Option<&str> {
     (!trigger.is_empty() && ours.next().is_none()).then_some(trigger)
 }
 
+fn wait_for_retry(
+    refusal: &mut Option<Refusal>,
+    saved: Option<&str>,
+    gate: &super::RetryGate,
+) -> Option<Availability> {
+    let refused = refusal.as_mut()?;
+    gate.enable();
+    if gate.take() {
+        None
+    } else {
+        refused.wait_reason(saved)
+    }
+}
+
 async fn bind_session<T>(
     refusal: &mut Option<Refusal>,
     saved: Option<String>,
+    gate: &super::RetryGate,
     request: impl Future<Output = Result<T, Availability>>,
 ) -> Result<T, Availability> {
+    gate.disable();
     let outcome = request.await;
     match &outcome {
         Err(reason @ (Availability::Cancelled | Availability::Denied)) => {
@@ -663,6 +725,9 @@ async fn bind_session<T>(
         }
         Ok(_) => *refusal = None,
         Err(_) => {}
+    }
+    if refusal.is_some() {
+        gate.enable();
     }
     outcome
 }
@@ -748,10 +813,8 @@ async fn register_and_listen(
     let mut saved = session.list(connection, RPC_BUDGET).await?;
     // Before Bind these are stored preferences from older sessions. A cancelled binding may
     // be reconsidered when the user changes those preferences in the desktop settings.
-    while let Some(reason) = attempt
-        .refusal
-        .as_mut()
-        .and_then(|r| r.wait_reason(saved.as_deref()))
+    while let Some(reason) =
+        wait_for_retry(&mut attempt.refusal, saved.as_deref(), &super::LOCAL_RETRY)
     {
         worker.publish(generation, reason)?;
         session.wait_for_refresh().await?;
@@ -775,6 +838,7 @@ async fn register_and_listen(
     let values = bind_session(
         &mut attempt.refusal,
         saved,
+        &super::LOCAL_RETRY,
         session.response(
             &bind_token,
             connection.call_method(Some(owner), DESKTOP, Some(GLOBAL), "BindShortcuts", &args),
@@ -816,15 +880,53 @@ mod tests {
                 (3, Some("F10"), Err(Availability::SessionUnavailable)),
                 (4, Some("F10"), Ok(())),
             ] {
-                let response = bind_session(&mut refusal, saved.map(str::to_owned), async {
-                    called.push(id);
-                    result
-                })
+                let response = bind_session(
+                    &mut refusal,
+                    saved.map(str::to_owned),
+                    &super::super::RetryGate::new(),
+                    async {
+                        called.push(id);
+                        result
+                    },
+                )
                 .await;
                 assert_eq!(response, result);
                 assert!(refusal.is_none());
             }
             assert_eq!(called, [1, 2, 3, 4]);
+        });
+    }
+
+    #[test]
+    fn explicit_retry_is_one_shot_and_cannot_queue_during_an_outstanding_bind() {
+        async_io::block_on(async {
+            let gate = super::super::RetryGate::new();
+            let mut refusal = None;
+            gate.signal();
+            assert!(!gate.take());
+            let denied = bind_session(&mut refusal, Some("F9".into()), &gate, async {
+                gate.signal();
+                Err::<(), _>(Availability::Cancelled)
+            })
+            .await;
+            assert_eq!(denied, Err(Availability::Cancelled));
+            assert_eq!(
+                wait_for_retry(&mut refusal, Some("F9"), &gate),
+                Some(Availability::Cancelled)
+            );
+            gate.signal();
+            gate.signal();
+            assert_eq!(wait_for_retry(&mut refusal, Some("F9"), &gate), None);
+            assert!(!gate.take());
+            bind_session(&mut refusal, Some("F9".into()), &gate, async {
+                gate.signal();
+                Ok(())
+            })
+            .await
+            .unwrap();
+            gate.signal();
+            assert!(!gate.take());
+            assert!(refusal.is_none());
         });
     }
 

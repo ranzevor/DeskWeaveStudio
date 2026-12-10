@@ -59,6 +59,7 @@ jobs:
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_wayland_portal_hotkey_stops_lease_from_another_window
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_wayland_portal_honors_user_rebinding_after_restart
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_wayland_portal_denial_and_empty_binding_keep_lease_closed
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_wayland_portal_explicit_retry_rebinds_once_and_preserves_lock
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_wayland_portal_withdrawal_and_session_close_revoke_the_lease -v
 
   engine:

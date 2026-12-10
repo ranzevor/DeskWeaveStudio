@@ -12,6 +12,12 @@ use deskweave_platform_linux_x11::{X11Emergency, X11HotkeyDisplay, X11SocketIden
 #[cfg(target_os = "linux")]
 mod portal_emergency;
 
+/// Async-signal-safe local request to retry a previously refused Portal shortcut binding.
+#[cfg(target_os = "linux")]
+pub fn request_wayland_shortcut_retry() {
+    portal_emergency::LOCAL_RETRY.signal();
+}
+
 pub const BACKEND_VERSION: &str = "0.1.0";
 
 /// Explicit or automatic selection between `linux-wayland-portal` and `linux-wayland-compositor`.

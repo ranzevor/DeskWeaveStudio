@@ -70,7 +70,21 @@ desktop-file-install --dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications" \
   rust/desktop-agent/data/io.github.ranzevor.DeskWeaveStudio.desktop
 ```
 
-Wayland 专项在 Ubuntu 26.04 的隔离 KWin 桌面使用 KDE Portal。用例通过系统授权界面注册 `Ctrl+Shift+F9`，在另一个原生 Wayland 窗口获得焦点后触发急停，并核对租约清理和旧输入段拒绝。另一个用例通过 KDE 把急停改绑为 `Ctrl+Shift+F10`，重启 Agent 后验证新组合能触发急停。拒绝授权、未分配快捷键、撤销绑定和会话关闭由私有 D-Bus 测试服务控制。在已安装专项依赖的登录会话中运行以下命令。
+若用户已在系统设置中重新分配快捷键，Agent 会重新核对绑定。管理员仅恢复权限、按键配置仍未改变时，可以在本机对正在运行的 Linux Agent 发出一次 `SIGUSR1`，明确重试此前被取消或拒绝的 Portal 登记。获得系统授权后仍须按原急停代次解除锁定。持有已认证 `AgentProcess` 的 Python 宿主可通过该进程句柄发出信号。
+
+```python
+import os
+import signal
+
+pidfd = os.pidfd_open(agent_process.pid)
+try:
+    agent_process.probe()
+    signal.pidfd_send_signal(pidfd, signal.SIGUSR1)
+finally:
+    os.close(pidfd)
+```
+
+Wayland 专项在 Ubuntu 26.04 的隔离 KDE 桌面通过发行版的 `kwin_wayland_wrapper` 启动 KWin，并使用真实 KDE Portal。用例通过系统授权界面注册 `Ctrl+Shift+F9`，在另一个原生 Wayland 窗口获得焦点后触发急停，并核对租约清理和旧输入段拒绝。用例还分别通过直接启动的 KWin 和发行版 wrapper，把急停改绑为 `Ctrl+Shift+F10`，重启 Agent 后验证新组合能触发急停。私有 D-Bus 服务分别模拟取消、明确拒绝、空绑定、撤销、服务失效和同一服务下重新建会话，并验证用户明确重试时原急停锁仍然有效。在已安装专项依赖的登录会话中运行以下命令。
 
 ```sh
 DESKWEAVE_AGENT_TEST_REQUIRED=1 DESKWEAVE_WAYLAND_HOTKEY_TEST=1 \

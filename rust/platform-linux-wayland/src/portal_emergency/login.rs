@@ -8,8 +8,11 @@ use zbus::message::Type;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 use zbus::{Connection, MatchRule, Message, MessageStream};
 
-use super::Availability;
-use super::bus::{name_owner, next, owner_changed, owner_watch, reply, signal, timeout};
+use super::bus::{
+    DBUS, DBUS_PATH, name_owner, next, owner_changed, owner_pid, owner_watch, reply, signal,
+    timeout,
+};
+use super::{Availability, Target};
 
 const LOGIN: &str = "org.freedesktop.login1";
 const MANAGER: &str = "org.freedesktop.login1.Manager";
@@ -21,15 +24,107 @@ const CHECK: Duration = Duration::from_secs(1);
 type Fields = HashMap<String, OwnedValue>;
 type Sessions = Vec<(String, u32, String, String, OwnedObjectPath)>;
 
+#[derive(Clone, Copy)]
+pub(super) struct DesktopProcesses {
+    pub(super) listener: u32,
+    pub(super) compositor: Option<u32>,
+    pub(super) portal: u32,
+    pub(super) bus_listener: u32,
+    pub(super) bus_server: Option<u32>,
+}
+
+impl DesktopProcesses {
+    fn fully_scoped(
+        &self,
+        path: &OwnedObjectPath,
+        members: &[(u32, Option<OwnedObjectPath>)],
+    ) -> bool {
+        self.compositor.is_some()
+            && self.bus_server.is_some()
+            && [
+                Some(std::process::id()),
+                Some(self.listener),
+                self.compositor,
+                Some(self.portal),
+                Some(self.bus_listener),
+                self.bus_server,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|pid| {
+                members
+                    .iter()
+                    .any(|(member, login)| *member == pid && login.as_ref() == Some(path))
+            })
+    }
+}
+
+struct SeatBus {
+    private_path: std::path::PathBuf,
+    private_id: (u64, u64),
+    user_bus: std::path::PathBuf,
+}
+
+impl SeatBus {
+    async fn resolve(
+        system: &Connection,
+        owner: &str,
+        own: &Fields,
+        target: &Target,
+    ) -> Option<Self> {
+        let (_, user) = session_user(own).ok()?;
+        let response = reply(
+            owner,
+            system.call_method(
+                Some(owner),
+                user.as_str(),
+                Some(PROPERTIES),
+                "Get",
+                &("org.freedesktop.login1.User", "RuntimePath"),
+            ),
+        )
+        .await
+        .ok()?;
+        let runtime = String::try_from(response.body().deserialize::<OwnedValue>().ok()?).ok()?;
+        let runtime = std::path::Path::new(&runtime);
+        if !runtime.is_absolute() {
+            return None;
+        }
+        Some(Self {
+            private_path: target.bus_path.clone(),
+            private_id: (target.bus.dev, target.bus.ino),
+            user_bus: runtime.join("bus"),
+        })
+    }
+
+    fn separate_from(&self, standard: std::io::Result<std::fs::Metadata>) -> bool {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        self.private_path != self.user_bus
+            && match standard {
+                Ok(meta) => {
+                    meta.file_type().is_socket() && (meta.dev(), meta.ino()) != self.private_id
+                }
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            }
+    }
+
+    fn still_separate(&self) -> bool {
+        self.separate_from(std::fs::metadata(&self.user_bus))
+    }
+}
+
 pub(super) struct Login {
     bus: Connection,
+    session_bus: Connection,
+    client_changes: Option<MessageStream>,
     owner: String,
     names: MessageStream,
     changes: MessageStream,
     path: OwnedObjectPath,
     id: String,
     pub(super) kde: bool,
-    members: [(u32, Option<OwnedObjectPath>); 3],
+    members: Vec<(u32, Option<OwnedObjectPath>)>,
+    seat_bus: Option<SeatBus>,
     audit: Option<AuditLogin>,
 }
 
@@ -146,13 +241,16 @@ fn competing_graphical(other: &Fields) -> Result<bool, Availability> {
     ))
 }
 
-fn session_uid(fields: &Fields) -> Result<u32, Availability> {
+fn session_user(fields: &Fields) -> Result<(u32, OwnedObjectPath), Availability> {
     fields
         .get("User")
         .and_then(|value| value.try_clone().ok())
         .and_then(|value| <(u32, OwnedObjectPath)>::try_from(value).ok())
-        .map(|(uid, _)| uid)
         .ok_or(Availability::SessionUnavailable)
+}
+
+fn session_uid(fields: &Fields) -> Result<u32, Availability> {
+    session_user(fields).map(|(uid, _)| uid)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,10 +326,9 @@ async fn audited_path(
 impl Login {
     pub(super) async fn open(
         bound_login: &std::sync::OnceLock<String>,
-        session_hint: Option<&str>,
-        display_pid: u32,
-        portal_pid: u32,
-        same_compositor: bool,
+        target: &Target,
+        processes: DesktopProcesses,
+        session_bus: &Connection,
     ) -> Result<Self, Availability> {
         let system = async {
             let bus = zbus::connection::Builder::address("unix:path=/run/dbus/system_bus_socket")
@@ -242,31 +339,21 @@ impl Login {
                 .map_err(|_| Availability::SessionUnavailable)?;
             let names = owner_watch(&bus, LOGIN).await?;
             let owner = name_owner(&bus, LOGIN).await?;
-            Ok((bus, names, owner))
+            Ok((bus, names, owner, session_bus.clone()))
         };
-        Self::open_on(
-            bound_login,
-            session_hint,
-            display_pid,
-            portal_pid,
-            same_compositor,
-            system,
-        )
-        .await
+        Self::open_on(bound_login, target, processes, system).await
     }
 
     async fn open_on(
         bound_login: &std::sync::OnceLock<String>,
-        session_hint: Option<&str>,
-        display_pid: u32,
-        portal_pid: u32,
-        same_compositor: bool,
+        target: &Target,
+        processes: DesktopProcesses,
         system: impl std::future::Future<
-            Output = Result<(Connection, MessageStream, String), Availability>,
+            Output = Result<(Connection, MessageStream, String, Connection), Availability>,
         >,
     ) -> Result<Self, Availability> {
         // An identified compositor cannot supply logind's lock notifications.
-        let (bus, names, owner) = timeout(CHECK, system)
+        let (bus, names, owner, session_bus) = timeout(CHECK, system)
             .await
             .map_err(|_| Availability::SessionUnavailable)?;
         let rules = MatchRule::builder()
@@ -279,15 +366,35 @@ impl Login {
         let changes = MessageStream::for_match_rule(rules, &bus, Some(256))
             .await
             .map_err(|_| Availability::SessionUnavailable)?;
-        let agent = session_for_pid(&bus, &owner, std::process::id()).await?;
-        let compositor = session_for_pid(&bus, &owner, display_pid).await?;
-        let portal = session_for_pid(&bus, &owner, portal_pid).await?;
-        let members = [
-            (std::process::id(), agent.clone()),
-            (display_pid, compositor.clone()),
-            (portal_pid, portal.clone()),
-        ];
-        let (path, audit) = if let Some(path) = agent.as_ref().or(compositor.as_ref()) {
+        let mut members = Vec::new();
+        for pid in [
+            Some(std::process::id()),
+            Some(processes.listener),
+            processes.compositor,
+            Some(processes.portal),
+            Some(processes.bus_listener),
+            processes.bus_server,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !members.iter().any(|(known, _)| *known == pid) {
+                members.push((pid, session_for_pid(&bus, &owner, pid).await?));
+            }
+        }
+        let membership = |pid: u32| {
+            members
+                .iter()
+                .find(|(member, _)| *member == pid)
+                .and_then(|(_, path)| path.as_ref())
+        };
+        let listener = membership(processes.listener);
+        let portal = membership(processes.portal);
+        let same_compositor = processes.compositor.is_some();
+        let (path, audit) = if let Some(path) = membership(std::process::id())
+            .or(listener)
+            .or_else(|| processes.compositor.and_then(membership))
+        {
             (path.clone(), None)
         } else {
             let (path, audit) = audited_path(&bus, &owner, same_compositor).await?;
@@ -304,7 +411,10 @@ impl Login {
             .ok_or(Availability::SessionUnavailable)?
             .to_owned();
         if session_uid(&own)? != geteuid().as_raw()
-            || session_hint.is_some_and(|expected| expected != id)
+            || target
+                .login_id
+                .as_ref()
+                .is_some_and(|expected| *expected != id)
             || !active_unlocked(&own)
             || bound_login.get_or_init(|| id.clone()) != &id
         {
@@ -314,13 +424,20 @@ impl Login {
         // cannot bind it to that shell: verify both serving PIDs or the compositor's bus owner.
         if !string(&own, "Type").is_some_and(graphical)
             && !same_compositor
-            && (compositor.is_none() || portal.is_none())
+            && (listener.is_none() || portal.is_none())
         {
             return Err(Availability::SessionUnavailable);
         }
+        let seat_bus = if processes.fully_scoped(&path, &members) {
+            SeatBus::resolve(&bus, &owner, &own, target).await
+        } else {
+            None
+        };
         let kde = string(&own, "Desktop").is_some_and(kde_desktop);
         let mut login = Self {
             bus,
+            session_bus,
+            client_changes: None,
             owner,
             names,
             changes,
@@ -328,6 +445,7 @@ impl Login {
             id,
             kde,
             members,
+            seat_bus,
             audit,
         };
         login.check().await?;
@@ -340,7 +458,74 @@ impl Login {
         Ok(login)
     }
 
-    async fn check(&self) -> Result<(), Availability> {
+    // A nonstandard socket may still be used by another login. The additional proof is
+    // needed only when multiple graphical sessions exist for this UID.
+    async fn current_client(&self, name: &str) -> Result<bool, Availability> {
+        let pid = match owner_pid(&self.session_bus, name).await {
+            Ok(pid) => pid,
+            Err(reason) => {
+                // Short-lived clients can leave between the bus inventory and credential lookup.
+                let present: bool = reply(
+                    DBUS,
+                    self.session_bus.call_method(
+                        Some(DBUS),
+                        DBUS_PATH,
+                        Some(DBUS),
+                        "NameHasOwner",
+                        &name,
+                    ),
+                )
+                .await?
+                .body()
+                .deserialize()
+                .map_err(|_| Availability::SessionUnavailable)?;
+                if !present {
+                    return Ok(true);
+                }
+                return Err(reason);
+            }
+        };
+        if self.members.iter().any(|(member, _)| *member == pid) {
+            return Ok(true);
+        }
+        Ok(session_for_pid(&self.bus, &self.owner, pid).await?.as_ref() == Some(&self.path))
+    }
+
+    async fn check_private_clients(&mut self) -> Result<(), Availability> {
+        if self.client_changes.is_none() {
+            let rule = MatchRule::builder()
+                .msg_type(Type::Signal)
+                .sender(DBUS)
+                .and_then(|r| r.path(DBUS_PATH))
+                .and_then(|r| r.interface(DBUS))
+                .and_then(|r| r.member("NameOwnerChanged"))
+                .and_then(|r| r.arg(1, ""))
+                .map_err(|_| Availability::SessionUnavailable)?
+                .build();
+            self.client_changes = Some(
+                MessageStream::for_match_rule(rule, &self.session_bus, Some(64))
+                    .await
+                    .map_err(|_| Availability::SessionUnavailable)?,
+            );
+        }
+        let names: Vec<String> = reply(
+            DBUS,
+            self.session_bus
+                .call_method(Some(DBUS), DBUS_PATH, Some(DBUS), "ListNames", &()),
+        )
+        .await?
+        .body()
+        .deserialize()
+        .map_err(|_| Availability::SessionUnavailable)?;
+        for name in names.iter().filter(|name| name.starts_with(':')) {
+            if !self.current_client(name).await? {
+                return Err(Availability::SessionUnavailable);
+            }
+        }
+        Ok(())
+    }
+
+    async fn check(&mut self) -> Result<(), Availability> {
         let own = fields(&self.bus, &self.owner, &self.path).await?;
         if !active_unlocked(&own)
             || self
@@ -362,7 +547,12 @@ impl Login {
             }
         }
         if has_other_graphical(&self.bus, &self.owner, &self.path).await? {
-            return Err(Availability::SessionUnavailable);
+            if !self.seat_bus.as_ref().is_some_and(SeatBus::still_separate) {
+                return Err(Availability::SessionUnavailable);
+            }
+            self.check_private_clients().await?;
+        } else {
+            self.client_changes = None;
         }
         Ok(())
     }
@@ -372,6 +562,11 @@ impl Login {
         match update {
             Change::Ignore => Ok(false),
             Change::Refresh => Ok(true),
+            Change::Created(_) | Change::Activated(_)
+                if self.seat_bus.as_ref().is_some_and(SeatBus::still_separate) =>
+            {
+                Ok(true)
+            }
             Change::Created(path) | Change::Activated(path) => {
                 // An activation can already have ended by the time the next inventory is read.
                 let foreign = fields(&self.bus, &self.owner, &path).await?;
@@ -386,27 +581,39 @@ impl Login {
     }
 
     pub(super) async fn watch(mut self) -> Result<(), Availability> {
+        enum Wake {
+            Login(Message),
+            Client(Message),
+            Tick,
+        }
         let mut check_at = std::time::Instant::now() + CHECK;
         loop {
-            let wait = future::or(
-                async {
-                    owner_changed(&mut self.names, LOGIN, Some(&self.owner)).await?;
-                    Err(Availability::SessionUnavailable)
-                },
-                async { next(&mut self.changes).await.map(Some) },
-            );
-            let message = future::or(
-                async {
-                    Timer::at(check_at).await;
-                    Ok(None)
-                },
-                wait,
-            )
-            .await?;
-            if let Some(msg) = message
-                && !timeout(CHECK, self.changed(&msg)).await?
-            {
-                continue;
+            let portal_clients = async {
+                match self.client_changes.as_mut() {
+                    Some(stream) => next(stream).await.map(Wake::Client),
+                    None => future::pending().await,
+                }
+            };
+            let login = async { next(&mut self.changes).await.map(Wake::Login) };
+            let names = async {
+                owner_changed(&mut self.names, LOGIN, Some(&self.owner)).await?;
+                Err(Availability::SessionUnavailable)
+            };
+            let timer = async {
+                Timer::at(check_at).await;
+                Ok(Wake::Tick)
+            };
+            match future::or(timer, future::or(names, future::or(login, portal_clients))).await? {
+                Wake::Client(message) => {
+                    if let Some(name) = arriving_client(&message)
+                        && !timeout(CHECK, self.current_client(&name)).await?
+                    {
+                        return Err(Availability::SessionUnavailable);
+                    }
+                    continue;
+                }
+                Wake::Login(msg) if !timeout(CHECK, self.changed(&msg)).await? => continue,
+                _ => {}
             }
             timeout(CHECK, self.check())
                 .await
@@ -414,6 +621,14 @@ impl Login {
             check_at = std::time::Instant::now() + CHECK;
         }
     }
+}
+
+fn arriving_client(msg: &Message) -> Option<String> {
+    if !signal(msg, DBUS, DBUS_PATH, DBUS, "NameOwnerChanged") {
+        return None;
+    }
+    let (name, old, new) = msg.body().deserialize::<(String, String, String)>().ok()?;
+    (name.starts_with(':') && old.is_empty() && name == new).then_some(name)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -577,14 +792,110 @@ mod tests {
     }
 
     #[test]
+    fn dedicated_bus_watches_new_unique_client_names() {
+        for (name, old, new, expected) in [
+            (":1.42", "", ":1.42", Some(":1.42")),
+            (":1.42", ":1.42", "", None),
+            ("org.example.Demo", "", ":1.42", None),
+        ] {
+            let message = Message::signal(DBUS_PATH, DBUS, "NameOwnerChanged")
+                .unwrap()
+                .sender(DBUS)
+                .unwrap()
+                .build(&(name, old, new))
+                .unwrap();
+            assert_eq!(arriving_client(&message).as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn fully_scoped_private_desktop_can_coexist_with_another_login() {
+        let b = OwnedObjectPath::try_from("/session/b").unwrap();
+        let a = OwnedObjectPath::try_from("/session/a").unwrap();
+        let roles = DesktopProcesses {
+            listener: 10,
+            compositor: Some(11),
+            portal: 12,
+            bus_listener: 13,
+            bus_server: Some(14),
+        };
+        let all: Vec<_> = [std::process::id(), 10, 11, 12, 13, 14]
+            .into_iter()
+            .map(|pid| (pid, Some(b.clone())))
+            .collect();
+        assert!(roles.fully_scoped(&b, &all));
+        for index in 0..all.len() {
+            let mut unknown = all.clone();
+            unknown[index].1 = None;
+            assert!(!roles.fully_scoped(&b, &unknown));
+            unknown[index].1 = Some(a.clone());
+            assert!(!roles.fully_scoped(&b, &unknown));
+        }
+        assert!(
+            !DesktopProcesses {
+                compositor: None,
+                ..roles
+            }
+            .fully_scoped(&b, &all)
+        );
+        assert!(
+            !DesktopProcesses {
+                bus_server: None,
+                ..roles
+            }
+            .fully_scoped(&b, &all)
+        );
+        let (private, other) = std::os::unix::net::UnixStream::pair().unwrap();
+        let metadata = |fd| {
+            std::fs::File::from(std::os::fd::OwnedFd::from(fd))
+                .metadata()
+                .unwrap()
+        };
+        let meta = metadata(private);
+        use std::os::unix::fs::MetadataExt;
+        let mut proof = SeatBus {
+            private_path: "/seat/b/bus".into(),
+            private_id: (meta.dev(), meta.ino()),
+            user_bus: "/seat/b/bus".into(),
+        };
+        assert!(!proof.separate_from(Err(std::io::ErrorKind::NotFound.into())));
+        proof.user_bus = "/run/user/1000/bus".into();
+        assert!(proof.separate_from(Err(std::io::ErrorKind::NotFound.into())));
+        assert!(proof.separate_from(Ok(metadata(other))));
+        assert!(!proof.separate_from(Ok(meta)));
+        assert!(!proof.separate_from(Err(std::io::ErrorKind::PermissionDenied.into())));
+    }
+
+    #[test]
     fn matching_compositor_without_a_lock_observer_is_unavailable() {
         let failed = async { Err(Availability::Failed) };
         let result = async_io::block_on(Login::open_on(
             &std::sync::OnceLock::new(),
-            None,
-            100,
-            101,
-            true,
+            &Target {
+                display: crate::SocketEndpointId {
+                    dev: 1,
+                    ino: 2,
+                    ctime: 0,
+                    ctime_nsec: 0,
+                },
+                bus: crate::SocketEndpointId {
+                    dev: 1,
+                    ino: 3,
+                    ctime: 0,
+                    ctime_nsec: 0,
+                },
+                bus_path: "/test/bus".into(),
+                bus_guid: None,
+                display_path: "/test/display".into(),
+                login_id: None,
+            },
+            DesktopProcesses {
+                listener: 100,
+                compositor: Some(100),
+                portal: 101,
+                bus_listener: 102,
+                bus_server: Some(102),
+            },
             failed,
         ));
         assert!(matches!(result, Err(Availability::SessionUnavailable)));

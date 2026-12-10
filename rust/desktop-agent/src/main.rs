@@ -140,7 +140,29 @@ fn acquire_scope<T>(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn install_shortcut_retry_signal() -> io::Result<()> {
+    extern "C" fn retry(_: libc::c_int) {
+        deskweave_platform_linux_wayland::request_wayland_shortcut_retry();
+    }
+    // SAFETY: the C handler performs only a lock-free atomic operation. Install before
+    // bootstrap so an authenticated running Agent on any Linux backend can receive SIGUSR1.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = retry as *const () as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        if libc::sigemptyset(&mut action.sa_mask) != 0
+            || libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 fn run() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    install_shortcut_retry_signal()?;
     let verification_key = verification_key()?;
     let bootstrap: Bootstrap =
         read_frame(&mut io::stdin().lock())?.ok_or(io::ErrorKind::UnexpectedEof)?;

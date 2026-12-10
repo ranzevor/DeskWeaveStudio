@@ -18,7 +18,52 @@ use crate::{
 };
 
 mod bus;
+mod kwin;
 mod login;
+
+/// The process-wide SIGUSR1 handler only claims a retry while a binding refusal is pending.
+pub(super) struct RetryGate(std::sync::atomic::AtomicU8);
+pub(super) static LOCAL_RETRY: RetryGate = RetryGate::new();
+
+impl RetryGate {
+    const IDLE: u8 = 0;
+    const WAITING: u8 = 1;
+    const REQUESTED: u8 = 2;
+
+    const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU8::new(Self::IDLE))
+    }
+
+    fn disable(&self) {
+        self.0.store(Self::IDLE, Ordering::Release);
+    }
+    fn enable(&self) {
+        let _ = self.0.compare_exchange(
+            Self::IDLE,
+            Self::WAITING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+    pub(super) fn signal(&self) {
+        let _ = self.0.compare_exchange(
+            Self::WAITING,
+            Self::REQUESTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+    fn take(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::REQUESTED,
+                Self::IDLE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
 
 const SESSION_INTERVAL: Duration = Duration::from_millis(200);
 pub(super) const PROBE_BUDGET: Duration = Duration::from_millis(150);
@@ -328,6 +373,7 @@ impl EmergencyHotkeyListener for Listener {}
 
 impl Drop for Listener {
     fn drop(&mut self) {
+        LOCAL_RETRY.disable();
         self.stop.store(true, Ordering::Release);
         self.shared
             .update(&mut self.shared.current(), Availability::SessionUnavailable);
