@@ -7,6 +7,10 @@ use deskweave_platform_api::{
     ProbeDeadline, TargetBinding, TopologyCoverage, TrajectoryVersion, UnimplementedPorts,
 };
 
+mod emergency;
+
+pub use emergency::{X11Emergency, X11HotkeyDisplay};
+
 pub const BACKEND_VERSION: &str = "0.1.0";
 
 /// Parses a local X11 display number from `DISPLAY` (e.g. `:0`, `:0.0`, `unix:1`, `unix/:2.0`).
@@ -221,30 +225,16 @@ pub fn probe_x11_socket_path_with_deadline(
     probe.check()?;
     #[cfg(target_os = "linux")]
     {
-        use std::fs;
-        use std::os::unix::fs::{FileTypeExt, MetadataExt};
-
-        let read_identity = || {
-            fs::symlink_metadata(path)
-                .ok()
-                .filter(|meta| meta.file_type().is_socket() && !meta.file_type().is_symlink())
-                .map(|meta| X11SocketIdentity {
-                    dev: meta.dev(),
-                    ino: meta.ino(),
-                    ctime: meta.ctime(),
-                    ctime_nsec: meta.ctime_nsec(),
-                })
-        };
         for _ in 0..2 {
             probe.check()?;
-            let Some(before) = read_identity() else {
+            let Some(before) = x11_socket_path_identity(path) else {
                 return Ok(None);
             };
             if !probe_unix_stream_listening_with_deadline(path, probe)? {
                 return Ok(None);
             }
             probe.check()?;
-            let Some(after) = read_identity() else {
+            let Some(after) = x11_socket_path_identity(path) else {
                 return Ok(None);
             };
             if before == after {
@@ -258,6 +248,19 @@ pub fn probe_x11_socket_path_with_deadline(
         let _ = path;
         Ok(None)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn x11_socket_path_identity(path: &std::path::Path) -> Option<X11SocketIdentity> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    metadata.file_type().is_socket().then(|| X11SocketIdentity {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        ctime: metadata.ctime(),
+        ctime_nsec: metadata.ctime_nsec(),
+    })
 }
 
 /// Probes a specific local X11 Unix socket path on Linux, verifying it is a non-symlink Unix

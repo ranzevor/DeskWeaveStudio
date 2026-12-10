@@ -670,6 +670,10 @@ pub trait EmergencyControl: Send + Sync {
     fn hotkey_ready(&self) -> bool {
         self.snapshot().hotkey_ready
     }
+    /// Whether the service selected this port for native shortcut registration.
+    fn native_hotkey_selected(&self) -> bool {
+        false
+    }
     fn require_hotkey(&self) -> Result<(), PlatformError> {
         if self.hotkey_ready() {
             Ok(())
