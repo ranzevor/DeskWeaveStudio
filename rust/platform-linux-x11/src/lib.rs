@@ -6,10 +6,40 @@ use deskweave_platform_api::{
     InputRecorder, MAX_SAFE_INT, PausePoint, PlatformArch, PlatformError, PlatformOs,
     ProbeDeadline, TargetBinding, TopologyCoverage, TrajectoryVersion, UnimplementedPorts,
 };
+#[cfg(target_os = "linux")]
+use deskweave_platform_api::{
+    CleanupOutcome, HeldInput, NativeInputAction, SubmissionOutcome, TargetToken,
+};
 
+#[cfg(target_os = "linux")]
+mod connection;
 mod emergency;
+#[cfg(target_os = "linux")]
+mod takeover;
 
-pub use emergency::{X11Emergency, X11HotkeyDisplay};
+pub use X11Display as X11HotkeyDisplay;
+pub use emergency::X11Emergency;
+
+/// A local X11 server socket and selected screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct X11Display {
+    number: u16,
+    screen: usize,
+    endpoint: X11SocketIdentity,
+}
+
+impl X11Display {
+    pub fn new(display: &str, endpoint: X11SocketIdentity) -> Option<Self> {
+        Some(Self {
+            number: parse_local_display_number(display)?.try_into().ok()?,
+            screen: match display.trim().split_once('.') {
+                Some((_, screen)) => screen.parse().ok()?,
+                None => 0,
+            },
+            endpoint,
+        })
+    }
+}
 
 pub const BACKEND_VERSION: &str = "0.1.0";
 
@@ -480,6 +510,34 @@ impl LinuxX11Backend {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl InputEmitter for LinuxX11Backend {
+    fn submit_event(
+        &self,
+        token: &TargetToken,
+        action: &NativeInputAction,
+    ) -> Result<SubmissionOutcome, PlatformError> {
+        self.ports.submit_event(token, action)
+    }
+
+    fn release_held(&self, held: &[HeldInput]) -> Result<CleanupOutcome, PlatformError> {
+        self.ports.release_held(held)
+    }
+
+    fn verify_takeover_input_state(&self, probe: &ProbeDeadline) -> Result<(), PlatformError> {
+        let current_display = || {
+            let observed = (self.probe)(probe)?;
+            Ok(observed
+                .endpoint
+                .and_then(|endpoint| X11Display::new(&std::env::var("DISPLAY").ok()?, endpoint)))
+        };
+        let display = current_display()?.ok_or_else(|| {
+            PlatformError::session_unavailable("无法核验当前活动 X11 会话的本地显示端点。")
+        })?;
+        display.verify_takeover_input_state(probe, current_display)
+    }
+}
+
 impl DesktopSession for LinuxX11Backend {
     fn os(&self) -> PlatformOs {
         PlatformOs::Linux
@@ -559,7 +617,14 @@ impl DesktopSession for LinuxX11Backend {
     }
 
     fn emitter(&self) -> &dyn InputEmitter {
-        &self.ports
+        #[cfg(target_os = "linux")]
+        {
+            self
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            &self.ports
+        }
     }
 
     fn emergency(&self) -> &dyn EmergencyControl {

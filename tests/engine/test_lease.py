@@ -588,6 +588,78 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         self._assert_x11_hotkey_in_foreground()
 
     @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归使用独立的 Xvfb 显示。")
+    def test_x11_native_takeover_rejects_held_and_unverified_input(self):
+        self.authority = agent.AgentAuthority(
+            (self.local,), _SignatureRequest, submit_local_emergency_signature=_SignatureRequest
+        )
+        display = self._isolated_x11_display()
+        origin = {"window_id": "x11-takeover-window", "client_id": "x11-takeover-client"}
+        with display.connect() as front, self._start_native_hotkey_agent("x11-takeover") as client:
+            window = front.focus_window()
+            self._hotkey_ready(client)
+            clean = self._hotkey_lease(client)
+            armed = client.emergency_status()
+            front.press_shortcut()
+            cleaned = self._assert_emergency_lease(client, clean, armed["generation"])
+            self.assertFalse(cleaned["requiresManualTakeover"])
+            generation = cleaned["generation"]
+            rearm = "emergency.rearm"
+            grant = client.register_emergency_confirmation(rearm, generation, **origin)
+            self.assertEqual(
+                client.redeem_emergency_confirmation(rearm, generation, grant, **origin),
+                {"state": "armed", "generation": generation + 1},
+            )
+
+            target = client.target_bind("test-grant-x11-takeover-uncertain")["targetToken"]
+            lease = client.lease_acquire("x11-takeover", [target], wait_ms=0)
+            lease_id, operation = lease["leaseId"], clean[3]
+            segment = "uncertain-down"
+            receipt = client.segment_submit(
+                lease_id, lease["generation"], segment, target, operation
+            )
+            self.assertEqual(receipt["state"], "uncertain")
+            front.press_shortcut()
+            locked = self._wait_for_hotkey_test(
+                client.emergency_status,
+                lambda s: s["state"] == "locked" and s["cleanup"] == "succeeded",
+            )
+            self.assertTrue(locked["requiresManualTakeover"])
+            original_lease = client.lease_status(lease_id)
+            self.assertEqual(original_lease["state"], "uncertain")
+            payload_hash = compute_segment_payload_hash(target, operation)
+            original_receipt = client.segment_status(segment, payload_hash)
+            self.assertEqual(
+                (original_receipt["state"], original_receipt["cleanup"]), ("uncertain", "succeeded")
+            )
+            generation = locked["generation"]
+            purpose = "emergency.takeover.complete"
+            grant = client.register_emergency_confirmation(purpose, generation, **origin)
+
+            def assert_denied(code, message):
+                with self.assertRaises(DeskWeaveError) as denied:
+                    client.redeem_emergency_confirmation(purpose, generation, grant, **origin)
+                self.assertEqual(denied.exception.code, code)
+                self.assertIn(message, denied.exception.message)
+                self.assertEqual(client.emergency_status(), locked)
+
+            with ExitStack() as keys:
+                keys.enter_context(front.hold_key(ord("a")))
+                assert_denied("RESOURCE_DENIED", "按键仍按下")
+                # Keep one input down throughout the handoff. Button 8 is outside the core mask.
+                with front.hold_button(8):
+                    keys.close()
+                    assert_denied("RESOURCE_DENIED", "鼠标按钮仍按下")
+            assert_denied("CAPABILITY_NOT_IMPLEMENTED", "同一时刻")
+            self.assertEqual(front.focused_window(), window)
+            rearm_grant = client.register_emergency_confirmation(rearm, generation, **origin)
+            with self.assertRaises(DeskWeaveError) as blocked:
+                client.redeem_emergency_confirmation(rearm, generation, rearm_grant, **origin)
+            self.assertEqual(blocked.exception.code, "RESOURCE_DENIED")
+            self.assertEqual(client.emergency_status(), locked)
+            self.assertEqual(client.lease_status(lease_id), original_lease)
+            self.assertEqual(client.segment_status(segment, payload_hash), original_receipt)
+
+    @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归使用独立的 Xvfb 显示。")
     def test_x11_native_hotkey_stops_lease_during_foreground_keyboard_grab(self):
         self._assert_x11_hotkey_in_foreground(grab_keyboard=True, ignore_locked_mod4=True)
 

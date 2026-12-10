@@ -8,25 +8,10 @@ use deskweave_platform_api::{
 #[cfg(target_os = "linux")]
 use deskweave_platform_api::{FeatureReason, FeatureState, NextAction};
 
-use crate::{X11SocketIdentity, parse_local_display_number};
+use crate::X11Display as X11HotkeyDisplay;
 
 #[cfg(target_os = "linux")]
 mod native;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct X11HotkeyDisplay {
-    number: u16,
-    endpoint: X11SocketIdentity,
-}
-
-impl X11HotkeyDisplay {
-    pub fn new(display: &str, endpoint: X11SocketIdentity) -> Option<Self> {
-        Some(Self {
-            number: parse_local_display_number(display)?.try_into().ok()?,
-            endpoint,
-        })
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Availability {
@@ -296,7 +281,7 @@ mod tests {
         let emergency = X11Emergency::with_session_probe(|_| None);
         let display = X11HotkeyDisplay::new(
             ":0",
-            X11SocketIdentity {
+            crate::X11SocketIdentity {
                 dev: 1,
                 ino: 2,
                 ctime: 3,

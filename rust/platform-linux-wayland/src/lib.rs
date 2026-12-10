@@ -7,7 +7,11 @@ use deskweave_platform_api::{
     PlatformOs, ProbeDeadline, TargetBinding, TopologyCoverage, TrajectoryVersion,
     UnimplementedPorts,
 };
-use deskweave_platform_linux_x11::{X11Emergency, X11HotkeyDisplay, X11SocketIdentity};
+#[cfg(target_os = "linux")]
+use deskweave_platform_api::{
+    CleanupOutcome, HeldInput, NativeInputAction, SubmissionOutcome, TargetToken,
+};
+use deskweave_platform_linux_x11::{X11Display, X11Emergency, X11SocketIdentity};
 
 #[cfg(target_os = "linux")]
 mod portal_emergency;
@@ -1348,15 +1352,12 @@ impl EffectiveLinuxSessionState {
     }
 }
 
-fn x11_hotkey_display(
-    facts: &LinuxSessionFacts,
-    selection: SelectedLinuxBackend,
-) -> Option<X11HotkeyDisplay> {
+fn x11_display(facts: &LinuxSessionFacts, selection: SelectedLinuxBackend) -> Option<X11Display> {
     if selection != (SelectedLinuxBackend::X11 { active: true }) {
         return None;
     }
     let endpoint = facts.x11_endpoint?;
-    X11HotkeyDisplay::new(
+    X11Display::new(
         facts.x11_display.as_deref()?,
         X11SocketIdentity {
             dev: endpoint.dev,
@@ -1453,7 +1454,7 @@ impl LinuxDesktopSession {
             ports: UnimplementedPorts::new(PlatformOs::Linux),
             emergency: X11Emergency::with_session_probe(move |deadline| {
                 let facts = session_probe(deadline).ok()?;
-                x11_hotkey_display(&facts, select_linux_session(&facts))
+                x11_display(&facts, select_linux_session(&facts))
             }),
         }
     }
@@ -1474,7 +1475,7 @@ impl LinuxDesktopSession {
             let selection = select_linux_session(&facts);
             let shortcut = self
                 .emergency
-                .observe_shortcut(sequence, x11_hotkey_display(&facts, selection));
+                .observe_shortcut(sequence, x11_display(&facts, selection));
             #[cfg(target_os = "linux")]
             let shortcut = {
                 let portal = self.portal_emergency.observe(portal_sequence, &facts);
@@ -1531,6 +1532,45 @@ impl LinuxDesktopSession {
                 build_portal_capabilities(self.arch, false, false, generation)
             }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl InputEmitter for LinuxDesktopSession {
+    fn submit_event(
+        &self,
+        token: &TargetToken,
+        action: &NativeInputAction,
+    ) -> Result<SubmissionOutcome, PlatformError> {
+        self.ports.submit_event(token, action)
+    }
+
+    fn release_held(&self, held: &[HeldInput]) -> Result<CleanupOutcome, PlatformError> {
+        self.ports.release_held(held)
+    }
+
+    fn verify_takeover_input_state(&self, probe: &ProbeDeadline) -> Result<(), PlatformError> {
+        let facts = (self.probe)(probe)?;
+        let selection = select_linux_session(&facts);
+        match selection {
+            SelectedLinuxBackend::WaylandPortal { active: true, .. }
+            | SelectedLinuxBackend::WaylandCompositor { active: true } => {
+                return self.ports.verify_takeover_input_state(probe);
+            }
+            SelectedLinuxBackend::X11 { .. } => {}
+            _ => {
+                return Err(PlatformError::session_unavailable(
+                    "当前进程不在活动 Linux 图形会话中。",
+                ));
+            }
+        }
+        let display = x11_display(&facts, selection).ok_or_else(|| {
+            PlatformError::session_unavailable("无法核验当前活动 X11 会话的本地显示端点。")
+        })?;
+        display.verify_takeover_input_state(probe, || {
+            let facts = (self.probe)(probe)?;
+            Ok(x11_display(&facts, select_linux_session(&facts)))
+        })
     }
 }
 
@@ -1656,7 +1696,14 @@ impl DesktopSession for LinuxDesktopSession {
     }
 
     fn emitter(&self) -> &dyn InputEmitter {
-        &self.ports
+        #[cfg(target_os = "linux")]
+        {
+            self
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            &self.ports
+        }
     }
 
     fn emergency(&self) -> &dyn EmergencyControl {
@@ -1696,6 +1743,62 @@ mod tests {
 
     use super::*;
     use deskweave_platform_api::FeatureState;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn takeover_uses_the_live_linux_session_and_rejects_replaced_displays() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let initial = LinuxSessionFacts {
+            xdg_session_type: Some("x11".to_owned()),
+            x11_display: Some(":65535".to_owned()),
+            x11_endpoint: Some(SocketEndpointId {
+                dev: 0,
+                ino: 0,
+                ctime: 0,
+                ctime_nsec: 0,
+            }),
+            ..Default::default()
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let session = LinuxDesktopSession::with_probe(PlatformArch::X64, move || {
+            let mut facts = initial.clone();
+            // The original X11 endpoint is gone. A Wayland session retaining DISPLAY
+            // must never be queried as the former X11 desktop.
+            if count.fetch_add(1, Ordering::Relaxed) != 0 {
+                facts.wayland_socket_present = true;
+            }
+            facts
+        });
+        let probe = ProbeDeadline::unlimited();
+        let changed = session
+            .emitter()
+            .verify_takeover_input_state(&probe)
+            .unwrap_err();
+        assert_eq!(changed.code, "SESSION_UNAVAILABLE");
+        assert!(changed.message.contains("发生变化"));
+        let wayland = session
+            .emitter()
+            .verify_takeover_input_state(&probe)
+            .unwrap_err();
+        assert_eq!(wayland.code, "CAPABILITY_NOT_IMPLEMENTED");
+        assert!(!wayland.message.contains("X11"));
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+        let inactive = LinuxDesktopSession::with_probe(PlatformArch::X64, || LinuxSessionFacts {
+            xdg_session_type: Some("x11".to_owned()),
+            ..Default::default()
+        });
+        assert_eq!(
+            inactive
+                .emitter()
+                .verify_takeover_input_state(&probe)
+                .unwrap_err()
+                .code,
+            "SESSION_UNAVAILABLE"
+        );
+    }
 
     #[test]
     fn linux_session_selector_respects_wayland_xwayland_x11_compositor_and_tty_boundaries() {
