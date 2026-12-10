@@ -57,6 +57,13 @@ $env:DESKWEAVE_AGENT_TEST_REQUIRED = '1'
 uv run --frozen python -m unittest tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_native_hotkey_stops_lease_from_another_window -v
 ```
 
+Windows CI 在独立的前台窗口中按住键盘和鼠标按钮，通过已签名的 `emergency.takeover.complete` 请求验证 Agent 保持锁定。全部松开后，同一个确认可终结原租约，原输入段继续保留 `uncertain` 回执。构建测试 Agent 后，在专用 Windows 测试桌面运行以下命令。
+
+```powershell
+$env:DESKWEAVE_WINDOWS_TAKEOVER_TEST = 'ci'
+uv run --frozen python -m unittest tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_native_takeover_requires_released_keyboard_and_mouse -v
+```
+
 macOS CI 检查真实的快捷键注册冲突，并向 AppKit 的本进程事件队列投递已注册的热键事件，验证系统事件循环将其交给急停监听器。跨窗口用例通过 System Events 在专用测试窗口位于前台时发送 Control、Option 和 F12，检查后台 Agent 锁定、清理合成租约并拒绝旧输入段。
 
 Linux CI 在 PAM 登录会话内启动使用临时 X11 授权的独立 Xvfb。另一个 X11 客户端的窗口处于前台或已主动抓取键盘时，测试通过 XTEST 发送按键并核对急停、租约撤销、清理与旧输入段拒绝。用例覆盖监听前已按住修饰键、注册冲突、授权失败、X11 服务器关闭及同一显示号重新建立后保留锁定。运行这些用例需要 `Xvfb`、`libX11`、`libXtst` 和上方的测试构建，设置 `DESKWEAVE_X11_HOTKEY_TEST=1` 后用 `tools/test_engine.py` 运行 `tests.engine.test_lease` 中的 `test_x11_native_hotkey_*` 用例。

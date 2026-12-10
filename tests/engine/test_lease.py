@@ -681,18 +681,16 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
     )
     def test_windows_native_hotkey_stops_lease_from_another_window(self):
         import ctypes
-        import tkinter
-        from ctypes import wintypes
 
-        user = ctypes.WinDLL("user32", use_last_error=True)
-        user.RegisterHotKey.argtypes = (wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT)
-        user.UnregisterHotKey.argtypes = (wintypes.HWND, ctypes.c_int)
-        user.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
-        user.GetAncestor.restype = wintypes.HWND
-        user.GetForegroundWindow.restype = wintypes.HWND
-        user.SetForegroundWindow.argtypes = (wintypes.HWND,)
-        user.GetAsyncKeyState.argtypes = (ctypes.c_int,)
-        user.GetAsyncKeyState.restype = ctypes.c_short
+        from tests.engine.windows_input_fixture import (
+            Input,
+            Keyboard,
+            Payload,
+            foreground_fixture,
+            input_api,
+        )
+
+        user = input_api()
 
         def start_fixture():
             return self._start_native_hotkey_agent("windows-hotkey-fixture")
@@ -724,51 +722,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                 finally:
                     self.assertTrue(user.UnregisterHotKey(None, 1))
 
-        class Keyboard(ctypes.Structure):
-            _fields_ = [
-                ("key", wintypes.WORD),
-                ("scan", wintypes.WORD),
-                ("flags", wintypes.DWORD),
-                ("time", wintypes.DWORD),
-                ("extra", ctypes.c_size_t),
-            ]
-
-        class Mouse(ctypes.Structure):
-            _fields_ = [
-                ("dx", wintypes.LONG),
-                ("dy", wintypes.LONG),
-                ("data", wintypes.DWORD),
-                ("flags", wintypes.DWORD),
-                ("time", wintypes.DWORD),
-                ("extra", ctypes.c_size_t),
-            ]
-
-        class Payload(ctypes.Union):
-            _fields_ = [("keyboard", Keyboard), ("mouse", Mouse)]
-
-        class Input(ctypes.Structure):
-            _fields_ = [("kind", wintypes.DWORD), ("payload", Payload)]
-
-        user.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(Input), ctypes.c_int)
-        user.SendInput.restype = wintypes.UINT
-
-        window = tkinter.Tk()
-        self.addCleanup(window.destroy)
-        window.title("DeskWeave 急停测试")
-        window.geometry("360x100")
-        tkinter.Label(window, text="请将此窗口置于前台以验证 Windows 急停").pack(expand=True)
-        window.attributes("-topmost", True)
-        window.update()
-        target_window = user.GetAncestor(window.winfo_id(), 2)
-        self.assertTrue(target_window)
-        window.focus_force()
-        user.SetForegroundWindow(target_window)
-
-        def foreground_window():
-            window.update()
-            return user.GetForegroundWindow()
-
-        wait_for(foreground_window, lambda hwnd: hwnd == target_window, timeout=40)
+        _, target_window, foreground_window = foreground_fixture(self, user, "DeskWeave 急停测试")
 
         def send_chord(key, scan, flags):
             modifiers = ((0x11, 0, 0), (0x12, 0, 0))
@@ -827,6 +781,122 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                         client.segment_submit(lease, generation, "after-hotkey", target, operation)
                     self.assertEqual(rejected.exception.code, "RESOURCE_DENIED")
                 self.assertEqual(process.wait(timeout=5), 0)
+
+    @unittest.skipUnless(
+        sys.platform == "win32" and os.environ.get("DESKWEAVE_WINDOWS_TAKEOVER_TEST") == "ci",
+        "此回归需显式启用独立 Windows 会话中的前台输入测试。",
+    )
+    def test_windows_native_takeover_requires_released_keyboard_and_mouse(self):
+        import ctypes
+        from ctypes import wintypes
+
+        from tests.engine.windows_input_fixture import (
+            Input,
+            Keyboard,
+            Mouse,
+            Payload,
+            foreground_fixture,
+            input_api,
+        )
+
+        user = input_api()
+        window, hwnd, foreground = foreground_fixture(self, user, "DeskWeave 人工接管测试")
+        key_events = []
+        window.bind("<KeyPress-F8>", lambda _event: key_events.append("down"))
+        window.bind("<KeyRelease-F8>", lambda _event: key_events.append("up"))
+        x = window.winfo_rootx() + window.winfo_width() // 2
+        y = window.winfo_rooty() + window.winfo_height() // 2
+        self.assertTrue(user.SetCursorPos(x, y))
+
+        def assert_target():
+            point = wintypes.POINT()
+            self.assertEqual(foreground(), hwnd)
+            self.assertTrue(user.GetCursorPos(ctypes.byref(point)))
+            self.assertEqual(user.GetAncestor(user.WindowFromPoint(point), 2), hwnd)
+
+        self.authority = agent.AgentAuthority(
+            (self.local,), _SignatureRequest, submit_local_emergency_signature=_SignatureRequest
+        )
+        wait_for = self._wait_for_hotkey_test
+        with self._start_native_hotkey_agent("windows-takeover") as client:
+            self.assertNotEqual(client.pid, os.getpid())
+            wait_for(
+                lambda: self._native_shortcut_status(client), lambda s: s["state"] == "available"
+            )
+            target = client.target_bind("test-grant-win-takeover-uncertain")["targetToken"]
+            lease = client.lease_acquire("windows-takeover", [target], wait_ms=0)
+            operation = {
+                "id": "uncertain-down",
+                "title": "合成按键",
+                "action": "keyboard.down",
+                "params": {"target": "main", "key": "ShiftLeft"},
+                "on": {},
+            }
+            receipt = client.segment_submit(
+                lease["leaseId"], lease["generation"], "down", target, operation
+            )
+            self.assertEqual(receipt["state"], "uncertain")
+            generation = client.call("emergency.stop", {})["generation"]
+            locked = wait_for(
+                client.emergency_status, lambda status: status["requiresManualTakeover"]
+            )
+            self.assertEqual(locked["state"], "locked")
+            self.assertEqual(locked["cleanup"], "succeeded")
+            payload_hash = compute_segment_payload_hash(target, operation)
+            original = client.segment_status("down", payload_hash)
+            self.assertEqual((original["state"], original["cleanup"]), ("uncertain", "succeeded"))
+
+            purpose = "emergency.takeover.complete"
+            origin = {"window_id": "takeover-test-window", "client_id": "takeover-test-client"}
+            grant = client.register_emergency_confirmation(purpose, generation, **origin)
+
+            def complete():
+                return client.redeem_emergency_confirmation(purpose, generation, grant, **origin)
+
+            def keyboard(flags):
+                return Input(1, Payload(keyboard=Keyboard(0x77, 0, flags)))  # F8
+
+            def button(flags, data=0):
+                return Input(0, Payload(mouse=Mouse(0, 0, data, flags)))
+
+            for vk, down, up in (
+                (0x77, keyboard(0), keyboard(2)),
+                (0x01, button(0x02), button(0x04)),
+                (0x02, button(0x08), button(0x10)),
+                (0x04, button(0x20), button(0x40)),
+                (0x05, button(0x80, 1), button(0x100, 1)),
+                (0x06, button(0x80, 2), button(0x100, 2)),
+            ):
+                with self.subTest(vk=vk):
+                    assert_target()
+                    self.assertGreaterEqual(user.GetAsyncKeyState(vk), 0)
+                    self.assertEqual(user.SendInput(1, ctypes.byref(down), ctypes.sizeof(Input)), 1)
+                    try:
+                        wait_for(lambda vk=vk: user.GetAsyncKeyState(vk), lambda state: state < 0)
+                        with self.assertRaises(DeskWeaveError) as held:
+                            complete()
+                        self.assertEqual(held.exception.code, "RESOURCE_DENIED")
+                        self.assertIn("仍有按键或鼠标按钮按下", held.exception.message)
+                        self.assertEqual(client.emergency_status(), locked)
+                    finally:
+                        self.assertEqual(
+                            user.SendInput(1, ctypes.byref(up), ctypes.sizeof(Input)), 1
+                        )
+                    wait_for(lambda vk=vk: user.GetAsyncKeyState(vk), lambda state: state >= 0)
+                    assert_target()
+            self.assertGreaterEqual(len(key_events), 2)
+            self.assertTrue(all(event == "down" for event in key_events[:-1]))
+            self.assertEqual(key_events[-1], "up")
+            self.assertEqual(complete(), {"state": "armed", "generation": generation + 1})
+            historical = client.lease_status(lease["leaseId"])
+            self.assertEqual(
+                (historical["state"], historical["reason"]),
+                ("released", "MANUAL_TAKEOVER_CONFIRMED"),
+            )
+            self.assertEqual(client.segment_status("down", payload_hash), original)
+            with self.assertRaises(DeskWeaveError) as replay:
+                complete()
+            self.assertEqual(replay.exception.code, "RESOURCE_DENIED")
 
     def _require_macos_hotkey_session(self):
         import ctypes

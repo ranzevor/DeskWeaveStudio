@@ -89,6 +89,14 @@ jobs:
         run: >-
           uv run --locked python -m unittest
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_macos_native_hotkey_stops_lease_from_another_window -v
+      - name: Test Windows native manual takeover
+        if: runner.os == 'Windows'
+        env:
+          DESKWEAVE_WINDOWS_TAKEOVER_TEST: ci
+        run: >-
+          uv run --locked python -m unittest
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_native_takeover_requires_released_keyboard_and_mouse
+          -v
       - name: Test Engine services
         run: uv run --locked python tools/test_engine.py
       - name: Run workspace example

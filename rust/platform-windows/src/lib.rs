@@ -9,6 +9,8 @@ use deskweave_platform_api::{
 
 #[cfg(windows)]
 mod emergency;
+#[cfg(windows)]
+mod takeover;
 
 pub const BACKEND_VERSION: &str = "0.1.0";
 
@@ -271,6 +273,8 @@ pub struct WindowsBackend {
     ports: UnimplementedPorts,
     #[cfg(windows)]
     emergency: emergency::WindowsEmergency,
+    #[cfg(windows)]
+    release_revision: Mutex<u64>,
 }
 
 impl WindowsBackend {
@@ -313,6 +317,8 @@ impl WindowsBackend {
             ports: UnimplementedPorts::new(PlatformOs::Windows),
             #[cfg(windows)]
             emergency: emergency::WindowsEmergency::new(),
+            #[cfg(windows)]
+            release_revision: Mutex::new(0),
         }
     }
 
@@ -466,6 +472,11 @@ impl DesktopSession for WindowsBackend {
     }
 
     fn emitter(&self) -> &dyn InputEmitter {
+        #[cfg(windows)]
+        {
+            self
+        }
+        #[cfg(not(windows))]
         &self.ports
     }
 

@@ -160,6 +160,7 @@ name = "deskweave-platform-windows"
 version = "0.1.0"
 dependencies = [
  "deskweave-platform-api",
+ "windows-sys",
 ]
 
 [[package]]
