@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from deskweave.errors import DeskWeaveError
 from deskweave.json import MAX_FRAME, dumps, loads
 
-from ._common import Budget, InitializationError, Resource, closed, rejected
+from ._common import Budget, GuardedFrameWrite, InitializationError, Resource, closed, rejected
 from .identity import ProcessBinding
 
 if sys.platform == "win32":
@@ -129,12 +129,15 @@ class NativeChannel(Resource):
                     raise closed()
                 offset += count
             budget.check()
-        except ConnectionError as error:
-            failure = closed()
-            failure.__cause__ = error
-            self._abort(failure)
-            raise failure from error
         except BaseException as error:
+            if isinstance(budget, GuardedFrameWrite) and budget.refused:
+                # No part of this frame entered the stream.
+                raise
+            if isinstance(error, ConnectionError):
+                failure = closed()
+                failure.__cause__ = error
+                self._abort(failure)
+                raise failure from error
             self._abort(error)
             raise
         finally:

@@ -5,7 +5,7 @@ import threading
 from ctypes import wintypes as w
 from pathlib import Path
 
-from ._common import Resource, closed, rejected
+from ._common import GuardedFrameWrite, Resource, closed, rejected
 
 KERNEL = c.WinDLL("kernel32", use_last_error=True)
 ADVAPI = c.WinDLL("advapi32", use_last_error=True)
@@ -219,9 +219,12 @@ class Stream(Resource):
         buffer = c.create_string_buffer(data if isinstance(data, bytes) else data or 1)
         registered = False
         pending = False
+        guarded = kind == "write" and isinstance(budget, GuardedFrameWrite)
         try:
             budget.check()
             with self._condition:
+                if guarded:
+                    budget.before_write()
                 if self._closed:
                     raise closed()
                 self._active += 1
@@ -246,6 +249,9 @@ class Stream(Resource):
                     if error in (109, 232, 995):
                         raise closed()
                     raise c.WinError(error)
+                if guarded:
+                    # WriteFile succeeded or the kernel accepted the overlapped write.
+                    budget.submitted = True
                 pending = True
             while WaitForSingleObject(event, 0) == 258:
                 delay = budget.check()

@@ -2,8 +2,11 @@
 
 import ctypes
 import json
+import os
 import subprocess
 import tkinter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from ctypes import wintypes
 
 
@@ -108,3 +111,92 @@ def foreground_fixture(test, user, title):
 
     test._wait_for_hotkey_test(foreground, lambda current: current == hwnd, timeout=40)
     return window, hwnd, foreground
+
+
+@contextmanager
+def drive_rearm_dialog(test, user, owner, *, button_id=None, when_open=None):
+    """Inspect the owner's modal dialog and optionally click its visible native button."""
+    if button_id is not None:
+        from deskweave.transport.native import _windows
+
+        token = wintypes.HANDLE()
+        _windows.checked(
+            _windows.OpenProcessToken(_windows.GetCurrentProcess(), 8, ctypes.byref(token))
+        )
+        try:
+            test.assertEqual(
+                int.from_bytes(_windows.token_info(token, 26).raw, "little"), 0
+            )  # TokenUIAccess
+        finally:
+            _windows.checked(_windows.CloseHandle(token))
+    user.GetWindow.argtypes = (wintypes.HWND, wintypes.UINT)
+    user.GetWindow.restype = wintypes.HWND
+    user.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    user.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    user.GetDlgItem.argtypes = (wintypes.HWND, ctypes.c_int)
+    user.GetDlgItem.restype = wintypes.HWND
+    user.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+    user.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
+    user.IsWindowEnabled.argtypes = (wintypes.HWND,)
+    user.IsWindowVisible.argtypes = (wintypes.HWND,)
+
+    def class_name(hwnd):
+        value = ctypes.create_unicode_buffer(64)
+        test.assertTrue(user.GetClassNameW(hwnd, value, len(value)))
+        return value.value
+
+    def thread_and_process(hwnd):
+        pid = wintypes.DWORD()
+        thread = user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return thread, pid.value
+
+    ui_thread, pid = thread_and_process(owner)
+    test.assertEqual(pid, os.getpid())
+
+    def modal_window():
+        dialog = user.GetForegroundWindow()
+        if dialog and user.GetWindow(dialog, 4) == owner:  # GW_OWNER
+            if thread_and_process(dialog) == (ui_thread, pid) and class_name(dialog) == "#32770":
+                return dialog
+        return None
+
+    def drive():
+        dialog = test._wait_for_hotkey_test(modal_window, bool, timeout=12)
+        buttons = {key: user.GetDlgItem(dialog, key) for key in (1, 2)}  # IDOK, IDCANCEL
+        for handle in buttons.values():
+            test.assertTrue(handle)
+            test.assertEqual(class_name(handle), "Button")
+            test.assertEqual(user.GetAncestor(handle, 2), dialog)
+            test.assertTrue(user.IsWindowVisible(handle) and user.IsWindowEnabled(handle))
+        test.assertEqual(user.GetWindowLongW(buttons[2], -16) & 0x0F, 1)  # BS_DEFPUSHBUTTON
+        if when_open is not None:
+            when_open()
+        if button_id is None:
+            return
+
+        button = buttons[button_id]
+        rect = wintypes.RECT()
+        test.assertTrue(user.GetWindowRect(button, ctypes.byref(rect)))
+        x, y = (rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2
+        test.assertEqual(modal_window(), dialog)
+        test.assertTrue(user.SetCursorPos(x, y))
+        point = wintypes.POINT()
+        test.assertTrue(user.GetCursorPos(ctypes.byref(point)))
+        test.assertEqual(user.WindowFromPoint(point), button)
+        test.assertGreaterEqual(user.GetAsyncKeyState(0x01), 0)
+        test.assertEqual(user.GetForegroundWindow(), dialog)
+        down = Input(0, Payload(mouse=Mouse(0, 0, 0, 0x02)))
+        up = Input(0, Payload(mouse=Mouse(0, 0, 0, 0x04)))
+        click = (Input * 2)(down, up)
+        count = user.SendInput(2, click, ctypes.sizeof(Input))
+        if count == 1:
+            user.SendInput(1, ctypes.byref(up), ctypes.sizeof(Input))
+        test.assertEqual(count, 2)
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        driven = worker.submit(drive)
+        try:
+            yield
+        finally:
+            driven.result(timeout=15)

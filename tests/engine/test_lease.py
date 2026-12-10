@@ -11,7 +11,7 @@ import time
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from deskweave import agent
 from deskweave.adapters.workspace import Workspace
@@ -34,13 +34,22 @@ from deskweave.engine.service import Engine
 from deskweave.errors import DeskWeaveError
 from deskweave.json import digest, loads
 from deskweave.transport.native import ProcessBinding
-from tests.engine.test_agent import _BINARY, _SIGNER, _agent_installation, _SignatureRequest
+from tests.engine.test_agent import (
+    _BINARY,
+    _SIGNER,
+    _agent_fixture_mode,
+    _agent_installation,
+    _SignatureRequest,
+)
 from tests.engine.test_native import installation
 
 _ROOT = Path(__file__).resolve().parents[2]
 _CONTROL_EXAMPLES = _ROOT / "examples" / "control"
 _MESSAGE_EXAMPLES = _ROOT / "examples" / "messages"
 _INVALID_EXAMPLES = _ROOT / "examples" / "invalid"
+_WINDOWS_REARM_TEST = (
+    sys.platform == "win32" and os.environ.get("DESKWEAVE_WINDOWS_REARM_TEST") == "ci"
+)
 _X11_HOTKEY_TEST = sys.platform == "linux" and os.environ.get("DESKWEAVE_X11_HOTKEY_TEST") == "1"
 _WAYLAND_HOTKEY_TEST = (
     sys.platform == "linux" and os.environ.get("DESKWEAVE_WAYLAND_HOTKEY_TEST") == "1"
@@ -467,14 +476,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         return runtime_directory(local, self.runtime)
 
     def _start_native_hotkey_agent(self, workspace_id):
-        spawn = subprocess.Popen
-
-        def spawn_fixture(command, **kwargs):
-            if command == [str(self.agent_installation.executable.path)]:
-                command = [*command, "--test-native-emergency-hotkey"]
-            return spawn(command, **kwargs)
-
-        with patch.object(agent.subprocess, "Popen", side_effect=spawn_fixture):
+        with _agent_fixture_mode(self.agent_installation, "--test-native-emergency-hotkey"):
             return agent.AgentProcess(
                 self.local,
                 self.agent_installation,
@@ -526,8 +528,8 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         self.assertEqual(capabilities["backend"], backend)
         return capabilities
 
-    def _hotkey_lease(self, client):
-        target = client.target_bind("test-grant-win-a")["targetToken"]
+    def _hotkey_lease(self, client, *, grant="test-grant-win-a", expected="sent"):
+        target = client.target_bind(grant)["targetToken"]
         acquired = client.lease_acquire("native-hotkey", [target], wait_ms=0)
         lease, generation = acquired["leaseId"], acquired["generation"]
         operation = {
@@ -538,7 +540,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             "on": {},
         }
         result = client.segment_submit(lease, generation, "before-hotkey", target, operation)
-        self.assertEqual(result["state"], "sent")
+        self.assertEqual(result["state"], expected)
         return lease, generation, target, operation
 
     def _assert_emergency_lease(self, client, lease_info, emergency_generation):
@@ -1203,6 +1205,338 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                 client.redeem_emergency_confirmation(rearm, generation, rearm_grant, **origin)
             self.assertEqual(blocked.exception.code, "RESOURCE_DENIED")
             self.assertEqual(client.emergency_status(), locked)
+
+    def _rearm_host(self, *, native=False):
+        fixture = "--test-emergency-desktop"
+        if native:
+            self.assertEqual(os.environ.get("GITHUB_ACTIONS"), "true")
+            self.assertEqual(os.environ.get("RUNNER_ENVIRONMENT"), "github-hosted")
+            fixture = "--test-native-emergency-hotkey"
+        engine = Engine(Workspace(self.root / "windows-host", create=True))
+        self.stack.callback(engine.close)
+        claims = []
+
+        def sign_local(claim, budget):
+            claims.append(loads(claim))
+            return _SignatureRequest(claim, budget)
+
+        authority = agent.AgentAuthority(
+            (self.local,), _SignatureRequest, submit_local_emergency_signature=sign_local
+        )
+        with _agent_fixture_mode(self.agent_installation, fixture):
+            client = engine.start_desktop_agent(
+                self.local, self.agent_installation, authority, idle_grace=0.1
+            )
+        self.assertNotEqual(client.pid, os.getpid())
+        if native:
+            self._wait_for_hotkey_test(
+                lambda: self._native_shortcut_status(client),
+                lambda status: status["state"] == "available",
+            )
+        session = engine.open_session("windows-rearm-test", set(), local=True)
+        return engine, session, client, claims
+
+    def _assert_synthetic_window_rearm(self, engine, session, client, claims, locked):
+        generation = locked["generation"]
+        native = Mock(window_id="synthetic-local-window")
+
+        def relock(expected_generation, checkpoint):
+            checkpoint()
+            self.assertEqual(expected_generation, generation)
+            self.assertEqual(client.call("emergency.stop", {})["generation"], generation + 1)
+            return True
+
+        with (
+            patch("deskweave.engine.emergency._bind_native_window", return_value=native),
+            engine.bind_windows_emergency_window(session, 123) as window,
+        ):
+            native.confirm_rearm.side_effect = relock
+            with self.assertRaises(DeskWeaveError) as stale:
+                window.confirm_rearm(generation)
+            self.assertEqual(stale.exception.code, "RESOURCE_DENIED")
+            generation += 1
+            self.assertEqual(client.emergency_status(), {**locked, "generation": generation})
+            self.assertEqual(claims, [])
+
+            native.confirm_rearm.side_effect = None
+            native.confirm_rearm.return_value = True
+            armed = window.confirm_rearm(generation)
+        self.assertEqual(armed, {"state": "armed", "generation": generation + 1})
+        self.assertEqual(
+            client.emergency_status(),
+            {**armed, "cleanup": "notRequired", "requiresManualTakeover": False},
+        )
+        self.assertEqual([c["authorization"]["kind"] for c in claims], ["register", "redeem"])
+        for claim in claims:
+            self.assertEqual(claim["purpose"], "emergency.rearm")
+            self.assertEqual(claim["expectedGeneration"], generation)
+            self.assertEqual(
+                claim["origin"],
+                {
+                    "windowId": native.window_id,
+                    "clientId": session.client_id,
+                    "workspaceId": engine.workspace.id,
+                    "sessionId": client.session,
+                    "agentEpoch": client.epoch,
+                },
+            )
+
+    def test_synthetic_window_rearms_only_for_confirmed_generation(self):
+        engine, session, client, claims = self._rearm_host()
+        client.call("emergency.stop", {})
+        self._assert_synthetic_window_rearm(
+            engine, session, client, claims, client.emergency_status()
+        )
+
+    def test_rearm_revalidates_at_native_lock_and_first_write(self):
+        engine, _, client, claims = self._rearm_host()
+        generation = client.call("emergency.stop", {})["generation"]
+        locked = client.emergency_status()
+        channel = client._channel
+        original_lock, original_write = channel._write_lock, channel._raw.write
+
+        def check_stage(stage, purpose):
+            session = engine.open_session(f"{stage}-{purpose}", set(), local=True)
+            native = Mock(window_id="write-test-window")
+            native.confirm_rearm.return_value = True
+            claims.clear()
+            revoked = []
+
+            def revoke():
+                engine.revoke_client(session.client_id)
+                revoked.append(stage)
+
+            def acquire(*args, **kwargs):
+                got = original_lock.acquire(*args, **kwargs)
+                if (
+                    got
+                    and stage == "lock"
+                    and claims
+                    and claims[-1]["authorization"]["kind"] == purpose
+                ):
+                    revoke()
+                return got
+
+            def write(data, budget):
+                if stage == "write" and claims and claims[-1]["authorization"]["kind"] == purpose:
+                    frame = loads(data[4:])
+                    if purpose == "register":
+                        self.assertEqual(frame["kind"], "agent.confirmation.register")
+                    else:
+                        self.assertEqual(frame["method"], "emergency.rearm")
+                    revoke()
+                return original_write(data, budget)
+
+            with (
+                patch("deskweave.engine.emergency._bind_native_window", return_value=native),
+                engine.bind_windows_emergency_window(session, 123) as window,
+                patch.object(
+                    channel, "_write_lock", Mock(acquire=acquire, release=original_lock.release)
+                ),
+                patch.object(channel._raw, "write", write),
+            ):
+                with self.assertRaises(DeskWeaveError) as refusal:
+                    window.confirm_rearm(generation)
+            self.assertEqual(revoked, [stage])
+            self.assertEqual(refusal.exception.code, "ACCESS_DENIED")
+            signed = ["register"] if purpose == "register" else ["register", "redeem"]
+            self.assertEqual([c["authorization"]["kind"] for c in claims], signed)
+            self.assertTrue(client.running)
+            self.assertEqual(client.emergency_status(), locked)
+
+        for stage in ("lock", "write"):
+            for purpose in ("register", "redeem"):
+                with self.subTest(stage=stage, purpose=purpose):
+                    check_stage(stage, purpose)
+
+    def test_rearm_without_a_receipt_after_submission_requires_status_query(self):
+        engine, session, client, _ = self._rearm_host()
+        observer = self.stack.enter_context(
+            agent.AgentProcess(
+                self.local,
+                self.agent_installation,
+                self.authority,
+                workspace_id=engine.workspace.id,
+                idle_grace=0.1,
+            )
+        )
+        self.assertEqual(observer.pid, client.pid)
+        self.assertNotEqual(observer.session, client.session)
+        channel = client._channel
+        write, receive = channel._raw.write, channel.receive
+        native = Mock(window_id="receipt-test-window")
+        native.confirm_rearm.return_value = True
+
+        def check_lost_receipt(reason):
+            generation = client.call("emergency.stop", {})["generation"]
+            cancelled, release_reply = threading.Event(), threading.Event()
+            request_id = None
+            replies = []
+
+            def record_request(data, budget):
+                nonlocal request_id
+                frame = loads(data[4:])
+                if frame.get("method") == "emergency.rearm":
+                    request_id = frame["id"]
+                return write(data, budget)
+
+            def withhold_receipt(**kwargs):
+                frame = receive(**kwargs)
+                if request_id is not None and frame.get("replyTo") == request_id:
+                    replies.append(frame)
+                    if reason == "lost":
+                        raise DeskWeaveError("TRANSPORT_CLOSED", "合成断开连接。")
+                    cancelled.set()
+                    if not release_reply.wait(10):
+                        raise TimeoutError("测试未释放已提交解除请求的回执。")
+                return frame
+
+            try:
+                with (
+                    patch("deskweave.engine.emergency._bind_native_window", return_value=native),
+                    engine.bind_windows_emergency_window(session, 123) as window,
+                    patch.object(channel._raw, "write", record_request),
+                    patch.object(channel, "receive", withhold_receipt),
+                    self.assertRaises(DeskWeaveError) as failure,
+                ):
+                    window.confirm_rearm(generation, cancel=cancelled)
+            finally:
+                release_reply.set()
+            self.assertEqual(
+                (failure.exception.code, failure.exception.retry),
+                ("EFFECT_UNCERTAIN", "afterQuery"),
+            )
+            self.assertIn("emergency.status", failure.exception.message)
+            armed = {"state": "armed", "generation": generation + 1}
+            self.assertEqual([frame.get("result") for frame in replies], [armed])
+            self.assertEqual(
+                observer.emergency_status(),
+                {**armed, "cleanup": "notRequired", "requiresManualTakeover": False},
+            )
+            if reason == "cancelled":
+                self.assertEqual(client.emergency_status(), observer.emergency_status())
+
+        for reason in ("cancelled", "lost"):
+            with self.subTest(reason=reason):
+                check_lost_receipt(reason)
+
+    def test_ordinary_rpc_finishes_partial_frame_after_caller_cancel(self):
+        _, _, client, _ = self._rearm_host()
+        channel = client._channel
+        write, receive = channel._raw.write, channel.receive
+        cancel, release_reply = threading.Event(), threading.Event()
+        chunks = []
+        expected = []
+
+        def split_frame(data, budget):
+            if not chunks:
+                expected.append(data)
+                count = write(data[:3], budget)
+                chunks.append(data[:count])
+                cancel.set()
+                return count
+            count = write(data, budget)
+            chunks.append(data[:count])
+            return count
+
+        def hold_reply(**kwargs):
+            frame = receive(**kwargs)
+            if not release_reply.wait(10):
+                raise TimeoutError("测试未释放原请求回执。")
+            return frame
+
+        try:
+            with (
+                patch.object(channel._raw, "write", split_frame),
+                patch.object(channel, "receive", hold_reply),
+                self.assertRaises(DeskWeaveError) as cancelled,
+            ):
+                client.emergency_status(cancel=cancel)
+        finally:
+            release_reply.set()
+        self.assertEqual(cancelled.exception.code, "CANCELLED")
+        self.assertGreaterEqual(len(chunks), 2)
+        self.assertEqual(expected, [b"".join(chunks)])
+        self.assertEqual(client.emergency_status()["state"], "armed")
+
+    @unittest.skipUnless(_WINDOWS_REARM_TEST, "此回归使用专用 Windows CI 前台测试窗口。")
+    def test_windows_native_confirmation_preserves_uncertain_lease(self):
+        from tests.engine.windows_input_fixture import foreground_fixture, input_api
+
+        engine, session, client, claims = self._rearm_host(native=True)
+        _, hwnd, _ = foreground_fixture(self, input_api(), "DeskWeave 不确定租约测试")
+        initial = client.emergency_status()
+        previous = self._hotkey_lease(client)
+        client.call("emergency.stop", {})
+        locked = self._assert_emergency_lease(client, previous, initial["generation"])
+        self._assert_synthetic_window_rearm(engine, session, client, claims, locked)
+        self.assertEqual(client.lease_status(previous[0])["state"], "released")
+        claims.clear()
+
+        lease, _, target, operation = self._hotkey_lease(
+            client, grant="test-grant-win-takeover-uncertain", expected="uncertain"
+        )
+        generation = client.call("emergency.stop", {})["generation"]
+        locked = self._wait_for_hotkey_test(
+            client.emergency_status,
+            lambda s: s["requiresManualTakeover"] and s["cleanup"] == "succeeded",
+        )
+        payload = compute_segment_payload_hash(target, operation)
+        original = client.segment_status("before-hotkey", payload)
+        self.assertEqual(original["state"], "uncertain")
+        with engine.bind_windows_emergency_window(session, hwnd) as window:
+            with self.assertRaises(DeskWeaveError) as refused:
+                window.confirm_rearm(generation, timeout=6)
+        self.assertEqual(refused.exception.code, "RESOURCE_DENIED")
+        self.assertEqual(claims, [])
+        self.assertEqual(client.emergency_status(), locked)
+        self.assertEqual(client.lease_status(lease)["state"], "uncertain")
+        self.assertEqual(client.segment_status("before-hotkey", payload), original)
+
+    @unittest.skipUnless(_WINDOWS_REARM_TEST, "此回归使用专用 Windows CI 前台测试窗口。")
+    def test_windows_native_confirmation_rejects_software_click_dismissal_and_focus_loss(self):
+        from tests.engine.windows_input_fixture import (
+            drive_rearm_dialog,
+            foreground_fixture,
+            input_api,
+        )
+
+        engine, session, client, claims = self._rearm_host(native=True)
+        user = input_api()
+        _, other, _ = foreground_fixture(self, user, "DeskWeave 第二个测试窗口")
+        _, hwnd, _ = foreground_fixture(self, user, "DeskWeave 本地确认测试")
+        generation = client.call("emergency.stop", {})["generation"]
+        locked = client.emergency_status()
+        cancel = threading.Event()
+        with engine.bind_windows_emergency_window(session, hwnd) as window:
+            for case, button_id, when_open, timeout, expected in (
+                ("software affirmative click", 1, None, 15, "RESOURCE_DENIED"),
+                ("cancel button", 2, None, 15, "CANCELLED"),
+                ("cancel signal", None, cancel.set, 15, "CANCELLED"),
+                ("timeout", None, None, 6, "DEADLINE_EXCEEDED"),
+            ):
+                with (
+                    self.subTest(case=case),
+                    drive_rearm_dialog(self, user, hwnd, button_id=button_id, when_open=when_open),
+                ):
+                    cancel.clear()
+                    with self.assertRaises(DeskWeaveError) as refused:
+                        window.confirm_rearm(generation, timeout=timeout, cancel=cancel)
+                    self.assertEqual(refused.exception.code, expected)
+                    if case == "software affirmative click":
+                        self.assertIn("输入来源", refused.exception.message)
+                    self.assertEqual(client.emergency_status(), locked)
+                    self.assertEqual(claims, [])
+
+            def switch_window():
+                self.assertTrue(user.SetForegroundWindow(other))
+
+            with drive_rearm_dialog(self, user, hwnd, when_open=switch_window):
+                with self.assertRaises(DeskWeaveError) as inactive:
+                    window.confirm_rearm(locked["generation"], timeout=15)
+            self.assertEqual(inactive.exception.code, "RESOURCE_DENIED")
+            self.assertEqual(client.emergency_status(), locked)
+            self.assertEqual(claims, [])
 
     def _require_macos_hotkey_session(self):
         import ctypes

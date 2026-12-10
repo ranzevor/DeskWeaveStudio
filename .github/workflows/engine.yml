@@ -159,6 +159,15 @@ jobs:
           uv run --locked python -m unittest
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_native_takeover_rejects_held_and_unverified_input
           -v
+      - name: Test Windows local emergency confirmation
+        if: runner.os == 'Windows'
+        env:
+          DESKWEAVE_WINDOWS_REARM_TEST: ci
+        run: >-
+          uv run --locked python -m unittest
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_native_confirmation_preserves_uncertain_lease
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_native_confirmation_rejects_software_click_dismissal_and_focus_loss
+          -v
       - name: Test Engine services
         run: uv run --locked python tools/test_engine.py
       - name: Run workspace example

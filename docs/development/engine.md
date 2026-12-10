@@ -39,6 +39,17 @@ Rust 工作空间位于 `rust/`，包含端口与格式模型 `platform-api`、�
 
 M1 的四类后端提供只读会话和权限探测及能力查询。Windows 和 Linux X11 `Ctrl+Alt+Pause`、macOS `Ctrl+Alt+F12` 从独立的控制路径触发急停、租约撤销和输入清理。Wayland Portal 后端使用系统确认的实际快捷键，KDE 首选 `Ctrl+Shift+F9`，其他 Wayland 桌面首选 `Ctrl+Alt+Pause`。原生快捷键与可信本地确认交互就绪后方可开放原生输入。原生输入、采集和录制驱动属于 M3。Engine 运行服务接入后将同步 Agent 急停状态。
 
+在 Windows 上，嵌入 Engine 并拥有前台顶层窗口的受信宿主在该窗口的 UI 线程调用 `Engine.bind_windows_emergency_window(session, hwnd)`。`session` 是此 Engine 已登记的本地客户端会话，`hwnd` 是宿主自己创建的窗口。启动 Agent 时在 `AgentAuthority` 配置 `submit_local_emergency_signature`，由同一受信控制面签发登记与兑换声明。宿主把用户正在查看的急停代次传给窗口绑定。
+
+```python
+with engine.bind_windows_emergency_window(session, hwnd) as window:
+    result = window.confirm_rearm(expected_generation, timeout=30)
+```
+
+原生对话框显示待解除的代次，默认选择取消。确认仅在此代次已完成清理、无需人工接管时生效。解除成功后 Agent 返回新的就绪代次，新输入须重新申请租约。
+
+肯定操作要求 Windows 将输入标记为 `IMO_HARDWARE`。该类别涵盖硬件输入和 Windows 授予 `UIAccess` 的应用输入。普通软件注入、系统注入和无法识别来源的输入均不能确认。兑换帧提交后若返回 `EFFECT_UNCERTAIN`，宿主通过 `emergency.status` 核对状态和代次，再决定下一步。[Windows 输入来源](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ne-winuser-input_message_origin_id)
+
 在仓库根目录构建并验证：
 
 ```bash
@@ -63,6 +74,8 @@ Windows CI 在独立前台窗口验证两种解除请求。合成租约的清理
 $env:DESKWEAVE_WINDOWS_TAKEOVER_TEST = 'ci'
 uv run --frozen python -m unittest tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_native_takeover_rejects_held_and_unverified_input -v
 ```
+
+Windows CI 在专用前台窗口用普通软件点击原生确认框，验证系统报告的注入来源被拒绝，以及取消、超时和窗口切换后保持锁定。合成确认覆盖成功签名、解除后申请新租约及拒绝不确定租约。原生窗口专项设置 `DESKWEAVE_WINDOWS_REARM_TEST=ci`。
 
 macOS CI 检查真实的快捷键注册冲突，并向 AppKit 的本进程事件队列投递已注册的热键事件，验证系统事件循环将其交给急停监听器。跨窗口用例通过 System Events 在专用测试窗口位于前台时发送 Control、Option 和 F12，检查后台 Agent 锁定、清理合成租约并拒绝旧输入段。
 

@@ -34,6 +34,17 @@ _BINARY = _FIXTURE / ("deskweave-agent" + _SUFFIX)
 _SIGNER = _FIXTURE / "examples" / ("agent-test-authority" + _SUFFIX)
 
 
+def _agent_fixture_mode(installation, flag):
+    spawn = subprocess.Popen
+
+    def spawn_fixture(command, **kwargs):
+        if command == [str(installation.executable.path)]:
+            command = [*command, flag]
+        return spawn(command, **kwargs)
+
+    return patch.object(agent.subprocess, "Popen", side_effect=spawn_fixture)
+
+
 def _sign(claim, budget):
     return subprocess.run(
         [str(_SIGNER)],
@@ -185,15 +196,8 @@ class DesktopAgentTests(unittest.TestCase):
         authority = agent.AgentAuthority(
             (self.local,), _SignatureRequest, submit_local_emergency_signature=sign_local
         )
-        spawn = subprocess.Popen
-
-        def spawn_emergency_fixture(command, **kwargs):
-            if command == [str(self.agent_installation.executable.path)]:
-                command = [*command, "--test-emergency-desktop"]
-            return spawn(command, **kwargs)
-
         # Keep the real native channel and Agent process, with a simulated ready hotkey.
-        with patch.object(agent.subprocess, "Popen", side_effect=spawn_emergency_fixture):
+        with _agent_fixture_mode(self.agent_installation, "--test-emergency-desktop"):
             first = self._start(authority=authority)
         with first, self._start(authority=authority) as other:
             self.assertEqual(first.pid, other.pid)
@@ -284,6 +288,77 @@ class DesktopAgentTests(unittest.TestCase):
                 lambda: first.redeem_emergency_confirmation(purpose, generation, grant, **origin),
             )
             self.assertEqual(first.emergency_status()["generation"], armed["generation"])
+
+    def test_bound_rearm_rechecks_window_and_client_after_registration(self):
+        engine = Engine(Workspace(self.root / "window-host", create=True))
+        self.stack.callback(engine.close)
+        authority = agent.AgentAuthority(
+            (self.local,), _SignatureRequest, submit_local_emergency_signature=_SignatureRequest
+        )
+        with _agent_fixture_mode(self.agent_installation, "--test-emergency-desktop"):
+            client = self._start_with_engine(engine, authority=authority)
+        generation = client.call("emergency.stop", {})["generation"]
+        locked = client.emergency_status()
+        register = client.register_emergency_confirmation
+
+        def confirm(expected_generation, checkpoint):
+            self.assertEqual(expected_generation, generation)
+            checkpoint()
+            return True
+
+        def check_change(change, error):
+            session = engine.open_session("test-window-host", set(), local=True)
+            native = Mock(window_id="test-owned-window")
+            native.confirm_rearm.side_effect = confirm
+            signed = []
+
+            def sign_local(claim, budget):
+                proof = loads(claim)
+                kind = proof["authorization"]["kind"]
+                self.assertEqual(proof["origin"]["windowId"], native.window_id)
+                signed.append(kind)
+                request = _SignatureRequest(claim, budget)
+                if kind == "redeem" and change == "revoke-during-signature":
+                    engine.revoke_client(session.client_id)
+                return request
+
+            def register_then_change(*args, **kwargs):
+                grant = register(*args, **kwargs)
+                if change == "foreground":
+                    native.check_foreground.side_effect = DeskWeaveError(
+                        "RESOURCE_DENIED", "合成窗口已离开前台。"
+                    )
+                elif change == "new-session":
+                    engine.close_session(session.id)
+                    replacement = engine.open_session(session.client_id, set(), local=True)
+                    self.assertNotEqual(replacement.id, session.id)
+                elif change == "revoked":
+                    engine.revoke_client(session.client_id)
+                return grant
+
+            with (
+                patch.object(authority, "submit_local_emergency_signature", sign_local),
+                patch("deskweave.engine.emergency._bind_native_window", return_value=native),
+                patch.object(client, "register_emergency_confirmation", register_then_change),
+                engine.bind_windows_emergency_window(session, 123) as window,
+            ):
+                self._read_error(error, lambda: window.confirm_rearm(generation))
+            native.confirm_rearm.assert_called_once()
+            native.close.assert_called_once()
+            expected = (
+                ["register", "redeem"] if change == "revoke-during-signature" else ["register"]
+            )
+            self.assertEqual(signed, expected)
+            self.assertEqual(client.emergency_status(), locked)
+
+        for case, expected in (
+            ("foreground", "RESOURCE_DENIED"),
+            ("new-session", "ACCESS_DENIED"),
+            ("revoked", "ACCESS_DENIED"),
+            ("revoke-during-signature", "ACCESS_DENIED"),
+        ):
+            with self.subTest(change=case):
+                check_change(case, expected)
 
     def test_engine_connects_reuses_and_reaps_agent(self):
         engine = Engine(Workspace(self.root / "workspace", create=True))

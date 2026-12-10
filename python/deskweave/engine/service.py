@@ -290,6 +290,12 @@ class Engine:
             wayland_backend=wayland_backend,
         )
 
+    def bind_windows_emergency_window(self, session: Session, hwnd: int):
+        """Bind a trusted host session to its native window on the owning UI thread."""
+        from deskweave.engine.emergency import bind_windows_emergency_window
+
+        return bind_windows_emergency_window(self, session, hwnd)
+
     def close(self) -> None:
         with self._mutex:
             self._draining = True
