@@ -1215,7 +1215,17 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             self.assertEqual(os.environ.get("RUNNER_ENVIRONMENT"), "github-hosted")
             fixture = "--test-native-emergency-hotkey"
         engine = Engine(Workspace(self.root / "windows-host", create=True))
-        self.stack.callback(engine.close)
+        native_process = None
+
+        def close_host():
+            try:
+                engine.close()
+            finally:
+                if native_process is not None:
+                    # The next private Agent needs the same Windows session hotkey.
+                    self.assertEqual(native_process.wait(timeout=10), 0)
+
+        self.stack.callback(close_host)
         claims = []
 
         def sign_local(claim, budget):
@@ -1231,6 +1241,9 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             )
         self.assertNotEqual(client.pid, os.getpid())
         if native:
+            self.assertTrue(client.created)
+            native_process = client._process
+            self.assertIsNotNone(native_process)
             self._wait_for_hotkey_test(
                 lambda: self._native_shortcut_status(client),
                 lambda status: status["state"] == "available",
