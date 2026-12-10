@@ -165,6 +165,7 @@ jobs:
           DESKWEAVE_WINDOWS_REARM_TEST: ci
         run: >-
           uv run --locked python -m unittest
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_real_confirmation_button_rearms_with_synthetic_input_source
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_native_confirmation_preserves_uncertain_lease
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_native_confirmation_rejects_software_click_dismissal_and_focus_loss
           -v

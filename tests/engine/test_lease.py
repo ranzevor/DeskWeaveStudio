@@ -1460,6 +1460,58 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         self.assertEqual(client.emergency_status()["state"], "armed")
 
     @unittest.skipUnless(_WINDOWS_REARM_TEST, "此回归使用专用 Windows CI 前台测试窗口。")
+    def test_windows_real_confirmation_button_rearms_with_synthetic_input_source(self):
+        from deskweave.engine import _windows_emergency
+        from tests.engine.windows_input_fixture import (
+            drive_rearm_dialog,
+            foreground_fixture,
+            input_api,
+        )
+
+        engine, session, client, claims = self._rearm_host(native=True)
+        user = input_api()
+        _, hwnd, _ = foreground_fixture(self, user, "DeskWeave 原生按钮确认测试")
+        previous_generation = client.emergency_status()["generation"]
+        lease = self._hotkey_lease(client)
+        client.call("emergency.stop", {})
+        locked = self._assert_emergency_lease(client, lease, previous_generation)
+        generation = locked["generation"]
+
+        def synthetic_mouse_source(source):
+            source[:] = (2, 1)  # IMDT_MOUSE, IMO_HARDWARE
+            return True
+
+        with engine.bind_windows_emergency_window(session, hwnd) as window:
+            window_id = window._native.window_id
+            with (
+                patch.object(
+                    _windows_emergency,
+                    "GetCurrentInputMessageSource",
+                    side_effect=synthetic_mouse_source,
+                ) as read_source,
+                drive_rearm_dialog(
+                    self, user, hwnd, button_id=1, when_open=lambda: self.assertEqual(claims, [])
+                ),
+            ):
+                armed = window.confirm_rearm(generation)
+        self.assertGreaterEqual(read_source.call_count, 2)
+        self.assertEqual(armed, {"state": "armed", "generation": generation + 1})
+        self.assertEqual(
+            client.emergency_status(),
+            {**armed, "cleanup": "notRequired", "requiresManualTakeover": False},
+        )
+        self.assertEqual([c["authorization"]["kind"] for c in claims], ["register", "redeem"])
+        for claim in claims:
+            self.assertEqual(claim["origin"]["windowId"], window_id)
+            self.assertEqual(claim["origin"]["clientId"], session.client_id)
+            self.assertEqual(claim["expectedGeneration"], generation)
+            self.assertEqual(claim["purpose"], "emergency.rearm")
+        self.assertEqual(client.lease_status(lease[0])["state"], "released")
+        new_lease = client.lease_acquire("after-native-confirmation", [lease[2]], wait_ms=0)
+        self.assertNotEqual(new_lease["leaseId"], lease[0])
+        client.lease_release(new_lease["leaseId"], new_lease["generation"])
+
+    @unittest.skipUnless(_WINDOWS_REARM_TEST, "此回归使用专用 Windows CI 前台测试窗口。")
     def test_windows_native_confirmation_preserves_uncertain_lease(self):
         from tests.engine.windows_input_fixture import foreground_fixture, input_api
 

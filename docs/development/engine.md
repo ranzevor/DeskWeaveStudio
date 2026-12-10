@@ -75,7 +75,7 @@ $env:DESKWEAVE_WINDOWS_TAKEOVER_TEST = 'ci'
 uv run --frozen python -m unittest tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_native_takeover_rejects_held_and_unverified_input -v
 ```
 
-Windows CI 在专用前台窗口用普通软件点击原生确认框，验证系统报告的注入来源被拒绝，以及取消、超时和窗口切换后保持锁定。合成确认覆盖成功签名、解除后申请新租约及拒绝不确定租约。原生窗口专项设置 `DESKWEAVE_WINDOWS_REARM_TEST=ci`。
+Windows CI 在专用前台窗口用普通软件点击原生确认框，验证系统报告的注入来源被拒绝，以及取消、超时和窗口切换后保持锁定。成功用例仅在测试进程中替代 Windows 的输入来源读数，保留原生对话框、按钮消息、两次签名和 Agent 的真实回复，核对解除后可申请新租约。不确定租约仍需人工接管。原生窗口专项设置 `DESKWEAVE_WINDOWS_REARM_TEST=ci`。
 
 macOS CI 检查真实的快捷键注册冲突，并向 AppKit 的本进程事件队列投递已注册的热键事件，验证系统事件循环将其交给急停监听器。跨窗口用例通过 System Events 在专用测试窗口位于前台时发送 Control、Option 和 F12，检查后台 Agent 锁定、清理合成租约并拒绝旧输入段。
 
