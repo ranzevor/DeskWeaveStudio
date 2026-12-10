@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -796,6 +796,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             Mouse,
             Payload,
             foreground_fixture,
+            handoff_inputs,
             input_api,
             native_test_binary,
         )
@@ -816,31 +817,37 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             self.assertTrue(user.GetCursorPos(ctypes.byref(point)))
             self.assertEqual(user.GetAncestor(user.WindowFromPoint(point), 2), hwnd)
 
-        for test in (
-            "takeover::live_tests::same_timestamp_keyboard_and_button_handoffs_keep_takeover_locked",
-            "takeover::tests::check_cross_process_access_in_disposable_child",
+        for test, inputs in (
+            (
+                "takeover::live_tests::same_timestamp_keyboard_and_button_handoffs_keep_takeover_locked",
+                handoff_inputs(self, user),
+            ),
+            ("takeover::tests::check_cross_process_access_in_disposable_child", nullcontext()),
         ):
             assert_target()
-            with subprocess.Popen(
-                [
-                    native_tests,
-                    "--exact",
-                    test,
-                    "--ignored",
-                    "--nocapture",
-                ],
-                env={
-                    **os.environ,
-                    "DESKWEAVE_TAKEOVER_TEST_PARENT": str(os.getpid()),
-                    "DESKWEAVE_TAKEOVER_TEST_WINDOW": str(hwnd),
-                },
-                creationflags=subprocess.CREATE_NO_WINDOW,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            ) as child:
+            with (
+                inputs,
+                subprocess.Popen(
+                    [
+                        native_tests,
+                        "--exact",
+                        test,
+                        "--ignored",
+                        "--nocapture",
+                    ],
+                    env={
+                        **os.environ,
+                        "DESKWEAVE_TAKEOVER_TEST_PARENT": str(os.getpid()),
+                        "DESKWEAVE_TAKEOVER_TEST_WINDOW": str(hwnd),
+                    },
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                ) as child,
+            ):
                 deadline = time.monotonic() + 15
                 try:
                     while child.poll() is None:
@@ -1655,6 +1662,48 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             engine_b.close()
             if process is not None:
                 self.assertEqual(process.wait(timeout=5), 0)
+
+
+@unittest.skipUnless(sys.platform == "win32", "此用例核对 Windows 测试输入记录。")
+class WindowsHandoffCleanupTests(unittest.TestCase):
+    def test_child_abort_releases_its_inputs_and_preserves_preexisting_holds(self):
+        import ctypes
+        from unittest.mock import Mock
+
+        from tests.engine.windows_input_fixture import Input, handoff_inputs
+
+        pressed = set()
+        released = []
+        user = Mock()
+        user.GetAsyncKeyState.side_effect = lambda key: -32768 if key in pressed else 0
+
+        def send_up(count, record, size):
+            self.assertEqual((count, size), (1, ctypes.sizeof(Input)))
+            event = ctypes.cast(record, ctypes.POINTER(Input)).contents
+            if event.kind == 1:
+                self.assertEqual(event.payload.keyboard.flags, 2)
+                key = event.payload.keyboard.key
+            else:
+                mouse = event.payload.mouse
+                key = {(0x40, 0): 0x04, (0x100, 2): 0x06}[mouse.flags, mouse.data]
+            pressed.remove(key)
+            released.append(key)
+            return 1
+
+        user.SendInput.side_effect = send_up
+        case = DesktopLeaseAgentIntegrationTests()
+        keys = {0x76, 0x86, 0x04, 0x06}
+        with self.assertRaises(TimeoutError), handoff_inputs(case, user):
+            pressed.update(keys)
+            raise TimeoutError
+        self.assertCountEqual(released, keys)
+        self.assertFalse(pressed)
+
+        pressed.add(0x76)
+        with self.assertRaises(AssertionError), handoff_inputs(case, user):
+            raise RuntimeError("不应在起始输入仍按住时启动子进程。")
+        self.assertEqual(pressed, {0x76})
+        self.assertCountEqual(released, keys)
 
 
 class HotkeyWaitTests(unittest.TestCase):

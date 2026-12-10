@@ -4,6 +4,7 @@ import ctypes
 import json
 import subprocess
 import tkinter
+from contextlib import contextmanager
 from ctypes import wintypes
 
 
@@ -34,6 +35,33 @@ class Payload(ctypes.Union):
 
 class Input(ctypes.Structure):
     _fields_ = [("kind", wintypes.DWORD), ("payload", Payload)]
+
+
+@contextmanager
+def handoff_inputs(test, user):
+    """Recover the live test's inputs after the child has exited, including forced termination."""
+    releases = {
+        0x76: Input(1, Payload(keyboard=Keyboard(0x76, 0, 2))),  # F7
+        0x86: Input(1, Payload(keyboard=Keyboard(0x86, 0, 2))),  # F23
+        0x04: Input(0, Payload(mouse=Mouse(0, 0, 0, 0x40))),  # Middle
+        0x06: Input(0, Payload(mouse=Mouse(0, 0, 2, 0x100))),  # X2
+    }
+
+    def pressed():
+        return [key for key in releases if user.GetAsyncKeyState(key) < 0]
+
+    def release_remaining():
+        held = pressed()
+        for key in held:
+            user.SendInput(1, ctypes.byref(releases[key]), ctypes.sizeof(Input))
+        return not held
+
+    test.assertFalse(pressed(), "测试开始时已有交接用键或鼠标按钮按住。")
+    try:
+        yield
+        test.assertFalse(pressed(), "测试子进程退出后仍有交接输入按住。")
+    finally:
+        test._wait_for_hotkey_test(release_remaining, bool)
 
 
 def native_test_binary(root):
