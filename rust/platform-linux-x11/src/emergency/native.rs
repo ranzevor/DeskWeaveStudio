@@ -250,7 +250,7 @@ impl Worker {
                         registration.keyboard_state.get_mut(&event.device_id.into())
                         && sequence >= state.sampled_at
                     {
-                        state.modifiers = event.grab_mods.into();
+                        state.modifiers = event.mods.into();
                     }
                 }
                 Event::XinputRawKeyPress(event) if event.response_type & 0x80 == 0 => {
@@ -430,7 +430,8 @@ impl Registration {
                 let sampled_at = sample.sequence_number();
                 let state = sample.reply().map_err(request_error)?;
                 entry.insert(KeyboardState {
-                    modifiers: state.grab_mods.into(),
+                    // Xorg fills the effective modifiers in GetState and leaves grabMods zero.
+                    modifiers: state.mods.into(),
                     sampled_at,
                 });
             }
