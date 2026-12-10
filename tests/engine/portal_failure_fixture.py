@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 
 
@@ -35,16 +36,36 @@ def main(address, initial):
         def __init__(self, owner, path):
             super().__init__(name, path)
             self.owner = owner
+            self.path = path
+            self.closed = False
+            self.bind_attempted = False
+            self.bound = False
 
         @dbus.service.method(session_interface)
         def Close(self):
+            self.closed = True
+            self.bound = False
             self.remove_from_connection()
 
     class Portal(dbus.service.Object):
         mode = initial
         session = None
-        configured = False
-        closed_path = None
+        binds = 0
+        lists = 0
+        list_unavailable = False
+
+        def __init__(self):
+            super().__init__(name, desktop)
+            self.sessions = {}
+            self.trigger = "Ctrl+Alt+F9" if initial == "cancel-saved" else None
+
+        def session_for(self, handle, owner):
+            session = self.sessions.get(handle)
+            if session is None or session.closed or session.owner != owner:
+                raise dbus.DBusException(
+                    "Invalid session", name="org.freedesktop.DBus.Error.AccessDenied"
+                )
+            return session
 
         @dbus.service.method(
             "org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v"
@@ -66,13 +87,14 @@ def main(address, initial):
             owner_path = sender[1:].replace(".", "_")
             path = f"{desktop}/session/{owner_path}/{options['session_handle_token']}"
             self.session = Session(sender, path)
+            self.sessions[path] = self.session
             return reply(sender, options, 0, {"session_handle": dbus.String(path)})
 
         def shortcuts(self):
             values = (
                 []
-                if not self.configured or self.mode != "ready"
-                else [(shortcut_id, {"description": "Stop", "trigger_description": "Ctrl+Alt+F9"})]
+                if self.trigger is None
+                else [(shortcut_id, {"description": "Stop", "trigger_description": self.trigger})]
             )
             return dbus.Array(values, signature="(sa{sv})")
 
@@ -83,46 +105,70 @@ def main(address, initial):
             sender_keyword="sender",
         )
         def BindShortcuts(self, session, shortcuts, parent_window, options, sender=None):
-            assert session == self.session.__dbus_object_path__ and sender == self.session.owner
-            assert not self.configured, "The Agent prompted again for a configured shortcut"
+            current = self.session_for(session, sender)
+            self.binds += 1
+            assert not current.bind_attempted, "A session may only bind once"
+            current.bind_attempted = True
             [(identifier, properties)] = shortcuts
             assert identifier == shortcut_id and properties["preferred_trigger"] == "CTRL+ALT+Pause"
             assert properties["description"]
-            print("BOUND", flush=True)
-            if self.mode == "deny":
+            if self.mode in ("cancel", "cancel-saved"):
                 return reply(sender, options, 1, {})
-            self.configured = True
+            if self.mode in ("not-allowed", "access-denied"):
+                error = (
+                    "org.freedesktop.portal.Error.NotAllowed"
+                    if self.mode == "not-allowed"
+                    else "org.freedesktop.DBus.Error.AccessDenied"
+                )
+                raise dbus.DBusException("Shortcut permission denied", name=error)
+            if self.mode == "temporary":
+                return reply(sender, options, 2, {})
+            current.bound = True
+            if self.mode == "ready" and self.trigger is None:
+                self.trigger = "Ctrl+Alt+F9"
             return reply(sender, options, 0, {"shortcuts": self.shortcuts()})
 
         @dbus.service.method(
             shortcut_interface, in_signature="oa{sv}", out_signature="o", sender_keyword="sender"
         )
         def ListShortcuts(self, session, options, sender=None):
-            assert session == self.session.__dbus_object_path__ and sender == self.session.owner
-            if self.closed_path is not None and session != self.closed_path:
-                print("RESTORED", flush=True)
-                self.closed_path = None
+            self.session_for(session, sender)
+            self.lists += 1
+            if self.list_unavailable:
+                return reply(sender, options, 2, {})
+            # Saved assignments are visible even to sessions that cannot yet send Activated.
             return reply(sender, options, 0, {"shortcuts": self.shortcuts()})
 
         def update(self, command):
-            path = self.session.__dbus_object_path__
+            if command == "stats":
+                return
+            if command == "fail-list":
+                self.list_unavailable = True
+                return
+            if command == "repair":
+                self.mode = "ready"
+                self.list_unavailable = False
+                return
+            path = self.session.path
             owner = self.session.owner
-            if command in ("ready", "empty"):
-                self.mode = command
-                signal(
-                    owner,
-                    desktop,
-                    shortcut_interface,
-                    "ShortcutsChanged",
-                    "oa(sa{sv})",
-                    path,
-                    self.shortcuts(),
-                )
+            if command in ("grant", "withdraw"):
+                self.mode = "ready" if command == "grant" else "empty"
+                self.trigger = "Alt+F10" if command == "grant" else None
+                if self.session.bound:
+                    signal(
+                        owner,
+                        desktop,
+                        shortcut_interface,
+                        "ShortcutsChanged",
+                        "oa(sa{sv})",
+                        path,
+                        self.shortcuts(),
+                    )
             elif command == "close":
-                self.closed_path = path
                 signal(owner, path, session_interface, "Closed", "a{sv}", {})
                 self.session.Close()
             elif command == "activate":
+                assert self.session.bound and self.trigger, "Shortcut is not active in this session"
                 signal(
                     owner,
                     desktop,
@@ -160,7 +206,7 @@ def main(address, initial):
             else:
                 raise ValueError(command)
 
-    portal = Portal(name, desktop)
+    portal = Portal()
     loop = GLib.MainLoop()
 
     def command_received(*_):
@@ -168,8 +214,18 @@ def main(address, initial):
         if not command:
             loop.quit()
             return False
-        portal.update(command.strip())
-        print("OK", flush=True)
+        try:
+            portal.update(command.strip())
+            result = {
+                "sessions": len(portal.sessions),
+                "binds": portal.binds,
+                "lists": portal.lists,
+                "bound": portal.session is not None and portal.session.bound,
+                "trigger": portal.trigger,
+            }
+        except (AssertionError, ValueError) as error:
+            result = {"error": str(error)}
+        print(json.dumps(result), flush=True)
         return True
 
     GLib.io_add_watch(

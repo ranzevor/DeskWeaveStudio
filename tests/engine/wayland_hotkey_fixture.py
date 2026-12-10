@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import select
 import signal
@@ -122,16 +123,11 @@ def fault_portal(bus, mode):
             raise AssertionError("The fault-injection portal did not start")
 
         def command(value):
-            if value in ("wait-bound", "wait-restored"):
-                expected = b"BOUND" if value == "wait-bound" else b"RESTORED"
-                if read_line(process) != expected:
-                    raise AssertionError(f"The portal did not report {expected!r}")
-            else:
-                process.stdin.write(value.encode() + b"\n")
-                if read_line(process) != b"OK":
-                    raise AssertionError(
-                        "The fault-injection portal did not acknowledge the change"
-                    )
+            process.stdin.write(value.encode() + b"\n")
+            result = json.loads(read_line(process))
+            if "error" in result:
+                raise AssertionError(result["error"])
+            return result
 
         yield command
 

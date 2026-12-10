@@ -176,8 +176,21 @@ struct Authority {
 
 pub(super) struct Attempt {
     authority: Authority,
-    requested: bool,
-    refused: bool,
+    refusal: Option<Refusal>,
+}
+
+struct Refusal {
+    reason: Availability,
+    previous: Option<String>,
+}
+
+impl Refusal {
+    fn wait_reason(&mut self, current: Option<&str>) -> Option<Availability> {
+        if current.is_none() {
+            self.previous = None;
+        }
+        (current.is_none() || current == self.previous.as_deref()).then_some(self.reason)
+    }
 }
 
 fn matches_guid(expected: Option<&str>, actual: &str) -> bool {
@@ -206,43 +219,48 @@ fn matches_guid(expected: Option<&str>, actual: &str) -> bool {
     bytes.next().is_none()
 }
 
-struct Compositor {
-    kde: bool,
+fn verified_owner(
+    candidate: Option<(String, u32)>,
+    display_pid: u32,
+) -> Result<Option<String>, Availability> {
+    match candidate {
+        None => Ok(None),
+        Some((owner, pid)) if pid == display_pid => Ok(Some(owner)),
+        Some(_) => Err(Availability::SessionUnavailable),
+    }
+}
+
+struct CompositorOwner {
     name: &'static str,
-    owner: String,
+    owner: Option<String>,
     changes: MessageStream,
 }
 
-impl Compositor {
+impl CompositorOwner {
     async fn identify(
         connection: &Connection,
+        name: &'static str,
         display_pid: u32,
-    ) -> Result<Option<Self>, Availability> {
-        for (name, kde) in [
-            ("org.kde.KWin", true),
-            ("org.gnome.Mutter.DisplayConfig", false),
-        ] {
-            let changes = owner_watch(connection, name).await?;
-            match name_owner(connection, name).await {
-                Ok(owner) if owner_pid(connection, &owner).await? == display_pid => {
-                    return Ok(Some(Self {
-                        kde,
-                        name,
-                        owner,
-                        changes,
-                    }));
-                }
-                Ok(_) | Err(Availability::Unsupported) => {}
-                Err(reason) => return Err(reason),
+    ) -> Result<Self, Availability> {
+        let changes = owner_watch(connection, name).await?;
+        let candidate = match name_owner(connection, name).await {
+            Ok(owner) => {
+                let pid = owner_pid(connection, &owner).await?;
+                Some((owner, pid))
             }
-        }
-        // A socket-activating display manager may own the FD. In that case logind must
-        // independently establish membership and the absence of another active graphical login.
-        Ok(None)
+            Err(Availability::Unsupported) => None,
+            Err(reason) => return Err(reason),
+        };
+        let owner = verified_owner(candidate, display_pid)?;
+        Ok(Self {
+            name,
+            owner,
+            changes,
+        })
     }
 
     async fn watch(mut self) -> Result<(), Availability> {
-        owner_changed(&mut self.changes, self.name, Some(&self.owner)).await?;
+        owner_changed(&mut self.changes, self.name, self.owner.as_deref()).await?;
         Err(Availability::SessionUnavailable)
     }
 }
@@ -309,57 +327,38 @@ pub(super) async fn listen(
     if last.as_ref().is_none_or(|last| last.authority != authority) {
         *last = Some(Attempt {
             authority,
-            requested: false,
-            refused: false,
+            refusal: None,
         });
     }
     let attempt = last.as_mut().unwrap();
     let run = async {
-        if attempt.refused {
-            return future::pending().await;
-        }
-        let compositor = Compositor::identify(&connection, display_pid).await?;
+        let kwin = CompositorOwner::identify(&connection, "org.kde.KWin", display_pid).await?;
+        let mutter =
+            CompositorOwner::identify(&connection, "org.gnome.Mutter.DisplayConfig", display_pid)
+                .await?;
+        let same_compositor = kwin.owner.is_some() || mutter.owner.is_some();
         let portal_pid = owner_pid(&connection, &owner).await?;
         let logind = timeout(
             Duration::from_secs(3),
             Login::open(
-                worker,
-                &target,
+                &worker.login_id,
+                target.login_id.as_deref(),
                 display_pid,
                 portal_pid,
-                compositor.is_some(),
+                same_compositor,
             ),
         )
         .await
         .map_err(|_| Availability::SessionUnavailable)?;
-        let kde = logind.as_ref().is_some_and(|login| login.kde)
-            || compositor.as_ref().is_some_and(|c| c.kde);
-        let login_watch = async {
-            match logind {
-                Some(login) => login.watch().await,
-                None => future::pending().await,
-            }
-        };
-        let compositor_watch = async {
-            match compositor {
-                Some(c) => c.watch().await,
-                None => future::pending().await,
-            }
-        };
-        let preferred = if kde {
+        let preferred = if logind.kde || kwin.owner.is_some() {
             "CTRL+SHIFT+F9"
         } else {
             "CTRL+ALT+Pause"
         };
         let registration =
             register_and_listen(worker, generation, &connection, &owner, preferred, attempt);
-        let result = future::or(login_watch, future::or(compositor_watch, registration)).await;
-        if !attempt.requested
-            && matches!(result, Err(Availability::Denied | Availability::Cancelled))
-        {
-            attempt.refused = true;
-        }
-        result
+        let monitor = future::or(logind.watch(), future::or(kwin.watch(), mutter.watch()));
+        future::or(monitor, registration).await
     };
     let result = future::or(owner_changed(&mut changes, PORTAL, Some(&owner)), run).await;
     if result.is_ok() {
@@ -421,7 +420,7 @@ fn token() -> Result<String, Availability> {
 struct Binding {
     published: bool,
     revision: u64,
-    changed: Option<bool>,
+    changed: Option<String>,
     pressed_during_setup: bool,
 }
 
@@ -460,9 +459,10 @@ impl Session<'_> {
             Event::Pressed => self.binding.pressed_during_setup = true,
             Event::Bound(bound) => {
                 self.binding.revision += 1;
-                self.binding.changed = Some(bound);
+                let available = bound.is_some();
+                self.binding.changed = bound;
                 if self.binding.published {
-                    self.apply(bound)?;
+                    self.apply(available)?;
                 }
             }
             Event::Ignored => {}
@@ -536,7 +536,7 @@ impl Session<'_> {
         &mut self,
         connection: &Connection,
         budget: Duration,
-    ) -> Result<bool, Availability> {
+    ) -> Result<Option<String>, Availability> {
         timeout(budget, async {
             loop {
                 let before = self.binding.revision;
@@ -555,48 +555,53 @@ impl Session<'_> {
                         ),
                     )
                     .await?;
-                let bound = result_binding(values)?;
-                if self.binding.agrees(before, bound) {
-                    return Ok(bound);
+                let current = result_trigger(values)?;
+                if self.binding.agrees(before, current.as_deref()) {
+                    return Ok(current);
                 }
             }
         })
         .await
     }
 
+    async fn wait_for_refresh(&mut self) -> Result<(), Availability> {
+        let wake = std::time::Instant::now() + HEARTBEAT;
+        while let Some(msg) = future::or(
+            async {
+                Timer::at(wake).await;
+                Ok(None)
+            },
+            async { next(&mut self.signals).await.map(Some) },
+        )
+        .await?
+        {
+            self.dispatch(&msg)?;
+        }
+        Ok(())
+    }
+
     async fn monitor(&mut self, connection: &Connection) -> Result<(), Availability> {
         loop {
-            let wake = std::time::Instant::now() + HEARTBEAT;
-            while let Some(msg) = future::or(
-                async {
-                    Timer::at(wake).await;
-                    Ok(None)
-                },
-                async { next(&mut self.signals).await.map(Some) },
-            )
-            .await?
-            {
-                self.dispatch(&msg)?;
-            }
+            self.wait_for_refresh().await?;
             // ListShortcuts reaches the backend for this session, unlike a ping of the frontend.
             let bound = self.list(connection, Duration::from_millis(1100)).await?;
-            self.apply(bound)?;
+            self.apply(bound.is_some())?;
         }
     }
 }
 
 impl Binding {
-    fn agrees(&self, before: u64, result: bool) -> bool {
-        self.revision == before || self.changed == Some(result)
+    fn agrees(&self, before: u64, result: Option<&str>) -> bool {
+        self.revision == before || self.changed.as_deref() == result
     }
 }
 
-fn result_binding(mut result: Properties) -> Result<bool, Availability> {
+fn result_trigger(mut result: Properties) -> Result<Option<String>, Availability> {
     let shortcuts = result
         .remove("shortcuts")
         .and_then(|value| Shortcuts::try_from(value).ok())
         .ok_or(Availability::Failed)?;
-    Ok(has_binding(&shortcuts))
+    Ok(shortcut_trigger(&shortcuts).map(str::to_owned))
 }
 fn event(owner: &str, handle: &OwnedObjectPath, message: &Message) -> Result<Event, Availability> {
     if signal(message, owner, handle.as_str(), SESSION, "Closed") {
@@ -617,7 +622,9 @@ fn event(owner: &str, handle: &OwnedObjectPath, message: &Message) -> Result<Eve
             .deserialize::<(OwnedObjectPath, Shortcuts)>()
             .map_err(|_| Availability::Failed)?;
         if &session == handle {
-            return Ok(Event::Bound(has_binding(&shortcuts)));
+            return Ok(Event::Bound(
+                shortcut_trigger(&shortcuts).map(str::to_owned),
+            ));
         }
     }
     Ok(Event::Ignored)
@@ -626,19 +633,38 @@ fn event(owner: &str, handle: &OwnedObjectPath, message: &Message) -> Result<Eve
 #[derive(Debug, PartialEq, Eq)]
 enum Event {
     Pressed,
-    Bound(bool),
+    Bound(Option<String>),
     Ignored,
 }
 
-fn has_binding(shortcuts: &Shortcuts) -> bool {
-    // trigger_description is localized display text. It can also describe a user-chosen chord.
+fn shortcut_trigger(shortcuts: &Shortcuts) -> Option<&str> {
     let mut ours = shortcuts.iter().filter(|(id, _)| id == SHORTCUT);
-    ours.next().is_some_and(|(_, properties)| {
-        properties
-            .get("trigger_description")
-            .and_then(|value| <&str>::try_from(value).ok())
-            .is_some_and(|name| !name.trim().is_empty())
-    }) && ours.next().is_none()
+    let trigger = ours
+        .next()?
+        .1
+        .get("trigger_description")
+        .and_then(|value| <&str>::try_from(value).ok())?
+        .trim();
+    (!trigger.is_empty() && ours.next().is_none()).then_some(trigger)
+}
+
+async fn bind_session<T>(
+    refusal: &mut Option<Refusal>,
+    saved: Option<String>,
+    request: impl Future<Output = Result<T, Availability>>,
+) -> Result<T, Availability> {
+    let outcome = request.await;
+    match &outcome {
+        Err(reason @ (Availability::Cancelled | Availability::Denied)) => {
+            *refusal = Some(Refusal {
+                reason: *reason,
+                previous: saved,
+            });
+        }
+        Ok(_) => *refusal = None,
+        Err(_) => {}
+    }
+    outcome
 }
 
 async fn register_and_listen(
@@ -719,47 +745,88 @@ async fn register_and_listen(
     {
         return Err(Availability::Failed);
     }
-    let mut bound = session.list(connection, RPC_BUDGET).await?;
-    if bound {
-        attempt.requested = true;
-    } else if !attempt.requested {
-        attempt.requested = true;
-        worker.publish(generation, Availability::Pending)?;
-        let bind_token = token()?;
-        let options = HashMap::from([("handle_token", Value::from(bind_token.as_str()))]);
-        let shortcuts = [(
-            SHORTCUT,
-            HashMap::from([
-                ("description", Value::from("DeskWeave Studio · 全局急停")),
-                ("preferred_trigger", Value::from(preferred)),
-            ]),
-        )];
-        let args = (session.handle.clone(), shortcuts.as_slice(), "", &options);
-        let before = session.binding.revision;
-        let values = match session
-            .response(
-                &bind_token,
-                connection.call_method(Some(owner), DESKTOP, Some(GLOBAL), "BindShortcuts", &args),
-            )
-            .await
-        {
-            Err(reason @ (Availability::Cancelled | Availability::Denied)) => {
-                attempt.refused = true;
-                return Err(reason);
-            }
-            result => result?,
-        };
-        bound = result_binding(values)?;
-        if !session.binding.agrees(before, bound) {
-            bound = session.list(connection, RPC_BUDGET).await?;
-        }
+    let mut saved = session.list(connection, RPC_BUDGET).await?;
+    // Before Bind these are stored preferences from older sessions. A cancelled binding may
+    // be reconsidered when the user changes those preferences in the desktop settings.
+    while let Some(reason) = attempt
+        .refusal
+        .as_mut()
+        .and_then(|r| r.wait_reason(saved.as_deref()))
+    {
+        worker.publish(generation, reason)?;
+        session.wait_for_refresh().await?;
+        saved = session.list(connection, RPC_BUDGET).await?;
     }
-    session.apply(bound)?;
+    session.binding.pressed_during_setup = false;
+    worker.publish(generation, Availability::Pending)?;
+    let bind_token = token()?;
+    let options = HashMap::from([("handle_token", Value::from(bind_token.as_str()))]);
+    let shortcuts = [(
+        SHORTCUT,
+        HashMap::from([
+            ("description", Value::from("DeskWeave Studio · 全局急停")),
+            ("preferred_trigger", Value::from(preferred)),
+        ]),
+    )];
+    let args = (session.handle.clone(), shortcuts.as_slice(), "", &options);
+    let before = session.binding.revision;
+    // Bind exactly once on this session even for saved preferences: this attaches activation
+    // delivery (GNOME) and lets the desktop retain its existing user-selected trigger (KDE).
+    let values = bind_session(
+        &mut attempt.refusal,
+        saved,
+        session.response(
+            &bind_token,
+            connection.call_method(Some(owner), DESKTOP, Some(GLOBAL), "BindShortcuts", &args),
+        ),
+    )
+    .await?;
+    let mut bound = result_trigger(values)?;
+    if !session.binding.agrees(before, bound.as_deref()) {
+        bound = session.list(connection, RPC_BUDGET).await?;
+    }
+    session.apply(bound.is_some())?;
     session.monitor(connection).await
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_compositor_and_contradictory_display_peer_are_distinct() {
+        assert_eq!(verified_owner(None, 12), Ok(None));
+        assert_eq!(
+            verified_owner(Some((":1.9".into(), 12)), 12),
+            Ok(Some(":1.9".into()))
+        );
+        assert_eq!(
+            verified_owner(Some((":1.9".into(), 18)), 12),
+            Err(Availability::SessionUnavailable)
+        );
+    }
+
+    #[test]
+    fn each_new_session_submits_one_bind_even_with_saved_preferences_or_after_interruption() {
+        async_io::block_on(async {
+            let mut refusal = None;
+            let mut called = Vec::new();
+            for (id, saved, result) in [
+                (1, None, Ok(())),
+                (2, Some("F10"), Ok(())),
+                (3, Some("F10"), Err(Availability::SessionUnavailable)),
+                (4, Some("F10"), Ok(())),
+            ] {
+                let response = bind_session(&mut refusal, saved.map(str::to_owned), async {
+                    called.push(id);
+                    result
+                })
+                .await;
+                assert_eq!(response, result);
+                assert!(refusal.is_none());
+            }
+            assert_eq!(called, [1, 2, 3, 4]);
+        });
+    }
 
     #[test]
     fn address_guid_is_pinned_to_the_authenticated_bus() {
@@ -780,17 +847,37 @@ mod tests {
 
     #[test]
     fn a_withdrawal_or_restoration_conflicting_with_a_list_requires_another_read() {
-        for latest in [false, true] {
+        for (latest, stale) in [
+            (None, Some("F9")),
+            (Some("F9"), None),
+            (Some("F10"), Some("F9")),
+        ] {
             let binding = Binding {
                 published: true,
                 revision: 7,
-                changed: Some(latest),
+                changed: latest.map(str::to_owned),
                 ..Default::default()
             };
-            assert!(!binding.agrees(6, !latest));
+            assert!(!binding.agrees(6, stale));
             assert!(binding.agrees(6, latest));
-            assert!(binding.agrees(7, !latest));
+            assert!(binding.agrees(7, stale));
         }
+    }
+
+    #[test]
+    fn refusal_waits_for_a_configuration_change_without_reopening_the_dialog() {
+        let mut refused = Refusal {
+            reason: Availability::Cancelled,
+            previous: Some("F10".into()),
+        };
+        assert_eq!(
+            refused.wait_reason(Some("F10")),
+            Some(Availability::Cancelled)
+        );
+        assert_eq!(refused.wait_reason(Some("F9")), None);
+        assert_eq!(refused.wait_reason(None), Some(Availability::Cancelled));
+        assert_eq!(refused.wait_reason(None), Some(Availability::Cancelled));
+        assert_eq!(refused.wait_reason(Some("F10")), None);
     }
 
     fn session(name: &'static str) -> OwnedObjectPath {
@@ -875,14 +962,14 @@ mod tests {
                 .unwrap();
             event(owner, &ours, &message)
         };
-        assert_eq!(changed(&ours, vec![]), Ok(Event::Bound(false)));
+        assert_eq!(changed(&ours, vec![]), Ok(Event::Bound(None)));
         assert_eq!(
             changed(&ours, vec![(SHORTCUT.into(), property(" "))]),
-            Ok(Event::Bound(false))
+            Ok(Event::Bound(None))
         );
         assert_eq!(
             changed(&ours, vec![("other".into(), property("Ctrl+B"))]),
-            Ok(Event::Bound(false))
+            Ok(Event::Bound(None))
         );
         assert_eq!(
             changed(
@@ -892,11 +979,11 @@ mod tests {
                     (SHORTCUT.into(), property("Ctrl+B"))
                 ]
             ),
-            Ok(Event::Bound(false))
+            Ok(Event::Bound(None))
         );
         assert_eq!(
             changed(&ours, vec![(SHORTCUT.into(), property("Strg+Ä"))]),
-            Ok(Event::Bound(true))
+            Ok(Event::Bound(Some("Strg+Ä".into())))
         );
         assert_eq!(changed(&session("other"), vec![]), Ok(Event::Ignored));
         for (sender, handle, expected) in [

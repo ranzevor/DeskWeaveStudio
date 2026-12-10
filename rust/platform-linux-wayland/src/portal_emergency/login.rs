@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::Path;
 use std::time::Duration;
 
 use async_io::Timer;
@@ -9,8 +8,8 @@ use zbus::message::Type;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 use zbus::{Connection, MatchRule, Message, MessageStream};
 
+use super::Availability;
 use super::bus::{name_owner, next, owner_changed, owner_watch, reply, signal, timeout};
-use super::{Availability, Target, Worker};
 
 const LOGIN: &str = "org.freedesktop.login1";
 const MANAGER: &str = "org.freedesktop.login1.Manager";
@@ -30,7 +29,8 @@ pub(super) struct Login {
     path: OwnedObjectPath,
     id: String,
     pub(super) kde: bool,
-    members: Vec<(u32, OwnedObjectPath)>,
+    members: [(u32, Option<OwnedObjectPath>); 3],
+    audit: Option<AuditLogin>,
 }
 
 fn string<'a>(fields: &'a Fields, key: &str) -> Option<&'a str> {
@@ -125,12 +125,12 @@ async fn sessions(bus: &Connection, owner: &str) -> Result<Sessions, Availabilit
 async fn has_other_graphical(
     bus: &Connection,
     owner: &str,
-    own: Option<&OwnedObjectPath>,
+    own: &OwnedObjectPath,
 ) -> Result<bool, Availability> {
     let uid = geteuid().as_raw();
     for (_, other_uid, _, _, path) in sessions(bus, owner).await? {
         if other_uid == uid
-            && Some(&path) != own
+            && &path != own
             && competing_graphical(&fields(bus, owner, &path).await?)?
         {
             return Ok(true);
@@ -140,10 +140,10 @@ async fn has_other_graphical(
 }
 
 fn competing_graphical(other: &Fields) -> Result<bool, Availability> {
-    Ok(
-        boolean(other, "Active").ok_or(Availability::SessionUnavailable)?
-            && graphical(string(other, "Type").ok_or(Availability::SessionUnavailable)?),
-    )
+    // An inactive graphical login may still own the user-wide portal or compositor.
+    Ok(graphical(
+        string(other, "Type").ok_or(Availability::SessionUnavailable)?,
+    ))
 }
 
 fn session_uid(fields: &Fields) -> Result<u32, Availability> {
@@ -155,21 +155,84 @@ fn session_uid(fields: &Fields) -> Result<u32, Availability> {
         .ok_or(Availability::SessionUnavailable)
 }
 
-fn system_managed(target: &Target, worker: &Worker) -> bool {
-    target.login_id.is_some()
-        || worker.login_id.get().is_some()
-        || Path::new("/run/systemd/seats").is_dir()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AuditLogin {
+    uid: u32,
+    session: u32,
+}
+
+impl AuditLogin {
+    fn read() -> Option<Self> {
+        Self::parse(
+            &std::fs::read_to_string("/proc/self/loginuid").ok()?,
+            &std::fs::read_to_string("/proc/self/sessionid").ok()?,
+            geteuid().as_raw(),
+        )
+    }
+
+    fn parse(login_uid: &str, session_id: &str, current_uid: u32) -> Option<Self> {
+        let uid = login_uid.trim().parse().ok()?;
+        let session = session_id.trim().parse().ok()?;
+        (uid == current_uid && uid != u32::MAX && session != u32::MAX)
+            .then_some(Self { uid, session })
+    }
+
+    fn matches(&self, own: &Fields) -> bool {
+        session_uid(own).ok() == Some(self.uid)
+            && own.get("Audit").and_then(|value| u32::try_from(value).ok()) == Some(self.session)
+    }
+}
+
+fn unique_audited_login(
+    audit: AuditLogin,
+    same_compositor: bool,
+    candidates: &[(OwnedObjectPath, Fields)],
+) -> Result<OwnedObjectPath, Availability> {
+    let [(path, own)] = candidates else {
+        return Err(Availability::SessionUnavailable);
+    };
+    if !same_compositor
+        || !audit.matches(own)
+        || !active_unlocked(own)
+        || !string(own, "Type").is_some_and(graphical)
+    {
+        return Err(Availability::SessionUnavailable);
+    }
+    Ok(path.clone())
+}
+
+async fn audited_path(
+    bus: &Connection,
+    owner: &str,
+    same_compositor: bool,
+) -> Result<(OwnedObjectPath, AuditLogin), Availability> {
+    let audit = AuditLogin::read().ok_or(Availability::SessionUnavailable)?;
+    if !same_compositor {
+        return Err(Availability::SessionUnavailable);
+    }
+    let mut candidates = Vec::new();
+    for (_, uid, _, _, path) in sessions(bus, owner).await? {
+        if uid == audit.uid {
+            let own = fields(bus, owner, &path).await?;
+            if competing_graphical(&own)? {
+                candidates.push((path, own));
+            }
+        }
+    }
+    Ok((
+        unique_audited_login(audit, same_compositor, &candidates)?,
+        audit,
+    ))
 }
 
 impl Login {
     pub(super) async fn open(
-        worker: &Worker,
-        target: &Target,
+        bound_login: &std::sync::OnceLock<String>,
+        session_hint: Option<&str>,
         display_pid: u32,
         portal_pid: u32,
         same_compositor: bool,
-    ) -> Result<Option<Self>, Availability> {
-        let managed = system_managed(target, worker);
+    ) -> Result<Self, Availability> {
         let system = async {
             let bus = zbus::connection::Builder::address("unix:path=/run/dbus/system_bus_socket")
                 .map_err(|_| Availability::SessionUnavailable)?
@@ -181,11 +244,31 @@ impl Login {
             let owner = name_owner(&bus, LOGIN).await?;
             Ok((bus, names, owner))
         };
-        let (bus, names, owner) = match timeout(CHECK, system).await {
-            Ok(parts) => parts,
-            Err(_) if !managed && same_compositor => return Ok(None),
-            Err(_) => return Err(Availability::SessionUnavailable),
-        };
+        Self::open_on(
+            bound_login,
+            session_hint,
+            display_pid,
+            portal_pid,
+            same_compositor,
+            system,
+        )
+        .await
+    }
+
+    async fn open_on(
+        bound_login: &std::sync::OnceLock<String>,
+        session_hint: Option<&str>,
+        display_pid: u32,
+        portal_pid: u32,
+        same_compositor: bool,
+        system: impl std::future::Future<
+            Output = Result<(Connection, MessageStream, String), Availability>,
+        >,
+    ) -> Result<Self, Availability> {
+        // An identified compositor cannot supply logind's lock notifications.
+        let (bus, names, owner) = timeout(CHECK, system)
+            .await
+            .map_err(|_| Availability::SessionUnavailable)?;
         let rules = MatchRule::builder()
             .msg_type(Type::Signal)
             .sender(owner.as_str())
@@ -199,26 +282,21 @@ impl Login {
         let agent = session_for_pid(&bus, &owner, std::process::id()).await?;
         let compositor = session_for_pid(&bus, &owner, display_pid).await?;
         let portal = session_for_pid(&bus, &owner, portal_pid).await?;
-        let members: Vec<_> = [
-            (std::process::id(), &agent),
-            (display_pid, &compositor),
-            (portal_pid, &portal),
-        ]
-        .into_iter()
-        .filter_map(|(pid, path)| path.clone().map(|path| (pid, path)))
-        .collect();
-        let Some(path) = agent.as_ref().or(compositor.as_ref()).cloned() else {
-            if target.login_id.is_none()
-                && worker.login_id.get().is_none()
-                && same_compositor
-                && portal.is_none()
-                && !has_other_graphical(&bus, &owner, None).await?
-            {
-                return Ok(None);
-            }
-            return Err(Availability::SessionUnavailable);
+        let members = [
+            (std::process::id(), agent.clone()),
+            (display_pid, compositor.clone()),
+            (portal_pid, portal.clone()),
+        ];
+        let (path, audit) = if let Some(path) = agent.as_ref().or(compositor.as_ref()) {
+            (path.clone(), None)
+        } else {
+            let (path, audit) = audited_path(&bus, &owner, same_compositor).await?;
+            (path, Some(audit))
         };
-        if !members.iter().all(|(_, membership)| *membership == path) {
+        if members
+            .iter()
+            .any(|(_, membership)| membership.as_ref().is_some_and(|known| known != &path))
+        {
             return Err(Availability::SessionUnavailable);
         }
         let own = fields(&bus, &owner, &path).await?;
@@ -226,12 +304,9 @@ impl Login {
             .ok_or(Availability::SessionUnavailable)?
             .to_owned();
         if session_uid(&own)? != geteuid().as_raw()
-            || target
-                .login_id
-                .as_ref()
-                .is_some_and(|expected| *expected != id)
-            || worker.login_id.get_or_init(|| id.clone()) != &id
+            || session_hint.is_some_and(|expected| expected != id)
             || !active_unlocked(&own)
+            || bound_login.get_or_init(|| id.clone()) != &id
         {
             return Err(Availability::SessionUnavailable);
         }
@@ -253,6 +328,7 @@ impl Login {
             id,
             kde,
             members,
+            audit,
         };
         login.check().await?;
         // Account for changes that were already queued during the initial property reads.
@@ -261,27 +337,31 @@ impl Login {
                 login.check().await?;
             }
         }
-        Ok(Some(login))
+        Ok(login)
     }
 
     async fn check(&self) -> Result<(), Availability> {
         let own = fields(&self.bus, &self.owner, &self.path).await?;
         if !active_unlocked(&own)
+            || self
+                .audit
+                .is_some_and(|audit| !audit.matches(&own) || AuditLogin::read() != Some(audit))
             || string(&own, "Id") != Some(&self.id)
             || session_uid(&own)? != geteuid().as_raw()
         {
             return Err(Availability::SessionUnavailable);
         }
-        for (pid, expected) in &self.members {
-            if session_for_pid(&self.bus, &self.owner, *pid)
-                .await?
+        for (pid, original) in &self.members {
+            let membership = session_for_pid(&self.bus, &self.owner, *pid).await?;
+            if membership
                 .as_ref()
-                != Some(expected)
+                .is_some_and(|current| current != &self.path)
+                || (original.is_some() && membership.is_none())
             {
                 return Err(Availability::SessionUnavailable);
             }
         }
-        if has_other_graphical(&self.bus, &self.owner, Some(&self.path)).await? {
+        if has_other_graphical(&self.bus, &self.owner, &self.path).await? {
             return Err(Availability::SessionUnavailable);
         }
         Ok(())
@@ -289,7 +369,6 @@ impl Login {
 
     async fn changed(&self, msg: &Message) -> Result<bool, Availability> {
         let update = activity(&self.owner, &self.path, &self.id, msg)?;
-        let activated = matches!(&update, Change::Activated(_));
         match update {
             Change::Ignore => Ok(false),
             Change::Refresh => Ok(true),
@@ -298,8 +377,6 @@ impl Login {
                 let foreign = fields(&self.bus, &self.owner, &path).await?;
                 if session_uid(&foreign)? == geteuid().as_raw()
                     && graphical(string(&foreign, "Type").ok_or(Availability::SessionUnavailable)?)
-                    && (activated
-                        || boolean(&foreign, "Active").ok_or(Availability::SessionUnavailable)?)
                 {
                     return Err(Availability::SessionUnavailable);
                 }
@@ -459,11 +536,58 @@ mod tests {
         );
         assert_eq!(
             competing_graphical(&properties(false, false, "wayland")),
-            Ok(false)
+            Ok(true)
         );
         assert!(!active_unlocked(&Fields::new()));
         assert!(kde_desktop("KDE:Plasma"));
         assert!(!kde_desktop("GNOME"));
+    }
+
+    #[test]
+    fn audited_user_service_needs_a_unique_matching_graphical_login_and_kernel_identity() {
+        let audit = AuditLogin::parse("1000\n", "19\n", 1000).unwrap();
+        assert_eq!(AuditLogin::parse("1001", "19", 1000), None);
+        assert_eq!(AuditLogin::parse("1000", "4294967295", 1000), None);
+        let session = OwnedObjectPath::try_from("/org/freedesktop/login1/session/c1").unwrap();
+        let candidate = |audit_id: u32, active: bool| {
+            let mut values = properties(active, false, "wayland");
+            values.insert("Audit".into(), OwnedValue::from(audit_id));
+            let user = OwnedObjectPath::try_from("/org/freedesktop/login1/user/_1000").unwrap();
+            values.insert(
+                "User".into(),
+                Value::from((1000_u32, user)).try_into_owned().unwrap(),
+            );
+            (session.clone(), values)
+        };
+        assert_eq!(
+            unique_audited_login(audit, true, &[candidate(19, true)]),
+            Ok(session.clone())
+        );
+        for (same, rows) in [
+            (false, vec![candidate(19, true)]),
+            (true, vec![candidate(20, true)]),
+            (true, vec![candidate(19, false)]),
+            (true, vec![candidate(19, true), candidate(20, false)]),
+        ] {
+            assert_eq!(
+                unique_audited_login(audit, same, &rows),
+                Err(Availability::SessionUnavailable)
+            );
+        }
+    }
+
+    #[test]
+    fn matching_compositor_without_a_lock_observer_is_unavailable() {
+        let failed = async { Err(Availability::Failed) };
+        let result = async_io::block_on(Login::open_on(
+            &std::sync::OnceLock::new(),
+            None,
+            100,
+            101,
+            true,
+            failed,
+        ));
+        assert!(matches!(result, Err(Availability::SessionUnavailable)));
     }
 
     #[test]

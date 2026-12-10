@@ -683,71 +683,105 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                     self.assertIn("X11 会话授权失败", str(blocked.exception))
                 self.assertEqual(process.wait(timeout=5), 0)
 
+    def _check_portal_initial_failure(self, client, change, mode, state, reason, message):
+        def try_lease():
+            with self.assertRaises(DeskWeaveError) as blocked:
+                client.lease_acquire("unavailable", ["unbound-native-target"], wait_ms=0)
+            self.assertEqual(blocked.exception.code, "RESOURCE_DENIED")
+            return str(blocked.exception)
+
+        self._wait_for_hotkey_test(
+            lambda: self._native_shortcut_status(client),
+            lambda feature: (feature["state"], feature["reason"]) == (state, reason),
+        )
+        self._wait_for_hotkey_test(try_lease, lambda text: message in text)
+        if mode == "temporary":
+            # Repair the same backend without an external grant or a new bus owner.
+            change("repair")
+        else:
+            first = change("stats")
+            self.assertEqual(first["binds"], 1)
+            observed = self._wait_for_hotkey_test(
+                lambda: change("stats"), lambda stats: stats["lists"] >= first["lists"] + 2
+            )
+            self.assertEqual(observed["binds"], 1)
+            expected = "Ctrl+Alt+F9" if mode == "cancel-saved" else None
+            self.assertEqual(observed["trigger"], expected)
+            change("grant")
+
+        self._hotkey_ready(client, "linux-wayland-portal")
+        restored = change("stats")
+        self.assertTrue(restored["bound"])
+        if mode in ("cancel", "cancel-saved", "not-allowed", "access-denied"):
+            self.assertEqual(restored["binds"], 2)
+            self.assertGreaterEqual(restored["sessions"], 2)
+        if mode != "temporary":
+            self.assertEqual(restored["trigger"], "Alt+F10")
+        before = client.emergency_status()
+        self.assertEqual(before["state"], "armed")
+        lease = self._hotkey_lease(client)
+        change("activate")
+        self._assert_emergency_lease(client, lease, before["generation"])
+
     @unittest.skipUnless(_WAYLAND_HOTKEY_TEST, "此回归使用私有 D-Bus 和 Portal 故障夹具。")
     def test_wayland_portal_denial_and_empty_binding_keep_lease_closed(self):
         from tests.engine.wayland_hotkey_fixture import fault_portal, private_bus
 
-        with private_bus(self.root) as bus, ExitStack() as clients:
-            with fault_portal(bus, "deny") as change:
-                client = clients.enter_context(self._start_native_hotkey_agent("portal-denied"))
-                change("wait-bound")
-                denied = self._wait_for_hotkey_test(
-                    lambda: self._native_shortcut_status(client),
-                    lambda state: state["state"] == "permissionRequired",
-                )
-                self.assertEqual(denied["reason"], "PERMISSION_MISSING")
-
-                def try_lease():
-                    with self.assertRaises(DeskWeaveError) as blocked:
-                        client.lease_acquire("denied", ["unbound-native-target"], wait_ms=0)
-                    return blocked.exception
-
-                blocked = self._wait_for_hotkey_test(try_lease, lambda exc: "已取消" in str(exc))
-                self.assertEqual(blocked.code, "RESOURCE_DENIED")
-            with fault_portal(bus, "empty") as change:
-                change("wait-bound")
-                unavailable = self._wait_for_hotkey_test(
-                    lambda: self._native_shortcut_status(client),
-                    lambda state: state["state"] == "denied",
-                )
-                self.assertEqual(unavailable["reason"], "PERMISSION_DENIED")
-                with self.assertRaises(DeskWeaveError) as blocked:
-                    client.lease_acquire("unbound", ["unbound-native-target"], wait_ms=0)
-                self.assertEqual(blocked.exception.code, "RESOURCE_DENIED")
-                change("ready")
-                self._hotkey_ready(client, "linux-wayland-portal")
-                self.assertEqual(client.emergency_status()["state"], "armed")
+        for mode, state, reason, message in (
+            ("cancel", "permissionRequired", "PERMISSION_MISSING", "已取消"),
+            ("cancel-saved", "permissionRequired", "PERMISSION_MISSING", "已取消"),
+            ("not-allowed", "denied", "PERMISSION_DENIED", "拒绝"),
+            ("access-denied", "denied", "PERMISSION_DENIED", "拒绝"),
+            ("empty", "denied", "PERMISSION_DENIED", "未绑定"),
+            ("temporary", "denied", "BACKEND_UNAVAILABLE", "未能完成"),
+        ):
+            with (
+                self.subTest(mode=mode),
+                private_bus(self.root) as bus,
+                fault_portal(bus, mode) as change,
+            ):
+                with self._start_native_hotkey_agent("portal-permission") as client:
+                    process = client._process
+                    self._check_portal_initial_failure(client, change, mode, state, reason, message)
+                self.assertEqual(process.wait(timeout=5), 0)
 
     @unittest.skipUnless(_WAYLAND_HOTKEY_TEST, "此回归使用私有 D-Bus 和 Portal 故障夹具。")
     def test_wayland_portal_withdrawal_and_session_close_revoke_the_lease(self):
         from tests.engine.wayland_hotkey_fixture import fault_portal, private_bus
 
-        for failure in ("empty", "close"):
+        for failure in ("withdraw", "close", "fail-list"):
             with (
                 self.subTest(failure=failure),
                 private_bus(self.root) as bus,
-                ExitStack() as clients,
+                fault_portal(bus, "ready") as change,
             ):
-                with fault_portal(bus, "ready") as change:
-                    client = clients.enter_context(self._start_native_hotkey_agent("portal-loss"))
+                with self._start_native_hotkey_agent("portal-loss") as client:
+                    process = client._process
                     ready = self._hotkey_ready(client, "linux-wayland-portal")
-                    change("wait-bound")
+                    initial = change("stats")
+                    self.assertTrue(initial["bound"])
                     change("unrelated")
                     before = client.emergency_status()
                     self.assertEqual(before["state"], "armed")
                     lease = self._hotkey_lease(client)
                     change(failure)
                     locked = self._assert_emergency_lease(client, lease, before["generation"])
-                    if failure == "empty":
+                    if failure == "withdraw":
                         lost = client.desktop_capabilities()
                         self.assertGreater(lost["generation"], ready["generation"])
                         self.assertEqual(
                             lost["features"]["control.globalShortcut"]["state"], "denied"
                         )
-                        change("ready")
-                    else:
-                        change("wait-restored")
+                        change("grant")
+                    elif failure == "fail-list":
+                        change("repair")
                     self._hotkey_ready(client, "linux-wayland-portal")
+                    restored = change("stats")
+                    self.assertTrue(restored["bound"])
+                    if failure == "close":
+                        self.assertGreater(restored["sessions"], initial["sessions"])
+                    if restored["sessions"] != initial["sessions"]:
+                        self.assertGreater(restored["binds"], initial["binds"])
                     self.assertEqual(client.emergency_status(), locked)
                     with self.assertRaises(DeskWeaveError) as blocked:
                         client.lease_acquire("restored", [lease[2]], wait_ms=0)
@@ -757,6 +791,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                         client.emergency_status,
                         lambda item, prev=locked["generation"]: item["generation"] == prev + 1,
                     )
+                self.assertEqual(process.wait(timeout=5), 0)
 
     def _confirm_kde_hotkey(self, client):
         from tests.engine import wayland_hotkey_fixture as desktop
