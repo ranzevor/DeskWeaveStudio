@@ -20,6 +20,7 @@ use crate::{
 mod bus;
 mod kwin;
 mod login;
+mod takeover;
 
 /// The process-wide SIGUSR1 handler only claims a retry while a binding refusal is pending.
 pub(super) struct RetryGate(std::sync::atomic::AtomicU8);
@@ -164,6 +165,7 @@ struct State {
     next_probe: u64,
     committed_probe: u64,
     availability: Availability,
+    kwin: Option<takeover::KWinPeer>,
     revision: u64,
     ready_until: Option<Instant>,
     selected: bool,
@@ -212,6 +214,7 @@ impl Shared {
             state.committed_probe = sequence;
             if state.target != target {
                 state.target = target;
+                state.kwin = None;
                 state.target_generation += 1;
                 if state.selected {
                     self.update(&mut state, Availability::SessionUnavailable);
@@ -236,6 +239,44 @@ impl PortalEmergency {
             }),
             probe,
         }
+    }
+
+    pub(super) fn verify_takeover_input_state(
+        &self,
+        facts: &LinuxSessionFacts,
+        probe: &ProbeDeadline,
+    ) -> Result<(), PlatformError> {
+        let changed = || PlatformError::session_unavailable("Wayland 急停会话或桌面端点已变化。");
+        let target = Target::from_facts(facts).ok_or_else(changed)?;
+        let binding = || {
+            let state = self.shared.current();
+            if state.target.as_ref() != Some(&target) {
+                return Err(changed());
+            }
+            state.availability.require_ready()?;
+            Ok((state.target_generation, state.revision, state.kwin))
+        };
+        let before = binding()?;
+        let Some(peer) = before.2 else {
+            return Err(PlatformError::capability_not_implemented(
+                "当前 Wayland Portal 无法核验全桌面键鼠状态和在途释放。",
+            ));
+        };
+        let observation = takeover::any_modifier_pressed(&target.display_path, peer, probe);
+        let after = (self.probe)(probe)?;
+        probe.check()?;
+        if Target::from_facts(&after).as_ref() != Some(&target) || binding()? != before {
+            return Err(changed());
+        }
+        if observation? {
+            return Err(PlatformError::new(
+                "RESOURCE_DENIED",
+                "KWin 报告键盘修饰键仍按下。",
+            ));
+        }
+        Err(PlatformError::capability_not_implemented(
+            "KWin 修饰键读数无法证明键盘和鼠标在同一时刻全部松开，也无法确认在途释放已结束。",
+        ))
     }
 
     pub(super) fn begin_session_probe(&self) -> u64 {
@@ -527,6 +568,12 @@ mod tests {
         assert_eq!(port.snapshot().generation, initially_ready.generation + 1);
         assert_eq!(port.snapshot().state, EmergencyState::Locked);
         assert_eq!(port.observe(stale, &facts(true)), inactive);
+        for observed in [facts(false), facts(true)] {
+            let error = port
+                .verify_takeover_input_state(&observed, &ProbeDeadline::unlimited())
+                .unwrap_err();
+            assert_eq!(error.code, "SESSION_UNAVAILABLE");
+        }
         assert_eq!(
             worker.publish(generation, Availability::Ready),
             Err(Availability::SessionUnavailable)
