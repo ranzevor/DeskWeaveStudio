@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import secrets
+import time
 
 from deskweave.domain.execution_control import (
     validate_emergency_status_result,
@@ -22,8 +24,12 @@ def _window_host_required():
 def read_window_status(host, agent_epoch, timeout, cancel):
     if not host.grant.binding.windows_emergency_window:
         raise _window_host_required()
+    budget = Budget(timeout, Cancellation(cancel, host.control._stopped))
     result = host.control._call(
-        "host.emergency.status", {"agentEpoch": agent_epoch}, timeout=timeout, cancel=cancel
+        "host.emergency.status",
+        {"agentEpoch": agent_epoch, "deadline": budget.deadline},
+        timeout=remaining(budget),
+        cancel=budget.cancel,
     )
     wire.fields(result, ("binding", "status"))
     wire.fields(
@@ -97,6 +103,7 @@ class HostEmergencyWindow(Resource):
                     "binding": self._binding,
                     "windowId": native.window_id,
                     "generation": expected_generation,
+                    "deadline": budget.deadline,
                 },
                 budget,
                 window_reply=reply,
@@ -176,7 +183,26 @@ class _WindowPeer:
 def dispatch_emergency(runtime, state, method, params, budget):
     host, engine = state.host, runtime.authority.engine
     reading = method == "host.emergency.status"
-    wire.fields(params, ("agentEpoch",) if reading else ("binding", "windowId", "generation"))
+    wire.fields(
+        params,
+        ("agentEpoch", "deadline")
+        if reading
+        else ("binding", "windowId", "generation", "deadline"),
+    )
+    if not host.binding.windows_emergency_window:
+        raise _window_host_required()
+    deadline = params["deadline"]
+    if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline <= 0:
+        raise DeskWeaveError("INVALID_ARGUMENT", "窗口操作期限无效。")
+    now = time.monotonic()
+    if host.binding.expires_at <= now:
+        raise _window_host_required()
+    if deadline <= now:
+        raise DeskWeaveError("DEADLINE_EXCEEDED", "窗口操作已超时。")
+    # The complete request has passed the idle frame deadline. Its operation and final
+    # reply now share the caller's same-machine monotonic deadline and host grant.
+    budget.deadline = min(deadline, host.binding.expires_at)
+    budget.cancel = runtime.cancel
 
     def check_host():
         runtime.checked_host(host)

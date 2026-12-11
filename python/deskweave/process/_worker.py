@@ -728,7 +728,7 @@ class ParentExit:
         return False
 
 
-def main(config, engine_files, parent_files, load_desktop_provider):
+def main(config, engine_files, parent_files, load_desktop_provider=None):
     source, sink = sys.stdin.buffer, sys.stdout.buffer
     ready = False
     try:
@@ -864,7 +864,7 @@ def main(config, engine_files, parent_files, load_desktop_provider):
                     for item in engine_install.components
                     if item.path.name == "deskweave_desktop_agent_provider.py"
                 ]
-                if len(providers) != 1:
+                if len(providers) != 1 or load_desktop_provider is None:
                     raise DeskWeaveError(
                         "SESSION_UNAVAILABLE", "窗口确认需要安装清单中唯一的桌面 Agent 权限组件。"
                     )

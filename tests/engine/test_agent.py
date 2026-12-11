@@ -248,13 +248,18 @@ class DesktopAgentTests(unittest.TestCase):
             exchange = first._call_with_budget
 
             def with_changed_envelope(*, changed_method=None, changed_id=False):
-                def call(method, params, budget, validator, *, request_id):
+                def call(method, params, budget, validator, *, request_id, before_submit=None):
                     wire_id = request_id
                     if changed_id:
                         first_digit = "1" if request_id[0] == "0" else "0"
                         wire_id = first_digit + request_id[1:]
                     return exchange(
-                        changed_method or method, params, budget, validator, request_id=wire_id
+                        changed_method or method,
+                        params,
+                        budget,
+                        validator,
+                        request_id=wire_id,
+                        before_submit=before_submit,
                     )
 
                 return patch.object(first, "_call_with_budget", side_effect=call)

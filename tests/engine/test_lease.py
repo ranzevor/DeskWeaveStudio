@@ -1551,17 +1551,22 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
 
         from deskweave.coordination import StartupAuthority, WorkspaceCoordinator, WorkspaceIdentity
         from deskweave.transport.protocol import ConnectionPolicy
+        from tests.engine.desktop_provider.deskweave_desktop_agent_provider import (
+            configure_desktop_agent,
+        )
 
-        with _agent_fixture_mode(self.agent_installation, "--test-emergency-desktop"):
-            observer = self.stack.enter_context(
-                agent.AgentProcess(
-                    self.local,
-                    self.agent_installation,
-                    self.authority,
-                    workspace_id="independent-observer",
-                    idle_grace=0.1,
-                )
+        # Both Engines derive their isolated Agent scope from a resolved workspace,
+        # including when the test runner supplies an 8.3 alias for its temp directory.
+        owner_workspace = Workspace(self.root / "observer-workspace", create=True)
+        self.stack.callback(owner_workspace.close)
+        installation, authority = self.stack.enter_context(
+            configure_desktop_agent(self.local, owner_workspace)
+        )
+        observer = self.stack.enter_context(
+            agent.AgentProcess(
+                self.local, installation, authority, workspace_id=owner_workspace.id, idle_grace=0.1
             )
+        )
         observer.call("emergency.stop", {})
         provider = (
             Path(__file__).parent / "desktop_provider" / "deskweave_desktop_agent_provider.py"
@@ -1622,7 +1627,12 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                 ):
                     host.control._call(
                         "host.emergency.rearm",
-                        {"binding": window._binding, "windowId": window_id, "generation": sample},
+                        {
+                            "binding": window._binding,
+                            "windowId": window_id,
+                            "generation": sample,
+                            "deadline": time.monotonic() + 30,
+                        },
                     )
                 self.assertEqual(invalid.exception.code, "INVALID_ARGUMENT")
             with self.assertRaises(DeskWeaveError) as stale:
@@ -1698,6 +1708,26 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         recovery, observer, coordinator, identity = self._independent_windows_host()
         locked = observer.emergency_status()
         generation = locked["generation"]
+        # Let the caller's own modal-window deadline expire, then use the surviving
+        # authenticated host to verify that the Agent is still locked.
+        expired = self.stack.enter_context(coordinator.open(identity, recovery.grant))
+        native = Mock(window_id="isolated-expiry-window")
+
+        def expire_prompt(_generation, checkpoint):
+            with patch("time.monotonic", return_value=time.monotonic() + 61):
+                checkpoint()
+            self.fail("过期的窗口确认不得继续")
+
+        native.confirm_rearm.side_effect = expire_prompt
+        with (
+            patch("deskweave.engine.emergency._bind_native_window", return_value=native),
+            expired.bind_windows_emergency_window(123) as window,
+            self.assertRaises(DeskWeaveError) as timed_out,
+        ):
+            window.confirm_rearm(generation, timeout=60)
+        self.assertEqual(timed_out.exception.code, "DEADLINE_EXCEEDED")
+        native.confirm_rearm.assert_called_once()
+        self.assertEqual(recovery.emergency_status(agent_epoch=observer.epoch), locked)
         for stage in ("before-submit", "after-submit"):
             with self.subTest(stage=stage):
                 caller = self.stack.enter_context(coordinator.open(identity, recovery.grant))

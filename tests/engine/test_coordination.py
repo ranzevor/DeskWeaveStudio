@@ -843,8 +843,16 @@ class CoordinationCase(unittest.TestCase):
         self.assertNotIn("windowsEmergencyWindow", binding)
         self.assertFalse(HostBinding.from_dict(binding).windows_emergency_window)
         for method, params in (
-            ("host.emergency.status", {"agentEpoch": None}),
-            ("host.emergency.rearm", {"binding": {}, "windowId": "caller-value", "generation": 1}),
+            ("host.emergency.status", {"agentEpoch": None, "deadline": time.monotonic() + 30}),
+            (
+                "host.emergency.rearm",
+                {
+                    "binding": {},
+                    "windowId": "caller-value",
+                    "generation": 1,
+                    "deadline": time.monotonic() + 30,
+                },
+            ),
         ):
             with self.subTest(method=method), self.assertRaises(DeskWeaveError) as denied:
                 session.control._call(method, params)

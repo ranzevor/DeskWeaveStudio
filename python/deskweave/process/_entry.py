@@ -110,6 +110,10 @@ def verified_bytes(path, digest):
     return data
 
 
+def execute_source(module, path, source):
+    exec(compile(source, str(path), "exec", dont_inherit=True), module.__dict__)
+
+
 class VerifiedLoader:
     def __init__(self, original, path, digest):
         self.original, self.path, self.digest = original, path, digest
@@ -121,8 +125,7 @@ class VerifiedLoader:
 
     def exec_module(self, module):
         if isinstance(self.original, importlib.machinery.SourceFileLoader):
-            data = verified_bytes(self.path, self.digest)
-            exec(compile(data, str(self.path), "exec", dont_inherit=True), module.__dict__)
+            execute_source(module, self.path, verified_bytes(self.path, self.digest))
         else:
             verify_file(self.path, self.digest)
             self.original.exec_module(module)
@@ -136,32 +139,37 @@ class VerifiedFinder:
         self.approved = approved
         self.standard_roots = standard_roots
         self.application_roots = application_roots
-        self.desktop_source = None
 
-    def load_desktop_provider(self, source):
-        name = source.path.stem
-        if self.approved.get(source.path) != source.sha256 or name in sys.modules:
+    def load_desktop_provider(self, component):
+        path, name = component.path, component.path.stem
+        if (
+            self.approved.get(path) != component.sha256
+            or name in sys.modules
+            or path.resolve(strict=True) != path
+        ):
             raise ImportError("桌面权限组件与启动清单不匹配。")
-        self.desktop_source = source.path
-        return importlib.import_module(name).configure_desktop_agent
+        source = verified_bytes(path, component.sha256)
+        if path.resolve(strict=True) != path:
+            raise ImportError("桌面权限组件的登记路径已变化。")
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            execute_source(module, path, source)
+            return module.configure_desktop_agent
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
 
     def find_spec(self, fullname, path=None, target=None):
-        provider = self.desktop_source is not None and fullname == self.desktop_source.stem
-        if provider:
-            spec = importlib.util.spec_from_file_location(fullname, self.desktop_source)
-        else:
-            spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
+        spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
         if spec is None:
             return None
         if spec.origin is None:
             raise ImportError("应用命名空间缺少安装入口。")
         origin = Path(spec.origin).resolve()
         application = any(origin.is_relative_to(root) for root in self.application_roots)
-        if (
-            not provider
-            and not application
-            and any(origin.is_relative_to(root) for root in self.standard_roots)
-        ):
+        if not application and any(origin.is_relative_to(root) for root in self.standard_roots):
             return spec
         digest = self.approved.get(origin)
         if digest is None:

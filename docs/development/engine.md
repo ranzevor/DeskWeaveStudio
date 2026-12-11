@@ -55,7 +55,7 @@ with host_session.bind_windows_emergency_window(hwnd) as window:
         result = window.confirm_rearm(locked["generation"], timeout=30)
 ```
 
-窗口绑定固定稳定客户端、授权版本及独立 Engine 到 Agent 的认证连接。Engine 在宿主控制通道上请求核对前台或显示确认框，窗口进程在原 UI 线程应答。登记及兑换的签名和首次写入继续核对窗口与授权。宿主应答兑换帧首次写入的最终核验后，连接中断可能丢失已生效的回执。若收到 `EFFECT_UNCERTAIN`，可用 `window.status()` 查询原 Agent 的实际状态。控制连接中断后，通过重新认证的 `host_session.emergency_status(agent_epoch=original_epoch)` 查询绑定时的 `window.agent_epoch`。
+窗口绑定固定稳定客户端、授权版本及独立 Engine 到 Agent 的认证连接。`confirm_rearm(timeout=...)` 的总时限包括等待宿主控制连接、原生交互与回执；Engine 按同一单调时钟截止点和宿主授权有效期处理请求。Engine 在宿主控制通道上请求核对前台或显示确认框，窗口进程在原 UI 线程应答。登记及兑换的签名和首次写入继续核对窗口与授权。宿主应答兑换帧首次写入的最终核验后，连接中断可能丢失已生效的回执。若收到 `EFFECT_UNCERTAIN`，可用 `window.status()` 查询原 Agent 的实际状态。控制连接中断后，通过重新认证的 `host_session.emergency_status(agent_epoch=original_epoch)` 查询绑定时的 `window.agent_epoch`。
 
 原生对话框显示待解除的代次，默认选择取消。确认仅在此代次已完成清理、无需人工接管时生效。解除成功后 Agent 返回新的就绪代次，新输入须重新申请租约。
 
