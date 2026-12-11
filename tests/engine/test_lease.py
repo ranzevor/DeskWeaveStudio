@@ -2404,6 +2404,33 @@ class HotkeyWaitTests(unittest.TestCase):
     def setUp(self):
         self.wait_for = DesktopLeaseAgentIntegrationTests()._wait_for_hotkey_test
 
+    @unittest.skipUnless(sys.platform == "win32", "此用例检查 Windows 确认框测试夹具。")
+    def test_waits_for_both_rearm_buttons_to_be_ready(self):
+        from tests.engine.windows_input_fixture import _ready_rearm_dialog
+
+        user = Mock()
+        dialog, ok_button, cancel_button = 80, 81, 82
+        stages = iter(
+            (
+                (0, None, None),
+                (cancel_button, ok_button, None),
+                (cancel_button, None, cancel_button),
+                (cancel_button, None, None),
+            )
+        )
+
+        def sample():
+            cancel, hidden, disabled = next(stages)
+            user.GetDlgItem.side_effect = (ok_button, cancel)
+            user.IsWindowVisible.side_effect = lambda button: button != hidden
+            user.IsWindowEnabled.side_effect = lambda button: button != disabled
+            return _ready_rearm_dialog(user, dialog)
+
+        with patch.object(time, "sleep") as sleep:
+            ready = self.wait_for(sample, bool)
+        self.assertEqual(ready, (dialog, {1: ok_button, 2: cancel_button}))
+        self.assertEqual(sleep.call_count, 3)
+
     def test_accepts_match_before_deadline(self):
         with (
             patch.object(time, "monotonic", side_effect=(100, 104.99)),
