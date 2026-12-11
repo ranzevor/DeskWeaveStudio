@@ -102,6 +102,8 @@ KDE Wayland 的 Portal 会话通过已认证的 KWin 查询第 5 版修饰键状
 
 Linux X11 上，`emergency.takeover.complete` 读取当前显示的逻辑键盘和鼠标按钮状态。发现按键或按钮按下时返回 `RESOURCE_DENIED`。键盘与按钮分别取样，两次读数都为空也无法证明它们曾同时松开，或先前提交的释放均已生效。此时返回 `CAPABILITY_NOT_IMPLEMENTED`，保留锁定、原租约和输入段回执。已确认清理成功的普通租约仍按 `emergency.rearm` 解除。
 
+macOS 上，`emergency.takeover.complete` 在活动控制台会话中查询 Quartz 键鼠状态。缺少输入监控授权或观察到按住输入时，返回 `RESOURCE_DENIED` 并说明原因。原生核验期间会话失效时，返回 `SESSION_UNAVAILABLE`。全部查询都读到松开时，仍无法证明所有键鼠曾同时松开且较早的释放已结束，返回 `CAPABILITY_NOT_IMPLEMENTED`。急停代次、原租约和输入段回执继续保留。
+
 Windows 共享桌面上，Agent 观察到键或鼠标按钮仍按住时返回 `RESOURCE_DENIED`。逐键均读到松开时，由于没有同一时刻的全桌面键鼠状态证明，`emergency.takeover.complete` 返回 `CAPABILITY_NOT_IMPLEMENTED`。不确定租约、锁定代次和原输入段回执继续保留。
 
 可信本地宿主在核对窗口、稳定客户端和用户确认后签发登记声明。它通过认证的 Agent 连接取得一次性挑战，在 30 秒内用 `agent.confirmation.register` 提交签名声明。Agent 将确认能力绑定到当前连接、工作空间、Agent epoch、窗口、稳定客户端、急停代次及指定用途。`confirmationGrant` 有效期为 30 秒。兑换时可信本地宿主重新核对发起窗口和客户端，并签发包含同一确认能力及本次请求标识的 `localProof`。Agent 同时检查认证连接、签名和已登记绑定。参见 [Agent Schema](../../contracts/agent.schema.json)、[登记声明](../../examples/control/agent-emergency-confirmation.json)和[接管完成请求](../../examples/control/agent-emergency-takeover-complete.json)。

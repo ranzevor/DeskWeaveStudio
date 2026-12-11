@@ -27,6 +27,11 @@ unsafe extern "C" {
     fn dw_macos_hotkey_close(context: *mut c_void);
 }
 
+pub(super) fn console_is_active() -> bool {
+    // Read the caller's current WindowServer session without using the watcher's cache.
+    (unsafe { dw_macos_hotkey_probe_session() } & SESSION_AVAILABLE) != 0
+}
+
 #[derive(Clone, Copy)]
 struct SessionEvidence {
     started: Instant,

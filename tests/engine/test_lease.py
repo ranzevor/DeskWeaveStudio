@@ -2124,21 +2124,16 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                 if sender.poll() is None:
                     sender.kill()
 
-    @unittest.skipUnless(
-        sys.platform == "darwin"
-        and os.environ.get("DESKWEAVE_MACOS_HOTKEY_TEST") in {"ci", "manual"},
-        "此回归需要专用前台 macOS 测试窗口。",
-    )
-    def test_macos_native_hotkey_stops_lease_from_another_window(self):
+    def _macos_test_window(self, title, instruction):
         import ctypes
         import tkinter
 
         self._require_macos_hotkey_session()
         window = tkinter.Tk()
         self.addCleanup(window.destroy)
-        window.title("DeskWeave 急停测试")
+        window.title(title)
         window.geometry("390x110")
-        text = tkinter.StringVar(value="请将此窗口置于前台以验证 macOS 急停")
+        text = tkinter.StringVar(value=instruction)
         tkinter.Label(window, textvariable=text).pack(expand=True)
         window.update()
         window.lift()
@@ -2168,6 +2163,17 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
 
         self._wait_for_hotkey_test(foreground_pid, lambda pid: pid == os.getpid(), timeout=40)
 
+        return window, text, foreground_pid
+
+    @unittest.skipUnless(
+        sys.platform == "darwin"
+        and os.environ.get("DESKWEAVE_MACOS_HOTKEY_TEST") in {"ci", "manual"},
+        "此回归需要专用前台 macOS 测试窗口。",
+    )
+    def test_macos_native_hotkey_stops_lease_from_another_window(self):
+        window, text, foreground_pid = self._macos_test_window(
+            "DeskWeave 急停测试", "请将此窗口置于前台以验证 macOS 急停"
+        )
         with self._start_native_hotkey_agent("macos-hotkey-foreground") as client:
             process = client._process
             self.assertNotEqual(client.pid, os.getpid())
@@ -2239,6 +2245,104 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             self.assertEqual(rejected.exception.code, "RESOURCE_DENIED")
             require_foreground()
         self.assertEqual(process.wait(timeout=5), 0)
+
+    @unittest.skipUnless(
+        sys.platform == "darwin"
+        and os.environ.get("DESKWEAVE_MACOS_TAKEOVER_TEST") in {"ci", "manual"},
+        "此回归需要专用前台 macOS 测试窗口。",
+    )
+    def test_macos_native_takeover_preserves_uncertain_lease(self):
+        from contextlib import nullcontext
+
+        from tests.engine.macos_takeover_fixture import held_quartz_input
+
+        self.authority = agent.AgentAuthority(
+            (self.local,), _SignatureRequest, submit_local_emergency_signature=_SignatureRequest
+        )
+        origin = {"window_id": "macos-takeover-window", "client_id": "macos-takeover-client"}
+        window, prompt, foreground_pid = self._macos_test_window(
+            "DeskWeave 人工接管测试", "请将此窗口置于前台并松开键鼠"
+        )
+        automatic = os.environ["DESKWEAVE_MACOS_TAKEOVER_TEST"] == "ci"
+        with self._start_native_hotkey_agent("macos-takeover") as client:
+            caps = self._hotkey_ready(client, "macos-quartz")
+            armed = client.emergency_status()
+            clean = self._hotkey_lease(client)
+            client.call("emergency.stop", {})
+            locked = self._assert_emergency_lease(client, clean, armed["generation"])
+            generation = locked["generation"]
+            rearm = "emergency.rearm"
+            grant = client.register_emergency_confirmation(rearm, generation, **origin)
+            self.assertEqual(
+                client.redeem_emergency_confirmation(rearm, generation, grant, **origin),
+                {"state": "armed", "generation": generation + 1},
+            )
+
+            segment = "uncertain-macos-down"
+            lease, _, target, operation = self._hotkey_lease(
+                client,
+                grant="test-grant-takeover-uncertain",
+                segment_id=segment,
+                expected="uncertain",
+            )
+            generation = client.call("emergency.stop", {})["generation"]
+            locked = self._wait_for_hotkey_test(
+                client.emergency_status,
+                lambda s: s["state"] == "locked" and s["cleanup"] == "succeeded",
+            )
+            self.assertTrue(locked["requiresManualTakeover"])
+            self.assertEqual(locked["generation"], generation)
+            previous = client.lease_status(lease)
+            payload_hash = compute_segment_payload_hash(target, operation)
+            receipt = client.segment_status(segment, payload_hash)
+            self.assertEqual(previous["state"], "uncertain")
+            self.assertEqual((receipt["state"], receipt["cleanup"]), ("uncertain", "succeeded"))
+
+            def expect_denial(code, reason, marker=None):
+                takeover = "emergency.takeover.complete"
+                grant = client.register_emergency_confirmation(takeover, generation, **origin)
+
+                def observe():
+                    self.assertEqual(foreground_pid(), os.getpid())
+                    with self.assertRaises(DeskWeaveError) as denied:
+                        client.redeem_emergency_confirmation(takeover, generation, grant, **origin)
+                    return denied.exception.code, denied.exception.message
+
+                self._wait_for_hotkey_test(
+                    observe,
+                    lambda e: (
+                        e[0] == code and reason in e[1] and (marker is None or marker.is_set())
+                    ),
+                    timeout=5 if automatic else 25,
+                )
+
+            record_state = caps["features"]["record.keyboard"]["state"]
+            if record_state in {"permissionRequired", "denied"}:
+                expect_denial("RESOURCE_DENIED", "输入监控")
+            with self.subTest(input_monitoring="granted"):
+                if record_state in {"permissionRequired", "denied"}:
+                    self.skipTest("此测试 Agent 缺少输入监控授权，已核对权限拒绝。")
+                self.assertEqual(record_state, "unimplemented")
+                expect_denial("CAPABILITY_NOT_IMPLEMENTED", "同一时刻")
+                for control, event, instruction in (
+                    ("space", "<KeyPress-space>", "请在此窗口按住空格，直到提示松开"),
+                    ("left", "<ButtonPress-1>", "请在此窗口内按住鼠标左键，直到提示松开"),
+                ):
+                    marker = threading.Event()
+                    window.bind(event, lambda _, seen=marker: seen.set(), add="+")
+                    prompt.set(instruction)
+                    self.assertEqual(foreground_pid(), os.getpid())
+                    with held_quartz_input(window, control) if automatic else nullcontext():
+                        expect_denial("RESOURCE_DENIED", "按下", marker)
+                    prompt.set("请松开键鼠")
+                    expect_denial("CAPABILITY_NOT_IMPLEMENTED", "同一时刻")
+            grant = client.register_emergency_confirmation(rearm, generation, **origin)
+            with self.assertRaises(DeskWeaveError) as blocked:
+                client.redeem_emergency_confirmation(rearm, generation, grant, **origin)
+            self.assertEqual(blocked.exception.code, "RESOURCE_DENIED")
+            self.assertEqual(client.emergency_status(), locked)
+            self.assertEqual(client.lease_status(lease), previous)
+            self.assertEqual(client.segment_status(segment, payload_hash), receipt)
 
     def test_cross_process_lease_exclusivity_pause_resume_segment_and_disconnect_release(self):
         engine_a = Engine(Workspace(self.root / "ws-a", create=True))

@@ -12,6 +12,8 @@ use deskweave_platform_api::{
 
 #[cfg(any(target_os = "macos", test))]
 mod emergency;
+#[cfg(any(target_os = "macos", test))]
+mod takeover;
 
 pub const BACKEND_VERSION: &str = "0.1.0";
 const LIVE_SESSION_PROBE_TTL: Duration = Duration::from_millis(50);
@@ -203,11 +205,20 @@ fn probe_macos_graphical_session(probe: &ProbeDeadline) -> Result<bool, Platform
 }
 
 #[cfg(target_os = "macos")]
+fn input_monitoring_granted() -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGPreflightListenEventAccess() -> u8;
+    }
+    // A preflight query never requests TCC permission.
+    unsafe { CGPreflightListenEventAccess() != 0 }
+}
+
+#[cfg(target_os = "macos")]
 fn probe_macos_raw(probe: &ProbeDeadline) -> Result<MacOsRawProbe, PlatformError> {
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGPreflightScreenCaptureAccess() -> u8;
-        fn CGPreflightListenEventAccess() -> u8;
     }
 
     #[link(name = "ApplicationServices", kind = "framework")]
@@ -229,7 +240,7 @@ fn probe_macos_raw(probe: &ProbeDeadline) -> Result<MacOsRawProbe, PlatformError
     probe.check()?;
     let screen_recording = unsafe { CGPreflightScreenCaptureAccess() != 0 };
     probe.check()?;
-    let input_monitoring = unsafe { CGPreflightListenEventAccess() != 0 };
+    let input_monitoring = input_monitoring_granted();
     probe.check()?;
     let accessibility = unsafe { AXIsProcessTrusted() != 0 };
     probe.check()?;
@@ -963,7 +974,14 @@ impl DesktopSession for MacOsBackend {
     }
 
     fn emitter(&self) -> &dyn InputEmitter {
-        &self.ports
+        #[cfg(target_os = "macos")]
+        {
+            self
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            &self.ports
+        }
     }
 
     fn emergency(&self) -> &dyn EmergencyControl {

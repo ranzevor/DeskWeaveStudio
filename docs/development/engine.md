@@ -124,6 +124,14 @@ DESKWEAVE_AGENT_TEST_REQUIRED=1 DESKWEAVE_WAYLAND_HOTKEY_TEST=1 \
   uv run --frozen python tools/test_engine.py -k test_wayland_ tests.engine.test_lease -v
 ```
 
+macOS 人工接管专项使用测试宿主签名和合成租约，核对正常清理后的解除，以及接管被拒绝时的锁定、原租约和输入段回执。CI 在专用前台窗口按测试 Agent 的实际输入监控授权运行。缺少授权时核对权限拒绝，跳过按住输入子用例。已有授权时，Quartz 分别在窗口合成空格和鼠标左键的按住、松开，用例同时核对窗口收到的按下事件和后台 Agent 的回复。在专用交互式 Mac 上，按上方说明签名测试 Agent、授予其输入监控权限并运行下列命令，按窗口提示用实体键鼠操作。
+
+```bash
+DESKWEAVE_MACOS_TAKEOVER_TEST=manual DESKWEAVE_AGENT_TEST_REQUIRED=1 \
+  uv run --frozen python -m unittest \
+  tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_macos_native_takeover_preserves_uncertain_lease -v
+```
+
 在交互式 macOS 桌面构建并按上方说明签名测试 Agent 后，也可以手动运行跨窗口用例。确认 `Ctrl+Alt+F12` 可注册。测试窗口显示按键提示后，将窗口保持在前台并按 Control、Option 和 F12。将顶排用作媒体键的键盘需同时按 Fn 以发送 F12。
 
 ```bash

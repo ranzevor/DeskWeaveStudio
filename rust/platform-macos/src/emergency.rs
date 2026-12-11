@@ -123,6 +123,7 @@ impl Shared {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct MacOsEmergency {
     shared: Arc<Shared>,
 }
@@ -140,6 +141,22 @@ impl MacOsEmergency {
                 }),
             }),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn active_console_revision(&self) -> Result<u64, PlatformError> {
+        if !native::console_is_active() {
+            return Err(PlatformError::session_unavailable(
+                "人工接管核验需要当前已解锁的 macOS 控制台会话。",
+            ));
+        }
+        let status = self.shared.current_status();
+        if status.availability != Availability::Ready {
+            return Err(PlatformError::session_unavailable(
+                "人工接管核验期间 macOS 急停会话已失效。",
+            ));
+        }
+        Ok(status.revision)
     }
 
     pub(super) fn shortcut_status(&self) -> (FeatureStatus, u64) {

@@ -69,6 +69,8 @@ Agent 在 AppKit 主事件循环中独占注册 `Ctrl+Alt+F12`，由独立于本
 
 全局屏幕位置通过各显示区域的实际映射转换，Retina backing pixel 与 Quartz 点分别保存；不硬编码 2×。屏幕采集使用 ScreenCaptureKit，每个输出的帧尺寸、方向与内容区域建立对应映射。镜像显示合并输入区域，采集内容与当前显示代次绑定。
 
+人工接管在核验前后检查当前进程所属的控制台会话、急停注册代次和 Agent 自身的输入监控授权。Quartz 的 `kCGEventSourceStateCombinedSessionState` 汇总当前登录会话内各输入来源的状态。Agent 按需读取虚拟键码和协议支持的五个鼠标按钮，仅返回是否观察到按住输入。各项查询的时刻不同，读数也不能确认较早的释放已生效。[Quartz 会话输入状态](https://developer.apple.com/documentation/coregraphics/cgeventsourcestateid) [Quartz 键鼠查询](https://developer.apple.com/documentation/coregraphics/cgeventsource)
+
 输入监听、辅助功能/事件发送、屏幕录制权限分别检测。可信本地界面提供系统授权入口；拒绝或撤销只关闭受影响能力。event tap 超时被禁用或系统事件源中断时结束该录制分段，重新启用后创建新分段，不能把缺口前后连接成完整笔画。应用升级保持 bundle 身份与签名关系，权限检查以实际持有该权限的进程为准。
 
 ## Linux X11 后端
