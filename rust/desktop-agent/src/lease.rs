@@ -9429,7 +9429,9 @@ fn submit_native_action(
             if err.code == "CAPABILITY_NOT_IMPLEMENTED"
                 && matches!(
                     target_token,
-                    "target-win-takeover-uncertain" | "target-x11-takeover-uncertain"
+                    "target-win-takeover-uncertain"
+                        | "target-x11-takeover-uncertain"
+                        | "target-takeover-uncertain"
                 ) =>
         {
             Ok(SubmissionOutcome::Uncertain)

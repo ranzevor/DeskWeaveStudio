@@ -19,7 +19,7 @@ fn child_of(status: &str, parent: u32, uid: u32) -> bool {
     ppid == Some(parent) && effective == Some(uid)
 }
 
-fn authenticated_read(
+pub(super) fn authenticated_read(
     stream: &UnixStream,
     data: &mut [u8],
     pid: u32,

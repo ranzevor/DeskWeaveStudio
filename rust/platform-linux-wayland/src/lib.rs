@@ -1552,10 +1552,28 @@ impl InputEmitter for LinuxDesktopSession {
     fn verify_takeover_input_state(&self, probe: &ProbeDeadline) -> Result<(), PlatformError> {
         let facts = (self.probe)(probe)?;
         let selection = select_linux_session(&facts);
+        if self.portal_hotkey.get() == Some(&true)
+            && !matches!(
+                selection,
+                SelectedLinuxBackend::WaylandPortal { active: true, .. }
+            )
+        {
+            return Err(PlatformError::session_unavailable(
+                "原 Wayland Portal 急停会话已不再活动。",
+            ));
+        }
         match selection {
-            SelectedLinuxBackend::WaylandPortal { active: true, .. }
-            | SelectedLinuxBackend::WaylandCompositor { active: true } => {
-                return self.ports.verify_takeover_input_state(probe);
+            SelectedLinuxBackend::WaylandPortal { active: true, .. } => {
+                return self
+                    .portal_emergency
+                    .verify_takeover_input_state(&facts, probe);
+            }
+            SelectedLinuxBackend::WaylandCompositor { active: true }
+                if facts.compositor_endpoint.is_some() =>
+            {
+                return Err(PlatformError::capability_not_implemented(
+                    "当前 Wayland 合成器集成未提供一致的键鼠状态与在途释放核验。",
+                ));
             }
             SelectedLinuxBackend::X11 { .. } => {}
             _ => {
@@ -1782,7 +1800,7 @@ mod tests {
             .emitter()
             .verify_takeover_input_state(&probe)
             .unwrap_err();
-        assert_eq!(wayland.code, "CAPABILITY_NOT_IMPLEMENTED");
+        assert_eq!(wayland.code, "SESSION_UNAVAILABLE");
         assert!(!wayland.message.contains("X11"));
         assert_eq!(calls.load(Ordering::Relaxed), 3);
 
@@ -1798,6 +1816,54 @@ mod tests {
                 .code,
             "SESSION_UNAVAILABLE"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn takeover_distinguishes_a_replaced_portal_from_an_initial_compositor_backend() {
+        let facts = Arc::new(Mutex::new(LinuxSessionFacts {
+            xdg_session_type: Some("wayland".into()),
+            wayland_socket_present: true,
+            portal_available: true,
+            ..Default::default()
+        }));
+        let observed = Arc::clone(&facts);
+        let portal = LinuxDesktopSession::with_probe(PlatformArch::X64, move || {
+            observed.lock().unwrap().clone()
+        });
+        portal.emergency().trigger_lock().unwrap();
+        let locked = portal.emergency().snapshot();
+        facts.lock().unwrap().compositor_endpoint = Some(SocketEndpointId {
+            dev: 1,
+            ino: 2,
+            ctime: 3,
+            ctime_nsec: 4,
+        });
+        let deadline = ProbeDeadline::unlimited();
+        assert_eq!(
+            portal
+                .emitter()
+                .verify_takeover_input_state(&deadline)
+                .unwrap_err()
+                .code,
+            "SESSION_UNAVAILABLE"
+        );
+        assert_eq!(portal.emergency().snapshot(), locked);
+
+        let compositor = LinuxDesktopSession::with_probe(PlatformArch::X64, move || {
+            facts.lock().unwrap().clone()
+        });
+        compositor.emergency().trigger_lock().unwrap();
+        let locked = compositor.emergency().snapshot();
+        assert_eq!(
+            compositor
+                .emitter()
+                .verify_takeover_input_state(&deadline)
+                .unwrap_err()
+                .code,
+            "CAPABILITY_NOT_IMPLEMENTED"
+        );
+        assert_eq!(compositor.emergency().snapshot(), locked);
     }
 
     #[test]

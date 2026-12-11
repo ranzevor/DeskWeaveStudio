@@ -393,6 +393,16 @@ pub(super) async fn listen(
         )
         .await
         .map_err(|_| Availability::SessionUnavailable)?;
+        {
+            let mut state = worker.shared.current();
+            if state.target_generation != generation || state.target.as_ref() != Some(&target) {
+                return Err(Availability::SessionUnavailable);
+            }
+            state.kwin = kwin.pid().map(|server| super::takeover::KWinPeer {
+                listener: display_pid,
+                server,
+            });
+        }
         let preferred = if logind.kde || kwin.pid().is_some() {
             "CTRL+SHIFT+F9"
         } else {
