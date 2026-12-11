@@ -973,6 +973,94 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             self._confirm_kde_hotkey(client)
             self._assert_kde_shortcut(client, display, 0xFFC6)  # F9
 
+    @unittest.skipUnless(_WAYLAND_HOTKEY_TEST, "此回归在隔离的 KWin 中加载本地确认组件。")
+    def test_kde_native_rearm_rejects_virtual_input_and_preserves_locked_agent(self):
+        import json
+        from contextlib import closing
+
+        from tests.engine.kde_rearm_fixture import (
+            foreground_window,
+            interact_with_prompt,
+            kwin_plugins,
+        )
+        from tests.engine.wayland_hotkey_fixture import focused_wayland_target, kwin_portal
+
+        claims = []
+
+        def sign_local(claim, budget):
+            claims.append(loads(claim))
+            return _SignatureRequest(claim, budget)
+
+        authority = agent.AgentAuthority(
+            (self.local,), _SignatureRequest, submit_local_emergency_signature=sign_local
+        )
+        plugin = "deskweave_kde_rearm"
+        with (
+            kwin_portal(
+                self.root, via_wrapper=True, rearm_stage=_ROOT / "target/kwin-rearm-stage"
+            ) as display,
+            closing(Engine(Workspace(self.root / "kde-host", create=True))) as engine,
+        ):
+            self.assertIn(plugin, json.loads(kwin_plugins("get-property", "LoadedPlugins"))["data"])
+            with _agent_fixture_mode(self.agent_installation, "--test-native-emergency-hotkey"):
+                client = engine.start_desktop_agent(
+                    self.local,
+                    self.agent_installation,
+                    authority,
+                    idle_grace=0.1,
+                    wayland_backend="portal",
+                )
+            self._confirm_kde_hotkey(client)
+            session = engine.open_session("kde-rearm-test", set(), local=True)
+            with display.connect() as keyboard, focused_wayland_target(keyboard) as marker:
+                marker("a")
+                with self.assertRaises(DeskWeaveError) as foreign:
+                    engine.bind_kde_emergency_window(session)
+                self.assertEqual(foreign.exception.code, "RESOURCE_DENIED")
+            with display.connect() as keyboard, foreground_window("DeskWeave host") as focus_host:
+                armed = client.emergency_status()
+                lease = self._hotkey_lease(client)
+                keyboard.press_keys(0xFFE3, 0xFFE1, 0xFFC6)  # Ctrl+Shift+F9 on the private output.
+                locked = self._assert_emergency_lease(client, lease, armed["generation"])
+                generation = locked["generation"]
+                terminal = client.lease_status(lease[0])
+                with engine.bind_kde_emergency_window(session) as window:
+                    with self.assertRaises(DeskWeaveError) as stale:
+                        window.confirm_rearm(generation - 1)
+                    self.assertEqual(stale.exception.code, "RESOURCE_DENIED")
+
+                    with foreground_window("DeskWeave second window"):
+                        with self.assertRaises(DeskWeaveError) as changed:
+                            window.confirm_rearm(generation)
+                        self.assertEqual(changed.exception.code, "RESOURCE_DENIED")
+                for label, code in (
+                    (None, "RESOURCE_DENIED"),
+                    ("取消", "CANCELLED"),
+                    ("解除急停", "RESOURCE_DENIED"),
+                ):
+                    with self.subTest(button=label):
+                        focus_host()
+                        with (
+                            engine.bind_kde_emergency_window(session) as window,
+                            interact_with_prompt(display, generation, click=label),
+                            self.assertRaises(DeskWeaveError) as denied,
+                        ):
+                            window.confirm_rearm(generation, timeout=20)
+                        self.assertEqual(denied.exception.code, code)
+                        self.assertEqual(client.emergency_status(), locked)
+
+                kwin_plugins("call", "UnloadPlugin", "s", plugin)
+                self.assertNotIn(
+                    plugin, json.loads(kwin_plugins("get-property", "LoadedPlugins"))["data"]
+                )
+                focus_host()
+                with self.assertRaises(DeskWeaveError) as missing:
+                    engine.bind_kde_emergency_window(session)
+                self.assertEqual(missing.exception.code, "CAPABILITY_NOT_IMPLEMENTED")
+                self.assertEqual(client.emergency_status(), locked)
+                self.assertEqual(client.lease_status(lease[0]), terminal)
+                self.assertEqual(claims, [])
+
     @unittest.skipUnless(_WAYLAND_HOTKEY_TEST, "此回归在隔离的 KWin 和 KDE Portal 中核验接管。")
     def test_wayland_takeover_reads_kwin_modifiers_and_preserves_uncertain_lease(self):
         from tests.engine.wayland_hotkey_fixture import focused_wayland_target, kwin_portal

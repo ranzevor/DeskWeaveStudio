@@ -32,9 +32,10 @@ pub use ports::{
     CancelRegistration, CaptureRoi, CaptureSource, CapturedFrame, CleanupOutcome,
     CredentialErrorKind, CredentialStore, DesktopSession, EmergencyControl, EmergencyHotkey,
     EmergencyHotkeyEvent, EmergencyHotkeyListener, EmergencyState, HeldInput, InputClock,
-    InputEmitter, InputRecorder, MonotonicClock, NativeInputAction, ProbeCancel, ProbeDeadline,
-    RecordedBatch, RecordingConfig, RecordingHandle, SubmissionOutcome, TargetBinding,
-    TargetDescriptor, TargetKind, TargetStatus, TargetToken, UnimplementedPorts, roi_inside_bounds,
+    InputEmitter, InputRecorder, KdeWindowContext, MonotonicClock, NativeInputAction, ProbeCancel,
+    ProbeDeadline, RecordedBatch, RecordingConfig, RecordingHandle, SubmissionOutcome,
+    TargetBinding, TargetDescriptor, TargetKind, TargetStatus, TargetToken, UnimplementedPorts,
+    roi_inside_bounds,
 };
 pub use topology::{
     AffineTransform2D, DisplayLocalTopology, DisplayPoint, DisplayTopology, InputProfile,

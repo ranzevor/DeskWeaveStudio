@@ -39,6 +39,15 @@ Rust 工作空间位于 `rust/`，包含端口与格式模型 `platform-api`、�
 
 M1 的四类后端提供只读会话和权限探测及能力查询。Windows 和 Linux X11 `Ctrl+Alt+Pause`、macOS `Ctrl+Alt+F12` 从独立的控制路径触发急停、租约撤销和输入清理。Wayland Portal 后端使用系统确认的实际快捷键，KDE 首选 `Ctrl+Shift+F9`，其他 Wayland 桌面首选 `Ctrl+Alt+Pause`。原生快捷键与可信本地确认交互就绪后方可开放原生输入。原生输入、采集和录制驱动属于 M3。Engine 运行服务接入后将同步 Agent 急停状态。
 
+在 KDE Wayland 上，拥有当前前台原生 Wayland 顶层窗口的嵌入宿主可绑定本地确认。宿主在原线程调用以下入口，传入自己的本地会话和用户正在查看的急停代次。
+
+```python
+with engine.bind_kde_emergency_window(session) as window:
+    result = window.confirm_rearm(expected_generation, timeout=30)
+```
+
+该入口面向 KWin 6.6.7，要求在目标会话启用 [KWin 可选组件](../../native/kwin-rearm/CMakeLists.txt)，并为受信宿主配置 Agent 本地急停签名。组件依赖同版本 KWin SDK、Qt 6 Widgets 和 libudev。可确认的设备为 logind 裸机座席上、普通桌面账户没有原始设备写权限的物理 USB 鼠标。KWin 在原窗口上显示待解除的代次。按下和释放须来自当前座席同一个可核实的物理 USB 指针，并完整落在确认按钮内。原窗口失焦、关闭、会话变化，或取消、超时，均需重新绑定。当前 Linux 入口面向嵌入 Engine 的宿主。需要人工接管时须先完成相应的接管流程。
+
 在 Windows 上，嵌入 Engine 并拥有前台顶层窗口的受信宿主在该窗口的 UI 线程调用 `Engine.bind_windows_emergency_window(session, hwnd)`。`session` 是此 Engine 已登记的本地客户端会话，`hwnd` 是宿主自己创建的窗口。启动 Agent 时在 `AgentAuthority` 配置 `submit_local_emergency_signature`，由同一受信控制面签发登记与兑换声明。宿主把用户正在查看的急停代次传给窗口绑定。
 
 ```python
@@ -122,6 +131,17 @@ Wayland 专项在 Ubuntu 26.04 的隔离 KDE 桌面通过发行版的 `kwin_wayl
 ```sh
 DESKWEAVE_AGENT_TEST_REQUIRED=1 DESKWEAVE_WAYLAND_HOTKEY_TEST=1 \
   uv run --frozen python tools/test_engine.py -k test_wayland_ tests.engine.test_lease -v
+```
+
+KDE 本地解除专项将组件安装到临时目录，只对隔离 KWin 设置插件路径。在 Ubuntu 26.04 安装[工作流所列开发包和桌面依赖](../../.github/workflows/engine.yml)后，在仓库根目录运行以下命令。测试核对原窗口、取消、虚拟点击和组件缺失时的锁定状态。
+
+```sh
+cmake -S native/kwin-rearm -B target/kwin-rearm-build -G Ninja -DCMAKE_INSTALL_PREFIX=/usr
+cmake --build target/kwin-rearm-build
+ctest --test-dir target/kwin-rearm-build --output-on-failure
+DESTDIR="$PWD/target/kwin-rearm-stage" cmake --install target/kwin-rearm-build
+DESKWEAVE_AGENT_TEST_REQUIRED=1 DESKWEAVE_WAYLAND_HOTKEY_TEST=1 \
+  uv run --frozen python tools/test_engine.py -k test_kde_native_rearm tests.engine.test_lease -v
 ```
 
 在交互式 macOS 桌面构建并按上方说明签名测试 Agent 后，也可以手动运行跨窗口用例。确认 `Ctrl+Alt+F12` 可注册。测试窗口显示按键提示后，将窗口保持在前台并按 Control、Option 和 F12。将顶排用作媒体键的键盘需同时按 Fn 以发送 F12。

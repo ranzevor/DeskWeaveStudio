@@ -435,6 +435,21 @@ fn execute_validated_request(
             id,
             leases.handle_emergency_status(params, desktop, req.deadline),
         ),
+        "emergency.kde.context" => {
+            if !params.is_empty() {
+                return serialize_error(
+                    id,
+                    "INVALID_ARGUMENT",
+                    "KDE 窗口上下文查询不接受额外参数。",
+                    "never",
+                );
+            }
+            let probe = deskweave_platform_api::ProbeDeadline::new(
+                Some(req.deadline),
+                Some(session_stop.probe_cancel()),
+            );
+            serialize_result(id, desktop.emergency().kde_window_context(&probe))
+        }
         "emergency.rearm" | "emergency.takeover.complete" => {
             let action = if req.method == "emergency.rearm" {
                 EmergencyAction::Rearm
@@ -1033,6 +1048,7 @@ fn serve_session_with_coordinator<S: SessionStream + 'static>(
                         "desktop.capabilities"
                         | "target.bind"
                         | "desktop.topology"
+                        | "emergency.kde.context"
                         | "emergency.takeover.complete" => {
                             let Some(guard) =
                                 try_acquire_worker_slot(&in_flight_query, MAX_IN_FLIGHT_QUERY)
