@@ -113,6 +113,18 @@ def foreground_fixture(test, user, title):
     return window, hwnd, foreground
 
 
+def _ready_rearm_dialog(user, dialog):
+    if not dialog:
+        return None
+    buttons = {key: user.GetDlgItem(dialog, key) for key in (1, 2)}  # IDOK, IDCANCEL
+    if all(
+        button and user.IsWindowVisible(button) and user.IsWindowEnabled(button)
+        for button in buttons.values()
+    ):
+        return dialog, buttons
+    return None
+
+
 @contextmanager
 def drive_rearm_dialog(test, user, owner, *, button_id=None, when_open=None):
     """Inspect the owner's modal dialog and optionally click its visible native button."""
@@ -143,7 +155,8 @@ def drive_rearm_dialog(test, user, owner, *, button_id=None, when_open=None):
 
     def class_name(hwnd):
         value = ctypes.create_unicode_buffer(64)
-        test.assertTrue(user.GetClassNameW(hwnd, value, len(value)))
+        if not user.GetClassNameW(hwnd, value, len(value)):
+            return ""
         return value.value
 
     def thread_and_process(hwnd):
@@ -162,14 +175,14 @@ def drive_rearm_dialog(test, user, owner, *, button_id=None, when_open=None):
         return None
 
     def drive():
-        dialog = test._wait_for_hotkey_test(modal_window, bool, timeout=12)
-        buttons = {key: user.GetDlgItem(dialog, key) for key in (1, 2)}  # IDOK, IDCANCEL
+        dialog, buttons = test._wait_for_hotkey_test(
+            lambda: _ready_rearm_dialog(user, modal_window()), bool, timeout=12
+        )
         for handle in buttons.values():
-            test.assertTrue(handle)
             test.assertEqual(class_name(handle), "Button")
             test.assertEqual(user.GetAncestor(handle, 2), dialog)
-            test.assertTrue(user.IsWindowVisible(handle) and user.IsWindowEnabled(handle))
         test.assertEqual(user.GetWindowLongW(buttons[2], -16) & 0x0F, 1)  # BS_DEFPUSHBUTTON
+        test.assertEqual(modal_window(), dialog)
         if when_open is not None:
             when_open()
         if button_id is None:
