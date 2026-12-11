@@ -106,7 +106,7 @@ Windows 共享桌面上，Agent 观察到键或鼠标按钮仍按住时返回 `R
 
 Agent 在解除生效前判定请求已超时时返回 `DEADLINE_EXCEEDED`，保留锁定状态及尚有效的确认。再次锁定或 Agent 重启后需要取得新确认。解除后可申请新租约，原有输入段和运行的恢复规则见[执行设计](../design/execution.md)。
 
-在 Windows 上，嵌入 Engine 的受信宿主通过原生窗口显示待解除的急停代次。用户确认后，宿主在原认证连接上登记并兑换 `emergency.rearm` 确认。兑换提交前，窗口、稳定客户端、连接或代次失效，或用户取消，急停保持锁定。提交后若失去回执，宿主返回 `EFFECT_UNCERTAIN`，应先读取 `emergency.status` 核对实际状态和代次。需要人工接管的租约继续保持锁定。宿主接入方式见[Engine 开发](../development/engine.md#desktop-agent-连接基础)。
+在 Windows 上，嵌入 Engine 的受信宿主和通过工作空间控制连接接入独立 Engine 的指定窗口宿主，都在自己的原生窗口显示待解除的急停代次。跨进程时，Engine 核对启动授权和稳定客户端版本，向同一宿主发起窗口核验。用户确认后，Engine 在原 Agent 认证连接上登记并兑换 `emergency.rearm` 确认。兑换提交前，窗口、稳定客户端、连接或代次失效，或用户取消，急停保持锁定。提交后若失去回执，宿主返回 `EFFECT_UNCERTAIN`，应先读取 `emergency.status` 核对实际状态和代次。需要人工接管的租约继续保持锁定。宿主接入方式见[Engine 开发](../development/engine.md#desktop-agent-连接基础)。
 
 ## 暂停与继续协议
 

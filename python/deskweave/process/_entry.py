@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.machinery
+import importlib.util
 import json
 import os
 import struct
@@ -135,16 +136,32 @@ class VerifiedFinder:
         self.approved = approved
         self.standard_roots = standard_roots
         self.application_roots = application_roots
+        self.desktop_source = None
+
+    def load_desktop_provider(self, source):
+        name = source.path.stem
+        if self.approved.get(source.path) != source.sha256 or name in sys.modules:
+            raise ImportError("桌面权限组件与启动清单不匹配。")
+        self.desktop_source = source.path
+        return importlib.import_module(name).configure_desktop_agent
 
     def find_spec(self, fullname, path=None, target=None):
-        spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
+        provider = self.desktop_source is not None and fullname == self.desktop_source.stem
+        if provider:
+            spec = importlib.util.spec_from_file_location(fullname, self.desktop_source)
+        else:
+            spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
         if spec is None:
             return None
         if spec.origin is None:
             raise ImportError("应用命名空间缺少安装入口。")
         origin = Path(spec.origin).resolve()
         application = any(origin.is_relative_to(root) for root in self.application_roots)
-        if not application and any(origin.is_relative_to(root) for root in self.standard_roots):
+        if (
+            not provider
+            and not application
+            and any(origin.is_relative_to(root) for root in self.standard_roots)
+        ):
             return spec
         digest = self.approved.get(origin)
         if digest is None:
@@ -203,12 +220,13 @@ def main():
         approved[origin] = digest
     standard_roots = tuple(Path(path).resolve() for path in sys.path)
     roots = tuple(Path(path).resolve(strict=True) for path in paths)
-    sys.meta_path.insert(0, VerifiedFinder(approved, standard_roots, roots))
+    finder = VerifiedFinder(approved, standard_roots, roots)
+    sys.meta_path.insert(0, finder)
     sys.path.extend(str(path) for path in roots)
     sys.dont_write_bytecode = True
     from deskweave.process._worker import main as run
 
-    return run(config, engine_files, parent_files)
+    return run(config, engine_files, parent_files, finder.load_desktop_provider)
 
 
 if __name__ == "__main__":

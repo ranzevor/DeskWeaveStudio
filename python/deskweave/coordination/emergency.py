@@ -1,0 +1,251 @@
+"""Windows window-host control messages on the authenticated workspace connection."""
+
+from __future__ import annotations
+
+import secrets
+
+from deskweave.domain.execution_control import (
+    validate_emergency_status_result,
+    validate_emergency_unlock_result,
+)
+from deskweave.engine.emergency import confirm_window_rearm
+from deskweave.errors import DeskWeaveError
+from deskweave.process import _wire as wire
+from deskweave.process.control import RemoteFailure, remaining
+from deskweave.transport.native._common import Budget, Cancellation, Resource
+
+
+def _window_host_required():
+    return DeskWeaveError("ACCESS_DENIED", "当前进程没有受信 Windows 窗口宿主授权。")
+
+
+def read_window_status(host, agent_epoch, timeout, cancel):
+    if not host.grant.binding.windows_emergency_window:
+        raise _window_host_required()
+    result = host.control._call(
+        "host.emergency.status", {"agentEpoch": agent_epoch}, timeout=timeout, cancel=cancel
+    )
+    wire.fields(result, ("binding", "status"))
+    wire.fields(
+        result["binding"], ("agentEpoch", "agentSession", "clientId", "authorizationVersion")
+    )
+    validate_emergency_status_result(result["status"])
+    return result
+
+
+class HostEmergencyWindow(Resource):
+    def __init__(self, host, binding, native):
+        self._host, self._binding, self._native = host, binding, native
+
+    @property
+    def agent_epoch(self):
+        return self._binding["agentEpoch"]
+
+    def status(self, *, timeout=10, cancel=None):
+        return self._host.emergency_status(
+            agent_epoch=self.agent_epoch, timeout=timeout, cancel=cancel
+        )
+
+    def confirm_rearm(self, expected_generation: int, *, timeout=30, cancel=None):
+        if type(expected_generation) is not int or not 0 <= expected_generation <= 2**53 - 1:
+            raise ValueError("急停确认代次无效。")
+        control = self._host.control
+        budget = Budget(timeout, Cancellation(cancel, control._stopped))
+        native = self._native
+        prompted = accepted = may_submit = False
+        local_error = None
+
+        def reply(command):
+            nonlocal prompted, accepted, may_submit, local_error
+            wire.fields(command, ("windowCommand", "windowId", "generation", "nonce"))
+            nonce = command["nonce"]
+            if (
+                command["windowId"] != native.window_id
+                or type(command["generation"]) is not int
+                or command["generation"] != expected_generation
+                or type(nonce) is not str
+                or len(nonce) != 32
+                or command["windowCommand"] not in ("foreground", "confirm", "submit")
+                or command["windowCommand"] == "confirm"
+                and prompted
+                or command["windowCommand"] == "submit"
+                and not accepted
+            ):
+                raise DeskWeaveError("AUTHENTICATION_FAILED", "急停窗口核验请求不匹配。")
+            try:
+                if local_error is None:
+                    native.check_foreground()
+                    if command["windowCommand"] == "confirm":
+                        prompted = True
+                        if native.confirm_rearm(expected_generation, budget.check_time) is not True:
+                            raise DeskWeaveError("CANCELLED", "已取消解除急停。")
+                        native.check_foreground()
+                        accepted = True
+                    budget.check_time()
+                    if command["windowCommand"] == "submit":
+                        may_submit = True
+            except DeskWeaveError as error:
+                local_error = error
+            return {"windowReply": nonce, "ok": local_error is None}
+
+        budget.acquire(control._lock)
+        try:
+            native.check_foreground()
+            result = control._exchange(
+                "host.emergency.rearm",
+                {
+                    "binding": self._binding,
+                    "windowId": native.window_id,
+                    "generation": expected_generation,
+                },
+                budget,
+                window_reply=reply,
+            )
+            if not may_submit or local_error is not None:
+                raise DeskWeaveError("AUTHENTICATION_FAILED", "执行服务未收到有效的本地确认。")
+            return validate_emergency_unlock_result(result)
+        except RemoteFailure as error:
+            if error.code == "EFFECT_UNCERTAIN":
+                raise DeskWeaveError(
+                    error.code,
+                    error.message,
+                    retry=error.retry,
+                    details={"agentEpoch": self.agent_epoch},
+                ) from error
+            if local_error is not None and error.code == "RESOURCE_DENIED":
+                raise local_error from error
+            raise
+        except Exception as error:
+            if may_submit:
+                raise DeskWeaveError(
+                    "EFFECT_UNCERTAIN",
+                    "解除回执尚未核实，请查询原 Agent 的急停状态和代次。",
+                    retry="afterQuery",
+                    details={"agentEpoch": self.agent_epoch},
+                ) from error
+            if local_error is not None:
+                raise local_error from error
+            raise
+        finally:
+            control._lock.release()
+
+    def close(self):
+        self._native.close()
+
+
+class _WindowPeer:
+    def __init__(self, channel, window_id, generation, budget):
+        self.channel, self.window_id, self.generation, self.budget = (
+            channel,
+            window_id,
+            generation,
+            budget,
+        )
+
+    def _request(self, command):
+        nonce = secrets.token_hex(16)
+        self.channel.send(
+            {
+                "windowCommand": command,
+                "windowId": self.window_id,
+                "generation": self.generation,
+                "nonce": nonce,
+            },
+            budget=self.budget,
+        )
+        reply = self.channel.receive(budget=self.budget)
+        wire.fields(reply, ("windowReply", "ok"))
+        if reply["windowReply"] != nonce or type(reply["ok"]) is not bool:
+            raise DeskWeaveError("AUTHENTICATION_FAILED", "急停窗口核验应答不匹配。")
+        if not reply["ok"]:
+            raise DeskWeaveError("RESOURCE_DENIED", "当前窗口未确认解除急停。")
+
+    def check_submission(self):
+        self._request("submit")
+
+    def check_foreground(self):
+        self._request("foreground")
+
+    def confirm_rearm(self, expected_generation, checkpoint):
+        checkpoint()
+        self._request("confirm")
+        checkpoint()
+        return True
+
+
+def dispatch_emergency(runtime, state, method, params, budget):
+    host, engine = state.host, runtime.authority.engine
+    reading = method == "host.emergency.status"
+    wire.fields(params, ("agentEpoch",) if reading else ("binding", "windowId", "generation"))
+
+    def check_host():
+        runtime.checked_host(host)
+        if (
+            not host.binding.windows_emergency_window
+            or host.binding.peer != state.channel.peer
+            or state.channel not in host.channels
+            or not runtime.published.is_set()
+        ):
+            raise _window_host_required()
+
+    budget.acquire(runtime.guard)
+    try:
+        check_host()
+        credential = runtime.host_client(host, budget)
+        grant = runtime.authority.describe(credential)
+        if not grant.policy.local:
+            raise _window_host_required()
+    finally:
+        runtime.guard.release()
+    budget.acquire(engine._desktop_lock)
+    try:
+        agent = engine._desktop_agent
+        if agent is None or not agent.running or not agent.epoch or not agent.session:
+            raise DeskWeaveError("SESSION_UNAVAILABLE", "桌面 Agent 尚未连接。")
+        binding = {
+            "agentEpoch": agent.epoch,
+            "agentSession": agent.session,
+            "clientId": credential.client_id,
+            "authorizationVersion": grant.version,
+        }
+    finally:
+        engine._desktop_lock.release()
+
+    def check_authorization():
+        budget.acquire(runtime.guard)
+        try:
+            check_host()
+            if (
+                host.default_client is not credential
+                or runtime.authority.authorization_version(credential) != grant.version
+                or engine._desktop_agent is not agent
+                or (agent.epoch, agent.session) != (binding["agentEpoch"], binding["agentSession"])
+            ):
+                raise DeskWeaveError("ACCESS_DENIED", "窗口宿主、客户端或 Agent 的授权已变化。")
+        finally:
+            runtime.guard.release()
+
+    if reading:
+        if params["agentEpoch"] not in (None, agent.epoch):
+            raise DeskWeaveError("SESSION_UNAVAILABLE", "请求查询的原桌面 Agent 已变化。")
+        status = agent.emergency_status(timeout=remaining(budget), cancel=budget.cancel)
+        check_authorization()
+        return {"binding": binding, "status": status}
+    if (
+        params["binding"] != binding
+        or type(params["binding"].get("authorizationVersion")) is not int
+    ):
+        raise DeskWeaveError("ACCESS_DENIED", "急停确认与当前 Agent 或客户端授权不匹配。")
+    window_id = params["windowId"]
+    if type(window_id) is not str or not 1 <= len(window_id) <= 128 or "\x00" in window_id:
+        raise DeskWeaveError("INVALID_ARGUMENT", "急停窗口身份无效。")
+    window = _WindowPeer(state.channel, window_id, params["generation"], budget)
+    return confirm_window_rearm(
+        engine,
+        credential.client_id,
+        window,
+        params["generation"],
+        budget,
+        check_authorization,
+        check_submission=window.check_submission,
+    )

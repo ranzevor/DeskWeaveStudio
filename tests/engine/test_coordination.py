@@ -446,6 +446,25 @@ class CoordinationCase(unittest.TestCase):
             operation()
         self.assertEqual(caught.exception.code, code)
 
+    @unittest.skipUnless(sys.platform == "win32", "此用例需要 Windows 窗口宿主。")
+    def test_window_plan_requires_an_installed_desktop_provider(self):
+        authority = StartupAuthority(self.identity, self.launch.installation)
+        window = authority.register_host(
+            self.local,
+            ConnectionPolicy(set(), local=True),
+            lifetime=60,
+            manager=True,
+            windows_emergency_window=True,
+        )
+        self.error(
+            "SESSION_UNAVAILABLE",
+            lambda: self.coordinator.open(
+                self.identity, window, plan=authority.seal(), create=True
+            ),
+        )
+        with Workspace(self.identity.path) as reopened:
+            self.assertEqual(reopened.id, authority.workspace)
+
     def helper_host(self, epoch):
         script = (
             "import sys, runpy; sys.path[0:0] = "
@@ -810,6 +829,45 @@ class CoordinationCase(unittest.TestCase):
                 break
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.025)
+        self.query(session)
+
+    def test_manager_and_delegated_host_have_no_window_confirmation_authority(self):
+        from deskweave.coordination.authority import HostBinding
+
+        self.authority = StartupAuthority(self.identity, self.launch.installation)
+        self.grant = self.authority.register_host(
+            self.local, ConnectionPolicy({"workflow.read"}, local=True), lifetime=90, manager=True
+        )
+        session = self.start()
+        binding = self.grant.binding.as_dict()
+        self.assertNotIn("windowsEmergencyWindow", binding)
+        self.assertFalse(HostBinding.from_dict(binding).windows_emergency_window)
+        for method, params in (
+            ("host.emergency.status", {"agentEpoch": None}),
+            ("host.emergency.rearm", {"binding": {}, "windowId": "caller-value", "generation": 1}),
+        ):
+            with self.subTest(method=method), self.assertRaises(DeskWeaveError) as denied:
+                session.control._call(method, params)
+            self.assertEqual(denied.exception.code, "ACCESS_DENIED")
+        self.error("ACCESS_DENIED", lambda: session.bind_windows_emergency_window(123))
+        hosted = self.helper_host("ordinary-host")
+        with self.assertRaises(DeskWeaveError) as invalid:
+            session.control._call(
+                "host.register.begin",
+                {
+                    "peer": hosted.binding.identity.as_dict(),
+                    "installation": wire.manifest_header(hosted.binding.installation),
+                    "policy": self.grant.binding.policy.as_dict(),
+                    "lifetime": 40,
+                    "manager": True,
+                    "windowsEmergencyWindow": True,
+                },
+            )
+        self.assertEqual(invalid.exception.code, "INVALID_ARGUMENT")
+        grant = session.register_host(
+            hosted.binding, ConnectionPolicy({"workflow.read"}), lifetime=40
+        )
+        self.assertFalse(grant.binding.windows_emergency_window)
         self.query(session)
 
     def test_runtime_delegation_can_attach_and_is_revocable(self):

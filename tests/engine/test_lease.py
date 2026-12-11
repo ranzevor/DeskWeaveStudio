@@ -1546,6 +1546,252 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         self.assertEqual(expected, [b"".join(chunks)])
         self.assertEqual(client.emergency_status()["state"], "armed")
 
+    def _independent_windows_host(self):
+        from examples.engine.process import development_launch
+
+        from deskweave.coordination import StartupAuthority, WorkspaceCoordinator, WorkspaceIdentity
+        from deskweave.transport.protocol import ConnectionPolicy
+
+        with _agent_fixture_mode(self.agent_installation, "--test-emergency-desktop"):
+            observer = self.stack.enter_context(
+                agent.AgentProcess(
+                    self.local,
+                    self.agent_installation,
+                    self.authority,
+                    workspace_id="independent-observer",
+                    idle_grace=0.1,
+                )
+            )
+        observer.call("emergency.stop", {})
+        provider = (
+            Path(__file__).parent / "desktop_provider" / "deskweave_desktop_agent_provider.py"
+        )
+        launch = development_launch((provider,))
+        identity = self.stack.enter_context(
+            WorkspaceIdentity(self.root / "window-workspace", create=True)
+        )
+        startup = StartupAuthority(identity, launch.installation)
+        grant = startup.register_host(
+            self.local,
+            ConnectionPolicy(set(), local=True),
+            lifetime=180,
+            manager=True,
+            windows_emergency_window=True,
+        )
+        coordinator = self.stack.enter_context(
+            WorkspaceCoordinator(launch, self.local, directory=self.root / "coord", idle_grace=0.2)
+        )
+        host = coordinator.open(identity, grant, plan=startup.seal(), create=True)
+        self.assertNotEqual(host.peer.process_id, os.getpid())
+        self.assertNotEqual(host.peer.process_id, observer.pid)
+
+        def finish():
+            host.close()
+            self.assertEqual(host.control.wait(30), 0, host.control.diagnostics)
+
+        self.stack.callback(finish)
+        self.assertEqual(
+            host.emergency_status(agent_epoch=observer.epoch), observer.emergency_status()
+        )
+        return host, observer, coordinator, identity
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows 独立宿主确认")
+    def test_independent_windows_host_rechecks_grant_window_and_generation(self):
+        from deskweave.process import _wire as wire
+        from deskweave.transport.protocol import ConnectionPolicy
+
+        host, observer, coordinator, identity = self._independent_windows_host()
+        other = self.stack.enter_context(coordinator.open(identity, host.grant))
+        locked = observer.emergency_status()
+        generation = locked["generation"]
+        native = Mock(window_id="synthetic-owned-window")
+        native.confirm_rearm.return_value = True
+        with (
+            patch("deskweave.engine.emergency._bind_native_window", return_value=native),
+            host.bind_windows_emergency_window(123) as window,
+        ):
+            self.assertEqual(window.agent_epoch, observer.epoch)
+            for window_id, sample in (
+                ("window" + chr(0), generation),
+                ("window", True),
+                ("window", 2**53),
+            ):
+                with (
+                    self.subTest(window_id=window_id, generation=sample),
+                    self.assertRaises(DeskWeaveError) as invalid,
+                ):
+                    host.control._call(
+                        "host.emergency.rearm",
+                        {"binding": window._binding, "windowId": window_id, "generation": sample},
+                    )
+                self.assertEqual(invalid.exception.code, "INVALID_ARGUMENT")
+            with self.assertRaises(DeskWeaveError) as stale:
+                window.confirm_rearm(generation - 1)
+            self.assertEqual(stale.exception.code, "RESOURCE_DENIED")
+            native.confirm_rearm.assert_not_called()
+
+            def change_foreground(confirmed_generation, checkpoint):
+                self.assertEqual(confirmed_generation, generation)
+                checkpoint()
+                native.check_foreground.side_effect = DeskWeaveError(
+                    "RESOURCE_DENIED", "测试窗口已失去前台。"
+                )
+                return True
+
+            native.confirm_rearm.side_effect = change_foreground
+            with self.assertRaises(DeskWeaveError) as lost:
+                window.confirm_rearm(generation)
+            self.assertEqual(lost.exception.code, "RESOURCE_DENIED")
+            self.assertEqual(observer.emergency_status(), locked)
+
+            native.check_foreground.side_effect = None
+            native.confirm_rearm.side_effect = None
+            self.assertEqual(
+                window.confirm_rearm(generation), {"state": "armed", "generation": generation + 1}
+            )
+            self.assertEqual(window.status(), observer.emergency_status())
+
+            generation = observer.call("emergency.stop", {})["generation"]
+            locked = observer.emergency_status()
+            credential = wire.credential(other.control._call("host.client", {}))
+
+            def revise(confirmed_generation, checkpoint):
+                checkpoint()
+                other.revise(
+                    credential, ConnectionPolicy(set(), local=True), expected_version=1, lifetime=60
+                )
+                return True
+
+            native.confirm_rearm.side_effect = revise
+            with self.assertRaises(DeskWeaveError) as revised:
+                window.confirm_rearm(generation)
+            self.assertEqual(revised.exception.code, "ACCESS_DENIED")
+            self.assertEqual(observer.emergency_status(), locked)
+            native.confirm_rearm.reset_mock()
+            with self.assertRaises(DeskWeaveError) as replaced:
+                window.confirm_rearm(generation)
+            self.assertEqual(replaced.exception.code, "ACCESS_DENIED")
+            native.confirm_rearm.assert_not_called()
+
+            with self.assertRaises(DeskWeaveError) as original:
+                host.emergency_status(agent_epoch="another-agent")
+            self.assertEqual(original.exception.code, "SESSION_UNAVAILABLE")
+
+        with (
+            patch("deskweave.engine.emergency._bind_native_window", return_value=native),
+            host.bind_windows_emergency_window(123) as fresh,
+        ):
+
+            def revoke(_generation, checkpoint):
+                checkpoint()
+                other.revoke_host(host.grant.binding.grant_id)
+                return True
+
+            native.confirm_rearm.side_effect = revoke
+            with self.assertRaises(DeskWeaveError) as revoked:
+                fresh.confirm_rearm(generation)
+            self.assertNotEqual(revoked.exception.code, "EFFECT_UNCERTAIN")
+            self.assertEqual(observer.emergency_status(), locked)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows 独立宿主回执")
+    def test_independent_windows_host_queries_original_agent_after_lost_receipt(self):
+        recovery, observer, coordinator, identity = self._independent_windows_host()
+        locked = observer.emergency_status()
+        generation = locked["generation"]
+        for stage in ("before-submit", "after-submit"):
+            with self.subTest(stage=stage):
+                caller = self.stack.enter_context(coordinator.open(identity, recovery.grant))
+                native = Mock(window_id="isolated-receipt-window")
+                native.confirm_rearm.return_value = True
+                with (
+                    patch("deskweave.engine.emergency._bind_native_window", return_value=native),
+                    caller.bind_windows_emergency_window(123) as window,
+                ):
+                    channel = caller.control._control
+                    receive = channel.receive
+                    dropped = []
+
+                    def lose_reply(*, budget, stage=stage, receive=receive, dropped=dropped):
+                        frame = receive(budget=budget)
+                        armed = frame.get("result", {}).get("state") == "armed"
+                        if (
+                            stage == "before-submit" and frame.get("windowCommand") == "submit"
+                        ) or (stage == "after-submit" and armed):
+                            dropped.append(stage)
+                            raise DeskWeaveError("TRANSPORT_CLOSED", "测试控制连接已关闭。")
+                        return frame
+
+                    with (
+                        patch.object(channel, "receive", lose_reply),
+                        self.assertRaises(DeskWeaveError) as failure,
+                    ):
+                        window.confirm_rearm(generation)
+                    self.assertEqual(dropped, [stage])
+                    if stage == "before-submit":
+                        self.assertEqual(failure.exception.code, "TRANSPORT_CLOSED")
+                        self.assertEqual(observer.emergency_status(), locked)
+                    else:
+                        self.assertEqual(
+                            (failure.exception.code, failure.exception.retry),
+                            ("EFFECT_UNCERTAIN", "afterQuery"),
+                        )
+                        epoch = failure.exception.details["agentEpoch"]
+                        self.assertEqual(epoch, observer.epoch)
+                        self.assertEqual(
+                            recovery.emergency_status(agent_epoch=epoch),
+                            {**locked, "state": "armed", "generation": generation + 1},
+                        )
+                        self.assertEqual(
+                            observer.emergency_status(),
+                            recovery.emergency_status(agent_epoch=epoch),
+                        )
+
+    @unittest.skipUnless(_WINDOWS_REARM_TEST, "此回归使用专用 Windows CI 前台测试窗口。")
+    def test_independent_windows_host_uses_native_confirmation_dialog(self):
+        from deskweave.engine import _windows_emergency
+        from tests.engine.windows_input_fixture import (
+            drive_rearm_dialog,
+            foreground_fixture,
+            input_api,
+        )
+
+        self.assertEqual(os.environ.get("GITHUB_ACTIONS"), "true")
+        self.assertEqual(os.environ.get("RUNNER_ENVIRONMENT"), "github-hosted")
+        host, observer, _, _ = self._independent_windows_host()
+        user = input_api()
+        _, hwnd, _ = foreground_fixture(self, user, "DeskWeave 独立服务确认测试")
+        locked = observer.emergency_status()
+        with host.bind_windows_emergency_window(hwnd) as window:
+            with drive_rearm_dialog(self, user, hwnd, button_id=1):
+                with self.assertRaises(DeskWeaveError) as injected:
+                    window.confirm_rearm(locked["generation"])
+            self.assertEqual(injected.exception.code, "RESOURCE_DENIED")
+            self.assertIn("输入来源", injected.exception.message)
+            self.assertEqual(observer.emergency_status(), locked)
+            with drive_rearm_dialog(self, user, hwnd, button_id=2):
+                with self.assertRaises(DeskWeaveError) as cancelled:
+                    window.confirm_rearm(locked["generation"])
+            self.assertEqual(cancelled.exception.code, "CANCELLED")
+            self.assertEqual(observer.emergency_status(), locked)
+            with (
+                patch.object(
+                    _windows_emergency,
+                    "GetCurrentInputMessageSource",
+                    side_effect=self._synthetic_mouse_source,
+                ),
+                drive_rearm_dialog(self, user, hwnd, button_id=1),
+            ):
+                self.assertEqual(
+                    window.confirm_rearm(locked["generation"]),
+                    {"state": "armed", "generation": locked["generation"] + 1},
+                )
+            self.assertEqual(observer.emergency_status(), window.status())
+
+    @staticmethod
+    def _synthetic_mouse_source(source):
+        source[:] = (2, 1)  # IMDT_MOUSE, IMO_HARDWARE
+        return True
+
     @unittest.skipUnless(_WINDOWS_REARM_TEST, "此回归使用专用 Windows CI 前台测试窗口。")
     def test_windows_real_confirmation_button_rearms_with_synthetic_input_source(self):
         from deskweave.engine import _windows_emergency
@@ -1564,17 +1810,13 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         locked = self._assert_emergency_lease(client, lease, previous_generation)
         generation = locked["generation"]
 
-        def synthetic_mouse_source(source):
-            source[:] = (2, 1)  # IMDT_MOUSE, IMO_HARDWARE
-            return True
-
         with engine.bind_windows_emergency_window(session, hwnd) as window:
             window_id = window._native.window_id
             with (
                 patch.object(
                     _windows_emergency,
                     "GetCurrentInputMessageSource",
-                    side_effect=synthetic_mouse_source,
+                    side_effect=self._synthetic_mouse_source,
                 ) as read_source,
                 drive_rearm_dialog(
                     self, user, hwnd, button_id=1, when_open=lambda: self.assertEqual(claims, [])

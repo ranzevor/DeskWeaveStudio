@@ -1732,6 +1732,7 @@ class AgentProcess(Resource):
         timeout=10,
         cancel=None,
         revalidate=None,
+        before_submit=None,
     ) -> dict:
         if not _is_session_id(confirmation_grant):
             raise ValueError("急停确认能力格式无效。")
@@ -1760,6 +1761,7 @@ class AgentProcess(Resource):
             budget,
             validate_emergency_unlock_result,
             request_id=request_id,
+            before_submit=before_submit,
         )
 
     def call(
@@ -1781,7 +1783,9 @@ class AgentProcess(Resource):
         budget = Budget(timeout, Cancellation(cancel, self._stopping))
         return self._call_with_budget(method, payload, budget, validator)
 
-    def _call_with_budget(self, method, payload, budget, validator, *, request_id=None):
+    def _call_with_budget(
+        self, method, payload, budget, validator, *, request_id=None, before_submit=None
+    ):
         if self._stopping.is_set() or self.session is None:
             raise closed()
         request_id = request_id or secrets.token_hex(16)
@@ -1802,7 +1806,7 @@ class AgentProcess(Resource):
             raise DeskWeaveError("INVALID_ARGUMENT", "Agent 请求参数无法编码。") from error
 
         guarded = (
-            GuardedFrameWrite(budget, self._stopping)
+            GuardedFrameWrite(budget, self._stopping, before_submit=before_submit)
             if method in {"emergency.rearm", "emergency.takeover.complete"}
             else None
         )

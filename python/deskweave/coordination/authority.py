@@ -78,6 +78,7 @@ class HostBinding:
     manager: bool
     epoch: str | None = None
     version: int = 1
+    windows_emergency_window: bool = False
     digest: str = field(init=False, repr=False)
 
     def __post_init__(self):
@@ -91,6 +92,11 @@ class HostBinding:
             raise TypeError("宿主授权需要实际进程身份与连接策略。")
         if type(self.manager) is not bool or type(self.version) is not int or self.version != 1:
             raise ValueError("宿主管理角色或授权版本无效。")
+        if type(self.windows_emergency_window) is not bool or (
+            self.windows_emergency_window
+            and (self.peer.platform != "windows" or not self.policy.local or self.epoch is not None)
+        ):
+            raise ValueError("解除急停需要启动计划显式登记的本地 Windows 窗口宿主。")
         if (
             type(self.directory) is not tuple
             or len(self.directory) != 2
@@ -111,6 +117,7 @@ class HostBinding:
             "policy": self.policy.as_dict(),
             "expiresAt": self.expires_at,
             "manager": self.manager,
+            **({"windowsEmergencyWindow": True} if self.windows_emergency_window else {}),
             "epoch": self.epoch,
             "version": self.version,
         }
@@ -119,6 +126,11 @@ class HostBinding:
     def from_dict(cls, value):
         from deskweave.process import _wire as wire
 
+        window_field = (
+            ("windowsEmergencyWindow",)
+            if type(value) is dict and "windowsEmergencyWindow" in value
+            else ()
+        )
         wire.fields(
             value,
             (
@@ -133,6 +145,7 @@ class HostBinding:
                 "manager",
                 "epoch",
                 "version",
+                *window_field,
             ),
         )
         if type(value["directory"]) is not list:
@@ -149,6 +162,7 @@ class HostBinding:
             value["manager"],
             value["epoch"],
             value["version"],
+            value.get("windowsEmergencyWindow", False),
         )
 
 
@@ -264,6 +278,7 @@ class StartupAuthority:
         *,
         lifetime,
         manager=False,
+        windows_emergency_window=False,
         timeout=30.0,
         cancel=None,
     ):
@@ -293,6 +308,7 @@ class StartupAuthority:
                 policy,
                 expires,
                 manager,
+                windows_emergency_window=windows_emergency_window,
             )
             grant = HostGrant(binding, secrets.token_bytes(32))
             self._hosts[peer.identity.process_id] = HostRegistration(

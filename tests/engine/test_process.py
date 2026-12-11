@@ -1255,6 +1255,34 @@ class BootstrapCase(unittest.TestCase):
             self.assertEqual(caught.exception.code, "LIMIT_EXCEEDED")
             self.assertEqual(reader.items, [])
 
+    def test_desktop_provider_uses_registered_file_and_verified_bytes(self):
+        import hashlib
+
+        from deskweave.process._entry import VerifiedFinder
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            installed = root / "installed"
+            installed.mkdir()
+            name = "deskweave_desktop_agent_provider"
+            source = installed / (name + ".py")
+            source.write_text("configure_desktop_agent = 'installed'\n", encoding="utf-8")
+            (root / source.name).write_text("configure_desktop_agent = 'other'\n", encoding="utf-8")
+            component = InstalledFile(source, hashlib.sha256(source.read_bytes()).hexdigest())
+            finder = VerifiedFinder({source: component.sha256}, (root,), ())
+            with (
+                patch.object(sys, "path", [str(root), *sys.path]),
+                patch.object(sys, "meta_path", [finder, *sys.meta_path]),
+                patch.dict(sys.modules),
+            ):
+                self.assertEqual(finder.load_desktop_provider(component), "installed")
+                with self.assertRaises(ImportError):
+                    finder.load_desktop_provider(component)
+                del sys.modules[name]
+                source.write_text("configure_desktop_agent = 'changed'\n", encoding="utf-8")
+                with self.assertRaises(ImportError):
+                    finder.load_desktop_provider(component)
+
     def test_verified_loader_pins_package_and_resource_paths(self):
         import hashlib
         import importlib.util

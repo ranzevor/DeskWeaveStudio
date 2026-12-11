@@ -44,67 +44,97 @@ class EmergencyWindow(Resource):
         self._native = native
 
     def confirm_rearm(self, expected_generation: int, *, timeout=30, cancel=None) -> dict:
-        if type(expected_generation) is not int or not 0 <= expected_generation <= 2**53 - 1:
-            raise ValueError("急停确认代次无效。")
         engine = self._engine
         budget = Budget(timeout, Cancellation(cancel, engine._desktop_stopping))
-        budget.acquire(engine._desktop_lock)
-        try:
-            agent = engine._desktop_agent
-            if agent is None or not agent.running:
-                raise DeskWeaveError("SESSION_UNAVAILABLE", "桌面 Agent 尚未连接。")
-            if agent.authority.submit_local_emergency_signature is None:
-                raise DeskWeaveError("RESOURCE_DENIED", "本地宿主尚未配置急停确认签名。")
-            connection = (agent.epoch, agent.session)
-        finally:
-            engine._desktop_lock.release()
-
-        def check_connection():
-            _check_session(engine, self._session, budget)
-            if (
-                engine._desktop_agent is not agent
-                or not all(connection)
-                or (agent.epoch, agent.session) != connection
-                or agent.workspace_id != engine.workspace.id
-                or not agent.running
-            ):
-                raise DeskWeaveError("RESOURCE_DENIED", "急停确认的桌面 Agent 连接已变化。")
-
-        def check_origin():
-            check_connection()
-            self._native.check_foreground()
-            budget.check_time()
-
-        def check_generation():
-            status = agent.emergency_status(timeout=remaining(budget), cancel=budget.cancel)
-            if status["state"] != "locked" or status["generation"] != expected_generation:
-                raise DeskWeaveError("RESOURCE_DENIED", "当前急停代次已变化。")
-            if status["requiresManualTakeover"] or status["cleanup"] not in {
-                "succeeded",
-                "notRequired",
-            }:
-                raise DeskWeaveError("RESOURCE_DENIED", "急停输入清理尚未确认。")
-
-        check_origin()
-        check_generation()
-        check_origin()
-        if self._native.confirm_rearm(expected_generation, check_connection) is not True:
-            raise DeskWeaveError("CANCELLED", "已取消解除急停。")
-        check_origin()
-        check_generation()
-        origin = {
-            "window_id": self._native.window_id,
-            "client_id": self._session.client_id,
-            "revalidate": check_origin,
-            "cancel": budget.cancel,
-        }
-        grant = agent.register_emergency_confirmation(
-            "emergency.rearm", expected_generation, timeout=remaining(budget), **origin
-        )
-        check_origin()
-        return agent.redeem_emergency_confirmation(
-            "emergency.rearm", expected_generation, grant, timeout=remaining(budget), **origin
+        return confirm_window_rearm(
+            engine,
+            self._session.client_id,
+            self._native,
+            expected_generation,
+            budget,
+            lambda: _check_session(engine, self._session, budget),
         )
 
     def close(self):
         self._native.close()
+
+
+def confirm_window_rearm(
+    engine,
+    client_id,
+    native,
+    expected_generation,
+    budget,
+    check_authorization,
+    *,
+    check_submission=None,
+):
+    if type(expected_generation) is not int or not 0 <= expected_generation <= 2**53 - 1:
+        raise ValueError("急停确认代次无效。")
+    budget.acquire(engine._desktop_lock)
+    try:
+        agent = engine._desktop_agent
+        if agent is None or not agent.running:
+            raise DeskWeaveError("SESSION_UNAVAILABLE", "桌面 Agent 尚未连接。")
+        if agent.authority.submit_local_emergency_signature is None:
+            raise DeskWeaveError("RESOURCE_DENIED", "本地宿主尚未配置急停确认签名。")
+        connection = (agent.epoch, agent.session)
+    finally:
+        engine._desktop_lock.release()
+
+    def check_connection():
+        check_authorization()
+        if (
+            engine._desktop_agent is not agent
+            or not all(connection)
+            or (agent.epoch, agent.session) != connection
+            or agent.workspace_id != engine.workspace.id
+            or not agent.running
+        ):
+            raise DeskWeaveError("RESOURCE_DENIED", "急停确认的桌面 Agent 连接已变化。")
+
+    def check_origin():
+        check_connection()
+        native.check_foreground()
+        check_authorization()
+        budget.check_time()
+
+    def check_generation():
+        status = agent.emergency_status(timeout=remaining(budget), cancel=budget.cancel)
+        if status["state"] != "locked" or status["generation"] != expected_generation:
+            raise DeskWeaveError("RESOURCE_DENIED", "当前急停代次已变化。")
+        if status["requiresManualTakeover"] or status["cleanup"] not in {
+            "succeeded",
+            "notRequired",
+        }:
+            raise DeskWeaveError("RESOURCE_DENIED", "急停输入清理尚未确认。")
+
+    check_origin()
+    check_generation()
+    check_origin()
+    if native.confirm_rearm(expected_generation, check_connection) is not True:
+        raise DeskWeaveError("CANCELLED", "已取消解除急停。")
+    check_origin()
+    check_generation()
+    origin = {
+        "window_id": native.window_id,
+        "client_id": client_id,
+        "revalidate": check_origin,
+        "cancel": budget.cancel,
+    }
+    grant = agent.register_emergency_confirmation(
+        "emergency.rearm", expected_generation, timeout=remaining(budget), **origin
+    )
+    check_origin()
+    if check_submission is not None:
+
+        def authorize_submission():
+            check_connection()
+            check_submission()
+            check_connection()
+            budget.check_time()
+
+        origin["before_submit"] = authorize_submission
+    return agent.redeem_emergency_confirmation(
+        "emergency.rearm", expected_generation, grant, timeout=remaining(budget), **origin
+    )

@@ -19,6 +19,7 @@ from deskweave.transport.native._common import Budget, InitializationError, clea
 from deskweave.transport.protocol import ConnectionPolicy
 
 from . import _wire as wire
+from .control import remaining
 
 
 @dataclass
@@ -727,7 +728,7 @@ class ParentExit:
         return False
 
 
-def main(config, engine_files, parent_files):
+def main(config, engine_files, parent_files, load_desktop_provider):
     source, sink = sys.stdin.buffer, sys.stdout.buffer
     ready = False
     try:
@@ -814,6 +815,7 @@ def main(config, engine_files, parent_files):
                 if plan.engine_installation != local.identity.installation_digest:
                     raise DeskWeaveError("AUTHENTICATION_FAILED", "启动计划与执行服务安装不匹配。")
                 selected_identity.check()
+            desktop_resources = stack.enter_context(ExitStack())
             engine = Engine(
                 Workspace(
                     Path(config["workspace"]),
@@ -854,6 +856,29 @@ def main(config, engine_files, parent_files):
                     config=coordination,
                 )
             stack.callback(runtime.close)
+            if coordination is not None and any(
+                host.binding.windows_emergency_window for host in runtime.hosts.values()
+            ):
+                providers = [
+                    item
+                    for item in engine_install.components
+                    if item.path.name == "deskweave_desktop_agent_provider.py"
+                ]
+                if len(providers) != 1:
+                    raise DeskWeaveError(
+                        "SESSION_UNAVAILABLE", "窗口确认需要安装清单中唯一的桌面 Agent 权限组件。"
+                    )
+                configure = load_desktop_provider(providers[0])
+                agent_install, agent_authority = desktop_resources.enter_context(
+                    configure(local, engine.workspace)
+                )
+                engine.start_desktop_agent(
+                    local,
+                    agent_install,
+                    agent_authority,
+                    timeout=remaining(budget),
+                    cancel=ParentExit(parent),
+                )
             runtime.start()
             wire.write_frame(
                 sink,
@@ -873,15 +898,15 @@ def main(config, engine_files, parent_files):
             if coordination is not None:
                 deadline = min(deadline, coordination["deadline"])
             while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                accept_timeout = deadline - time.monotonic()
+                if accept_timeout <= 0:
                     raise DeskWeaveError("DEADLINE_EXCEEDED", "启动控制连接已超时。")
                 if coordination is not None:
                     parent._check_process()
                 try:
                     control = listener.accept(
                         {parent.identity.process_id: parent},
-                        timeout=remaining,
+                        timeout=accept_timeout,
                         cancel=ParentExit(parent) if coordination is not None else None,
                     )
                     break

@@ -316,7 +316,28 @@ class SharedRuntime(Runtime):
             state.new_manager = False
             state.reserved_states = state.reserved_bytes = state.reserved_metadata = 0
 
+    def host_client(self, record, budget):
+        if record.default_client is None:
+            grant = self.registry.selected(record.credential)
+            credential = self.registry.add(
+                record.binding.peer,
+                grant.peer.binding.installation,
+                record.binding.policy,
+                record.binding.expires_at - self.authority.now(),
+                budget,
+                not_after=record.binding.expires_at,
+            )
+            record.default_client = credential
+            record.clients.add(credential.client_id)
+            self.owners[credential.client_id] = record.binding.grant_id
+        return record.default_client
+
     def dispatch_control(self, state, method, params, budget):
+        if method in {"host.emergency.status", "host.emergency.rearm"} and state.pending is None:
+            from .emergency import dispatch_emergency
+
+            # A prompt can wait for its user while another connection revokes this host.
+            return dispatch_emergency(self, state, method, params, budget)
         budget.acquire(self.guard)
         try:
             self.checked_host(state.host)
@@ -331,21 +352,7 @@ class SharedRuntime(Runtime):
                 wire.fields(params, ())
                 if not self.published.is_set():
                     raise DeskWeaveError("ACCESS_DENIED", "执行服务尚未发布。")
-                record = state.host
-                if record.default_client is None:
-                    grant = self.registry.selected(record.credential)
-                    credential = self.registry.add(
-                        record.binding.peer,
-                        grant.peer.binding.installation,
-                        record.binding.policy,
-                        record.binding.expires_at - self.authority.now(),
-                        budget,
-                        not_after=record.binding.expires_at,
-                    )
-                    record.default_client = credential
-                    record.clients.add(credential.client_id)
-                    self.owners[credential.client_id] = record.binding.grant_id
-                return wire.credential_value(record.default_client)
+                return wire.credential_value(self.host_client(state.host, budget))
             if method == "host.revoke":
                 wire.fields(params, ("grantId",))
                 if not state.host.binding.manager:
