@@ -185,13 +185,23 @@ jobs:
         if: runner.os == 'Windows'
         env:
           DESKWEAVE_WINDOWS_REARM_TEST: ci
-        run: >-
-          uv run --locked python -m unittest
-          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_real_confirmation_button_rearms_with_synthetic_input_source
-          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_independent_windows_host_uses_native_confirmation_dialog
-          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_native_confirmation_preserves_uncertain_lease
-          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_native_confirmation_rejects_software_click_dismissal_and_focus_loss
-          -v
+        shell: python
+        run: |
+          import subprocess
+
+          suite = "tests.engine.test_lease.DesktopLeaseAgentIntegrationTests"
+          # Keep each Tk foreground fixture and its Tcl interpreter in its own process.
+          status = 0
+          for case in (
+              "test_windows_real_confirmation_button_rearms_with_synthetic_input_source",
+              "test_independent_windows_host_uses_native_confirmation_dialog",
+              "test_windows_native_confirmation_preserves_uncertain_lease",
+              "test_windows_native_confirmation_rejects_software_click_dismissal_and_focus_loss",
+          ):
+              result = subprocess.run(["uv", "run", "--locked", "python", "-m", "unittest", "-v", f"{suite}.{case}"])
+              if result.returncode:
+                  status = result.returncode
+          raise SystemExit(status)
       - name: Test Engine services
         run: uv run --locked python tools/test_engine.py
       - name: Run workspace example
