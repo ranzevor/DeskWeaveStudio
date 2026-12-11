@@ -19,12 +19,11 @@ fn child_of(status: &str, parent: u32, uid: u32) -> bool {
     ppid == Some(parent) && effective == Some(uid)
 }
 
-fn authenticated_read(
+pub(super) fn authenticated_read(
     stream: &UnixStream,
     data: &mut [u8],
     pid: u32,
     uid: u32,
-    flags: RecvFlags,
 ) -> io::Result<usize> {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmCredentials(1))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
@@ -32,7 +31,7 @@ fn authenticated_read(
         stream,
         &mut [IoSliceMut::new(data)],
         &mut control,
-        flags | RecvFlags::CMSG_CLOEXEC,
+        RecvFlags::CMSG_CLOEXEC,
     )?;
     let mut messages = control.drain();
     let trusted = matches!(messages.next(),Some(RecvAncillaryMessage::ScmCredentials(who))
@@ -51,11 +50,6 @@ fn authenticated_read(
     Ok(result.bytes)
 }
 
-/// Check the kernel sender before handing the pending bytes to the Wayland protocol decoder.
-pub(super) fn check_sender(socket: &UnixStream, pid: u32) -> io::Result<()> {
-    authenticated_read(socket, &mut [0], pid, geteuid().as_raw(), RecvFlags::PEEK).map(|_| ())
-}
-
 async fn serves_display(mut socket: &Async<UnixStream>, pid: u32, uid: u32) -> io::Result<()> {
     // wl_display@1.sync(new wl_callback@2) on this otherwise unused Wayland connection.
     // SO_PEERCRED identifies the listener. SCM_CREDENTIALS on the callback identifies the
@@ -70,9 +64,7 @@ async fn serves_display(mut socket: &Async<UnixStream>, pid: u32, uid: u32) -> i
     let mut filled = 0;
     while filled < reply.len() {
         filled += socket
-            .read_with(|stream| {
-                authenticated_read(stream, &mut reply[filled..], pid, uid, RecvFlags::empty())
-            })
+            .read_with(|stream| authenticated_read(stream, &mut reply[filled..], pid, uid))
             .await?;
     }
     // wl_callback@2.done(uint32_t serial), with no descriptors.
@@ -110,19 +102,6 @@ pub(super) async fn verify(
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-
-    #[test]
-    fn checking_a_wayland_reply_preserves_it_for_the_protocol_decoder() {
-        let (mut client, mut server) = UnixStream::pair().unwrap();
-        set_socket_passcred(&client, true).unwrap();
-        server.write_all(b"reply").unwrap();
-        let pid = std::process::id();
-        assert!(check_sender(&client, pid + 1).is_err());
-        check_sender(&client, pid).unwrap();
-        let mut data = [0; 5];
-        client.read_exact(&mut data).unwrap();
-        assert_eq!(&data, b"reply");
-    }
 
     #[test]
     fn wrapper_requires_kernel_parent_and_effective_uid() {
