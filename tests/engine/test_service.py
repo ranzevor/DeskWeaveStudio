@@ -5,6 +5,7 @@ import tempfile
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -79,6 +80,64 @@ class EngineCase(unittest.TestCase):
 
 
 class ServiceTests(EngineCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows 原生输入来源判定。")
+    def test_windows_confirmation_requires_matching_trusted_press_and_release(self):
+        from deskweave.engine._windows_emergency import _update_press
+
+        mouse_down, mouse_up = 0x0201, 0x0202
+        key_down, key_up = 0x0100, 0x0101
+
+        def denied(pressed, message, key, device, origin):
+            with self.assertRaises(DeskWeaveError) as rejected:
+                _update_press(pressed, message, key, device, origin)
+            self.assertEqual(rejected.exception.code, "RESOURCE_DENIED")
+
+        for down, up, key, device in (
+            (mouse_down, mouse_up, 0, 2),
+            (mouse_down, mouse_up, 0, 4),
+            (mouse_down, mouse_up, 0, 8),
+            (mouse_down, mouse_up, 0, 16),
+            (key_down, key_up, 13, 1),
+            (key_down, key_up, 32, 1),
+        ):
+            with self.subTest(key=key, device=device):
+                pressed, released = _update_press(None, down, key, device, 1)
+                self.assertIsNotNone(pressed)
+                self.assertFalse(released)
+                self.assertEqual(_update_press(pressed, up, key, device, 1), (None, True))
+                denied(None, up, key, device, 1)
+                for origin in (0, 2, 4):  # unavailable, injected, system
+                    cleared, released = _update_press(pressed, down, key, device, origin)
+                    self.assertIsNone(cleared)
+                    self.assertFalse(released)
+                    denied(cleared, up, key, device, 1)
+                    denied(pressed, up, key, device, origin)
+
+        mouse, _ = _update_press(None, mouse_down, 0, 2, 1)
+        enter, _ = _update_press(None, key_down, 13, 1, 1)
+        denied(mouse, mouse_up, 0, 4, 1)
+        denied(mouse, key_up, 13, 1, 1)
+        denied(enter, key_up, 32, 1, 1)
+        denied(enter, key_up, 13, 2, 1)
+
+    def test_windows_emergency_window_requires_the_registered_local_session(self):
+        closed = self.engine.open_session("closed-host", set(), local=True)
+        self.engine.close_session(closed.id)
+        with patch("deskweave.engine.emergency._bind_native_window") as bind:
+            for session in (self.remote, replace(self.editor), closed):
+                with self.subTest(session=session):
+                    with self.assertRaises(DeskWeaveError) as denied:
+                        self.engine.bind_windows_emergency_window(session, 123)
+                    self.assertEqual(denied.exception.code, "ACCESS_DENIED")
+            bind.assert_not_called()
+            with self.engine.bind_windows_emergency_window(self.editor, 123) as window:
+                with self.assertRaises(DeskWeaveError) as offline:
+                    window.confirm_rearm(1)
+                self.assertEqual(offline.exception.code, "SESSION_UNAVAILABLE")
+            bind.assert_called_once_with(123)
+            bind.return_value.confirm_rearm.assert_not_called()
+        self.assertNotIn("emergency.rearm", self.engine.methods)
+
     def test_cross_client_save_and_immutable_versions(self):
         first = self.save()
         returned = self.success(

@@ -37,6 +37,7 @@ from deskweave.transport.native import Installation, NativeListener, ProcessBind
 from deskweave.transport.native._common import (
     Budget,
     Cancellation,
+    GuardedFrameWrite,
     InitializationError,
     Resource,
     cleanup,
@@ -1372,6 +1373,7 @@ class AgentProcess(Resource):
         budget: Budget,
         is_control: bool = False,
         refresh_deadline: bool = False,
+        guarded_write: GuardedFrameWrite | None = None,
     ) -> dict:
         self._ensure_mux()
         waiter = _PendingWaiter()
@@ -1411,9 +1413,13 @@ class AgentProcess(Resource):
                             raise DeskWeaveError("REQUEST_CONFLICT", "并发请求标识符冲突。")
                         self._pending[key] = waiter
                         registered = True
-                    send_budget = Budget(rem_seconds, Cancellation(None, self._stopping))
+                    send_budget = guarded_write or Budget(
+                        rem_seconds, Cancellation(None, self._stopping)
+                    )
                     channel.send(outgoing, budget=send_budget)
                     sent = True
+                    if guarded_write is not None:
+                        guarded_write.submitted = True
                     with self._mux_lock:
                         if self._stopping.is_set():
                             if self._pending.pop(key, None) is not None:
@@ -1432,7 +1438,13 @@ class AgentProcess(Resource):
                         and isinstance(error, DeskWeaveError)
                         and error.code in {"DEADLINE_EXCEEDED", "CANCELLED"}
                     )
-                    if is_pre_send_budget_error:
+                    if guarded_write is not None and guarded_write.refused:
+                        with self._mux_lock:
+                            if registered:
+                                self._pending.pop(key, None)
+                            self._mux_cond.notify_all()
+                        pending_raise = error
+                    elif is_pre_send_budget_error:
                         pending_raise = error
                     else:
                         with self._mux_lock:
@@ -1558,7 +1570,9 @@ class AgentProcess(Resource):
         finally:
             sig_req.close()
 
-    def _register_host_confirmation(self, signed_claim, grant_matches, *, timeout, cancel):
+    def _register_host_confirmation(
+        self, signed_claim, grant_matches, *, timeout, cancel, guard_registration=False
+    ):
         if (
             self._stopping.is_set()
             or self.session is None
@@ -1614,6 +1628,9 @@ class AgentProcess(Resource):
                 },
                 budget=budget,
                 is_control=True,
+                guarded_write=GuardedFrameWrite(budget, self._stopping)
+                if guard_registration
+                else None,
             )
             if type(reply) is not dict:
                 err = rejected()
@@ -1647,7 +1664,7 @@ class AgentProcess(Resource):
             self._confirm_lock.release()
 
     def _sign_emergency_confirmation(
-        self, *, purpose, generation, window_id, client_id, authorization, budget
+        self, *, purpose, generation, window_id, client_id, authorization, budget, revalidate
     ):
         if (
             self._stopping.is_set()
@@ -1672,6 +1689,10 @@ class AgentProcess(Resource):
             authorization=authorization,
             budget=budget,
         )
+        if revalidate is not None:
+            # The signer and the first native write both use this binding after serialization.
+            budget.checkpoint = revalidate
+            budget.check()
         return self._sign_confirmation(signer, claim, budget)
 
     def register_emergency_confirmation(
@@ -1683,6 +1704,7 @@ class AgentProcess(Resource):
         client_id: str,
         timeout=30,
         cancel=None,
+        revalidate=None,
     ) -> str:
         def signed_claim(nonce, budget):
             return self._sign_emergency_confirmation(
@@ -1692,10 +1714,11 @@ class AgentProcess(Resource):
                 client_id=client_id,
                 authorization={"kind": "register", "nonce": list(nonce)},
                 budget=budget,
+                revalidate=revalidate,
             )
 
         return self._register_host_confirmation(
-            signed_claim, _is_session_id, timeout=timeout, cancel=cancel
+            signed_claim, _is_session_id, timeout=timeout, cancel=cancel, guard_registration=True
         )
 
     def redeem_emergency_confirmation(
@@ -1708,6 +1731,7 @@ class AgentProcess(Resource):
         client_id: str,
         timeout=10,
         cancel=None,
+        revalidate=None,
     ) -> dict:
         if not _is_session_id(confirmation_grant):
             raise ValueError("急停确认能力格式无效。")
@@ -1724,6 +1748,7 @@ class AgentProcess(Resource):
                 "requestId": request_id,
             },
             budget=budget,
+            revalidate=revalidate,
         )
         return self._call_with_budget(
             purpose,
@@ -1776,12 +1801,29 @@ class AgentProcess(Resource):
         except (TypeError, ValueError) as error:
             raise DeskWeaveError("INVALID_ARGUMENT", "Agent 请求参数无法编码。") from error
 
-        response = self._exchange_frame(
-            request_id,
-            request,
-            budget=budget,
-            refresh_deadline=True,
+        guarded = (
+            GuardedFrameWrite(budget, self._stopping)
+            if method in {"emergency.rearm", "emergency.takeover.complete"}
+            else None
         )
+        try:
+            response = self._exchange_frame(
+                request_id, request, budget=budget, refresh_deadline=True, guarded_write=guarded
+            )
+            result, remote_error = self._read_rpc_reply(response, request_id, validator, budget)
+        except Exception as error:
+            if guarded is not None and guarded.submitted:
+                raise DeskWeaveError(
+                    "EFFECT_UNCERTAIN",
+                    "急停解除结果尚未核实。请通过原 Agent 的 emergency.status 查询状态和代次。",
+                    retry="afterQuery",
+                ) from error
+            raise
+        if remote_error is not None:
+            raise remote_error
+        return result
+
+    def _read_rpc_reply(self, response, request_id, validator, budget):
         try:
             if (
                 type(response) is not dict
@@ -1797,14 +1839,18 @@ class AgentProcess(Resource):
                 result = response["result"]
                 if validator is not None:
                     try:
-                        return validator(result, checkpoint=budget.check_time)
+                        if validator is validate_emergency_unlock_result:
+                            # This bounded, authenticated receipt can resolve a concurrent cancel.
+                            result = validator(result)
+                        else:
+                            result = validator(result, checkpoint=budget.check_time)
                     except DeskWeaveError as error:
                         if error.code != "INVALID_ARGUMENT":
                             raise
                         raise DeskWeaveError(
                             "INTERNAL_ERROR", "Desktop Agent 返回的平台数据不符合契约。"
                         ) from error
-                return result
+                return result, None
             if response.keys() != {"protocolVersion", "kind", "replyTo", "ok", "error"}:
                 raise rejected()
             body = response["error"]
@@ -1833,7 +1879,9 @@ class AgentProcess(Resource):
         except BaseException as error:
             self._abort(error)
             raise
-        raise DeskWeaveError(body["code"], body["message"], retry=body["retry"], details=details)
+        return None, DeskWeaveError(
+            body["code"], body["message"], retry=body["retry"], details=details
+        )
 
     def desktop_capabilities(self, *, timeout=10, cancel=None) -> dict:
         return self.call(

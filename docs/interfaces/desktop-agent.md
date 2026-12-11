@@ -104,7 +104,9 @@ Windows 共享桌面上，Agent 观察到键或鼠标按钮仍按住时返回 `R
 
 可信本地宿主在核对窗口、稳定客户端和用户确认后签发登记声明。它通过认证的 Agent 连接取得一次性挑战，在 30 秒内用 `agent.confirmation.register` 提交签名声明。Agent 将确认能力绑定到当前连接、工作空间、Agent epoch、窗口、稳定客户端、急停代次及指定用途。`confirmationGrant` 有效期为 30 秒。兑换时可信本地宿主重新核对发起窗口和客户端，并签发包含同一确认能力及本次请求标识的 `localProof`。Agent 同时检查认证连接、签名和已登记绑定。参见 [Agent Schema](../../contracts/agent.schema.json)、[登记声明](../../examples/control/agent-emergency-confirmation.json)和[接管完成请求](../../examples/control/agent-emergency-takeover-complete.json)。
 
-解除请求超时返回 `DEADLINE_EXCEEDED`，保留锁定状态及尚有效的确认。再次锁定或 Agent 重启后需要取得新确认。解除后可申请新租约，原有输入段和运行的恢复规则见[执行设计](../design/execution.md)。
+Agent 在解除生效前判定请求已超时时返回 `DEADLINE_EXCEEDED`，保留锁定状态及尚有效的确认。再次锁定或 Agent 重启后需要取得新确认。解除后可申请新租约，原有输入段和运行的恢复规则见[执行设计](../design/execution.md)。
+
+在 Windows 上，嵌入 Engine 的受信宿主通过原生窗口显示待解除的急停代次。用户确认后，宿主在原认证连接上登记并兑换 `emergency.rearm` 确认。兑换提交前，窗口、稳定客户端、连接或代次失效，或用户取消，急停保持锁定。提交后若失去回执，宿主返回 `EFFECT_UNCERTAIN`，应先读取 `emergency.status` 核对实际状态和代次。需要人工接管的租约继续保持锁定。宿主接入方式见[Engine 开发](../development/engine.md#desktop-agent-连接基础)。
 
 ## 暂停与继续协议
 

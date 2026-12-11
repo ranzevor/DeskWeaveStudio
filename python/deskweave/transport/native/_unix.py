@@ -10,7 +10,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-from ._common import Resource, closed, rejected
+from ._common import GuardedFrameWrite, Resource, closed, rejected
 
 if sys.platform == "darwin":
     from . import _macos as platform
@@ -51,13 +51,19 @@ class Stream(Resource):
             self._wait(True, delay)
 
     def write(self, data, budget):
+        guarded = isinstance(budget, GuardedFrameWrite)
         while True:
             delay = budget.check()
             with self._lock:
+                if guarded:
+                    budget.before_write()
                 if self._closed:
                     raise closed()
                 try:
-                    return self.sock.send(data)
+                    count = self.sock.send(data)
+                    if guarded and count:
+                        budget.submitted = True
+                    return count
                 except BlockingIOError:
                     pass
             self._wait(False, delay)

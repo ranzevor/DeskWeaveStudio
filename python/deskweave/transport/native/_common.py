@@ -66,6 +66,34 @@ class Budget:
             raise
 
 
+class GuardedFrameWrite(Budget):
+    """Revalidate a signed frame before its first native write, then finish that frame."""
+
+    def __init__(self, caller: Budget, stopping: threading.Event):
+        self.deadline = caller.deadline
+        self.cancel = stopping
+        self.checkpoint = None
+        self._caller = caller
+        self.submitted = False
+        self.refused = False
+
+    def _check_before_submission(self, check):
+        try:
+            return check()
+        except BaseException:
+            self.refused = True
+            raise
+
+    def check_time(self) -> float:
+        if self.submitted:
+            return super().check_time()
+        return self._check_before_submission(self._caller.check_time)
+
+    def before_write(self) -> None:
+        if not self.submitted:
+            self._check_before_submission(self._caller.check)
+
+
 def cleanup(*actions) -> None:
     errors = []
     for action in actions:
