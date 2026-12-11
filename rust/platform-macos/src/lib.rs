@@ -483,10 +483,10 @@ impl NativeProbeExecutor {
                         "macOS 原生探测工作线程异常中止。",
                     ))
                 });
+                drop(worker_slot);
                 *worker_result
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
-                drop(worker_slot);
                 worker_cv.notify_all();
             });
         if spawn_result.is_err() {
