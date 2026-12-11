@@ -98,6 +98,8 @@ Agent 发现与启动以用户、系统会话和交互桌面为互斥边界。�
 
 人工接管同时核对当前桌面上较早租约的释放任务。任务排队或正在执行时，`emergency.status` 的 `cleanup` 为 `pending`，接管保持锁定。签发确认后又有原生释放任务执行并返回时，需要重新取得接管确认。
 
+KDE Wayland 的 Portal 会话通过已认证的 KWin 查询第 5 版修饰键状态接口。KWin 明确报告 `pressed` 时，`emergency.takeover.complete` 返回 `RESOURCE_DENIED`。修饰键的锁定或粘滞状态另行识别。缺少该接口，或无法证明同一时刻所有键鼠都已松开且在途释放已结束时，返回 `CAPABILITY_NOT_IMPLEMENTED`。原会话或桌面连接失效时返回 `SESSION_UNAVAILABLE`。锁定、不确定租约和输入段回执保留。
+
 Linux X11 上，`emergency.takeover.complete` 读取当前显示的逻辑键盘和鼠标按钮状态。发现按键或按钮按下时返回 `RESOURCE_DENIED`。键盘与按钮分别取样，两次读数都为空也无法证明它们曾同时松开，或先前提交的释放均已生效。此时返回 `CAPABILITY_NOT_IMPLEMENTED`，保留锁定、原租约和输入段回执。已确认清理成功的普通租约仍按 `emergency.rearm` 解除。
 
 Windows 共享桌面上，Agent 观察到键或鼠标按钮仍按住时返回 `RESOURCE_DENIED`。逐键均读到松开时，由于没有同一时刻的全桌面键鼠状态证明，`emergency.takeover.complete` 返回 `CAPABILITY_NOT_IMPLEMENTED`。不确定租约、锁定代次和原输入段回执继续保留。

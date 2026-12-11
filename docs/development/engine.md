@@ -106,11 +106,11 @@ finally:
     os.close(pidfd)
 ```
 
-Wayland 专项在 Ubuntu 26.04 的隔离 KDE 桌面通过发行版的 `kwin_wayland_wrapper` 启动 KWin，并使用真实 KDE Portal。用例通过系统授权界面注册 `Ctrl+Shift+F9`，在另一个原生 Wayland 窗口获得焦点后触发急停，并核对租约清理和旧输入段拒绝。用例还分别通过直接启动的 KWin 和发行版 wrapper，把急停改绑为 `Ctrl+Shift+F10`，重启 Agent 后验证新组合能触发急停。私有 D-Bus 服务分别模拟取消、明确拒绝、空绑定、撤销、服务失效和同一服务下重新建会话，并验证用户明确重试时原急停锁仍然有效。在已安装专项依赖的登录会话中运行以下命令。
+Wayland 专项在 Ubuntu 26.04 的隔离 KDE 桌面通过发行版的 `kwin_wayland_wrapper` 启动 KWin，并使用真实 KDE Portal。用例通过系统授权界面注册 `Ctrl+Shift+F9`，在另一个原生 Wayland 窗口获得焦点后触发急停，并核对租约清理和旧输入段拒绝。用例还分别通过直接启动的 KWin 和发行版 wrapper，把急停改绑为 `Ctrl+Shift+F10`，重启 Agent 后验证新组合能触发急停。私有 D-Bus 服务分别模拟取消、明确拒绝、空绑定、撤销、服务失效和同一服务下重新建会话，并验证用户明确重试时原急停锁仍然有效。接管用例在同一隔离桌面按住 Shift，再单独按住鼠标按钮，分别核对 KWin 的修饰键拒绝和缺少全局证明时的锁定，并检查原租约与回执。普通清理后的解除使用测试宿主签名。在已安装专项依赖的登录会话中运行以下命令。
 
 ```sh
 DESKWEAVE_AGENT_TEST_REQUIRED=1 DESKWEAVE_WAYLAND_HOTKEY_TEST=1 \
-  uv run --frozen python tools/test_engine.py -k test_wayland_portal tests.engine.test_lease -v
+  uv run --frozen python tools/test_engine.py -k test_wayland_ tests.engine.test_lease -v
 ```
 
 在交互式 macOS 桌面构建并按上方说明签名测试 Agent 后，也可以手动运行跨窗口用例。确认 `Ctrl+Alt+F12` 可注册。测试窗口显示按键提示后，将窗口保持在前台并按 Control、Option 和 F12。将顶排用作媒体键的键盘需同时按 Fn 以发送 F12。

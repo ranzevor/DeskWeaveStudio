@@ -14,5 +14,7 @@ deskweave-platform-linux-x11 = { path = "../platform-linux-x11" }
 async-io = "2.6"
 futures-lite = "2.6"
 getrandom = "0.3.4"
-rustix = { version = "1.1", features = ["net", "process"] }
+rustix = { version = "1.1", features = ["event", "net", "process"] }
+wayland-client = "0.31.15"
+wayland-protocols-plasma = { version = "0.3.12", features = ["client"] }
 zbus = { version = "5.19", default-features = false, features = ["async-io"] }

@@ -973,6 +973,81 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             self._confirm_kde_hotkey(client)
             self._assert_kde_shortcut(client, display, 0xFFC6)  # F9
 
+    @unittest.skipUnless(_WAYLAND_HOTKEY_TEST, "此回归在隔离的 KWin 和 KDE Portal 中核验接管。")
+    def test_wayland_takeover_reads_kwin_modifiers_and_preserves_uncertain_lease(self):
+        from tests.engine.wayland_hotkey_fixture import focused_wayland_target, kwin_portal
+
+        self.authority = agent.AgentAuthority(
+            (self.local,), _SignatureRequest, submit_local_emergency_signature=_SignatureRequest
+        )
+        origin = {"window_id": "kde-takeover-window", "client_id": "kde-takeover-client"}
+        with (
+            kwin_portal(self.root, via_wrapper=True) as display,
+            self._start_native_hotkey_agent("kde-takeover") as client,
+        ):
+            self._confirm_kde_hotkey(client)
+            with display.connect() as keyboard, focused_wayland_target(keyboard) as check_marker:
+                check_marker("a")
+                armed = client.emergency_status()
+                clean = self._hotkey_lease(client)
+                shortcut = (0xFFE3, 0xFFE1, 0xFFC6)  # Control, Shift, F9 on the nested display.
+                keyboard.press_keys(*shortcut)
+                locked = self._assert_emergency_lease(client, clean, armed["generation"])
+                generation = locked["generation"]
+                rearm = "emergency.rearm"
+                grant = client.register_emergency_confirmation(rearm, generation, **origin)
+                self.assertEqual(
+                    client.redeem_emergency_confirmation(rearm, generation, grant, **origin),
+                    {"state": "armed", "generation": generation + 1},
+                )
+
+                segment = "uncertain-wayland-down"
+                lease, _, target, operation = self._hotkey_lease(
+                    client,
+                    grant="test-grant-takeover-uncertain",
+                    segment_id=segment,
+                    expected="uncertain",
+                )
+                keyboard.press_keys(*shortcut)
+                locked = self._wait_for_hotkey_test(
+                    client.emergency_status,
+                    lambda s: s["state"] == "locked" and s["cleanup"] == "succeeded",
+                )
+                self.assertTrue(locked["requiresManualTakeover"])
+                self.assertEqual(locked["generation"], generation + 2)
+                generation = locked["generation"]
+                original = client.lease_status(lease)
+                payload_hash = compute_segment_payload_hash(target, operation)
+                receipt = client.segment_status(segment, payload_hash)
+                self.assertEqual(original["state"], "uncertain")
+                self.assertEqual((receipt["state"], receipt["cleanup"]), ("uncertain", "succeeded"))
+                takeover = "emergency.takeover.complete"
+                grant = client.register_emergency_confirmation(takeover, generation, **origin)
+
+                def observe():
+                    with self.assertRaises(DeskWeaveError) as failure:
+                        client.redeem_emergency_confirmation(takeover, generation, grant, **origin)
+                    return failure.exception.code, failure.exception.message
+
+                with keyboard.hold_key(0xFFE1):
+                    self._wait_for_hotkey_test(
+                        observe, lambda e: e[0] == "RESOURCE_DENIED" and "修饰键仍按下" in e[1]
+                    )
+                with keyboard.hold_button(8):
+                    self._wait_for_hotkey_test(
+                        observe,
+                        lambda e: e[0] == "CAPABILITY_NOT_IMPLEMENTED" and "同一时刻" in e[1],
+                    )
+                self.assertEqual(observe()[0], "CAPABILITY_NOT_IMPLEMENTED")
+                grant = client.register_emergency_confirmation(rearm, generation, **origin)
+                with self.assertRaises(DeskWeaveError) as blocked:
+                    client.redeem_emergency_confirmation(rearm, generation, grant, **origin)
+                self.assertEqual(blocked.exception.code, "RESOURCE_DENIED")
+                self.assertEqual(client.emergency_status(), locked)
+                self.assertEqual(client.lease_status(lease), original)
+                self.assertEqual(client.segment_status(segment, payload_hash), receipt)
+                check_marker("b")
+
     @unittest.skipUnless(_WAYLAND_HOTKEY_TEST, "此回归使用私有 KWin 和已保存的系统快捷键。")
     def test_wayland_portal_honors_user_rebinding_after_restart(self):
         from tests.engine.wayland_hotkey_fixture import change_kde_shortcut_to_f10, kwin_portal

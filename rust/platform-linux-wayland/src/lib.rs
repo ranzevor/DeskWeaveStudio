@@ -1553,11 +1553,19 @@ impl InputEmitter for LinuxDesktopSession {
         let facts = (self.probe)(probe)?;
         let selection = select_linux_session(&facts);
         match selection {
-            SelectedLinuxBackend::WaylandPortal { active: true, .. }
-            | SelectedLinuxBackend::WaylandCompositor { active: true } => {
-                return self.ports.verify_takeover_input_state(probe);
+            SelectedLinuxBackend::WaylandPortal { active: true, .. } => {
+                return self
+                    .portal_emergency
+                    .verify_takeover_input_state(&facts, probe);
             }
-            SelectedLinuxBackend::X11 { .. } => {}
+            SelectedLinuxBackend::WaylandCompositor { active: true }
+                if facts.compositor_endpoint.is_some() =>
+            {
+                return Err(PlatformError::capability_not_implemented(
+                    "当前 Wayland 合成器集成未提供一致的键鼠状态与在途释放核验。",
+                ));
+            }
+            SelectedLinuxBackend::X11 { .. } if self.portal_hotkey.get() != Some(&true) => {}
             _ => {
                 return Err(PlatformError::session_unavailable(
                     "当前进程不在活动 Linux 图形会话中。",
@@ -1782,7 +1790,7 @@ mod tests {
             .emitter()
             .verify_takeover_input_state(&probe)
             .unwrap_err();
-        assert_eq!(wayland.code, "CAPABILITY_NOT_IMPLEMENTED");
+        assert_eq!(wayland.code, "SESSION_UNAVAILABLE");
         assert!(!wayland.message.contains("X11"));
         assert_eq!(calls.load(Ordering::Relaxed), 3);
 
