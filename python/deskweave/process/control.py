@@ -108,7 +108,7 @@ class ControlSession(Resource):
             value["code"], value["message"], retry=value["retry"], details=value.get("details")
         )
 
-    def _exchange(self, method, params, budget):
+    def _exchange(self, method, params, budget, *, window_reply=None):
         if self._closed:
             raise closed()
         budget.check_time()
@@ -118,6 +118,9 @@ class ControlSession(Resource):
         try:
             self._control.send(request, budget=budget)
             value = self._control.receive(budget=budget)
+            while window_reply is not None and "windowCommand" in value:
+                self._control.send(window_reply(value), budget=budget)
+                value = self._control.receive(budget=budget)
             if (
                 type(value.get("id")) is not int
                 or value["id"] != self._sequence

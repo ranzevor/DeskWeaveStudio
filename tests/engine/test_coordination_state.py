@@ -140,6 +140,75 @@ class SharedStateCase(unittest.TestCase):
             params["manager"] = False
         return self.dispatch(state, "host.register.begin" if host else "register.begin", params)
 
+    def test_window_operation_uses_its_deadline_after_idle_receive(self):
+        state = self.state()
+        host = state.host
+        host.binding = replace(
+            host.binding, policy=ConnectionPolicy(set(), local=True), windows_emergency_window=True
+        )
+        channel = state.channel
+        channel.peer = host.binding.peer
+        host.channels.add(channel)
+        agent = SimpleNamespace(
+            running=True, epoch="original-agent", session="connection", emergency_status=Mock()
+        )
+        with (
+            patch("time.monotonic", side_effect=lambda: self.clock[0]),
+            patch.object(self.engine, "_desktop_agent", agent),
+        ):
+            binding = self.dispatch(
+                state, "host.emergency.status", {"agentEpoch": None, "deadline": 110}
+            )["binding"]
+            replies = []
+
+            def receive(*, budget):
+                # Each new frame is still subject to the 30 s idle limit.
+                self.assertEqual(budget.deadline, self.clock[0] + 30)
+                self.clock[0] += 28
+                deadline = self.clock[0] - 1 if not replies else self.clock[0] + 60
+                return {
+                    "id": len(replies) + 1,
+                    "method": "host.emergency.rearm",
+                    "params": {
+                        "binding": binding,
+                        "windowId": "owned-window",
+                        "generation": 1,
+                        "deadline": deadline,
+                    },
+                }
+
+            def confirm(engine, client_id, window, generation, budget, revalidate, **_options):
+                self.assertEqual(budget.deadline, self.clock[0] + 60)
+                self.clock[0] += 40
+                budget.check()
+                revalidate()
+                return {"state": "armed", "generation": generation + 1}
+
+            def send(response, *, budget):
+                budget.check()
+                replies.append(response)
+                if len(replies) == 2:
+                    state.stop = True
+
+            channel.receive.side_effect = receive
+            channel.send.side_effect = send
+            with patch(
+                "deskweave.coordination.emergency.confirm_window_rearm", side_effect=confirm
+            ) as prompt:
+                self.runtime.control_messages(
+                    channel,
+                    state,
+                    lambda method, params, budget: self.runtime.dispatch_control(
+                        state, method, params, budget
+                    ),
+                )
+            prompt.assert_called_once()
+        self.assertFalse(replies[0]["ok"])
+        self.assertEqual(replies[0]["error"]["code"], "DEADLINE_EXCEEDED")
+        self.assertEqual(
+            replies[1], {"id": 2, "ok": True, "result": {"state": "armed", "generation": 2}}
+        )
+
     def test_all_dependent_permissions_expire_before_first_close(self):
         child, _ = self.host(102, parent=self.runtime.root.binding.grant_id)
         credentials = (self.client(), self.client(owner=child))

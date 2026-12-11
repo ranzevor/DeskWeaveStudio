@@ -168,6 +168,19 @@ class HostSession(Resource):
     def status(self, *, timeout=30.0):
         return self.control.status(timeout=timeout)
 
+    def emergency_status(self, *, agent_epoch=None, timeout=10, cancel=None):
+        from .emergency import read_window_status
+
+        return read_window_status(self, agent_epoch, timeout, cancel)["status"]
+
+    def bind_windows_emergency_window(self, hwnd: int, *, timeout=10, cancel=None):
+        from deskweave.engine.emergency import _bind_native_window
+
+        from .emergency import HostEmergencyWindow, read_window_status
+
+        context = read_window_status(self, None, timeout, cancel)["binding"]
+        return HostEmergencyWindow(self, context, _bind_native_window(hwnd))
+
     def diagnostics(self, *, timeout=30.0):
         return self.control._call("host.diagnostics", {}, timeout=timeout)["text"]
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.machinery
+import importlib.util
 import json
 import os
 import struct
@@ -109,6 +110,10 @@ def verified_bytes(path, digest):
     return data
 
 
+def execute_source(module, path, source):
+    exec(compile(source, str(path), "exec", dont_inherit=True), module.__dict__)
+
+
 class VerifiedLoader:
     def __init__(self, original, path, digest):
         self.original, self.path, self.digest = original, path, digest
@@ -120,8 +125,7 @@ class VerifiedLoader:
 
     def exec_module(self, module):
         if isinstance(self.original, importlib.machinery.SourceFileLoader):
-            data = verified_bytes(self.path, self.digest)
-            exec(compile(data, str(self.path), "exec", dont_inherit=True), module.__dict__)
+            execute_source(module, self.path, verified_bytes(self.path, self.digest))
         else:
             verify_file(self.path, self.digest)
             self.original.exec_module(module)
@@ -135,6 +139,27 @@ class VerifiedFinder:
         self.approved = approved
         self.standard_roots = standard_roots
         self.application_roots = application_roots
+
+    def load_desktop_provider(self, component):
+        path, name = component.path, component.path.stem
+        if (
+            self.approved.get(path) != component.sha256
+            or name in sys.modules
+            or path.resolve(strict=True) != path
+        ):
+            raise ImportError("桌面权限组件与启动清单不匹配。")
+        source = verified_bytes(path, component.sha256)
+        if path.resolve(strict=True) != path:
+            raise ImportError("桌面权限组件的登记路径已变化。")
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            execute_source(module, path, source)
+            return module.configure_desktop_agent
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
 
     def find_spec(self, fullname, path=None, target=None):
         spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
@@ -203,12 +228,13 @@ def main():
         approved[origin] = digest
     standard_roots = tuple(Path(path).resolve() for path in sys.path)
     roots = tuple(Path(path).resolve(strict=True) for path in paths)
-    sys.meta_path.insert(0, VerifiedFinder(approved, standard_roots, roots))
+    finder = VerifiedFinder(approved, standard_roots, roots)
+    sys.meta_path.insert(0, finder)
     sys.path.extend(str(path) for path in roots)
     sys.dont_write_bytecode = True
     from deskweave.process._worker import main as run
 
-    return run(config, engine_files, parent_files)
+    return run(config, engine_files, parent_files, finder.load_desktop_provider)
 
 
 if __name__ == "__main__":
