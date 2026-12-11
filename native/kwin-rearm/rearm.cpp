@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gesture.h"
 #include "physicalpointer.h"
+#include "presentation.h"
+#include "promptarea.h"
 
 #include <core/inputdevice.h>
+#include <core/output.h>
 #include <core/session.h>
 #include <input.h>
 #include <input_event.h>
@@ -33,7 +36,6 @@
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWindow>
-#include <QtMath>
 
 #include <cerrno>
 #include <cstddef>
@@ -139,8 +141,10 @@ public:
     Peer(Broker *broker, int fd, ucred credentials, Endpoint endpoint);
     ~Peer() override;
     void reply(const QByteArray &bytes);
+    void reject(const QByteArray &reason);
     bool current() const;
     QRect visibleArea() const;
+    LogicalOutput *output() const { return m_window ? m_window->output() : nullptr; }
     void revoke();
     bool waiting = false;
 
@@ -153,11 +157,11 @@ private:
     ucred m_credentials;
     Endpoint m_endpoint;
     QSocketNotifier *m_notifier;
+    QTimer m_bindDeadline;
     QPointer<Window> m_window;
     QPointer<SurfaceInterface> m_surface;
     bool m_bindAttempted = false;
     bool m_confirmAttempted = false;
-    bool m_revoked = false;
 };
 
 class PromptFilter final : public InputEventFilter
@@ -181,7 +185,6 @@ public:
     Broker();
     ~Broker() override;
     void confirm(Peer *peer, const QByteArray &generation);
-    void interrupt(Peer *peer);
     void forget(Peer *peer);
     bool pointerButton(PointerButtonEvent *event);
     void pointerMotion(PointerMotionEvent *event);
@@ -198,6 +201,7 @@ private:
     QSet<Peer *> m_peers;
     QPointer<Peer> m_waiter;
     std::unique_ptr<PromptFilter> m_filter;
+    std::unique_ptr<PromptPresentation> m_presentation;
     QPointer<QDialog> m_dialog;
     QPointer<QPushButton> m_button;
     LeftClick m_gesture;
@@ -217,6 +221,14 @@ Peer::Peer(Broker *broker, int fd, ucred credentials, Endpoint endpoint)
     , m_notifier(new QSocketNotifier(fd, QSocketNotifier::Read, this))
 {
     connect(m_notifier, &QSocketNotifier::activated, this, [this] { receive(); });
+    m_bindDeadline.setSingleShot(true);
+    connect(&m_bindDeadline, &QTimer::timeout, this, [this] {
+        receive(); // The first packet may already be pending when the timer dispatches.
+        if (!m_window) {
+            closeConnection();
+        }
+    });
+    m_bindDeadline.start(std::chrono::seconds(5));
     connect(workspace(), &Workspace::windowActivated, this, [this](Window *window) {
         if (m_window && m_window != window) {
             revoke();
@@ -236,6 +248,7 @@ Peer::~Peer()
 void Peer::closeConnection()
 {
     if (m_fd >= 0) {
+        m_bindDeadline.stop();
         m_notifier->setEnabled(false);
         ::close(m_fd);
         m_fd = -1;
@@ -253,7 +266,7 @@ void Peer::reply(const QByteArray &bytes)
 
 bool Peer::current() const
 {
-    if (m_revoked || !m_window || !m_surface || m_fd < 0 || !m_endpoint.current() || !kwinApp()->session()->isActive()
+    if (!m_window || !m_surface || m_fd < 0 || !m_endpoint.current() || !kwinApp()->session()->isActive()
         || waylandServer()->isScreenLocked() || workspace()->activeWindow() != m_window
         || m_window->isDeleted() || !m_window->isShown() || m_window->isMinimized() || m_window->isHidden()
         || m_window->isHiddenByShowDesktop() || !m_window->isOnCurrentDesktop() || !m_window->isOnCurrentActivity()
@@ -269,40 +282,43 @@ QRect Peer::visibleArea() const
     if (!current() || !m_window->output()) {
         return {};
     }
-    const RectF screen = workspace()->clientArea(WorkArea, m_window, m_window->output());
-    const QRectF visible = m_window->frameGeometry().intersected(screen);
-    const int left = qCeil(visible.left());
-    const int top = qCeil(visible.top());
-    return QRect(left, top, qFloor(visible.right()) - left, qFloor(visible.bottom()) - top);
+    const auto *output = m_window->output();
+    const RectF placement = workspace()->clientArea(PlacementArea, m_window, output);
+    return visiblePromptArea(m_window->frameGeometry(), output->geometryF(), placement);
 }
 
 void Peer::revoke()
 {
-    m_revoked = true;
-    if (waiting) {
-        m_broker->interrupt(this);
+    reject(denied);
+}
+
+void Peer::reject(const QByteArray &reason)
+{
+    if (m_fd >= 0) {
+        reply(reason);
+        closeConnection();
     }
 }
 
 void Peer::bindOriginal()
 {
     if (m_bindAttempted) {
-        reply(invalid);
+        reject(invalid);
         return;
     }
     m_bindAttempted = true;
     Window *original = workspace()->activeWindow();
     if (!original || !original->inherits("KWin::XdgToplevelWindow") || original->internalId().isNull()) {
-        reply(denied);
+        revoke();
         return;
     }
     m_window = original;
     m_surface = original->surface();
     if (!current()) {
         revoke();
-        reply(denied);
         return;
     }
+    m_bindDeadline.stop();
     connect(original, &Window::frameGeometryChanged, this, [this] { revoke(); });
     connect(original, &Window::outputChanged, this, [this] { revoke(); });
     connect(original, &Window::desktopsChanged, this, [this] { revoke(); });
@@ -338,7 +354,6 @@ void Peer::receive()
     } else if (packet == "CHECK") {
         if (!current()) {
             revoke();
-            reply(denied);
         } else {
             reply("OK");
         }
@@ -348,15 +363,14 @@ void Peer::receive()
         bool ok = false;
         const qulonglong number = generation.toULongLong(&ok);
         if (!ok || number > 9007199254740991ULL || QByteArray::number(number) != generation) {
-            reply(invalid);
+            reject(invalid);
         } else if (!current()) {
             revoke();
-            reply(denied);
         } else {
             m_broker->confirm(this, generation);
         }
     } else {
-        reply(invalid);
+        reject(invalid);
     }
 }
 
@@ -461,7 +475,7 @@ void Broker::acceptPeer(int fd, const Endpoint &endpoint)
 void Broker::confirm(Peer *peer, const QByteArray &generation)
 {
     if (m_waiter) {
-        peer->reply(denied);
+        peer->reject(denied);
         return;
     }
     m_waiter = peer;
@@ -485,6 +499,7 @@ void Broker::confirm(Peer *peer, const QByteArray &generation)
     m_button = buttons->addButton(QStringLiteral("解除急停"), QDialogButtonBox::AcceptRole);
     auto *cancel = buttons->addButton(QStringLiteral("取消"), QDialogButtonBox::RejectRole);
     m_button->setAutoDefault(false);
+    m_button->setEnabled(false);
     cancel->setDefault(true);
     cancel->setFocus();
     layout->addWidget(buttons);
@@ -511,6 +526,13 @@ void Broker::confirm(Peer *peer, const QByteArray &generation)
     dialog->move(m_ownerArea.topLeft() + offset);
     m_filter = std::make_unique<PromptFilter>(this);
     input()->installInputEventFilter(m_filter.get());
+    connect(workspace(), &Workspace::windowAdded, dialog, [this, dialog](Window *window) {
+        auto *internal = qobject_cast<InternalWindow *>(window);
+        if (m_dialog == dialog && m_waiter && m_waiter->current() && !m_presentation && internal
+            && internal->handle() == dialog->windowHandle() && internal->surfaceItem()) {
+            m_presentation = PromptPresentation::create(internal, m_waiter->output(), m_button);
+        }
+    });
     m_promptTimeout.start();
     dialog->show();
 }
@@ -541,7 +563,9 @@ bool Broker::pointerButton(PointerButtonEvent *event)
     }
     const bool eligible = hit && event->nativeButton == BTN_LEFT && m_bareMetal
         && kwinApp()->session()->inherits("KWin::LogindSession") && physicalUsbPointer(event->device, kwinApp()->session()->seat());
-    const auto result = m_gesture.button(event->device, pressed, hit, eligible);
+    const auto now = std::chrono::duration_cast<InputTime>(std::chrono::steady_clock::now().time_since_epoch());
+    const auto result = m_gesture.button(event->device, pressed, hit, eligible, event->timestamp,
+                                         m_presentation ? m_presentation->time() : std::nullopt, now);
     m_button->setDown(result == GestureResult::Pending && pressed && hit);
     if (result == GestureResult::Confirmed) {
         finishSoon("CONFIRMED " + m_generation);
@@ -556,13 +580,6 @@ void Broker::pointerMotion(PointerMotionEvent *event)
     if (m_waiter && (event->warp || !hitButton(event->position))) {
         m_gesture.leave();
         m_button->setDown(false);
-    }
-}
-
-void Broker::interrupt(Peer *peer)
-{
-    if (m_waiter == peer) {
-        finishSoon(denied);
     }
 }
 
@@ -596,7 +613,11 @@ void Broker::finish()
     clearPrompt();
     if (owner) {
         owner->waiting = false;
-        owner->reply(result);
+        if (result.startsWith("CONFIRMED ")) {
+            owner->reply(result);
+        } else {
+            owner->reject(result);
+        }
     }
 }
 
@@ -604,6 +625,7 @@ void Broker::clearPrompt()
 {
     m_promptTimeout.stop();
     m_filter.reset();
+    m_presentation.reset();
     m_gesture.leave();
     m_generation.clear();
     m_ownerArea = {};

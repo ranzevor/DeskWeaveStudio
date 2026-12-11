@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -973,17 +973,13 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             self._confirm_kde_hotkey(client)
             self._assert_kde_shortcut(client, display, 0xFFC6)  # F9
 
-    @unittest.skipUnless(_WAYLAND_HOTKEY_TEST, "此回归在隔离的 KWin 中加载本地确认组件。")
-    def test_kde_native_rearm_rejects_virtual_input_and_preserves_locked_agent(self):
+    @contextmanager
+    def _kde_rearm_host(self):
         import json
         from contextlib import closing
 
-        from tests.engine.kde_rearm_fixture import (
-            foreground_window,
-            interact_with_prompt,
-            kwin_plugins,
-        )
-        from tests.engine.wayland_hotkey_fixture import focused_wayland_target, kwin_portal
+        from tests.engine.kde_rearm_fixture import kwin_plugins
+        from tests.engine.wayland_hotkey_fixture import kwin_portal
 
         claims = []
 
@@ -1010,20 +1006,43 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                     idle_grace=0.1,
                     wayland_backend="portal",
                 )
+            self.assertTrue(client.created)
             self._confirm_kde_hotkey(client)
             session = engine.open_session("kde-rearm-test", set(), local=True)
+            yield display, engine, session, client, claims
+
+    @unittest.skipUnless(_WAYLAND_HOTKEY_TEST, "此回归在隔离的 KWin 中加载本地确认组件。")
+    def test_kde_native_rearm_rejects_virtual_input_and_preserves_locked_agent(self):
+        import json
+
+        from tests.engine.kde_rearm_fixture import (
+            check_covered_prompt,
+            check_peer_lifetimes,
+            check_rejected_window_peers,
+            foreground_window,
+            interact_with_prompt,
+            kwin_plugins,
+        )
+        from tests.engine.wayland_hotkey_fixture import focused_wayland_target
+
+        plugin = "deskweave_kde_rearm"
+        with self._kde_rearm_host() as (display, engine, session, client, claims):
             with display.connect() as keyboard, focused_wayland_target(keyboard) as marker:
                 marker("a")
                 with self.assertRaises(DeskWeaveError) as foreign:
                     engine.bind_kde_emergency_window(session)
                 self.assertEqual(foreign.exception.code, "RESOURCE_DENIED")
+                check_rejected_window_peers()
             with display.connect() as keyboard, foreground_window("DeskWeave host") as focus_host:
+                check_peer_lifetimes()
+                focus_host()
                 armed = client.emergency_status()
                 lease = self._hotkey_lease(client)
                 keyboard.press_keys(0xFFE3, 0xFFE1, 0xFFC6)  # Ctrl+Shift+F9 on the private output.
                 locked = self._assert_emergency_lease(client, lease, armed["generation"])
                 generation = locked["generation"]
                 terminal = client.lease_status(lease[0])
+                check_covered_prompt(generation)
                 with engine.bind_kde_emergency_window(session) as window:
                     with self.assertRaises(DeskWeaveError) as stale:
                         window.confirm_rearm(generation - 1)
@@ -1060,6 +1079,80 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                 self.assertEqual(client.emergency_status(), locked)
                 self.assertEqual(client.lease_status(lease[0]), terminal)
                 self.assertEqual(claims, [])
+
+    @unittest.skipUnless(_WAYLAND_HOTKEY_TEST, "此回归使用隔离 KWin 和启用测试签名的 Agent。")
+    def test_kde_native_rearm_with_synthetic_confirmation_rearms_and_admits_new_lease(self):
+        from tests.engine.kde_rearm_fixture import foreground_window
+
+        with self._kde_rearm_host() as (display, engine, session, client, claims):
+            with display.connect() as keyboard, foreground_window("DeskWeave synthetic rearm host"):
+                armed = client.emergency_status()
+                segment = "before-synthetic-kde-rearm"
+                lease = self._hotkey_lease(client, segment_id=segment)
+                old_id, old_generation, target, operation = lease
+                keyboard.press_keys(0xFFE3, 0xFFE1, 0xFFC6)
+                locked = self._assert_emergency_lease(client, lease, armed["generation"])
+                generation = locked["generation"]
+                terminal = client.lease_status(old_id)
+                payload_hash = compute_segment_payload_hash(target, operation)
+                receipt = client.segment_status(segment, payload_hash)
+                self.assertEqual(receipt["state"], "sent")
+                self.assertFalse(locked["requiresManualTakeover"])
+
+                with engine.bind_kde_emergency_window(session) as window:
+                    native = window._native
+                    exchange = native.exchange
+                    confirm = f"CONFIRM {generation}".encode("ascii")
+                    requests = []
+
+                    def synthetic_observation(request, budget, checkpoint=None):
+                        requests.append(request)
+                        if request == confirm:
+                            checkpoint()
+                            budget.check_time()
+                            return f"CONFIRMED {generation}".encode("ascii")
+                        self.assertEqual(request, b"CHECK")
+                        return exchange(request, budget, checkpoint)
+
+                    # BIND already used the real KWin socket. Each CHECK below uses it again.
+                    with patch.object(native, "exchange", side_effect=synthetic_observation):
+                        result = window.confirm_rearm(generation)
+                    self.assertEqual(requests.count(confirm), 1)
+                    index = requests.index(confirm)
+                    self.assertIn(b"CHECK", requests[:index])
+                    self.assertIn(b"CHECK", requests[index + 1 :])
+                    origin = {
+                        "windowId": native.window_id,
+                        "clientId": session.client_id,
+                        "workspaceId": engine.workspace.id,
+                        "sessionId": client.session,
+                        "agentEpoch": client.epoch,
+                    }
+
+                self.assertEqual(result, {"state": "armed", "generation": generation + 1})
+                self.assertEqual(
+                    client.emergency_status(),
+                    {**result, "cleanup": "notRequired", "requiresManualTakeover": False},
+                )
+                self.assertEqual(
+                    [claim["authorization"]["kind"] for claim in claims], ["register", "redeem"]
+                )
+                for claim in claims:
+                    self.assertEqual(claim["purpose"], "emergency.rearm")
+                    self.assertEqual(claim["expectedGeneration"], generation)
+                    self.assertEqual(claim["origin"], origin)
+                fresh = client.lease_acquire("after-synthetic-kde-rearm", [target], wait_ms=0)
+                try:
+                    self.assertNotEqual(fresh["leaseId"], old_id)
+                    with self.assertRaises(DeskWeaveError) as obsolete:
+                        client.segment_submit(
+                            old_id, old_generation, "expired-kde-input", target, operation
+                        )
+                    self.assertEqual(obsolete.exception.code, "LEASE_EXPIRED")
+                    self.assertEqual(client.lease_status(old_id), terminal)
+                    self.assertEqual(client.segment_status(segment, payload_hash), receipt)
+                finally:
+                    client.lease_release(fresh["leaseId"], fresh["generation"])
 
     @unittest.skipUnless(_WAYLAND_HOTKEY_TEST, "此回归在隔离的 KWin 和 KDE Portal 中核验接管。")
     def test_wayland_takeover_reads_kwin_modifiers_and_preserves_uncertain_lease(self):

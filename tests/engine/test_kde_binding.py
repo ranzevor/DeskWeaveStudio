@@ -95,6 +95,27 @@ class KdeBindingTests(unittest.TestCase):
                         prompt.check_foreground()
                     self.assertEqual(closed.exception.code, "SESSION_UNAVAILABLE")
 
+    def test_closed_window_only_reports_the_authenticated_terminal_error(self):
+        for terminal, expected in (
+            (b"ERROR RESOURCE_DENIED", "RESOURCE_DENIED"),
+            (b"CONFIRMED 17", "SESSION_UNAVAILABLE"),
+        ):
+            with self.subTest(terminal=terminal):
+                closed = threading.Event()
+
+                def revoke(connection, terminal=terminal, closed=closed):
+                    self.assertEqual(connection.recv(128), b"BIND")
+                    connection.sendall(b"BOUND " + _WINDOW)
+                    connection.sendall(terminal)
+                    connection.close()
+                    closed.set()
+
+                with broker(revoke) as context, NativeWindow(context, Budget(2)) as window:
+                    self.assertTrue(closed.wait(2))
+                    with self.assertRaises(DeskWeaveError) as refused:
+                        Confirmation(window, Budget(2)).confirm_rearm(17, lambda: None)
+                    self.assertEqual(refused.exception.code, expected)
+
     def test_socket_owner_must_be_the_compositor_identified_by_the_agent(self):
         def observe_close(connection):
             self.assertEqual(connection.recv(128), b"")

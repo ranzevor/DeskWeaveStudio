@@ -234,30 +234,29 @@ def kwin_portal(root, *, via_wrapper=False, rearm_stage=None):
         display.stop()
 
 
-def check_kwin_socket_handoff(wrapper_pid, endpoint):
-    def owner_pid(name):
-        subprocess.run(
-            ["gdbus", "wait", "--session", "--timeout", "10", name], check=True, timeout=12
-        )
-        result = subprocess.check_output(
-            [
-                "busctl",
-                f"--address={os.environ['DBUS_SESSION_BUS_ADDRESS']}",
-                "--json=short",
-                "call",
-                "org.freedesktop.DBus",
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus",
-                "GetConnectionUnixProcessID",
-                "s",
-                name,
-            ],
-            timeout=5,
-        )
-        return json.loads(result)["data"][0]
+def session_bus_owner_pid(name):
+    subprocess.run(["gdbus", "wait", "--session", "--timeout", "10", name], check=True, timeout=12)
+    result = subprocess.check_output(
+        [
+            "busctl",
+            f"--address={os.environ['DBUS_SESSION_BUS_ADDRESS']}",
+            "--json=short",
+            "call",
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "GetConnectionUnixProcessID",
+            "s",
+            name,
+        ],
+        timeout=5,
+    )
+    return json.loads(result)["data"][0]
 
-    kwin_pid = owner_pid("org.kde.KWin")
-    if owner_pid("org.kde.KWinWrapper") != wrapper_pid:
+
+def check_kwin_socket_handoff(wrapper_pid, endpoint):
+    kwin_pid = session_bus_owner_pid("org.kde.KWin")
+    if session_bus_owner_pid("org.kde.KWinWrapper") != wrapper_pid:
         raise AssertionError("The launched wrapper does not own org.kde.KWinWrapper")
     status = Path(f"/proc/{kwin_pid}/status").read_text()
     if f"PPid:\t{wrapper_pid}" not in status.splitlines():

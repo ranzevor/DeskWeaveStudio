@@ -44,7 +44,7 @@ jobs:
             qml6-module-qtquick-templates qml6-module-qtquick-window qml6-module-qt5compat-graphicaleffects \
             desktop-file-utils cmake ninja-build extra-cmake-modules kwin-dev pkg-config libudev-dev libdrm-dev \
             xvfb xdotool dbus-daemon libglib2.0-bin at-spi2-core python3-gi python3-dbus \
-            gir1.2-atspi-2.0 gir1.2-gtk-3.0
+            gir1.2-atspi-2.0 gir1.2-gtk-3.0 libgtk-layer-shell0
       - name: Build the optional KWin confirmation component
         run: |
           cmake -S native/kwin-rearm -B target/kwin-rearm-build -G Ninja \
@@ -92,6 +92,12 @@ jobs:
         run: >-
           uv run --locked python tools/test_engine.py
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_kde_native_rearm_rejects_virtual_input_and_preserves_locked_agent -v
+      - name: Test KDE rearm with synthetic confirmation and the real Agent
+        env:
+          DESKWEAVE_WAYLAND_HOTKEY_TEST: '1'
+        run: >-
+          uv run --locked python tools/test_engine.py
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_kde_native_rearm_with_synthetic_confirmation_rearms_and_admits_new_lease -v
 
   engine:
     name: Engine (${{ matrix.os }})

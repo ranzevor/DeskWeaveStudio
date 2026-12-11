@@ -50,6 +50,15 @@ def validate_context(value, *, checkpoint):
     return value
 
 
+def _remote_error(reply):
+    if reply.startswith(b"ERROR "):
+        code = reply[6:]
+        if code in _ERRORS:
+            return DeskWeaveError(code.decode("ascii"), _ERRORS[code])
+        return DeskWeaveError("RESOURCE_DENIED", _DENIED)
+    return None
+
+
 class NativeWindow(Resource):
     def __init__(self, context, budget):
         self._pid = os.getpid()
@@ -117,6 +126,23 @@ class NativeWindow(Resource):
             raise DeskWeaveError("SESSION_UNAVAILABLE", _UNAVAILABLE)
         return data
 
+    def _send(self, request):
+        try:
+            size = self._socket.send(request, socket.MSG_NOSIGNAL)
+        except OSError as error:
+            if error.errno not in {errno.EPIPE, errno.ECONNRESET, errno.ENOTCONN}:
+                raise
+            # KWin may have already queued its final error before closing.
+            try:
+                terminal = _remote_error(self._receive())
+            except BlockingIOError:
+                terminal = None
+            if terminal is not None:
+                raise terminal from None
+            raise DeskWeaveError("SESSION_UNAVAILABLE", _UNAVAILABLE) from error
+        if size != len(request):
+            raise DeskWeaveError("SESSION_UNAVAILABLE", _UNAVAILABLE)
+
     def exchange(self, request, budget, checkpoint=None):
         if (
             self._thread is not threading.current_thread()
@@ -135,8 +161,7 @@ class NativeWindow(Resource):
                     continue
                 try:
                     if not sent:
-                        if self._socket.send(request) != len(request):
-                            raise DeskWeaveError("SESSION_UNAVAILABLE", _UNAVAILABLE)
+                        self._send(request)
                         sent = True
                         poller.modify(self._socket, select.POLLIN)
                         continue
@@ -144,11 +169,9 @@ class NativeWindow(Resource):
                 except BlockingIOError:
                     continue
                 budget.check_time()
-                if reply.startswith(b"ERROR "):
-                    code = reply[6:]
-                    if code not in _ERRORS:
-                        raise DeskWeaveError("RESOURCE_DENIED", _DENIED)
-                    raise DeskWeaveError(code.decode("ascii"), _ERRORS[code])
+                error = _remote_error(reply)
+                if error is not None:
+                    raise error
                 return reply
         except OSError as error:
             self.close()

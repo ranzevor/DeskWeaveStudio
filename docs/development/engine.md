@@ -46,7 +46,7 @@ with engine.bind_kde_emergency_window(session) as window:
     result = window.confirm_rearm(expected_generation, timeout=30)
 ```
 
-该入口面向 KWin 6.6.7，要求在目标会话启用 [KWin 可选组件](../../native/kwin-rearm/CMakeLists.txt)，并为受信宿主配置 Agent 本地急停签名。组件依赖同版本 KWin SDK、Qt 6 Widgets 和 libudev。可确认的设备为 logind 裸机座席上、普通桌面账户没有原始设备写权限的物理 USB 鼠标。KWin 在原窗口上显示待解除的代次。按下和释放须来自当前座席同一个可核实的物理 USB 指针，并完整落在确认按钮内。原窗口失焦、关闭、会话变化，或取消、超时，均需重新绑定。当前 Linux 入口面向嵌入 Engine 的宿主。需要人工接管时须先完成相应的接管流程。
+该入口面向 KWin 6.6.7，要求在目标会话启用 [KWin 可选组件](../../native/kwin-rearm/CMakeLists.txt)，并为受信宿主配置 Agent 本地急停签名。组件依赖同版本 KWin SDK、Qt 6 Widgets 和 libudev。可确认的设备为 logind 裸机座席上、普通桌面账户没有原始设备写权限的物理 USB 鼠标。KWin 在原窗口所属显示器的可见区域呈现待解除的代次。只有提示已呈现后发生的按下和释放才参与确认，两者须来自当前座席同一只可核实的物理 USB 鼠标，并完整落在按钮内。原窗口失焦、关闭、会话变化，或取消、超时，均需重新绑定。当前 Linux 入口面向嵌入 Engine 的宿主。需要人工接管时须先完成相应的接管流程。
 
 在 Windows 上，嵌入 Engine 并拥有前台顶层窗口的受信宿主在该窗口的 UI 线程调用 `Engine.bind_windows_emergency_window(session, hwnd)`。`session` 是此 Engine 已登记的本地客户端会话，`hwnd` 是宿主自己创建的窗口。启动 Agent 时在 `AgentAuthority` 配置 `submit_local_emergency_signature`，由同一受信控制面签发登记与兑换声明。宿主把用户正在查看的急停代次传给窗口绑定。
 
@@ -133,15 +133,17 @@ DESKWEAVE_AGENT_TEST_REQUIRED=1 DESKWEAVE_WAYLAND_HOTKEY_TEST=1 \
   uv run --frozen python tools/test_engine.py -k test_wayland_ tests.engine.test_lease -v
 ```
 
-KDE 本地解除专项将组件安装到临时目录，只对隔离 KWin 设置插件路径。在 Ubuntu 26.04 安装[工作流所列开发包和桌面依赖](../../.github/workflows/engine.yml)后，在仓库根目录运行以下命令。测试核对原窗口、取消、虚拟点击和组件缺失时的锁定状态。
+KDE 本地解除专项将组件安装到临时目录，只对隔离 KWin 设置插件路径。在 Ubuntu 26.04 安装[工作流所列开发包和桌面依赖](../../.github/workflows/engine.yml)后，在仓库根目录运行以下命令。第一个用例核对原窗口、取消、虚拟点击和组件缺失时的锁定状态。第二个用例在独立测试进程中为当前请求提供合成的肯定应答，核对真实原窗口、登记及兑换签名、旧回执和新租约准入。两项各自启动隔离桌面。
 
 ```sh
 cmake -S native/kwin-rearm -B target/kwin-rearm-build -G Ninja -DCMAKE_INSTALL_PREFIX=/usr
 cmake --build target/kwin-rearm-build
 ctest --test-dir target/kwin-rearm-build --output-on-failure
 DESTDIR="$PWD/target/kwin-rearm-stage" cmake --install target/kwin-rearm-build
-DESKWEAVE_AGENT_TEST_REQUIRED=1 DESKWEAVE_WAYLAND_HOTKEY_TEST=1 \
-  uv run --frozen python tools/test_engine.py -k test_kde_native_rearm tests.engine.test_lease -v
+export DESKWEAVE_AGENT_TEST_REQUIRED=1 DESKWEAVE_WAYLAND_HOTKEY_TEST=1
+suite=tests.engine.test_lease.DesktopLeaseAgentIntegrationTests
+uv run --frozen python tools/test_engine.py "$suite.test_kde_native_rearm_rejects_virtual_input_and_preserves_locked_agent" -v
+uv run --frozen python tools/test_engine.py "$suite.test_kde_native_rearm_with_synthetic_confirmation_rearms_and_admits_new_lease" -v
 ```
 
 在交互式 macOS 桌面构建并按上方说明签名测试 Agent 后，也可以手动运行跨窗口用例。确认 `Ctrl+Alt+F12` 可注册。测试窗口显示按键提示后，将窗口保持在前台并按 Control、Option 和 F12。将顶排用作媒体键的键盘需同时按 Fn 以发送 F12。
