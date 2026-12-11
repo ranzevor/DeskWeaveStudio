@@ -387,7 +387,7 @@ Broker::Broker()
     systemEnvironment.insert(QStringLiteral("LANG"), QStringLiteral("C"));
     probe->setProcessEnvironment(systemEnvironment);
     probe->start(QStringLiteral("/usr/bin/systemd-detect-virt"), QStringList{});
-    connect(waylandServer()->display(), &Display::socketNamesChanged, this, [this] { refreshListeners(); });
+    connect(waylandServer()->display(), &KWin::Display::socketNamesChanged, this, [this] { refreshListeners(); });
     refreshListeners();
     m_promptTimeout.setSingleShot(true);
     m_promptTimeout.setInterval(300000);

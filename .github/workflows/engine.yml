@@ -42,7 +42,7 @@ jobs:
             qml6-module-org-kde-kcmutils qml6-module-org-kde-kirigami qml6-module-org-kde-kquickcontrols \
             qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtqml-workerscript \
             qml6-module-qtquick-templates qml6-module-qtquick-window qml6-module-qt5compat-graphicaleffects \
-            desktop-file-utils cmake ninja-build extra-cmake-modules kwin-dev pkg-config libudev-dev \
+            desktop-file-utils cmake ninja-build extra-cmake-modules kwin-dev pkg-config libudev-dev libdrm-dev \
             xvfb xdotool dbus-daemon libglib2.0-bin at-spi2-core python3-gi python3-dbus \
             gir1.2-atspi-2.0 gir1.2-gtk-3.0
       - name: Build the optional KWin confirmation component
