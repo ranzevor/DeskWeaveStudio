@@ -27,9 +27,13 @@ unsafe extern "C" {
     fn dw_macos_hotkey_close(context: *mut c_void);
 }
 
+fn session_flags() -> u32 {
+    // SAFETY: This function only reads the caller's current WindowServer session.
+    unsafe { dw_macos_hotkey_probe_session() }
+}
+
 pub(super) fn console_is_active() -> bool {
-    // Read the caller's current WindowServer session without using the watcher's cache.
-    (unsafe { dw_macos_hotkey_probe_session() } & SESSION_AVAILABLE) != 0
+    session_flags() & SESSION_AVAILABLE != 0
 }
 
 #[derive(Clone, Copy)]
@@ -52,6 +56,13 @@ struct SessionWatch {
 
 impl SessionWatch {
     fn open() -> Result<Self, Availability> {
+        Self::start(NativeProbeExecutor::shared(), session_flags)
+    }
+
+    fn start(
+        executor: NativeProbeExecutor,
+        read_session: fn() -> u32,
+    ) -> Result<Self, Availability> {
         let observation = Arc::new(Mutex::new(SessionObservation::default()));
         let worker_observation = observation.clone();
         let cancel = ProbeCancel::new();
@@ -59,7 +70,6 @@ impl SessionWatch {
         let worker = thread::Builder::new()
             .name("deskweave-macos-hotkey-session".to_owned())
             .spawn(move || {
-                let executor = NativeProbeExecutor::shared();
                 while !worker_cancel.is_cancelled() {
                     let started = Instant::now();
                     let budget = ProbeDeadline::new(
@@ -67,10 +77,7 @@ impl SessionWatch {
                         Some(worker_cancel.clone()),
                     );
                     let evidence = executor
-                        .run(&budget, |_| {
-                            // SAFETY: This function only reads the caller's WindowServer session.
-                            Ok(unsafe { dw_macos_hotkey_probe_session() })
-                        })
+                        .sample_hotkey_session(&budget, read_session)
                         .ok()
                         .map(|flags| SessionEvidence { started, flags });
                     let mut observation = worker_observation.lock().unwrap();
@@ -228,6 +235,40 @@ impl Drop for NativeHotkey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_ordinary_probes_leave_the_session_watch_ready() {
+        let executor = NativeProbeExecutor::new();
+        let _ordinary_workers: Vec<_> = (0..crate::MAX_MACOS_NATIVE_PROBE_WORKERS)
+            .map(|_| {
+                NativeProbeExecutor::reserve(
+                    &executor.active,
+                    crate::MAX_MACOS_NATIVE_PROBE_WORKERS,
+                )
+                .unwrap()
+            })
+            .collect();
+        let watch =
+            SessionWatch::start(executor, || GRAPHICAL_SESSION | SESSION_AVAILABLE).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let snapshot = watch.snapshot();
+            if snapshot.evidence.is_some() {
+                let events = SessionTransitions::default().observe(
+                    SESSION_AVAILABLE,
+                    snapshot,
+                    Instant::now(),
+                );
+                assert!(!events.interrupted && events.available_until.is_some());
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the session watch could not sample the active console"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     #[test]
     fn a_lock_notice_revokes_prior_evidence_and_later_console_evidence_restores_readiness() {

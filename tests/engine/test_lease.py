@@ -2254,7 +2254,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
     def test_macos_native_takeover_preserves_uncertain_lease(self):
         from contextlib import nullcontext
 
-        from tests.engine.macos_takeover_fixture import held_quartz_input
+        from tests.engine.macos_takeover_fixture import held_quartz_input, quartz_post_allowed
 
         self.authority = agent.AgentAuthority(
             (self.local,), _SignatureRequest, submit_local_emergency_signature=_SignatureRequest
@@ -2328,14 +2328,17 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                     ("space", "<KeyPress-space>", "请在此窗口按住空格，直到提示松开"),
                     ("left", "<ButtonPress-1>", "请在此窗口内按住鼠标左键，直到提示松开"),
                 ):
-                    marker = threading.Event()
-                    window.bind(event, lambda _, seen=marker: seen.set(), add="+")
-                    prompt.set(instruction)
-                    self.assertEqual(foreground_pid(), os.getpid())
-                    with held_quartz_input(window, control) if automatic else nullcontext():
-                        expect_denial("RESOURCE_DENIED", "按下", marker)
-                    prompt.set("请松开键鼠")
-                    expect_denial("CAPABILITY_NOT_IMPLEMENTED", "同一时刻")
+                    with self.subTest(held_input=control):
+                        if automatic and not quartz_post_allowed():
+                            self.skipTest("当前 Python 测试进程缺少 Quartz 事件发送权限。")
+                        marker = threading.Event()
+                        window.bind(event, lambda _, seen=marker: seen.set(), add="+")
+                        prompt.set(instruction)
+                        self.assertEqual(foreground_pid(), os.getpid())
+                        with held_quartz_input(window, control) if automatic else nullcontext():
+                            expect_denial("RESOURCE_DENIED", "按下", marker)
+                        prompt.set("请松开键鼠")
+                        expect_denial("CAPABILITY_NOT_IMPLEMENTED", "同一时刻")
             grant = client.register_emergency_confirmation(rearm, generation, **origin)
             with self.assertRaises(DeskWeaveError) as blocked:
                 client.redeem_emergency_confirmation(rearm, generation, grant, **origin)

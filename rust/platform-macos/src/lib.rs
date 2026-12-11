@@ -379,12 +379,16 @@ impl Drop for NativeProbeCancelOnExitGuard {
 #[derive(Clone)]
 struct NativeProbeExecutor {
     active: Arc<AtomicUsize>,
+    #[cfg(any(target_os = "macos", test))]
+    hotkey_active: Arc<AtomicUsize>,
 }
 
 impl NativeProbeExecutor {
     fn new() -> Self {
         Self {
             active: Arc::new(AtomicUsize::new(0)),
+            #[cfg(any(target_os = "macos", test))]
+            hotkey_active: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -398,16 +402,19 @@ impl NativeProbeExecutor {
         self.active.load(Ordering::Acquire)
     }
 
-    fn reserve(&self) -> Result<NativeProbeSlotGuard, PlatformError> {
-        let mut active = self.active.load(Ordering::Acquire);
+    fn reserve(
+        workers: &Arc<AtomicUsize>,
+        limit: usize,
+    ) -> Result<NativeProbeSlotGuard, PlatformError> {
+        let mut active = workers.load(Ordering::Acquire);
         loop {
-            if active >= MAX_MACOS_NATIVE_PROBE_WORKERS {
+            if active >= limit {
                 return Err(
                     PlatformError::new("DESKTOP_BUSY", "macOS 原生探测执行数量达到上限。")
                         .with_retry("afterQuery"),
                 );
             }
-            match self.active.compare_exchange_weak(
+            match workers.compare_exchange_weak(
                 active,
                 active + 1,
                 Ordering::AcqRel,
@@ -415,7 +422,7 @@ impl NativeProbeExecutor {
             ) {
                 Ok(_) => {
                     return Ok(NativeProbeSlotGuard {
-                        active: Arc::clone(&self.active),
+                        active: Arc::clone(workers),
                     });
                 }
                 Err(next) => active = next,
@@ -428,8 +435,27 @@ impl NativeProbeExecutor {
         probe: &ProbeDeadline,
         f: impl FnOnce(&ProbeDeadline) -> Result<T, PlatformError> + Send + 'static,
     ) -> Result<T, PlatformError> {
+        Self::run_with_workers(&self.active, MAX_MACOS_NATIVE_PROBE_WORKERS, probe, f)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn sample_hotkey_session(
+        &self,
+        probe: &ProbeDeadline,
+        read_session: fn() -> u32,
+    ) -> Result<u32, PlatformError> {
+        // One control probe can remain in WindowServer after its caller's deadline.
+        Self::run_with_workers(&self.hotkey_active, 1, probe, move |_| Ok(read_session()))
+    }
+
+    fn run_with_workers<T: Send + 'static>(
+        workers: &Arc<AtomicUsize>,
+        limit: usize,
+        probe: &ProbeDeadline,
+        f: impl FnOnce(&ProbeDeadline) -> Result<T, PlatformError> + Send + 'static,
+    ) -> Result<T, PlatformError> {
         probe.check()?;
-        let slot = self.reserve()?;
+        let slot = Self::reserve(workers, limit)?;
         let worker_probe = probe.child();
         let mut exit_cancel = NativeProbeCancelOnExitGuard::new(
             worker_probe
@@ -1469,6 +1495,18 @@ mod tests {
             |_| Ok(false),
         );
         assert_eq!(overflow.unwrap_err().code, "DESKTOP_BUSY");
+        let budget = ProbeDeadline::unlimited();
+        assert_eq!(executor.sample_hotkey_session(&budget, || 1).unwrap(), 1);
+        let occupied = NativeProbeExecutor::reserve(&executor.hotkey_active, 1).unwrap();
+        assert_eq!(
+            executor
+                .sample_hotkey_session(&budget, || 1)
+                .unwrap_err()
+                .code,
+            "DESKTOP_BUSY"
+        );
+        drop(occupied);
+        assert_eq!(executor.sample_hotkey_session(&budget, || 1).unwrap(), 1);
         assert_eq!(
             started.load(Ordering::SeqCst),
             MAX_MACOS_NATIVE_PROBE_WORKERS

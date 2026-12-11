@@ -4,6 +4,14 @@ import ctypes
 from contextlib import ExitStack, contextmanager
 
 
+def quartz_post_allowed():
+    graphics = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    check = graphics.CGPreflightPostEventAccess
+    check.argtypes = ()
+    check.restype = ctypes.c_bool
+    return check()
+
+
 @contextmanager
 def held_quartz_input(window, control):
     graphics = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
