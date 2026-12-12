@@ -1,0 +1,10 @@
+{
+  "protocolVersion": "1.0",
+  "kind": "request",
+  "id": "agent-kde-window-context",
+  "session": "session-demo",
+  "method": "emergency.kde.context",
+  "workspace": "workspace-demo",
+  "deadlineMs": 5000,
+  "params": {}
+}

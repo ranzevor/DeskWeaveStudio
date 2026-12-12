@@ -42,9 +42,16 @@ jobs:
             qml6-module-org-kde-kcmutils qml6-module-org-kde-kirigami qml6-module-org-kde-kquickcontrols \
             qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtqml-workerscript \
             qml6-module-qtquick-templates qml6-module-qtquick-window qml6-module-qt5compat-graphicaleffects \
-            desktop-file-utils \
+            desktop-file-utils cmake ninja-build extra-cmake-modules kwin-dev pkg-config libudev-dev libdrm-dev \
             xvfb xdotool dbus-daemon libglib2.0-bin at-spi2-core python3-gi python3-dbus \
-            gir1.2-atspi-2.0 gir1.2-gtk-3.0
+            gir1.2-atspi-2.0 gir1.2-gtk-3.0 libgtk-layer-shell0
+      - name: Build the optional KWin confirmation component
+        run: |
+          cmake -S native/kwin-rearm -B target/kwin-rearm-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+          cmake --build target/kwin-rearm-build
+          ctest --test-dir target/kwin-rearm-build --no-tests=error --output-on-failure
+          DESTDIR="$PWD/target/kwin-rearm-stage" cmake --install target/kwin-rearm-build
       - name: Build Desktop Agent and test authority
         env:
           CARGO_PROFILE_DEV_OPT_LEVEL: '2'
@@ -78,6 +85,19 @@ jobs:
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_wayland_portal_denial_and_empty_binding_keep_lease_closed
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_wayland_portal_explicit_retry_rebinds_once_and_preserves_lock
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_wayland_portal_withdrawal_and_session_close_revoke_the_lease -v
+
+      - name: Test trusted local rearm in the nested KDE desktop
+        env:
+          DESKWEAVE_WAYLAND_HOTKEY_TEST: '1'
+        run: >-
+          uv run --locked python tools/test_engine.py
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_kde_native_rearm_rejects_virtual_input_and_preserves_locked_agent -v
+      - name: Test KDE rearm with synthetic confirmation and the real Agent
+        env:
+          DESKWEAVE_WAYLAND_HOTKEY_TEST: '1'
+        run: >-
+          uv run --locked python tools/test_engine.py
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_kde_native_rearm_with_synthetic_confirmation_rearms_and_admits_new_lease -v
 
   engine:
     name: Engine (${{ matrix.os }})
@@ -172,13 +192,23 @@ jobs:
         if: runner.os == 'Windows'
         env:
           DESKWEAVE_WINDOWS_REARM_TEST: ci
-        run: >-
-          uv run --locked python -m unittest
-          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_real_confirmation_button_rearms_with_synthetic_input_source
-          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_independent_windows_host_uses_native_confirmation_dialog
-          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_native_confirmation_preserves_uncertain_lease
-          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_windows_native_confirmation_rejects_software_click_dismissal_and_focus_loss
-          -v
+        shell: python
+        run: |
+          import subprocess
+
+          suite = "tests.engine.test_lease.DesktopLeaseAgentIntegrationTests"
+          # Keep each Tk foreground fixture and its Tcl interpreter in its own process.
+          status = 0
+          for case in (
+              "test_windows_real_confirmation_button_rearms_with_synthetic_input_source",
+              "test_independent_windows_host_uses_native_confirmation_dialog",
+              "test_windows_native_confirmation_preserves_uncertain_lease",
+              "test_windows_native_confirmation_rejects_software_click_dismissal_and_focus_loss",
+          ):
+              result = subprocess.run(["uv", "run", "--locked", "python", "-m", "unittest", "-v", f"{suite}.{case}"])
+              if result.returncode:
+                  status = result.returncode
+          raise SystemExit(status)
       - name: Test Engine services
         run: uv run --locked python tools/test_engine.py
       - name: Run workspace example

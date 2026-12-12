@@ -1,4 +1,4 @@
-"""Local host entry for a Windows emergency rearm confirmation."""
+"""Trusted desktop host entry points for local emergency rearm confirmation."""
 
 from __future__ import annotations
 
@@ -37,6 +37,61 @@ def bind_windows_emergency_window(engine, session, hwnd):
     return EmergencyWindow(engine, session, _bind_native_window(hwnd))
 
 
+def _check_bound_agent(engine, agent, binding):
+    if (
+        engine._desktop_agent is not agent
+        or not all(binding)
+        or (agent.epoch, agent.session) != binding
+        or not agent.running
+        or agent.workspace_id != engine.workspace.id
+    ):
+        raise DeskWeaveError("SESSION_UNAVAILABLE", "绑定窗口的桌面 Agent 连接已变化。")
+
+
+def bind_kde_emergency_window(engine, session, *, timeout=10, cancel=None):
+    if sys.platform != "linux":
+        raise DeskWeaveError("CAPABILITY_NOT_IMPLEMENTED", "此确认窗口需要 KDE Wayland 桌面。")
+    from deskweave.engine._kde_emergency import NativeWindow, validate_context
+
+    budget = Budget(timeout, Cancellation(cancel, engine._desktop_stopping))
+    _check_session(engine, session, budget)
+    budget.acquire(engine._desktop_lock)
+    try:
+        agent = engine._desktop_agent
+        if agent is None or not agent.running:
+            raise DeskWeaveError("SESSION_UNAVAILABLE", "桌面 Agent 尚未连接。")
+        binding = agent.epoch, agent.session
+    finally:
+        engine._desktop_lock.release()
+
+    def authorize():
+        _check_session(engine, session, budget)
+        _check_bound_agent(engine, agent, binding)
+
+    authorize()
+    try:
+        context = agent.call(
+            "emergency.kde.context",
+            {},
+            timeout=remaining(budget),
+            cancel=budget.cancel,
+            validator=validate_context,
+        )
+    except DeskWeaveError as error:
+        if error.code == "METHOD_UNAVAILABLE":
+            raise DeskWeaveError(
+                "CAPABILITY_NOT_IMPLEMENTED", "当前 Agent 尚未提供 KDE 窗口核验。"
+            ) from error
+        raise
+    native = NativeWindow(context, budget)
+    try:
+        authorize()
+        return KdeEmergencyWindow(engine, session, native, agent, binding)
+    except BaseException:
+        native.close()
+        raise
+
+
 class EmergencyWindow(Resource):
     def __init__(self, engine, session, native):
         self._engine = engine
@@ -57,6 +112,32 @@ class EmergencyWindow(Resource):
 
     def close(self):
         self._native.close()
+
+
+class KdeEmergencyWindow(EmergencyWindow):
+    def __init__(self, engine, session, native, agent, binding):
+        super().__init__(engine, session, native)
+        self._agent = agent
+        self._binding = binding
+
+    def confirm_rearm(self, expected_generation: int, *, timeout=30, cancel=None) -> dict:
+        from deskweave.engine._kde_emergency import Confirmation
+
+        engine = self._engine
+        budget = Budget(timeout, Cancellation(cancel, engine._desktop_stopping))
+
+        def authorize():
+            _check_session(engine, self._session, budget)
+            _check_bound_agent(engine, self._agent, self._binding)
+
+        return confirm_window_rearm(
+            engine,
+            self._session.client_id,
+            Confirmation(self._native, budget),
+            expected_generation,
+            budget,
+            authorize,
+        )
 
 
 def confirm_window_rearm(
