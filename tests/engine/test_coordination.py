@@ -845,9 +845,12 @@ class CoordinationCase(unittest.TestCase):
         self.assertFalse(HostBinding.from_dict(binding).windows_emergency_window)
         self.assertNotIn("kdeEmergencyWindow", binding)
         self.assertFalse(HostBinding.from_dict(binding).kde_emergency_window)
+        self.assertNotIn("x11EmergencyWindow", binding)
+        self.assertFalse(HostBinding.from_dict(binding).x11_emergency_window)
         for method, params in (
             ("host.emergency.status", {"agentEpoch": None, "deadline": time.monotonic() + 30}),
             ("host.emergency.kde.context", {"deadline": time.monotonic() + 30}),
+            ("host.emergency.xorg.context", {"deadline": time.monotonic() + 30}),
             (
                 "host.emergency.rearm",
                 {
@@ -863,8 +866,12 @@ class CoordinationCase(unittest.TestCase):
             self.assertEqual(denied.exception.code, "ACCESS_DENIED")
         self.error("ACCESS_DENIED", lambda: session.bind_windows_emergency_window(123))
         self.error("ACCESS_DENIED", session.bind_kde_emergency_window)
+        self.error(
+            "ACCESS_DENIED",
+            lambda: session.bind_x11_emergency_window(1, pointer_device="/dev/input/event1"),
+        )
         hosted = self.helper_host("ordinary-host")
-        for field in ("windowsEmergencyWindow", "kdeEmergencyWindow"):
+        for field in ("windowsEmergencyWindow", "kdeEmergencyWindow", "x11EmergencyWindow"):
             with self.subTest(field=field), self.assertRaises(DeskWeaveError) as invalid:
                 session.control._call(
                     "host.register.begin",
@@ -883,6 +890,7 @@ class CoordinationCase(unittest.TestCase):
         )
         self.assertFalse(grant.binding.windows_emergency_window)
         self.assertFalse(grant.binding.kde_emergency_window)
+        self.assertFalse(grant.binding.x11_emergency_window)
         self.query(session)
 
     def test_runtime_delegation_can_attach_and_is_revocable(self):

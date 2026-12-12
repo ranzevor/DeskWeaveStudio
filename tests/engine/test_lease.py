@@ -826,8 +826,6 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
 
     @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归使用独立的 Xvfb 显示。")
     def test_x11_rearm_with_synthetic_mouse_preserves_receipts(self):
-        from tests.engine.x11_rearm_fixture import PRESS, RELEASE, TO_ACCEPT, Mouse
-
         with self._x11_rearm_host(during_sign=lambda front, _: front.click(390, 240)) as (
             _,
             front,
@@ -838,60 +836,265 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             locked,
             lease,
         ):
-            old, old_generation, target, operation = lease
-            generation = locked["generation"]
-            terminal = client.lease_status(old)
-            digest = compute_segment_payload_hash(target, operation)
-            receipt = client.segment_status("before-hotkey", digest)
-            self.assertEqual(receipt["state"], "sent")
-            xid = front.focused_window()
-            front.watch_input(xid)
-            front.press_keys(0xFF0D)
-            front.click(390, 240)
-            self.assertEqual(front.take_input(xid), [2, 3, 4, 5])
-            mouse = Mouse(TO_ACCEPT, PRESS, RELEASE)
-            with (
-                engine.bind_x11_emergency_window(
+            self._assert_x11_rearm(
+                front,
+                client,
+                locked,
+                lease,
+                bind=lambda xid: engine.bind_x11_emergency_window(
                     session, xid, pointer_device="/dev/input/event0"
-                ) as window,
-                patch("deskweave.engine._x11_emergency.PhysicalPointer", return_value=mouse),
-            ):
-                result = window.confirm_rearm(generation)
-                with self.assertRaises(DeskWeaveError):
-                    window.confirm_rearm(generation)
-            self.assertTrue(mouse.closed)
-            self.assertEqual(front.take_input(xid), [])
-            self.assertFalse(mouse.frames)
-            self.assertEqual(result, {"state": "armed", "generation": generation + 1})
-            self.assertEqual(
-                [claim["authorization"]["kind"] for claim in claims], ["register", "redeem"]
+                ),
+                read_claims=lambda: claims,
+                source={
+                    "clientId": session.client_id,
+                    "workspaceId": engine.workspace.id,
+                    "sessionId": client.session,
+                },
             )
-            origin = claims[0]["origin"]
-            self.assertTrue(origin["windowId"].startswith("x11:"))
-            self.assertIn(f":{xid:08x}:", origin["windowId"])
-            for claim in claims:
-                self.assertEqual(claim["purpose"], "emergency.rearm")
-                self.assertEqual(claim["expectedGeneration"], generation)
-                self.assertEqual(
-                    claim["origin"],
-                    {
-                        "windowId": origin["windowId"],
-                        "clientId": session.client_id,
-                        "workspaceId": engine.workspace.id,
-                        "sessionId": client.session,
-                        "agentEpoch": client.epoch,
-                    },
+
+    @contextmanager
+    def _independent_x11_host(self):
+        display = self._isolated_x11_display()
+        with (
+            display.connect() as front,
+            self._signed_window_claims() as read_claims,
+            ExitStack() as resources,
+        ):
+            host, coordinator, identity = self._open_emergency_host(
+                resources, x11_emergency_window=True
+            )
+            observer = resources.enter_context(
+                agent.AgentProcess(
+                    self.local,
+                    self.agent_installation,
+                    self.authority,
+                    workspace_id="x11-host-observer",
                 )
-            fresh = client.lease_acquire("after-x11-rearm", [target], wait_ms=0)
-            try:
-                self.assertNotEqual(fresh["leaseId"], old)
-                with self.assertRaises(DeskWeaveError) as obsolete:
-                    client.segment_submit(old, old_generation, "old-after-x11", target, operation)
-                self.assertEqual(obsolete.exception.code, "LEASE_EXPIRED")
-                self.assertEqual(client.lease_status(old), terminal)
-                self.assertEqual(client.segment_status("before-hotkey", digest), receipt)
-            finally:
-                client.lease_release(fresh["leaseId"], fresh["generation"])
+            )
+            self.assertFalse(observer.created)
+            self.assertNotIn(observer.pid, (os.getpid(), host.peer.process_id))
+            self._hotkey_ready(observer)
+            armed = observer.emergency_status()
+            lease = self._hotkey_lease(observer)
+            front.focus_window(width=600, height=380)
+            front.press_shortcut()
+            locked = self._assert_emergency_lease(observer, lease, armed["generation"])
+            self.assertFalse(locked["requiresManualTakeover"])
+            self.assertEqual(host.emergency_status(agent_epoch=observer.epoch), locked)
+            yield display, front, host, observer, locked, lease, read_claims, coordinator, identity
+
+    @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归在独立 Xvfb 中核验跨进程原窗口和授权。")
+    def test_independent_x11_host_rejects_invalid_confirmation(self):
+        from deskweave.process import _wire as wire
+        from deskweave.transport.protocol import ConnectionPolicy
+        from tests.engine.x11_rearm_fixture import PRESS, RELEASE, TO_ACCEPT, Mouse
+
+        with self._independent_x11_host() as (
+            display,
+            front,
+            host,
+            observer,
+            locked,
+            _,
+            read_claims,
+            coordinator,
+            identity,
+        ):
+            generation = locked["generation"]
+
+            def bind(xid):
+                return host.bind_x11_emergency_window(xid, pointer_device="/dev/input/event0")
+
+            xid = front.focused_window()
+            with bind(xid) as window, self.assertRaises(DeskWeaveError) as denied:
+                window.confirm_rearm(generation)
+            self.assertEqual(denied.exception.code, "RESOURCE_DENIED")
+            with bind(xid) as window, self.assertRaises(DeskWeaveError) as stale:
+                window.confirm_rearm(generation + 1)
+            self.assertEqual(stale.exception.code, "RESOURCE_DENIED")
+            with display.foreign_window() as foreign, self.assertRaises(DeskWeaveError) as wrong:
+                bind(foreign)
+            self.assertEqual(wrong.exception.code, "RESOURCE_DENIED")
+            with coordinator.open(identity, host.grant) as other:
+                credential = wire.credential(other.control._call("host.client", {}))
+
+                def revise():
+                    other.revise(
+                        credential,
+                        ConnectionPolicy(set(), local=True),
+                        expected_version=1,
+                        lifetime=60,
+                    )
+
+                for action, frames, reason in (
+                    ("XTEST", (lambda: front.click(390, 240), PRESS, RELEASE), "CANCELLED"),
+                    ("focus", (front.focus_window, TO_ACCEPT, PRESS, RELEASE), "RESOURCE_DENIED"),
+                    ("authorization", (revise, TO_ACCEPT, PRESS, RELEASE), "ACCESS_DENIED"),
+                ):
+                    xid = front.focus_window(width=600, height=380)
+                    mouse = Mouse(*frames)
+                    with (
+                        self.subTest(action=action),
+                        bind(xid) as window,
+                        patch(
+                            "deskweave.engine._x11_emergency.PhysicalPointer", return_value=mouse
+                        ),
+                        self.assertRaises(DeskWeaveError) as rejected,
+                    ):
+                        window.confirm_rearm(generation)
+                    self.assertEqual(rejected.exception.code, reason)
+                    self.assertNotIn(frames[0], mouse.frames)
+                    self.assertTrue(mouse.closed)
+                    self.assertEqual(observer.emergency_status(), locked)
+                    self.assertEqual(read_claims(), [])
+
+    @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归在独立 Xvfb 中核验跨进程签名和回执。")
+    def test_independent_x11_host_rearms_and_preserves_receipts(self):
+        from deskweave.coordination.emergency import read_window_status
+        from deskweave.process import _wire as wire
+
+        with self._independent_x11_host() as (
+            _,
+            front,
+            host,
+            observer,
+            locked,
+            lease,
+            read_claims,
+            _,
+            _,
+        ):
+            credential = wire.credential(host.control._call("host.client", {}))
+            binding = read_window_status(host, observer.epoch, 10, None)["binding"]
+            self.assertNotEqual(binding["agentSession"], observer.session)
+            self._assert_x11_rearm(
+                front,
+                observer,
+                locked,
+                lease,
+                bind=lambda xid: host.bind_x11_emergency_window(
+                    xid, pointer_device="/dev/input/event0"
+                ),
+                read_claims=read_claims,
+                source={
+                    "clientId": credential.client_id,
+                    "workspaceId": host.workspace,
+                    "sessionId": binding["agentSession"],
+                },
+            )
+            self.assertEqual(
+                host.emergency_status(agent_epoch=observer.epoch), observer.emergency_status()
+            )
+
+    @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归在独立 Xvfb 中核验回执丢失后的状态查询。")
+    def test_independent_x11_host_queries_original_agent_after_lost_receipt(self):
+        from tests.engine.x11_rearm_fixture import PRESS, RELEASE, TO_ACCEPT, Mouse
+
+        with (
+            self._independent_x11_host() as (
+                _,
+                front,
+                host,
+                observer,
+                locked,
+                _,
+                read_claims,
+                coordinator,
+                identity,
+            ),
+            coordinator.open(identity, host.grant) as caller,
+        ):
+            channel = caller.control._control
+            receive = channel.receive
+            lost = []
+
+            def interrupt(*, budget):
+                frame = receive(budget=budget)
+                if frame.get("result", {}).get("state") == "armed":
+                    lost.append(frame["result"])
+                    raise DeskWeaveError("TRANSPORT_CLOSED", "测试回执已丢失。")
+                return frame
+
+            with (
+                caller.bind_x11_emergency_window(
+                    front.focused_window(), pointer_device="/dev/input/event0"
+                ) as window,
+                patch.object(channel, "receive", interrupt),
+                patch(
+                    "deskweave.engine._x11_emergency.PhysicalPointer",
+                    return_value=Mouse(TO_ACCEPT, PRESS, RELEASE),
+                ),
+                self.assertRaises(DeskWeaveError) as failure,
+            ):
+                window.confirm_rearm(locked["generation"])
+            self.assertEqual(
+                (failure.exception.code, failure.exception.retry),
+                ("EFFECT_UNCERTAIN", "afterQuery"),
+            )
+            self.assertEqual(lost, [{"state": "armed", "generation": locked["generation"] + 1}])
+            epoch = failure.exception.details["agentEpoch"]
+            self.assertEqual(epoch, observer.epoch)
+            expected = {**lost[0], "cleanup": "notRequired", "requiresManualTakeover": False}
+            self.assertEqual(host.emergency_status(agent_epoch=epoch), expected)
+            self.assertEqual(observer.emergency_status(), expected)
+            self.assertEqual(
+                [c["authorization"]["kind"] for c in read_claims()], ["register", "redeem"]
+            )
+
+    def _assert_x11_rearm(self, front, client, locked, lease, *, bind, read_claims, source):
+        from tests.engine.x11_rearm_fixture import PRESS, RELEASE, TO_ACCEPT, Mouse
+
+        old, old_generation, target, operation = lease
+        generation = locked["generation"]
+        terminal = client.lease_status(old)
+        digest = compute_segment_payload_hash(target, operation)
+        receipt = client.segment_status("before-hotkey", digest)
+        self.assertEqual(receipt["state"], "sent")
+        xid = front.focused_window()
+        front.watch_input(xid)
+        front.press_keys(0xFF0D)
+        front.click(390, 240)
+        self.assertEqual(front.take_input(xid), [2, 3, 4, 5])
+        mouse = Mouse(TO_ACCEPT, PRESS, RELEASE)
+        with (
+            bind(xid) as window,
+            patch("deskweave.engine._x11_emergency.PhysicalPointer", return_value=mouse),
+        ):
+            result = window.confirm_rearm(generation)
+            with self.assertRaises(DeskWeaveError):
+                window.confirm_rearm(generation)
+        self.assertTrue(mouse.closed)
+        self.assertEqual(front.take_input(xid), [])
+        self.assertFalse(mouse.frames)
+        self.assertEqual(result, {"state": "armed", "generation": generation + 1})
+        claims = read_claims()
+        self.assertEqual(
+            [claim["authorization"]["kind"] for claim in claims], ["register", "redeem"]
+        )
+        origin = claims[0]["origin"]
+        self.assertTrue(origin["windowId"].startswith("x11:"))
+        self.assertIn(f":{xid:08x}:", origin["windowId"])
+        for claim in claims:
+            self.assertEqual(claim["purpose"], "emergency.rearm")
+            self.assertEqual(claim["expectedGeneration"], generation)
+            self.assertEqual(
+                claim["origin"],
+                {
+                    "windowId": origin["windowId"],
+                    **source,
+                    "agentEpoch": client.epoch,
+                },
+            )
+        fresh = client.lease_acquire("after-x11-rearm", [target], wait_ms=0)
+        try:
+            self.assertNotEqual(fresh["leaseId"], old)
+            with self.assertRaises(DeskWeaveError) as obsolete:
+                client.segment_submit(old, old_generation, "old-after-x11", target, operation)
+            self.assertEqual(obsolete.exception.code, "LEASE_EXPIRED")
+            self.assertEqual(client.lease_status(old), terminal)
+            self.assertEqual(client.segment_status("before-hotkey", digest), receipt)
+        finally:
+            client.lease_release(fresh["leaseId"], fresh["generation"])
 
     @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归使用独立的 Xvfb 显示。")
     def test_x11_native_takeover_rejects_held_and_unverified_input(self):
@@ -1314,18 +1517,8 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             yield display, engine, session, client, claims
 
     @contextmanager
-    def _independent_kde_host(self):
-        from tests.engine.wayland_hotkey_fixture import kwin_portal
-
-        # Start the independent Engine first. Only its authorized provider may launch the
-        # fixture Agent. The test process observes that Agent through a second connection.
-        with (
-            kwin_portal(
-                self.root, via_wrapper=True, rearm_stage=_ROOT / "target/kwin-rearm-stage"
-            ) as display,
-            socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as signed,
-            ExitStack() as resources,
-        ):
+    def _signed_window_claims(self):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as signed:
             signed.bind(str(self.root / "signed-rearm"))
             signed.setblocking(False)
 
@@ -1337,6 +1530,21 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                     except BlockingIOError:
                         return claims
 
+            yield read_claims
+
+    @contextmanager
+    def _independent_kde_host(self):
+        from tests.engine.wayland_hotkey_fixture import kwin_portal
+
+        # Start the independent Engine first. Only its authorized provider may launch the
+        # fixture Agent. The test process observes that Agent through a second connection.
+        with (
+            kwin_portal(
+                self.root, via_wrapper=True, rearm_stage=_ROOT / "target/kwin-rearm-stage"
+            ) as display,
+            self._signed_window_claims() as read_claims,
+            ExitStack() as resources,
+        ):
             host, _, _ = self._open_emergency_host(resources, kde_emergency_window=True)
             observer = resources.enter_context(
                 agent.AgentProcess(

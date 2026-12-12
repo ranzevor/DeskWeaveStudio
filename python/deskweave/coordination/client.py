@@ -189,6 +189,12 @@ class HostSession(Resource):
 
         return bind_kde_window(self, timeout, cancel)
 
+    def bind_x11_emergency_window(self, xid: int, *, pointer_device: str, timeout=10, cancel=None):
+        """Bind this process's focused X11 window and its explicitly selected local mouse."""
+        from .emergency import bind_x11_window
+
+        return bind_x11_window(self, xid, pointer_device, timeout, cancel)
+
     def diagnostics(self, *, timeout=30.0):
         return self.control._call("host.diagnostics", {}, timeout=timeout)["text"]
 

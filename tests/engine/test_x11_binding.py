@@ -406,6 +406,137 @@ class X11HostTests(unittest.TestCase):
         display.finish_input(Budget(1, _cancelled()))
         display._held.assert_called_once()
 
+    def test_cancellation_finishes_started_x11_frames_before_polling_input(self):
+        for when in ("partial", "written", "header", "body", "transfer", "lost", "expired"):
+            with self.subTest(when=when):
+                self._assert_cancelled_transfer(when)
+
+    def _assert_cancelled_transfer(self, when):
+        from deskweave.engine._x11_emergency import confirmation_scope
+
+        display, stream, reply = self._focused_display()
+        display.context = _CONTEXT
+        del display._send, display._read
+        display._socket = Mock()
+        sent = bytearray()
+        cancel = threading.Event()
+        budget = Budget(5, cancel)
+        deadline = budget.deadline
+        focus = struct.pack("<I20x", display.prompt)
+        if when == "transfer":
+            display._child_focus = False
+            stream.write(struct.pack("<BBHIB23x", 10, 2, 1, display.xid, 0))
+            stream.write(struct.pack("<BBHIB23x", 9, 0, 1, display.prompt, 0))
+            reply(2, focus)
+            start = 3
+        else:
+            if when == "lost":
+                stream.write(struct.pack("<BxxxIB23x", 10, display.prompt, 0))
+            reply(1, bytes(32))
+            start = 2
+        for sequence, held in ((start, 16), (start + 3, 0)):
+            reply(sequence, focus)
+            reply(sequence + 1, bytes(24))
+            reply(sequence + 2, bytes(4) + bytes([held]) + bytes(27))
+        stream.seek(0)
+
+        def write(data, _flags):
+            if not sent and when in {"partial", "written", "transfer", "lost", "expired"}:
+                if when != "expired":
+                    cancel.set()
+                if when == "partial":
+                    data = data[:1]
+                if when == "expired":
+                    budget.deadline = 0
+            sent.extend(data)
+            return len(data)
+
+        def read(size):
+            if not stream.tell() and when in {"header", "body"}:
+                cancel.set()
+                if when == "header":
+                    size = 3
+            return stream.read(size)
+
+        display._socket.send.side_effect = write
+        display._socket.recv.side_effect = read
+        with (
+            patch.object(x11.socket, "MSG_NOSIGNAL", 0, create=True),
+            patch.object(x11.time, "sleep") as sleep,
+            self.assertRaises(DeskWeaveError) as cancelled,
+            confirmation_scope(display, "/dev/input/event0", None, budget),
+        ):
+            if when == "transfer":
+                display._focus_prompt(budget)
+            else:
+                display._reply(budget, 44)
+                display._focus(budget)
+        display._socket.close.assert_called_once()
+        if when in {"expired", "lost"}:
+            code = "RESOURCE_DENIED" if when == "lost" else "DEADLINE_EXCEEDED"
+            self.assertEqual(cancelled.exception.code, code)
+            if when == "lost":
+                self.assertFalse(display._can_poll_input)
+            self.assertEqual(bytes(sent), struct.pack("<BBH", 44, 0, 1))
+            sleep.assert_not_called()
+            return
+        self.assertEqual(cancelled.exception.code, "CANCELLED")
+        self.assertTrue(cancel.is_set())
+        self.assertIs(budget.cancel, cancel)
+        self.assertEqual(budget.deadline, deadline)
+        poll_focus = struct.pack("<BBH", 43, 0, 1)
+        poll_pointer = struct.pack("<BBHI", 38, 0, 2, display.root)
+        poll_keys = struct.pack("<BBH", 44, 0, 1)
+        if when == "transfer":
+            first = struct.pack("<BBHII", 42, 2, 3, display.prompt, 0) + poll_focus
+        else:
+            first = poll_keys
+        self.assertEqual(sent, first + (poll_focus + poll_pointer + poll_keys) * 2)
+        sleep.assert_called_once()
+        self.assertEqual(stream.read(), b"")
+
+    def test_veto_queued_during_focus_transfer_keeps_only_the_confirmed_child(self):
+        for position, state in itertools.product(range(3), ("child", "parent", "lost", "partial")):
+            with self.subTest(position=position, state=state):
+                display, stream, reply = self._focused_display()
+                display._child_focus = False
+                handoff = [
+                    struct.pack("<BBHIB23x", 10, 2, 1, display.xid, 0),
+                    struct.pack("<BBHIB23x", 9, 0, 1, display.prompt, 0),
+                ]
+                if state == "partial":
+                    handoff.pop()
+                handoff.insert(position, struct.pack("<BxxxIB23x", 15, display.prompt, 1))
+                stream.write(b"".join(handoff))
+                if state == "lost":
+                    stream.write(struct.pack("<BxxxIB23x", 10, display.prompt, 0))
+                focus = struct.pack("<I20x", display.prompt)
+                reply(2, struct.pack("<I20x", display.xid) if state == "parent" else focus)
+                if state == "child":
+                    for index, held in ((3, 16), (6, 0)):
+                        reply(index, focus)
+                        reply(index + 1, bytes(24))
+                        reply(index + 2, bytes([held]) + bytes(31))
+                else:
+                    # A later focus query would still find the original parent.
+                    reply(3, struct.pack("<I20x", display.xid))
+                stream.seek(0)
+                budget = Budget(2)
+                with self.assertRaises(DeskWeaveError) as refused:
+                    display._focus_prompt(budget)
+                self.assertEqual(refused.exception.code, "RESOURCE_DENIED")
+                with patch.object(x11.time, "sleep") as sleep:
+                    display.finish_input(budget)
+                requests = [call.args[1][0] for call in display._send.call_args_list]
+                if state == "child":
+                    self.assertEqual(requests, [42, 43, 43, 38, 44, 43, 38, 44])
+                    sleep.assert_called_once()
+                    self.assertEqual(stream.read(), b"")
+                else:
+                    self.assertEqual(requests, [42, 43])
+                    self.assertFalse(display._can_poll_input)
+                    sleep.assert_not_called()
+
     def test_window_changes_veto_confirmation_but_preserve_held_input_checks(self):
         changes = (
             struct.pack("<BxxxIB23x", 15, 25, 1),  # Partially obscured.

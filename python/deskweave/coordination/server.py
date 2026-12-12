@@ -336,6 +336,7 @@ class SharedRuntime(Runtime):
         if state.pending is None and method in {
             "host.emergency.status",
             "host.emergency.kde.context",
+            "host.emergency.xorg.context",
             "host.emergency.rearm",
         }:
             from .emergency import dispatch_emergency

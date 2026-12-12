@@ -32,6 +32,24 @@ def _engine_environment(launch, coordination):
             "DBUS_SESSION_BUS_ADDRESS",
         )
         env.update(_sanitize_linux_session_env({k: os.environ[k] for k in keys if k in os.environ}))
+    elif coordination is not None and any(
+        host.binding.x11_emergency_window for host in coordination.plan.hosts
+    ):
+        from deskweave.agent import _sanitize_linux_session_env
+
+        # A Wayland session's compatibility DISPLAY is not a native Xorg seat.
+        keys = ("XDG_SESSION_ID", "XDG_SESSION_TYPE")
+        selected = {key: os.environ[key] for key in keys if key in os.environ}
+        if not os.environ.get("WAYLAND_DISPLAY") and (
+            selected.get("XDG_SESSION_TYPE", "").strip().lower() != "wayland"
+        ):
+            selected["DISPLAY"] = os.environ.get("DISPLAY", "")
+            # Forward only the authority path, never the complete home environment.
+            if "XAUTHORITY" in os.environ:
+                selected["XAUTHORITY"] = os.environ["XAUTHORITY"]
+            elif (home := os.environ.get("HOME", "")).startswith("/"):
+                selected["XAUTHORITY"] = home.rstrip("/") + "/.Xauthority"
+        env.update(_sanitize_linux_session_env(selected))
     return env
 
 
