@@ -17,6 +17,13 @@ dependencies = [
     "rfc8785==0.1.4",
 ]
 
+[project.optional-dependencies]
+macos-rearm = [
+    "pyobjc-framework-Cocoa==13.1; sys_platform == 'darwin'",
+    "pyobjc-framework-LocalAuthentication==13.1; sys_platform == 'darwin'",
+    "pyobjc-framework-Quartz==13.1; sys_platform == 'darwin'",
+]
+
 [project.urls]
 Repository = "https://github.com/ranzevor/DeskWeaveStudio"
 Issues = "https://github.com/ranzevor/DeskWeaveStudio/issues"
