@@ -16,7 +16,9 @@
 
 `StartupAuthority` 由可信本地启动器持有。它明确登记宿主进程、安装策略、权限上限、到期时间及委托能力，生成 `StartupPlan` 和对应的 `HostGrant`。完整启动计划属于工作空间启动管理权限，仅通过受保护的启动通道交付同级管理宿主。受限宿主取得自己的接入授权与非秘密定位信息。计划固定签发权威、授权身份、权限版本及验证材料；双方挑战覆盖这些绑定。
 
-Windows 解除急停的窗口角色由启动器在封存计划前使用 `StartupAuthority.register_host(peer, policy, lifetime=..., windows_emergency_window=True)` 授予实际窗口进程，并要求 `policy.local=True`。窗口角色绑定到该进程及安装身份，默认关闭。已有授权和普通管理宿主沿用原有权限；运行期宿主委托只传递业务及管理权限。
+启动器在封存计划前通过 `StartupAuthority.register_host` 为实际窗口进程授予解除急停的角色，并要求 `policy.local=True`。Windows 进程使用 `windows_emergency_window=True`，Linux 的 KDE Wayland 进程使用 `kde_emergency_window=True`。两者均默认关闭。授权绑定至该进程及安装身份，进入宿主认证摘要。已有授权和普通管理宿主沿用原有权限，运行期委托不能授予窗口角色。
+
+KDE 宿主通过已认证的控制连接调用 `host.emergency.kde.context`。独立 Engine 返回当前 Agent 连接、稳定客户端、授权版本及 Agent 核验的显示端点和合成器信息。宿主取得原窗口绑定后再次核对这些信息。确认时，Engine 检查窗口标识与当前合成器和快捷键版本一致，并在同一控制连接上向宿主发送带随机数、窗口标识及急停代次的核验请求。宿主使用自己的 KWin 连接应答，签名操作留在独立 Engine。
 
 已经接入的受信宿主可通过 `HostSession.register_host` 登记另一个实际进程，并将授权交付该进程。接收端先核对内核报告的对端及已登记进程，再执行宿主授权的双向挑战。挑战绑定目录对象、工作空间、Engine epoch、双方进程身份和随机数。通用解释器与磁盘上的安装文件不作为未知进程自行登记的权限来源。
 
@@ -57,6 +59,7 @@ Windows 解除急停的窗口角色由启动器在封存计划前使用 `Startup
 | `revoke_host(grant_id)` | 管理宿主撤销自身或委托树中的授权 |
 | `status()` | 读取连接、授权、宿主及容量计数 |
 | `bind_windows_emergency_window(hwnd)` | 具有窗口角色的宿主在 UI 线程绑定自己的前台窗口，按所见代次确认解除急停 |
+| `bind_kde_emergency_window()` | 获 KDE 窗口授权的宿主在原线程绑定其当前前台 Wayland 窗口 |
 | `emergency_status(agent_epoch=...)` | 具有窗口角色的宿主查询指定 Agent 实例的实际急停状态 |
 | `diagnostics()` | 管理宿主读取进程诊断尾部 |
 | `close()` | 释放当前宿主会话；已打开的业务连接单独关闭 |

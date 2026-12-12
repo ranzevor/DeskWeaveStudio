@@ -98,6 +98,18 @@ jobs:
         run: >-
           uv run --locked python tools/test_engine.py
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_kde_native_rearm_with_synthetic_confirmation_rearms_and_admits_new_lease -v
+      - name: Test independent KDE window host rearm refusals
+        env:
+          DESKWEAVE_WAYLAND_HOTKEY_TEST: '1'
+        run: >-
+          uv run --locked python tools/test_engine.py
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_independent_kde_host_rejects_untrusted_confirmation -v
+      - name: Test independent KDE rearm with synthetic confirmation and the real Agent
+        env:
+          DESKWEAVE_WAYLAND_HOTKEY_TEST: '1'
+        run: >-
+          uv run --locked python tools/test_engine.py
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_independent_kde_host_rearms_with_synthetic_confirmation -v
 
   engine:
     name: Engine (${{ matrix.os }})

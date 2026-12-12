@@ -1,22 +1,26 @@
-"""Installation component for the isolated Windows Agent integration tests."""
+"""Installation component for isolated Windows and KDE Agent integration tests."""
 
 from __future__ import annotations
 
 import hashlib
 import os
+import socket
 import subprocess
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 from deskweave import agent
 from deskweave.coordination.directory import runtime_directory
+from deskweave.json import dumps, loads
 from deskweave.transport.native import Installation, InstalledFile
 from deskweave.transport.native.identity import digest_file
 
 _ROOT = Path(__file__).resolve().parents[3]
 _BUILD = _ROOT / "target/agent-fixture/debug"
-_SIGNER = _BUILD / "examples/agent-test-authority.exe"
+_SUFFIX = ".exe" if sys.platform == "win32" else ""
+_SIGNER = _BUILD / "examples" / ("agent-test-authority" + _SUFFIX)
 
 
 class Signature:
@@ -28,7 +32,7 @@ class Signature:
             stderr=subprocess.DEVNULL,
             timeout=agent.remaining(budget),
             check=True,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         ).stdout
 
     def poll(self):
@@ -40,22 +44,49 @@ class Signature:
 
 @contextmanager
 def configure_desktop_agent(local, workspace):
-    image = _BUILD / "deskweave-agent.exe"
+    image = _BUILD / ("deskweave-agent" + _SUFFIX)
     schema = _ROOT / "contracts/agent.schema.json"
     installation = Installation(
         InstalledFile(image, digest_file(image)[0]),
         (InstalledFile(schema, digest_file(schema)[0]),),
     )
-    authority = agent.AgentAuthority(
-        (local,), Signature, submit_local_emergency_signature=Signature
-    )
-    runtime = workspace.path.parent / "agent-runtime"
+    root = workspace.path.parent
+    runtime = root / "agent-runtime"
     scope = hashlib.sha256(os.fsencode(runtime)).hexdigest()
     popen = subprocess.Popen
+    mode = "--test-emergency-desktop"
+    if sys.platform == "linux":
+        if (
+            os.environ.get("XDG_RUNTIME_DIR") != str(root / "wayland")
+            or os.environ.get("WAYLAND_DISPLAY") != "wayland-0"
+            or os.environ.get("DBUS_SESSION_BUS_ADDRESS") != f"unix:path={root}/bus"
+        ):
+            raise AssertionError("Expected the isolated KWin display and session bus")
+        mode = "--test-native-emergency-hotkey"
+
+    def sign_local(claim, budget):
+        signature = Signature(claim, budget)
+        if sys.platform == "linux":
+            data = loads(claim)
+            # The host checks the signed origin without receiving a nonce, grant or signature.
+            observation = {
+                "origin": data["origin"],
+                "purpose": data["purpose"],
+                "expectedGeneration": data["expectedGeneration"],
+                "authorization": {"kind": data["authorization"]["kind"]},
+            }
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+                sender.settimeout(agent.remaining(budget))
+                sender.sendto(dumps(observation), str(root / "signed-rearm"))
+        return signature
+
+    authority = agent.AgentAuthority(
+        (local,), Signature, submit_local_emergency_signature=sign_local
+    )
 
     def spawn(command, **options):
         if command == [str(image)]:
-            command = [*command, "--test-emergency-desktop"]
+            command = [*command, mode]
         return popen(command, **options)
 
     with (

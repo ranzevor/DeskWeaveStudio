@@ -50,6 +50,25 @@ def validate_context(value, *, checkpoint):
     return value
 
 
+def _window_id(context, token):
+    try:
+        identity = uuid.UUID(token)
+    except ValueError as error:
+        raise DeskWeaveError("RESOURCE_DENIED", _DENIED) from error
+    if not identity.int or str(identity) != token:
+        raise DeskWeaveError("RESOURCE_DENIED", _DENIED)
+    return (
+        f"kde:{context['displayDevice']}:{context['displayInode']}:"
+        f"{context['compositorPid']}:{context['revision']}:{identity}"
+    )
+
+
+def check_window_context(context, window_id):
+    # The Agent treats non-KDE origins differently. Never let a KDE grant select one.
+    if window_id != _window_id(context, window_id.rsplit(":", 1)[-1]):
+        raise DeskWeaveError("RESOURCE_DENIED", _DENIED)
+
+
 def _remote_error(reply):
     if reply.startswith(b"ERROR "):
         code = reply[6:]
@@ -84,15 +103,9 @@ class NativeWindow(Resource):
                 raise DeskWeaveError("SESSION_UNAVAILABLE", _UNAVAILABLE)
             reply = self.exchange(b"BIND", budget)
             prefix, sep, token = reply.partition(b" ")
-            if prefix != b"BOUND" or not sep or len(token) != 36:
+            if prefix != b"BOUND" or not sep or len(token) != 36 or not token.isascii():
                 raise DeskWeaveError("RESOURCE_DENIED", _DENIED)
-            try:
-                identity = uuid.UUID(token.decode("ascii"))
-            except ValueError as error:
-                raise DeskWeaveError("RESOURCE_DENIED", _DENIED) from error
-            if not identity.int or str(identity).encode("ascii") != token:
-                raise DeskWeaveError("RESOURCE_DENIED", _DENIED)
-            self.window_id = f"kde:{dev}:{ino}:{self._peer[0]}:{context['revision']}:{identity}"
+            self.window_id = _window_id(context, token.decode("ascii"))
         except BaseException:
             self.close()
             raise

@@ -333,7 +333,11 @@ class SharedRuntime(Runtime):
         return record.default_client
 
     def dispatch_control(self, state, method, params, budget):
-        if method in {"host.emergency.status", "host.emergency.rearm"} and state.pending is None:
+        if state.pending is None and method in {
+            "host.emergency.status",
+            "host.emergency.kde.context",
+            "host.emergency.rearm",
+        }:
             from .emergency import dispatch_emergency
 
             # A prompt can wait for its user while another connection revokes this host.

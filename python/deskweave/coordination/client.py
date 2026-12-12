@@ -176,10 +176,18 @@ class HostSession(Resource):
     def bind_windows_emergency_window(self, hwnd: int, *, timeout=10, cancel=None):
         from deskweave.engine.emergency import _bind_native_window
 
-        from .emergency import HostEmergencyWindow, read_window_status
+        from .emergency import HostEmergencyWindow, _window_host_required, read_window_status
 
+        if not self.grant.binding.windows_emergency_window:
+            raise _window_host_required()
         context = read_window_status(self, None, timeout, cancel)["binding"]
         return HostEmergencyWindow(self, context, _bind_native_window(hwnd))
+
+    def bind_kde_emergency_window(self, *, timeout=10, cancel=None):
+        """Bind the authorized host's original foreground Wayland window on this thread."""
+        from .emergency import bind_kde_window
+
+        return bind_kde_window(self, timeout, cancel)
 
     def diagnostics(self, *, timeout=30.0):
         return self.control._call("host.diagnostics", {}, timeout=timeout)["text"]
