@@ -2908,8 +2908,66 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         self.assertNotEqual(source["sessionId"], observer.session)
         return host.bind_macos_emergency_window, observer, read_claims, source
 
+    def test_macos_window_fixtures_wait_for_the_agent_after_closing_the_engine(self):
+        for standalone in (False, True):
+            for interrupted in (False, True):
+                with self.subTest(standalone=standalone, interrupted=interrupted):
+                    self._check_macos_fixture_shutdown(standalone, interrupted)
+
+    def _check_macos_fixture_shutdown(self, standalone, interrupted):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+
+        from tests.engine.desktop_provider import deskweave_desktop_agent_provider as provider
+
+        events = []
+        process = Mock()
+
+        def wait(*, timeout):
+            events.append("exited")
+            return 0
+
+        process.wait.side_effect = wait
+        engine = Mock()
+        engine.close.side_effect = lambda: events.append("closed")
+        workspace = SimpleNamespace(path=self.root / "window-workspace")
+        signature = SimpleNamespace(stdout="designated => anchor apple", stderr="")
+
+        def start(*_, **_options):
+            # Other child processes do not own the native shortcut.
+            agent.subprocess.Popen(["signer"])
+            return agent.subprocess.Popen([str(self.agent_installation.executable.path)])
+
+        engine.start_desktop_agent.side_effect = start
+        expected = (
+            self.assertRaisesRegex(RuntimeError, "interrupted") if interrupted else nullcontext()
+        )
+        with (
+            patch.object(provider, "sys", SimpleNamespace(platform="darwin")),
+            patch.object(subprocess, "run", return_value=signature),
+            patch.object(subprocess, "Popen", return_value=process) as launch,
+            patch(__name__ + ".Workspace", return_value=workspace),
+            patch(__name__ + ".Engine", return_value=engine),
+            expected,
+            ExitStack() as resources,
+            patch.object(self, "stack", resources),
+        ):
+            if standalone:
+                resources.enter_context(provider.configure_desktop_agent(self.local, workspace))
+                resources.callback(engine.close)
+                start()
+            else:
+                self._embedded_macos_host()
+            if interrupted:
+                raise RuntimeError("interrupted")
+        self.assertEqual(launch.call_args.args[0][-1], "--test-native-emergency-hotkey")
+        self.assertEqual(events, ["closed", "exited"])
+        process.wait.assert_called_once_with(timeout=10)
+
     def _embedded_macos_host(self):
         from contextlib import closing
+
+        from tests.engine.desktop_provider.deskweave_desktop_agent_provider import fixture_launch
 
         claims = []
 
@@ -2920,10 +2978,14 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         authority = agent.AgentAuthority(
             (self.local,), _SignatureRequest, submit_local_emergency_signature=sign_local
         )
+        # ExitStack closes the Engine connection before it waits for the Agent.
+        children = self.stack.enter_context(ExitStack())
         engine = self.stack.enter_context(
             closing(Engine(Workspace(self.root / "macos-host", create=True)))
         )
-        with _agent_fixture_mode(self.agent_installation, "--test-native-emergency-hotkey"):
+        with fixture_launch(
+            self.agent_installation.executable.path, "--test-native-emergency-hotkey", children
+        ):
             client = engine.start_desktop_agent(
                 self.local, self.agent_installation, authority, idle_grace=0.1
             )

@@ -7,7 +7,7 @@ import os
 import socket
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -42,6 +42,28 @@ class Signature:
         pass
 
 
+def _wait_for_release(process):
+    # Closing a published Agent connection starts its idle grace period.
+    # Carbon's desktop-wide shortcut can remain registered until process exit.
+    code = process.wait(timeout=10)
+    if code:
+        raise AssertionError(f"macOS 快捷键测试 Agent 异常退出，退出码为 {code}。")
+
+
+def fixture_launch(image, mode, children):
+    popen = subprocess.Popen
+
+    def spawn(command, **options):
+        if command != [str(image)]:
+            return popen(command, **options)
+        process = popen([*command, mode], **options)
+        if sys.platform == "darwin":
+            children.callback(_wait_for_release, process)
+        return process
+
+    return patch.object(agent.subprocess, "Popen", spawn)
+
+
 @contextmanager
 def configure_desktop_agent(local, workspace):
     image = _BUILD / ("deskweave-agent" + _SUFFIX)
@@ -64,7 +86,6 @@ def configure_desktop_agent(local, workspace):
     root = workspace.path.parent
     runtime = root / "agent-runtime"
     scope = hashlib.sha256(os.fsencode(runtime)).hexdigest()
-    popen = subprocess.Popen
     mode = "--test-emergency-desktop"
     if sys.platform == "darwin":
         mode = "--test-native-emergency-hotkey"
@@ -97,14 +118,10 @@ def configure_desktop_agent(local, workspace):
         (local,), Signature, submit_local_emergency_signature=sign_local
     )
 
-    def spawn(command, **options):
-        if command == [str(image)]:
-            command = [*command, mode]
-        return popen(command, **options)
-
     with (
+        ExitStack() as children,
         patch.object(agent, "_runtime", lambda binding: runtime_directory(binding, runtime)),
         patch.object(agent, "_scope", lambda _binding: scope),
-        patch.object(agent.subprocess, "Popen", spawn),
+        fixture_launch(image, mode, children),
     ):
         yield installation, authority
