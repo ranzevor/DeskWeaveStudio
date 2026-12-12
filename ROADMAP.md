@@ -25,7 +25,15 @@ M0 已提供设计、公共契约、原型和文档检查。M1 正在实施；�
 
 Rust Agent 已建立受控启动、原生连接认证、登录会话独占、跨 Engine 共享接入、空闲排空、实例探测、平台端口抽象、四类桌面后端边界（包含只读会话和权限探测、能力报告）、跨语言格式/坐标兼容校验、`desktop.capabilities` / `system.capabilities` 能力查询，以及桌面租约与输入段控制（`target.bind`、`lease.acquire`、`lease.renew`、`lease.release`、`lease.pause`、`lease.status`、`lease.resume`、`segment.submit`、`segment.status`、单调时钟 2 秒心跳、FIFO 等待队列、断线自动释放、五次最小加加速度平滑指针运动、组合键顺序与 RFC 8785 JCS 暂停检查点）。Agent 已接入急停与本地确认解除的控制接口，以及 Windows 和 Linux X11 `Ctrl+Alt+Pause`、macOS `Ctrl+Alt+F12` 全局急停快捷键。Wayland Portal 后端通过系统确认的全局快捷键接入同一急停流程，KDE 首选 `Ctrl+Shift+F9`，其他 Wayland 桌面首选 `Ctrl+Alt+Pause`。M1 接下来补齐可信本地确认交互和人工接管的实机输入核验，再将急停状态同步到 Engine 运行服务。
 
-Windows 上，嵌入 Engine 的受信宿主和工作空间启动器明确授权的独立窗口进程都可通过原生确认框解除清理已完成的急停。独立 Engine 在认证的宿主控制连接上复核窗口及客户端授权。KDE Wayland 增加嵌入宿主与可选 KWin 组件的确认入口，仅在核实物理指针、原窗口及清理已完成的代次后开放解除。Linux X11 嵌入宿主在可核实的本地 Xorg 会话中使用指定的只读 USB 鼠标确认解除。KDE 与 X11 的独立窗口宿主和其余平台的本地确认交互仍待实施。Studio 工作台外壳在 M2 接入。
+Windows 上，嵌入 Engine 的受信宿主和工作空间启动器明确授权的独立窗口进程都可通过原生确认框解除清理已完成的急停。独立 Engine 在认证的宿主控制连接上复核窗口及客户端授权。
+
+KDE Wayland 的嵌入宿主和单独授权的独立窗口宿主通过可选 KWin 组件核实物理指针、原窗口及清理已完成的代次。独立 Engine 复核窗口所属的合成器、快捷键版本和客户端授权。
+
+macOS 嵌入式宿主可通过 AppKit 前台窗口和系统本地认证确认解除急停。
+
+Linux X11 嵌入式宿主在核实本地 Xorg 会话和原窗口后，可通过指定的物理 USB 鼠标确认解除急停。宿主须已有该鼠标事件设备的只读权限。
+
+macOS 和 X11 的独立窗口宿主、其他 Wayland 桌面的本地确认交互仍待实施。Studio 工作台外壳在 M2 接入。
 
 ## V0.1.0 发行申请
 

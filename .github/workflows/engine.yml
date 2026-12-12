@@ -98,6 +98,18 @@ jobs:
         run: >-
           uv run --locked python tools/test_engine.py
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_kde_native_rearm_with_synthetic_confirmation_rearms_and_admits_new_lease -v
+      - name: Test independent KDE window host rearm refusals
+        env:
+          DESKWEAVE_WAYLAND_HOTKEY_TEST: '1'
+        run: >-
+          uv run --locked python tools/test_engine.py
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_independent_kde_host_rejects_untrusted_confirmation -v
+      - name: Test independent KDE rearm with synthetic confirmation and the real Agent
+        env:
+          DESKWEAVE_WAYLAND_HOTKEY_TEST: '1'
+        run: >-
+          uv run --locked python tools/test_engine.py
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_independent_kde_host_rearms_with_synthetic_confirmation -v
 
   engine:
     name: Engine (${{ matrix.os }})
@@ -187,6 +199,26 @@ jobs:
         run: >-
           uv run --locked python -m unittest
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_macos_native_hotkey_stops_lease_from_another_window -v
+      - name: Test macOS AppKit local emergency confirmation
+        if: runner.os == 'macOS'
+        env:
+          DESKWEAVE_MACOS_REARM_TEST: ci
+        shell: python
+        run: |
+          import subprocess
+
+          suite = "tests.engine.test_lease.DesktopLeaseAgentIntegrationTests"
+          args = ["uv", "run", "--locked", "--extra", "macos-rearm", "python", "-m", "unittest", "-v"]
+          status = 0
+          for case in (
+              "test_macos_native_rearm_rejects_stale_generation_and_queued_window_switch",
+              "test_macos_native_rearm_rejects_unattended_authentication",
+              "test_macos_native_rearm_requires_active_window_and_current_authentication",
+          ):
+              result = subprocess.run([*args, f"{suite}.{case}"])
+              if result.returncode:
+                  status = result.returncode
+          raise SystemExit(status)
       - name: Test macOS native manual takeover
         if: runner.os == 'macOS'
         env:

@@ -48,10 +48,29 @@ def _check_bound_agent(engine, agent, binding):
         raise DeskWeaveError("SESSION_UNAVAILABLE", "绑定窗口的桌面 Agent 连接已变化。")
 
 
+def read_kde_context(agent, budget):
+    from deskweave.engine._kde_emergency import validate_context
+
+    try:
+        return agent.call(
+            "emergency.kde.context",
+            {},
+            timeout=remaining(budget),
+            cancel=budget.cancel,
+            validator=validate_context,
+        )
+    except DeskWeaveError as error:
+        if error.code == "METHOD_UNAVAILABLE":
+            raise DeskWeaveError(
+                "CAPABILITY_NOT_IMPLEMENTED", "当前 Agent 尚未提供 KDE 窗口核验。"
+            ) from error
+        raise
+
+
 def bind_kde_emergency_window(engine, session, *, timeout=10, cancel=None):
     if sys.platform != "linux":
         raise DeskWeaveError("CAPABILITY_NOT_IMPLEMENTED", "此确认窗口需要 KDE Wayland 桌面。")
-    from deskweave.engine._kde_emergency import NativeWindow, validate_context
+    from deskweave.engine._kde_emergency import NativeWindow
 
     budget = Budget(timeout, Cancellation(cancel, engine._desktop_stopping))
     _check_session(engine, session, budget)
@@ -69,20 +88,8 @@ def bind_kde_emergency_window(engine, session, *, timeout=10, cancel=None):
         _check_bound_agent(engine, agent, binding)
 
     authorize()
-    try:
-        context = agent.call(
-            "emergency.kde.context",
-            {},
-            timeout=remaining(budget),
-            cancel=budget.cancel,
-            validator=validate_context,
-        )
-    except DeskWeaveError as error:
-        if error.code == "METHOD_UNAVAILABLE":
-            raise DeskWeaveError(
-                "CAPABILITY_NOT_IMPLEMENTED", "当前 Agent 尚未提供 KDE 窗口核验。"
-            ) from error
-        raise
+    context = read_kde_context(agent, budget)
+    authorize()
     native = NativeWindow(context, budget)
     try:
         authorize()

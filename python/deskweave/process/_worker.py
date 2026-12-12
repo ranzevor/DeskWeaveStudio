@@ -857,7 +857,7 @@ def main(config, engine_files, parent_files, load_desktop_provider=None):
                 )
             stack.callback(runtime.close)
             if coordination is not None and any(
-                host.binding.windows_emergency_window for host in runtime.hosts.values()
+                host.binding.emergency_window for host in runtime.hosts.values()
             ):
                 providers = [
                     item
@@ -876,6 +876,9 @@ def main(config, engine_files, parent_files, load_desktop_provider=None):
                     local,
                     agent_install,
                     agent_authority,
+                    wayland_backend="portal"
+                    if any(host.binding.kde_emergency_window for host in runtime.hosts.values())
+                    else None,
                     timeout=remaining(budget),
                     cancel=ParentExit(parent),
                 )

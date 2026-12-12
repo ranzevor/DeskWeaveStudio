@@ -79,6 +79,7 @@ class HostBinding:
     epoch: str | None = None
     version: int = 1
     windows_emergency_window: bool = False
+    kde_emergency_window: bool = False
     digest: str = field(init=False, repr=False)
 
     def __post_init__(self):
@@ -97,6 +98,11 @@ class HostBinding:
             and (self.peer.platform != "windows" or not self.policy.local or self.epoch is not None)
         ):
             raise ValueError("解除急停需要启动计划显式登记的本地 Windows 窗口宿主。")
+        if type(self.kde_emergency_window) is not bool or (
+            self.kde_emergency_window
+            and (self.peer.platform != "linux" or not self.policy.local or self.epoch is not None)
+        ):
+            raise ValueError("解除急停需要启动计划显式登记的本地 KDE 窗口宿主。")
         if (
             type(self.directory) is not tuple
             or len(self.directory) != 2
@@ -105,6 +111,10 @@ class HostBinding:
             raise ValueError("工作空间目录身份无效。")
         check_expiry(self.expires_at)
         object.__setattr__(self, "digest", hashlib.sha256(dumps(self.as_dict())).hexdigest())
+
+    @property
+    def emergency_window(self):
+        return self.windows_emergency_window or self.kde_emergency_window
 
     def as_dict(self):
         return {
@@ -118,6 +128,7 @@ class HostBinding:
             "expiresAt": self.expires_at,
             "manager": self.manager,
             **({"windowsEmergencyWindow": True} if self.windows_emergency_window else {}),
+            **({"kdeEmergencyWindow": True} if self.kde_emergency_window else {}),
             "epoch": self.epoch,
             "version": self.version,
         }
@@ -126,10 +137,10 @@ class HostBinding:
     def from_dict(cls, value):
         from deskweave.process import _wire as wire
 
-        window_field = (
-            ("windowsEmergencyWindow",)
-            if type(value) is dict and "windowsEmergencyWindow" in value
-            else ()
+        window_fields = (
+            name
+            for name in ("windowsEmergencyWindow", "kdeEmergencyWindow")
+            if type(value) is dict and name in value
         )
         wire.fields(
             value,
@@ -145,7 +156,7 @@ class HostBinding:
                 "manager",
                 "epoch",
                 "version",
-                *window_field,
+                *window_fields,
             ),
         )
         if type(value["directory"]) is not list:
@@ -163,6 +174,7 @@ class HostBinding:
             value["epoch"],
             value["version"],
             value.get("windowsEmergencyWindow", False),
+            value.get("kdeEmergencyWindow", False),
         )
 
 
@@ -279,6 +291,7 @@ class StartupAuthority:
         lifetime,
         manager=False,
         windows_emergency_window=False,
+        kde_emergency_window=False,
         timeout=30.0,
         cancel=None,
     ):
@@ -309,6 +322,7 @@ class StartupAuthority:
                 expires,
                 manager,
                 windows_emergency_window=windows_emergency_window,
+                kde_emergency_window=kde_emergency_window,
             )
             grant = HostGrant(binding, secrets.token_bytes(32))
             self._hosts[peer.identity.process_id] = HostRegistration(

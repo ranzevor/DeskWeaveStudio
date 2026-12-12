@@ -80,7 +80,7 @@ Wayland Portal 后端在 KDE 上请求 `Ctrl+Shift+F9`，在其他桌面请求 `
 
 X11 嵌入宿主通过认证连接调用 `emergency.xorg.context`。Agent 复核原生快捷键监听和本地显示端点，返回 `displayNumber`、`screen` 两个整数，以及无前导零的 64 位无符号整数十进制字符串 `displayDevice`、`displayInode`、`displayCtimeNs`（状态更改时间，纳秒）和 `revision`。宿主核对同一套接字和本进程的前台 XID。签名中的窗口标识绑定显示设备号、inode、就绪版本、XID 与本次绑定的随机值。登记、复核和解除时 Agent 再次检查端点和就绪版本。旧 Agent 的 `METHOD_UNAVAILABLE` 由宿主映射为 `CAPABILITY_NOT_IMPLEMENTED`，不签发确认。
 
-内嵌 Engine 的 KDE 窗口宿主通过 Agent 的认证连接读取 `emergency.kde.context`。`displayDevice`、`displayInode` 和 `revision` 是无前导零的无符号十进制字符串，`compositorPid` 是正整数。Agent 复核显示端点与已就绪的 Portal 快捷键会话。宿主以该 PID 核对可选 KWin 组件的连接及每条回复。窗口标识绑定显示端点、合成器、就绪版本及原窗口 UUID。签名登记和兑换时 Agent 复核这组标识，原会话失效后须重新绑定。旧 Agent 返回 `METHOD_UNAVAILABLE`，宿主向调用者报告 `CAPABILITY_NOT_IMPLEMENTED`。
+嵌入式 Engine 和接入受信 KDE 窗口宿主的独立 Engine 通过 Agent 的认证连接读取 `emergency.kde.context`。`displayDevice`、`displayInode` 和 `revision` 是无前导零的无符号十进制字符串，`compositorPid` 是正整数。Agent 复核显示端点与已就绪的 Portal 快捷键会话。独立 Engine 将上下文交给启动计划中获 KDE 窗口授权的进程。窗口宿主以该 PID 核对可选 KWin 组件的连接及每条回复。窗口标识绑定显示端点、合成器、就绪版本及原窗口 UUID。独立 Engine 在确认前核对标识，只接受当前上下文中的 KDE 窗口。签名登记和兑换时 Agent 复核这组标识，原会话失效后须重新绑定。旧 Agent 返回 `METHOD_UNAVAILABLE`，宿主向调用者报告 `CAPABILITY_NOT_IMPLEMENTED`。
 
 认证连接通过 `emergency.status` 查询同一桌面会话内的当前 `state`、`generation`、`cleanup` 和 `requiresManualTakeover`。任何工作空间均可查询，结果仅包含这四个字段。查询保留锁定代次及已签发的本地解除确认。清理正在执行时返回 `pending`。释放失败，或 Agent 的释放任务已退出但清理结果或原输入效果仍无法确认时，`requiresManualTakeover` 为 `true`。`pending` 和 `succeeded` 均可与[人工接管](../../examples/control/emergency-status-takeover.json)同时出现。解锁后返回 `armed`、`notRequired` 和 `false`。旧 Agent 对此方法返回 `METHOD_UNAVAILABLE`。
 
@@ -115,6 +115,8 @@ Windows 共享桌面上，Agent 观察到键或鼠标按钮仍按住时返回 `R
 可信本地宿主在核对窗口、稳定客户端和用户确认后签发登记声明。它通过认证的 Agent 连接取得一次性挑战，在 30 秒内用 `agent.confirmation.register` 提交签名声明。Agent 将确认能力绑定到当前连接、工作空间、Agent epoch、窗口、稳定客户端、急停代次及指定用途。`confirmationGrant` 有效期为 30 秒。兑换时可信本地宿主重新核对发起窗口和客户端，并签发包含同一确认能力及本次请求标识的 `localProof`。Agent 同时检查认证连接、签名和已登记绑定。参见 [Agent Schema](../../contracts/agent.schema.json)、[登记声明](../../examples/control/agent-emergency-confirmation.json)和[接管完成请求](../../examples/control/agent-emergency-takeover-complete.json)。
 
 Agent 在解除生效前判定请求已超时时返回 `DEADLINE_EXCEEDED`，保留锁定状态及尚有效的确认。再次锁定或 Agent 重启后需要取得新确认。解除后可申请新租约，原有输入段和运行的恢复规则见[执行设计](../design/execution.md)。
+
+在 macOS 上，嵌入式宿主将原 AppKit 前台窗口和当前认证连接绑定。宿主在系统认证提示中指明待解除的急停代次。只有本次本地认证成功，且原窗口、登录会话、稳定客户端、Agent 连接、代次和清理条件仍有效时，才可登记和兑换 `emergency.rearm`。取消、超时或窗口失效后，迟到的认证答复不能用于下一次确认。认证数据由系统处理，Agent 收到原有登录连接上的两次签名声明。仍须人工接管的租约继续锁定。
 
 在 Windows 上，嵌入 Engine 的受信宿主和通过工作空间控制连接接入独立 Engine 的指定窗口宿主，都在自己的原生窗口显示待解除的急停代次。跨进程时，Engine 核对启动授权和稳定客户端版本，向同一宿主发起窗口核验。用户确认后，Engine 在原 Agent 认证连接上登记并兑换 `emergency.rearm` 确认。兑换提交前，窗口、稳定客户端、连接或代次失效，或用户取消，急停保持锁定。提交后若失去回执，宿主返回 `EFFECT_UNCERTAIN`，应先读取 `emergency.status` 核对实际状态和代次。需要人工接管的租约继续保持锁定。宿主接入方式见[Engine 开发](../development/engine.md#desktop-agent-连接基础)。
 

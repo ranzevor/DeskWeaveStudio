@@ -291,6 +291,12 @@ class Engine:
             wayland_backend=wayland_backend,
         )
 
+    def bind_macos_emergency_window(self, session: Session, *, timeout=10, cancel=None):
+        """Bind the trusted host's current AppKit key window on its main thread."""
+        from deskweave.engine._macos_emergency import bind_macos_emergency_window
+
+        return bind_macos_emergency_window(self, session, timeout=timeout, cancel=cancel)
+
     def bind_windows_emergency_window(self, session: Session, hwnd: int):
         """Bind a trusted host session to its native window on the owning UI thread."""
         from deskweave.engine.emergency import bind_windows_emergency_window

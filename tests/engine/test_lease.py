@@ -47,6 +47,10 @@ _ROOT = Path(__file__).resolve().parents[2]
 _CONTROL_EXAMPLES = _ROOT / "examples" / "control"
 _MESSAGE_EXAMPLES = _ROOT / "examples" / "messages"
 _INVALID_EXAMPLES = _ROOT / "examples" / "invalid"
+_MACOS_REARM_TEST = sys.platform == "darwin" and os.environ.get("DESKWEAVE_MACOS_REARM_TEST") in {
+    "ci",
+    "manual",
+}
 _WINDOWS_REARM_TEST = (
     sys.platform == "win32" and os.environ.get("DESKWEAVE_WINDOWS_REARM_TEST") == "ci"
 )
@@ -1303,6 +1307,119 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             session = engine.open_session("kde-rearm-test", set(), local=True)
             yield display, engine, session, client, claims
 
+    @contextmanager
+    def _independent_kde_host(self):
+        from tests.engine.wayland_hotkey_fixture import kwin_portal
+
+        # Start the independent Engine first. Only its authorized provider may launch the
+        # fixture Agent. The test process observes that Agent through a second connection.
+        with (
+            kwin_portal(
+                self.root, via_wrapper=True, rearm_stage=_ROOT / "target/kwin-rearm-stage"
+            ) as display,
+            socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as signed,
+            ExitStack() as resources,
+        ):
+            signed.bind(str(self.root / "signed-rearm"))
+            signed.setblocking(False)
+
+            def read_claims():
+                claims = []
+                while True:
+                    try:
+                        claims.append(loads(signed.recv(4096)))
+                    except BlockingIOError:
+                        return claims
+
+            host, _, _ = self._open_emergency_host(resources, kde_emergency_window=True)
+            observer = resources.enter_context(
+                agent.AgentProcess(
+                    self.local,
+                    self.agent_installation,
+                    self.authority,
+                    workspace_id="kde-host-observer",
+                    wayland_backend="portal",
+                )
+            )
+            self.assertFalse(observer.created)
+            self.assertNotIn(observer.pid, (os.getpid(), host.peer.process_id))
+            self._confirm_kde_hotkey(observer)
+            self.assertEqual(
+                host.emergency_status(agent_epoch=observer.epoch), observer.emergency_status()
+            )
+            yield display, host, observer, read_claims
+
+    def _check_kde_prompt_refusals(self, display, client, locked, focus, bind):
+        from tests.engine.kde_rearm_fixture import interact_with_prompt
+
+        generation = locked["generation"]
+        for label, code in (
+            (None, "RESOURCE_DENIED"),
+            ("取消", "CANCELLED"),
+            ("解除急停", "RESOURCE_DENIED"),
+        ):
+            with self.subTest(button=label):
+                focus()
+                with (
+                    bind() as window,
+                    interact_with_prompt(display, generation, click=label),
+                    self.assertRaises(DeskWeaveError) as denied,
+                ):
+                    window.confirm_rearm(generation, timeout=20)
+                self.assertEqual(denied.exception.code, code)
+                self.assertEqual(client.emergency_status(), locked)
+
+    @unittest.skipUnless(_WAYLAND_HOTKEY_TEST, "此回归仅在私有 KWin 中验证独立窗口宿主。")
+    def test_independent_kde_host_rejects_untrusted_confirmation(self):
+        from deskweave.process import _wire as wire
+        from deskweave.transport.protocol import ConnectionPolicy
+        from tests.engine.kde_rearm_fixture import foreground_window
+        from tests.engine.wayland_hotkey_fixture import focused_wayland_target
+
+        with self._independent_kde_host() as (display, host, client, read_claims):
+            with display.connect() as keyboard, focused_wayland_target(keyboard) as marker:
+                marker("a")
+                with self.assertRaises(DeskWeaveError) as foreign:
+                    host.bind_kde_emergency_window()
+                self.assertEqual(foreign.exception.code, "RESOURCE_DENIED")
+
+            with display.connect() as keyboard, foreground_window("KDE window host") as focus:
+                armed = client.emergency_status()
+                lease = self._hotkey_lease(client)
+                keyboard.press_keys(0xFFE3, 0xFFE1, 0xFFC6)
+                locked = self._assert_emergency_lease(client, lease, armed["generation"])
+                generation = locked["generation"]
+                terminal = client.lease_status(lease[0])
+                with host.bind_kde_emergency_window() as window:
+                    self.assertEqual(window.status(), locked)
+                    with self.assertRaises(DeskWeaveError) as stale:
+                        window.confirm_rearm(generation - 1)
+                    self.assertEqual(stale.exception.code, "RESOURCE_DENIED")
+                    with foreground_window("KDE replacement window"):
+                        with self.assertRaises(DeskWeaveError) as changed:
+                            window.confirm_rearm(generation)
+                        self.assertEqual(changed.exception.code, "RESOURCE_DENIED")
+
+                self._check_kde_prompt_refusals(
+                    display, client, locked, focus, host.bind_kde_emergency_window
+                )
+
+                focus()
+                with host.bind_kde_emergency_window() as window:
+                    credential = wire.credential(host.control._call("host.client", {}))
+                    host.revise(
+                        credential,
+                        ConnectionPolicy(set(), local=True),
+                        expected_version=1,
+                        lifetime=60,
+                    )
+                    with self.assertRaises(DeskWeaveError) as revised:
+                        window.confirm_rearm(generation)
+                    self.assertEqual(revised.exception.code, "ACCESS_DENIED")
+                self.assertEqual(client.emergency_status(), locked)
+                self.assertEqual(client.lease_status(lease[0]), terminal)
+                self.assertEqual(read_claims(), [])
+
     @unittest.skipUnless(_WAYLAND_HOTKEY_TEST, "此回归在隔离的 KWin 中加载本地确认组件。")
     def test_kde_native_rearm_rejects_virtual_input_and_preserves_locked_agent(self):
         import json
@@ -1312,7 +1429,6 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             check_peer_lifetimes,
             check_rejected_window_peers,
             foreground_window,
-            interact_with_prompt,
             kwin_plugins,
         )
         from tests.engine.wayland_hotkey_fixture import focused_wayland_target
@@ -1344,21 +1460,13 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                         with self.assertRaises(DeskWeaveError) as changed:
                             window.confirm_rearm(generation)
                         self.assertEqual(changed.exception.code, "RESOURCE_DENIED")
-                for label, code in (
-                    (None, "RESOURCE_DENIED"),
-                    ("取消", "CANCELLED"),
-                    ("解除急停", "RESOURCE_DENIED"),
-                ):
-                    with self.subTest(button=label):
-                        focus_host()
-                        with (
-                            engine.bind_kde_emergency_window(session) as window,
-                            interact_with_prompt(display, generation, click=label),
-                            self.assertRaises(DeskWeaveError) as denied,
-                        ):
-                            window.confirm_rearm(generation, timeout=20)
-                        self.assertEqual(denied.exception.code, code)
-                        self.assertEqual(client.emergency_status(), locked)
+                self._check_kde_prompt_refusals(
+                    display,
+                    client,
+                    locked,
+                    focus_host,
+                    lambda: engine.bind_kde_emergency_window(session),
+                )
 
                 kwin_plugins("call", "UnloadPlugin", "s", plugin)
                 self.assertNotIn(
@@ -1374,77 +1482,109 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
 
     @unittest.skipUnless(_WAYLAND_HOTKEY_TEST, "此回归使用隔离 KWin 和启用测试签名的 Agent。")
     def test_kde_native_rearm_with_synthetic_confirmation_rearms_and_admits_new_lease(self):
+        with self._kde_rearm_host() as (display, engine, session, client, claims):
+            self._assert_kde_synthetic_rearm(
+                display,
+                client,
+                bind=lambda: engine.bind_kde_emergency_window(session),
+                read_claims=lambda: claims,
+                source={
+                    "clientId": session.client_id,
+                    "workspaceId": engine.workspace.id,
+                    "sessionId": client.session,
+                },
+            )
+
+    @unittest.skipUnless(_WAYLAND_HOTKEY_TEST, "此回归在私有 KWin 中核验跨进程确认与签名。")
+    def test_independent_kde_host_rearms_with_synthetic_confirmation(self):
+        from deskweave.coordination.emergency import read_window_status
+        from deskweave.process import _wire as wire
+
+        with self._independent_kde_host() as (display, host, client, read_claims):
+            credential = wire.credential(host.control._call("host.client", {}))
+            binding = read_window_status(host, client.epoch, 10, None)["binding"]
+            self.assertNotEqual(binding["agentSession"], client.session)
+            self._assert_kde_synthetic_rearm(
+                display,
+                client,
+                bind=host.bind_kde_emergency_window,
+                read_claims=read_claims,
+                source={
+                    "clientId": credential.client_id,
+                    "workspaceId": host.workspace,
+                    "sessionId": binding["agentSession"],
+                },
+            )
+            self.assertEqual(
+                host.emergency_status(agent_epoch=client.epoch), client.emergency_status()
+            )
+
+    def _assert_kde_synthetic_rearm(self, display, client, *, bind, read_claims, source):
         from tests.engine.kde_rearm_fixture import foreground_window
 
-        with self._kde_rearm_host() as (display, engine, session, client, claims):
-            with display.connect() as keyboard, foreground_window("DeskWeave synthetic rearm host"):
-                armed = client.emergency_status()
-                segment = "before-synthetic-kde-rearm"
-                lease = self._hotkey_lease(client, segment_id=segment)
-                old_id, old_generation, target, operation = lease
-                keyboard.press_keys(0xFFE3, 0xFFE1, 0xFFC6)
-                locked = self._assert_emergency_lease(client, lease, armed["generation"])
-                generation = locked["generation"]
-                terminal = client.lease_status(old_id)
-                payload_hash = compute_segment_payload_hash(target, operation)
-                receipt = client.segment_status(segment, payload_hash)
-                self.assertEqual(receipt["state"], "sent")
-                self.assertFalse(locked["requiresManualTakeover"])
+        with display.connect() as keyboard, foreground_window("DeskWeave synthetic rearm host"):
+            armed = client.emergency_status()
+            segment = "before-synthetic-kde-rearm"
+            lease = self._hotkey_lease(client, segment_id=segment)
+            old_id, old_generation, target, operation = lease
+            keyboard.press_keys(0xFFE3, 0xFFE1, 0xFFC6)
+            locked = self._assert_emergency_lease(client, lease, armed["generation"])
+            generation = locked["generation"]
+            terminal = client.lease_status(old_id)
+            payload_hash = compute_segment_payload_hash(target, operation)
+            receipt = client.segment_status(segment, payload_hash)
+            self.assertEqual(receipt["state"], "sent")
+            self.assertFalse(locked["requiresManualTakeover"])
 
-                with engine.bind_kde_emergency_window(session) as window:
-                    native = window._native
-                    exchange = native.exchange
-                    confirm = f"CONFIRM {generation}".encode("ascii")
-                    requests = []
+            with bind() as window:
+                native = window._native
+                exchange = native.exchange
+                confirm = f"CONFIRM {generation}".encode("ascii")
+                requests = []
 
-                    def synthetic_observation(request, budget, checkpoint=None):
-                        requests.append(request)
-                        if request == confirm:
-                            checkpoint()
-                            budget.check_time()
-                            return f"CONFIRMED {generation}".encode("ascii")
-                        self.assertEqual(request, b"CHECK")
-                        return exchange(request, budget, checkpoint)
+                def synthetic_observation(request, budget, checkpoint=None):
+                    requests.append(request)
+                    if request == confirm:
+                        checkpoint()
+                        budget.check_time()
+                        return f"CONFIRMED {generation}".encode("ascii")
+                    self.assertEqual(request, b"CHECK")
+                    return exchange(request, budget, checkpoint)
 
-                    # BIND already used the real KWin socket. Each CHECK below uses it again.
-                    with patch.object(native, "exchange", side_effect=synthetic_observation):
-                        result = window.confirm_rearm(generation)
-                    self.assertEqual(requests.count(confirm), 1)
-                    index = requests.index(confirm)
-                    self.assertIn(b"CHECK", requests[:index])
-                    self.assertIn(b"CHECK", requests[index + 1 :])
-                    origin = {
-                        "windowId": native.window_id,
-                        "clientId": session.client_id,
-                        "workspaceId": engine.workspace.id,
-                        "sessionId": client.session,
-                        "agentEpoch": client.epoch,
-                    }
+                # BIND already used the real KWin socket. Each CHECK below uses it again.
+                with patch.object(native, "exchange", side_effect=synthetic_observation):
+                    result = window.confirm_rearm(generation)
+                self.assertEqual(requests.count(confirm), 1)
+                index = requests.index(confirm)
+                self.assertIn(b"CHECK", requests[:index])
+                self.assertIn(b"CHECK", requests[index + 1 :])
+                origin = {"windowId": native.window_id, "agentEpoch": client.epoch, **source}
 
-                self.assertEqual(result, {"state": "armed", "generation": generation + 1})
-                self.assertEqual(
-                    client.emergency_status(),
-                    {**result, "cleanup": "notRequired", "requiresManualTakeover": False},
-                )
-                self.assertEqual(
-                    [claim["authorization"]["kind"] for claim in claims], ["register", "redeem"]
-                )
-                for claim in claims:
-                    self.assertEqual(claim["purpose"], "emergency.rearm")
-                    self.assertEqual(claim["expectedGeneration"], generation)
-                    self.assertEqual(claim["origin"], origin)
-                fresh = client.lease_acquire("after-synthetic-kde-rearm", [target], wait_ms=0)
-                try:
-                    self.assertNotEqual(fresh["leaseId"], old_id)
-                    with self.assertRaises(DeskWeaveError) as obsolete:
-                        client.segment_submit(
-                            old_id, old_generation, "expired-kde-input", target, operation
-                        )
-                    self.assertEqual(obsolete.exception.code, "LEASE_EXPIRED")
-                    self.assertEqual(client.lease_status(old_id), terminal)
-                    self.assertEqual(client.segment_status(segment, payload_hash), receipt)
-                finally:
-                    client.lease_release(fresh["leaseId"], fresh["generation"])
+            self.assertEqual(result, {"state": "armed", "generation": generation + 1})
+            self.assertEqual(
+                client.emergency_status(),
+                {**result, "cleanup": "notRequired", "requiresManualTakeover": False},
+            )
+            claims = read_claims()
+            self.assertEqual(
+                [claim["authorization"]["kind"] for claim in claims], ["register", "redeem"]
+            )
+            for claim in claims:
+                self.assertEqual(claim["purpose"], "emergency.rearm")
+                self.assertEqual(claim["expectedGeneration"], generation)
+                self.assertEqual(claim["origin"], origin)
+            fresh = client.lease_acquire("after-synthetic-kde-rearm", [target], wait_ms=0)
+            try:
+                self.assertNotEqual(fresh["leaseId"], old_id)
+                with self.assertRaises(DeskWeaveError) as obsolete:
+                    client.segment_submit(
+                        old_id, old_generation, "expired-kde-input", target, operation
+                    )
+                self.assertEqual(obsolete.exception.code, "LEASE_EXPIRED")
+                self.assertEqual(client.lease_status(old_id), terminal)
+                self.assertEqual(client.segment_status(segment, payload_hash), receipt)
+            finally:
+                client.lease_release(fresh["leaseId"], fresh["generation"])
 
     @unittest.skipUnless(_WAYLAND_HOTKEY_TEST, "此回归在隔离的 KWin 和 KDE Portal 中核验接管。")
     def test_wayland_takeover_reads_kwin_modifiers_and_preserves_uncertain_lease(self):
@@ -2094,11 +2234,42 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         self.assertEqual(expected, [b"".join(chunks)])
         self.assertEqual(client.emergency_status()["state"], "armed")
 
-    def _independent_windows_host(self):
+    def _open_emergency_host(self, stack, **role):
         from examples.engine.process import development_launch
 
         from deskweave.coordination import StartupAuthority, WorkspaceCoordinator, WorkspaceIdentity
         from deskweave.transport.protocol import ConnectionPolicy
+
+        provider = (
+            Path(__file__).parent / "desktop_provider" / "deskweave_desktop_agent_provider.py"
+        )
+        launch = development_launch((provider,))
+        identity = stack.enter_context(
+            WorkspaceIdentity(self.root / "window-workspace", create=True)
+        )
+        startup = StartupAuthority(identity, launch.installation)
+        grant = startup.register_host(
+            self.local,
+            ConnectionPolicy(set(), local=True),
+            lifetime=180,
+            manager=True,
+            **role,
+        )
+        coordinator = stack.enter_context(
+            WorkspaceCoordinator(launch, self.local, directory=self.root / "coord", idle_grace=0.2)
+        )
+        host = coordinator.open(identity, grant, plan=startup.seal(), create=True)
+
+        def finish():
+            host.close()
+            self.assertEqual(host.control.wait(30), 0, host.control.diagnostics)
+
+        stack.callback(finish)
+        self.assertTrue(host.created)
+        self.assertNotEqual(host.peer.process_id, os.getpid())
+        return host, coordinator, identity
+
+    def _independent_windows_host(self):
         from tests.engine.desktop_provider.deskweave_desktop_agent_provider import (
             configure_desktop_agent,
         )
@@ -2116,33 +2287,10 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             )
         )
         observer.call("emergency.stop", {})
-        provider = (
-            Path(__file__).parent / "desktop_provider" / "deskweave_desktop_agent_provider.py"
+        host, coordinator, identity = self._open_emergency_host(
+            self.stack, windows_emergency_window=True
         )
-        launch = development_launch((provider,))
-        identity = self.stack.enter_context(
-            WorkspaceIdentity(self.root / "window-workspace", create=True)
-        )
-        startup = StartupAuthority(identity, launch.installation)
-        grant = startup.register_host(
-            self.local,
-            ConnectionPolicy(set(), local=True),
-            lifetime=180,
-            manager=True,
-            windows_emergency_window=True,
-        )
-        coordinator = self.stack.enter_context(
-            WorkspaceCoordinator(launch, self.local, directory=self.root / "coord", idle_grace=0.2)
-        )
-        host = coordinator.open(identity, grant, plan=startup.seal(), create=True)
-        self.assertNotEqual(host.peer.process_id, os.getpid())
         self.assertNotEqual(host.peer.process_id, observer.pid)
-
-        def finish():
-            host.close()
-            self.assertEqual(host.control.wait(30), 0, host.control.diagnostics)
-
-        self.stack.callback(finish)
         self.assertEqual(
             host.emergency_status(agent_epoch=observer.epoch), observer.emergency_status()
         )
@@ -2718,6 +2866,173 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             self.assertEqual(rejected.exception.code, "RESOURCE_DENIED")
             require_foreground()
         self.assertEqual(process.wait(timeout=5), 0)
+
+    def _macos_rearm_fixture(self):
+        from contextlib import closing
+        from types import SimpleNamespace
+
+        from tests.engine.macos_rearm_fixture import foreground_windows
+
+        automatic = os.environ["DESKWEAVE_MACOS_REARM_TEST"] == "ci"
+        if automatic:
+            self.assertEqual(os.environ.get("RUNNER_ENVIRONMENT"), "github-hosted")
+        self._require_macos_hotkey_session()
+        claims = []
+
+        def sign_local(claim, budget):
+            claims.append(loads(claim))
+            return _SignatureRequest(claim, budget)
+
+        authority = agent.AgentAuthority(
+            (self.local,), _SignatureRequest, submit_local_emergency_signature=sign_local
+        )
+        engine = self.stack.enter_context(
+            closing(Engine(Workspace(self.root / "macos-host", create=True)))
+        )
+        windows = self.stack.enter_context(foreground_windows())
+        with _agent_fixture_mode(self.agent_installation, "--test-native-emergency-hotkey"):
+            client = engine.start_desktop_agent(
+                self.local, self.agent_installation, authority, idle_grace=0.1
+            )
+        self.assertNotEqual(client.pid, os.getpid())
+        self._hotkey_ready(client, "macos-quartz")
+        session = engine.open_session("macos-rearm-test", set(), local=True)
+        armed = client.emergency_status()
+        segment = "before-macos-rearm"
+        lease = self._hotkey_lease(client, segment_id=segment)
+        client.call("emergency.stop", {})
+        locked = self._assert_emergency_lease(client, lease, armed["generation"])
+        self.assertFalse(locked["requiresManualTakeover"])
+        return SimpleNamespace(
+            engine=engine,
+            session=session,
+            client=client,
+            claims=claims,
+            locked=locked,
+            lease=lease,
+            segment=segment,
+            windows=windows,
+            automatic=automatic,
+        )
+
+    @unittest.skipUnless(_MACOS_REARM_TEST, "此回归需要独立的 AppKit 宿主与专用 macOS 测试会话。")
+    def test_macos_native_rearm_rejects_stale_generation_and_queued_window_switch(self):
+        from deskweave.engine import _macos_emergency as mac
+
+        fixture = self._macos_rearm_fixture()
+        engine, session = fixture.engine, fixture.session
+        generation = fixture.locked["generation"]
+        _owner, switch_and_return, queue_switch_click = fixture.windows
+        with engine.bind_macos_emergency_window(session) as window:
+            with patch.object(mac, "_context") as create:
+                with self.assertRaises(DeskWeaveError) as stale:
+                    window.confirm_rearm(generation - 1)
+                self.assertEqual(stale.exception.code, "RESOURCE_DENIED")
+                switch_and_return()
+                with self.assertRaises(DeskWeaveError) as focus:
+                    window.confirm_rearm(generation)
+                self.assertEqual(focus.exception.code, "RESOURCE_DENIED")
+                create.assert_not_called()
+
+        with engine.bind_macos_emergency_window(session) as window:
+            view = queue_switch_click()
+            with patch.object(mac, "_context", side_effect=AssertionError("失焦后不应提示认证")):
+                with self.assertRaises(DeskWeaveError) as focus:
+                    window.confirm_rearm(generation)
+            self.assertTrue(view.clicked)
+            self.assertEqual(focus.exception.code, "RESOURCE_DENIED")
+        self.assertEqual(fixture.claims, [])
+        self.assertEqual(fixture.client.emergency_status(), fixture.locked)
+
+    @unittest.skipUnless(_MACOS_REARM_TEST, "此回归需要独立的 AppKit 宿主与专用 macOS 测试会话。")
+    def test_macos_native_rearm_rejects_unattended_authentication(self):
+        from deskweave.engine import _macos_emergency as mac
+
+        fixture = self._macos_rearm_fixture()
+        with fixture.engine.bind_macos_emergency_window(fixture.session) as window:
+            context = mac._context(window._native.authentication)
+            context.setInteractionNotAllowed_(True)
+            probe = Mock(wraps=context)
+            with patch.object(mac, "_context", return_value=probe):
+                try:
+                    window.confirm_rearm(fixture.locked["generation"])
+                except DeskWeaveError as error:
+                    if error.code not in {"RESOURCE_DENIED", "CAPABILITY_NOT_IMPLEMENTED"}:
+                        raise
+                else:
+                    self.fail("禁止交互时不能解除急停。")
+            probe.evaluatePolicy_localizedReason_reply_.assert_called_once()
+            probe.invalidate.assert_called_once_with()
+        self.assertEqual(fixture.claims, [])
+        self.assertEqual(fixture.client.emergency_status(), fixture.locked)
+
+    @unittest.skipUnless(_MACOS_REARM_TEST, "此回归需要独立的 AppKit 宿主与专用 macOS 测试会话。")
+    def test_macos_native_rearm_requires_active_window_and_current_authentication(self):
+        from contextlib import nullcontext
+
+        from deskweave.engine import _macos_emergency as mac
+
+        fixture = self._macos_rearm_fixture()
+        engine, session, client = fixture.engine, fixture.session, fixture.client
+        claims, automatic, locked = fixture.claims, fixture.automatic, fixture.locked
+        owner, _, _ = fixture.windows
+        segment = fixture.segment
+        old_id, old_generation, target, operation = fixture.lease
+        generation = locked["generation"]
+        terminal = client.lease_status(old_id)
+        payload_hash = compute_segment_payload_hash(target, operation)
+        receipt = client.segment_status(segment, payload_hash)
+        self.assertEqual(receipt["state"], "sent")
+        owner.setTitle_(f"DeskWeaveStudio · 确认解除第 {generation} 代急停")
+        with engine.bind_macos_emergency_window(session) as window:
+            confirmation = nullcontext()
+            if automatic:
+                # Only replace the affirmative LocalAuthentication reply in CI.
+                context = Mock(wraps=mac._context(window._native.authentication))
+
+                def approve(policy, reason, reply):
+                    self.assertEqual(policy, 4)
+                    self.assertIn(f"解除第 {generation} 代桌面急停", reason)
+                    reply(True, None)
+
+                context.evaluatePolicy_localizedReason_reply_.side_effect = approve
+                confirmation = patch.object(mac, "_context", return_value=context)
+            with confirmation:
+                result = window.confirm_rearm(generation)
+            if automatic:
+                context.evaluatePolicy_localizedReason_reply_.assert_called_once()
+                context.invalidate.assert_called_once_with()
+            origin = {
+                "windowId": window._native.window_id,
+                "clientId": session.client_id,
+                "workspaceId": engine.workspace.id,
+                "sessionId": client.session,
+                "agentEpoch": client.epoch,
+            }
+        self.assertEqual(result, {"state": "armed", "generation": generation + 1})
+        self.assertEqual(
+            client.emergency_status(),
+            {**result, "cleanup": "notRequired", "requiresManualTakeover": False},
+        )
+        self.assertEqual(
+            [claim["authorization"]["kind"] for claim in claims], ["register", "redeem"]
+        )
+        for claim in claims:
+            self.assertEqual(claim["purpose"], "emergency.rearm")
+            self.assertEqual(claim["expectedGeneration"], generation)
+            self.assertEqual(claim["origin"], origin)
+        fresh = client.lease_acquire("after-macos-rearm", [target], wait_ms=0)
+        try:
+            self.assertNotEqual(fresh["leaseId"], old_id)
+            with self.assertRaises(DeskWeaveError) as obsolete:
+                client.segment_submit(
+                    old_id, old_generation, "expired-macos-input", target, operation
+                )
+            self.assertEqual(obsolete.exception.code, "LEASE_EXPIRED")
+            self.assertEqual(client.lease_status(old_id), terminal)
+            self.assertEqual(client.segment_status(segment, payload_hash), receipt)
+        finally:
+            client.lease_release(fresh["leaseId"], fresh["generation"], "finished")
 
     @unittest.skipUnless(
         sys.platform == "darwin"

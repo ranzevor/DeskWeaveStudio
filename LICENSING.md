@@ -23,4 +23,6 @@ DeskWeaveStudio 的自有源码、文档（含原型与原创设计图）、JSON
 
 Apache-2.0 第3节规定贡献者专利授权及其终止条件，第6节规定商标使用范围。完整权利与义务以 [LICENSE](LICENSE) 为准。
 
+macOS 可选的本地急停确认使用 PyObjC 13.1，包含核心桥接库及 Cocoa、LocalAuthentication、Quartz 和 Security 框架绑定。分发这些依赖时保留各包附带的 MIT 许可和版权通知。
+
 图像解码依赖 Pillow 13.0.0，采用 MIT-CMU；分发时随依赖保留其 LICENSE 及附带编解码库通知。
