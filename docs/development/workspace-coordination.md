@@ -16,11 +16,15 @@
 
 `StartupAuthority` 由可信本地启动器持有。它明确登记宿主进程、安装策略、权限上限、到期时间及委托能力，生成 `StartupPlan` 和对应的 `HostGrant`。完整启动计划属于工作空间启动管理权限，仅通过受保护的启动通道交付同级管理宿主。受限宿主取得自己的接入授权与非秘密定位信息。计划固定签发权威、授权身份、权限版本及验证材料；双方挑战覆盖这些绑定。
 
-启动器在封存计划前通过 `StartupAuthority.register_host` 为实际窗口进程授予解除急停的角色，并要求 `policy.local=True`。Windows 进程使用 `windows_emergency_window=True`，Linux 的 KDE Wayland 进程使用 `kde_emergency_window=True`，macOS 进程使用 `macos_emergency_window=True`。窗口角色均默认关闭。授权绑定至该进程及安装身份，进入宿主认证摘要。已有授权和普通管理宿主沿用原有权限，运行期委托不能授予窗口角色。
+启动器在封存计划前通过 `StartupAuthority.register_host` 为实际窗口进程授予解除急停的角色，并要求 `policy.local=True`。Windows 进程使用 `windows_emergency_window=True`，macOS 进程使用 `macos_emergency_window=True`，Linux 的 KDE Wayland 进程使用 `kde_emergency_window=True`，X11 进程使用 `x11_emergency_window=True`。各角色默认关闭。同一启动计划不能混用 KDE Wayland 与 X11 窗口角色。授权绑定至该进程及安装身份，进入宿主认证摘要。已有授权和普通管理宿主沿用原有权限，运行期委托不能授予窗口角色。
 
 macOS 窗口角色启用时，授权绑定包含 `macosEmergencyWindow=true`。未启用时省略该字段，已有授权摘要不变。宿主在 AppKit 主线程绑定前台主窗口，窗口检查前后两次读取的 Agent 实例及连接、稳定客户端和授权版本须一致。独立 Engine 通过原控制连接向同一进程发送带随机数、原窗口标识和急停代次的核验请求。窗口进程在本机处理系统认证并仅应答核验结果。
 
 KDE 宿主通过已认证的控制连接调用 `host.emergency.kde.context`。独立 Engine 返回当前 Agent 连接、稳定客户端、授权版本及 Agent 核验的显示端点和合成器信息。宿主取得原窗口绑定后再次核对这些信息。确认时，Engine 检查窗口标识与当前合成器和快捷键版本一致，并在同一控制连接上向宿主发送带随机数、窗口标识及急停代次的核验请求。宿主使用自己的 KWin 连接应答，签名操作留在独立 Engine。
+
+X11 宿主只在本地选择鼠标设备。在绑定原窗口前后，宿主通过 `host.emergency.xorg.context` 核对 Agent 连接、稳定客户端、授权版本和 [Xorg 显示上下文](../interfaces/desktop-agent.md)。发起 `host.emergency.rearm` 时，独立 Engine 核对 `xorgContext` 与完整的当前显示上下文一致，并检查 `windowId` 中的设备号、inode、就绪版本、XID 和随机值格式。
+
+在 X11 的 `confirm` 交互中，窗口宿主沿当前控制连接复核急停代次和清理状态。`windowPoll` 和 `windowStatus` 使用本次确认的随机数和从 1 递增的序号，共用确认总期限。复核未通过时终止确认。收到肯定答复后，Engine 再次核对显示上下文。登记与兑换签名由独立 Engine 完成，窗口宿主在原线程复核前台状态和确认画面。
 
 已经接入的受信宿主可通过 `HostSession.register_host` 登记另一个实际进程，并将授权交付该进程。接收端先核对内核报告的对端及已登记进程，再执行宿主授权的双向挑战。挑战绑定目录对象、工作空间、Engine epoch、双方进程身份和随机数。通用解释器与磁盘上的安装文件不作为未知进程自行登记的权限来源。
 
@@ -63,6 +67,7 @@ KDE 宿主通过已认证的控制连接调用 `host.emergency.kde.context`。�
 | `bind_windows_emergency_window(hwnd)` | 具有窗口角色的宿主在 UI 线程绑定自己的前台窗口，按所见代次确认解除急停 |
 | `bind_kde_emergency_window()` | 获 KDE 窗口授权的宿主在原线程绑定其当前前台 Wayland 窗口 |
 | `bind_macos_emergency_window()` | 获 macOS 窗口授权的宿主在 AppKit 主线程绑定前台主窗口 |
+| `bind_x11_emergency_window(xid, pointer_device=...)` | 获 X11 窗口授权的宿主绑定其原前台窗口和指定鼠标，单次确认后重新绑定 |
 | `emergency_status(agent_epoch=...)` | 具有窗口角色的宿主查询指定 Agent 实例的实际急停状态 |
 | `diagnostics()` | 管理宿主读取进程诊断尾部 |
 | `close()` | 释放当前宿主会话；已打开的业务连接单独关闭 |

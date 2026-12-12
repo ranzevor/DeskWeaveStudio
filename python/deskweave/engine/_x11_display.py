@@ -13,6 +13,7 @@ import socket
 import stat
 import struct
 import time
+from copy import copy
 from struct import pack, unpack_from
 
 from deskweave.errors import DeskWeaveError
@@ -23,7 +24,16 @@ _FOCUS = 1 << 21
 _VISIBILITY = 1 << 16
 _KEYS_AND_BUTTONS = 0xF
 _CW_EVENT_MASK = 1 << 11
+_GET_INPUT_FOCUS = 43
 _COOKIE = b"MIT-MAGIC-COOKIE-1"
+
+
+def completion_budget(budget):
+    # Finishing a started frame or waiting for release must not extend the
+    # original deadline, even if the host control connection has gone away.
+    pending = copy(budget)
+    pending.cancel = None
+    return pending
 
 
 def denied():
@@ -274,6 +284,8 @@ class Display:
             if not size:
                 raise unavailable()
             remaining = remaining[size:]
+            if remaining and budget.cancel is not None and self.prompt is not None:
+                budget = completion_budget(budget)
 
     def _request(self, budget, opcode, minor, data):
         words = 1 + len(data) // 4
@@ -284,6 +296,10 @@ class Display:
 
     def _reply(self, budget, opcode, minor=0, data=b""):
         self._request(budget, opcode, minor, data)
+        # Do not leave an event, header or reply tail in front of the cleanup
+        # queries. A new request still checks the caller's cancellation.
+        if budget.cancel is not None and self._child_focus and not self._finishing:
+            budget = completion_budget(budget)
         rejection = None
         while True:
             packet = self._read(budget, 32)
@@ -295,11 +311,14 @@ class Display:
                 # Finish this reply before checking held input. A nested request
                 # in the event handler would lose the outstanding sequence.
                 reply = packet + self._read(budget, 4 * words)
-                if not self._finishing:
+                if not self._finishing and (rejection is not None or self._cancelled):
+                    # A refused focus query never reaches _focus. Its reply can
+                    # still rule out polling the child during cleanup.
+                    if opcode == _GET_INPUT_FOCUS and not self._focus_matches(reply):
+                        self._can_poll_input = False
                     if rejection is not None:
                         raise rejection
-                    if self._cancelled:
-                        raise DeskWeaveError("CANCELLED", "已取消解除急停。")
+                    raise DeskWeaveError("CANCELLED", "已取消解除急停。")
                 return reply
             try:
                 self._event(packet)
@@ -308,7 +327,10 @@ class Display:
                 # and unknown framing end the wait without another request.
                 kind = packet[0] & 0x7F
                 fixed_event = 2 <= kind <= 34 or kind >= 64
-                if not self._child_focus or packet[0] in (9, 10) or not fixed_event:
+                # The server may have moved focus while an earlier visibility
+                # or structure event is still queued ahead of FocusOut/FocusIn.
+                child_may_have_focus = self._entering_prompt or self._child_focus
+                if not child_may_have_focus or packet[0] in (9, 10) or not fixed_event:
                     self._can_poll_input = False
                     raise
                 # Keep the veto, but read through this reply so finish_input can
@@ -361,11 +383,16 @@ class Display:
         # Includes X errors, synthetic SendEvent, FocusOut, visibility and structure changes.
         raise denied()
 
+    def _focus_matches(self, reply):
+        focus = unpack_from("<I", reply, 8)[0]
+        expected = self.prompt if self._child_focus else self.xid
+        return not self._entering_prompt and focus == expected
+
     def _focus(self, budget):
-        focus = unpack_from("<I", self._reply(budget, 43), 8)[0]
-        if self._entering_prompt or focus != (self.prompt if self._child_focus else self.xid):
+        if not self._focus_matches(self._reply(budget, _GET_INPUT_FOCUS)):
             self._can_poll_input = False
             raise denied()
+        budget.check_time()
 
     def _attributes(self, budget, window):
         reply = self._reply(budget, 3, 0, pack("<I", window))
@@ -420,6 +447,7 @@ class Display:
         if not pointer[1]:
             raise denied()
         keys = self._reply(budget, 44)[8:40]
+        budget.check_time()
         return bool(self._buttons or unpack_from("<H", pointer, 24)[0] & 0x1F00 or any(keys))
 
     def idle(self, budget):
@@ -501,13 +529,19 @@ class Display:
         if grabbed[1] != 0:
             raise DeskWeaveError("DESKTOP_BUSY", "当前 X11 指针已被占用。")
         self.idle(budget)
+        self._focus_prompt(budget)
+        self.idle(budget)
+
+    def _focus_prompt(self, budget):
         # RevertToParent restores the original client when the prompt is destroyed,
         # without stealing focus back if another window has already taken it.
         self._request(budget, 42, 2, pack("<II", self.prompt, 0))
         self._focus_sequence = self._sequence
         self._entering_prompt = True
-        self._focus(budget)
-        self.idle(budget)
+        # The server may already be routing keys to the child. Observe the
+        # focus transition before cancellation decides whether to wait for release.
+        self._focus(completion_budget(budget))
+        budget.check_time()
 
     def paint(self, budget, image):
         stride = self.width * 4

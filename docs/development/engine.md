@@ -70,7 +70,23 @@ with engine.bind_x11_emergency_window(session, xid, pointer_device=mouse_event_p
     result = window.confirm_rearm(expected_generation, timeout=30)
 ```
 
-该入口面向同一活动 logind 座席和虚拟终端的本地 Xorg 会话。X 服务器须提供 X-Resource 1.2、RandR 1.3 和 24 位真彩色显示。当前屏幕须由单个活动输出无旋转、无缩放地完整显示，且不能有活动的合成管理器。原窗口需完整容纳 408 × 182 像素的确认框。中文显示使用 Ubuntu 的 `fonts-noto-cjk`。宿主须已有指定 `/dev/input/eventN` 物理 USB 鼠标的只读权限，设备可写、无权读取、兼作键盘或无法核实来源时均不能确认。绑定不会更改设备权限。
+使用独立 Engine 时，启动器为实际窗口进程[授予 X11 窗口角色](workspace-coordination.md#可信启动与宿主授权)，并在 [Engine 安装清单](engine-process.md#启动配置)中登记桌面 Agent 权限组件。宿主在原线程绑定前台窗口，核对用户正在确认的代次。鼠标路径保留在窗口进程。
+
+```python
+with host_session.bind_x11_emergency_window(xid, pointer_device=mouse_event_path) as window:
+    original_epoch = window.agent_epoch
+    status = window.status()
+    if (
+        status["state"] == "locked"
+        and status["cleanup"] in {"succeeded", "notRequired"}
+        and not status["requiresManualTakeover"]
+    ):
+        result = window.confirm_rearm(status["generation"], timeout=30)
+```
+
+每个绑定只确认一次。确认总时限包括等待控制连接、原窗口交互和 Agent 回执。收到 `EFFECT_UNCERTAIN` 时，通过 `window.status()` 查询原 Agent。控制连接断开后，使用重新认证的宿主调用 `host_session.emergency_status(agent_epoch=original_epoch)` 核对状态和代次。
+
+这两个入口均面向同一活动 logind 座席和虚拟终端的本地 Xorg 会话。X 服务器须提供 X-Resource 1.2、RandR 1.3 和 24 位真彩色显示。当前屏幕须由单个活动输出无旋转、无缩放地完整显示，且不能有活动的合成管理器。原窗口需完整容纳 408 × 182 像素的确认框。中文显示使用 Ubuntu 的 `fonts-noto-cjk`。宿主须已有指定 `/dev/input/eventN` 物理 USB 鼠标的只读权限，设备可写、无权读取、兼作键盘或无法核实来源时均不能确认。绑定不会更改设备权限。
 
 请先松开键和鼠标按钮。确认框显示时，移动指定鼠标控制框内的蓝色光标，左键在同一按钮内按下并松开。光标最初位于取消按钮，按键也可取消。确认层在原窗口内取得键盘焦点，签名和兑换期间继续抓取指针。按键会立即否决确认。只要焦点和连接仍在，确认层在请求时限内等按键与鼠标按钮松开再关闭。失焦、连接中断、撤销或超时会结束等待，之后的输入由桌面按当前焦点投递。窗口失焦、遮挡、授权变化或确认中断后，重新查询急停状态。需要人工接管的原租约继续锁定。
 
@@ -151,14 +167,17 @@ macOS CI 检查真实的快捷键注册冲突，并向 AppKit 的本进程事件
 
 Linux CI 在 PAM 登录会话内启动使用临时 X11 授权的独立 Xvfb。另一个 X11 客户端的窗口处于前台或已主动抓取键盘时，测试通过 XTEST 发送按键并核对急停、租约撤销、清理与旧输入段拒绝。用例覆盖监听前已按住修饰键、注册冲突、授权失败、X11 服务器关闭及同一显示号重新建立后保留锁定。运行这些用例需要 `Xvfb`、`libX11`、`libXtst` 和上方的测试构建，设置 `DESKWEAVE_X11_HOTKEY_TEST=1` 后用 `tools/test_engine.py` 运行 `tests.engine.test_lease` 中的 `test_x11_native_hotkey_*` 用例。
 
-X11 本地解除专项使用独立 Xvfb、临时 X 授权和测试 Agent。安装 `xvfb`、`libxtst6`、`libxcomposite1` 和 `fonts-noto-cjk`，按上方命令构建测试 Agent，再运行以下用例。嵌套显示无法提供物理座席，拒绝用例检查 XTEST 点击、失焦、遮挡、离屏、手动重定向、键盘取消及再次急停。长按用例核对按住取消键、再次急停和签名期间按住鼠标后再松开均不会解除急停或把事件传给原窗口。正向用例仅替换鼠标事件来源，保留真实窗口绘制、两次签名、Agent 解除、旧回执与新租约检查。实机验证使用具备前述条件的专用 Xorg 桌面和实体鼠标。
+X11 本地解除专项使用独立 Xvfb、临时 X 授权和测试 Agent。安装 `xvfb`、`libxtst6`、`libxcomposite1` 和 `fonts-noto-cjk`，按上方命令构建测试 Agent，再运行以下用例。嵌套显示无法提供物理座席，拒绝用例检查 XTEST 点击、失焦、遮挡、离屏、手动重定向、键盘取消及再次急停。长按用例核对按住取消键、再次急停和签名期间按住鼠标后再松开均不会解除急停或把事件传给原窗口。正向用例仅替换鼠标事件来源，保留真实窗口绘制、两次签名、Agent 解除、旧回执与新租约检查。独立宿主专项由独立 Engine 启动 Agent，另一个连接核对其实际状态，覆盖授权版本变化和解除回执丢失。实机验证使用具备前述条件的专用 Xorg 桌面和实体鼠标。
 
 ```sh
 DESKWEAVE_X11_HOTKEY_TEST=1 DESKWEAVE_AGENT_TEST_REQUIRED=1 \
   uv run --frozen python tools/test_engine.py \
   tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_x11_rearm_rejects_virtual_and_interrupted_prompts \
   tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_x11_rearm_keeps_held_input_out_of_the_host \
-  tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_x11_rearm_with_synthetic_mouse_preserves_receipts -v
+  tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_x11_rearm_with_synthetic_mouse_preserves_receipts \
+  tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_independent_x11_host_rejects_invalid_confirmation \
+  tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_independent_x11_host_rearms_and_preserves_receipts \
+  tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_independent_x11_host_queries_original_agent_after_lost_receipt -v
 ```
 
 同一 Xvfb 环境中的 `test_x11_native_takeover_rejects_held_and_unverified_input` 先解除清理成功的租约，再用另一个租约验证不确定输入。前台客户端按住普通键，在松键前按下鼠标侧键，最后松开侧键。每次由已认证的 Agent 核验，并查询锁定代次、原租约和输入段回执。

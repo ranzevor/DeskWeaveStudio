@@ -78,7 +78,7 @@ Windows 和 Linux X11 的全局 `Ctrl+Alt+Pause` 与 macOS 的全局 `Ctrl+Alt+F
 
 Wayland Portal 后端在 KDE 上请求 `Ctrl+Shift+F9`，在其他桌面请求 `Ctrl+Alt+Pause`。用户可在系统授权界面选择或更改组合。`control.globalShortcut` 仅在桌面返回实际急停绑定后报告 `available`。等待或取消授权时为 `permissionRequired`，明确拒绝或未分配快捷键时为 `denied`，缺少全局快捷键协议时为 `unsupported`。移除已生效的绑定或关闭 Portal 会话会撤销就绪并触发急停。重新取得有效绑定后，原租约仍已撤销，解除锁定沿用同一套本地确认协议。
 
-X11 嵌入宿主通过认证连接调用 `emergency.xorg.context`。Agent 复核原生快捷键监听和本地显示端点，返回 `displayNumber`、`screen` 两个整数，以及无前导零的 64 位无符号整数十进制字符串 `displayDevice`、`displayInode`、`displayCtimeNs`（状态更改时间，纳秒）和 `revision`。宿主核对同一套接字和本进程的前台 XID。签名中的窗口标识绑定显示设备号、inode、就绪版本、XID 与本次绑定的随机值。登记、复核和解除时 Agent 再次检查端点和就绪版本。旧 Agent 的 `METHOD_UNAVAILABLE` 由宿主映射为 `CAPABILITY_NOT_IMPLEMENTED`，不签发确认。
+嵌入式 Engine 和接入受信 X11 窗口宿主的独立 Engine 通过 Agent 认证连接调用 `emergency.xorg.context`。Agent 复核原生快捷键监听和本地显示端点，返回 `displayNumber`、`screen` 两个整数，以及无前导零的 64 位无符号整数十进制字符串 `displayDevice`、`displayInode`、`displayCtimeNs`（状态更改时间，纳秒）和 `revision`。独立 Engine 在原窗口进程绑定前后提供这六个字段，在确认前后复核完整上下文和宿主授权。窗口进程核对同一套接字和本进程的前台 XID。签名中的窗口标识绑定显示设备号、inode、就绪版本、XID 与本次绑定的随机值。登记、复核和解除时 Agent 再次检查端点和就绪版本。旧 Agent 的 `METHOD_UNAVAILABLE` 由宿主映射为 `CAPABILITY_NOT_IMPLEMENTED`，不签发确认。
 
 嵌入式 Engine 和接入受信 KDE 窗口宿主的独立 Engine 通过 Agent 的认证连接读取 `emergency.kde.context`。`displayDevice`、`displayInode` 和 `revision` 是无前导零的无符号十进制字符串，`compositorPid` 是正整数。Agent 复核显示端点与已就绪的 Portal 快捷键会话。独立 Engine 将上下文交给启动计划中获 KDE 窗口授权的进程。窗口宿主以该 PID 核对可选 KWin 组件的连接及每条回复。窗口标识绑定显示端点、合成器、就绪版本及原窗口 UUID。独立 Engine 在确认前核对标识，只接受当前上下文中的 KDE 窗口。签名登记和兑换时 Agent 复核这组标识，原会话失效后须重新绑定。旧 Agent 返回 `METHOD_UNAVAILABLE`，宿主向调用者报告 `CAPABILITY_NOT_IMPLEMENTED`。
 

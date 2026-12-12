@@ -7,9 +7,9 @@ import re
 import secrets
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 
-from deskweave.engine._x11_display import Display
+from deskweave.engine._x11_display import Display, completion_budget
 from deskweave.engine._x11_pointer import PhysicalPointer
 from deskweave.engine.emergency import (
     EmergencyWindow,
@@ -43,26 +43,18 @@ def validate_context(value, *, checkpoint):
     return value
 
 
-def bind_x11_emergency_window(engine, session, xid, *, pointer_device, timeout, cancel):
+def validate_window_request(xid, pointer_device):
     if type(xid) is not int or not 0 < xid < 2**32:
         raise ValueError("X11 窗口编号无效。")
     if type(pointer_device) is not str or not re.fullmatch(
         r"/dev/input/event[0-9]+", pointer_device
     ):
         raise ValueError("请指定本地鼠标的输入事件设备。")
-    budget = Budget(timeout, Cancellation(cancel, engine._desktop_stopping))
-    _check_session(engine, session, budget)
-    budget.acquire(engine._desktop_lock)
+
+
+def read_context(agent, budget):
     try:
-        agent = engine._desktop_agent
-        if agent is None or not agent.running:
-            raise DeskWeaveError("SESSION_UNAVAILABLE", "桌面 Agent 尚未连接。")
-        binding = agent.epoch, agent.session
-    finally:
-        engine._desktop_lock.release()
-    _check_bound_agent(engine, agent, binding)
-    try:
-        context = agent.call(
+        return agent.call(
             "emergency.xorg.context",
             {},
             timeout=remaining(budget),
@@ -75,6 +67,35 @@ def bind_x11_emergency_window(engine, session, xid, *, pointer_device, timeout, 
                 "CAPABILITY_NOT_IMPLEMENTED", "当前 Agent 尚未提供 X11 窗口核验。"
             ) from error
         raise
+
+
+def _window_prefix(context):
+    return f"x11:{context['displayDevice']}:{context['displayInode']}:{context['revision']}:"
+
+
+def check_window_context(context, window_id):
+    # The Agent applies Xorg checks only to X11 origins. Match its canonical XID and nonce.
+    prefix = _window_prefix(context)
+    if not window_id.startswith(prefix) or not re.fullmatch(
+        r"(?!00000000:)[0-9a-f]{8}:[0-9a-f]{32}", window_id[len(prefix) :]
+    ):
+        raise DeskWeaveError("RESOURCE_DENIED", "X11 确认窗口与当前桌面不匹配。")
+
+
+def bind_x11_emergency_window(engine, session, xid, *, pointer_device, timeout, cancel):
+    validate_window_request(xid, pointer_device)
+    budget = Budget(timeout, Cancellation(cancel, engine._desktop_stopping))
+    _check_session(engine, session, budget)
+    budget.acquire(engine._desktop_lock)
+    try:
+        agent = engine._desktop_agent
+        if agent is None or not agent.running:
+            raise DeskWeaveError("SESSION_UNAVAILABLE", "桌面 Agent 尚未连接。")
+        binding = agent.epoch, agent.session
+    finally:
+        engine._desktop_lock.release()
+    _check_bound_agent(engine, agent, binding)
+    context = read_context(agent, budget)
     native = Display(context, xid, budget)
     try:
         _check_session(engine, session, budget)
@@ -104,29 +125,43 @@ class X11EmergencyWindow(EmergencyWindow):
             _check_session(engine, self._session, budget)
             _check_bound_agent(engine, self._agent, self._binding)
 
-        # A failed or interrupted gesture must not leave a grab or be retried on this binding.
-        with closing(self._native):
-            try:
-                return confirm_window_rearm(
-                    engine,
-                    self._session.client_id,
-                    Confirmation(self._native, self._pointer_device, self._agent, budget),
-                    expected_generation,
-                    budget,
-                    authorize,
-                )
-            finally:
-                self._native.finish_input(budget)
+        with confirmation_scope(self._native, self._pointer_device, self._agent, budget) as native:
+            return confirm_window_rearm(
+                engine,
+                self._session.client_id,
+                native,
+                expected_generation,
+                budget,
+                authorize,
+            )
+
+
+@contextmanager
+def confirmation_scope(display, pointer_device, agent, budget):
+    # Release the X11 grab only after finishing the held-input check, even on cancellation.
+    with closing(display):
+        try:
+            yield Confirmation(display, pointer_device, agent, budget)
+        finally:
+            display.finish_input(completion_budget(budget))
+
+
+def check_status(status, expected_generation):
+    if (
+        status["state"] != "locked"
+        or status["generation"] != expected_generation
+        or status["requiresManualTakeover"]
+        or status["cleanup"] not in {"succeeded", "notRequired"}
+    ):
+        raise DeskWeaveError("RESOURCE_DENIED", "急停代次或清理状态已变化。")
 
 
 class Confirmation:
     def __init__(self, display, pointer_device, agent, budget):
         self._agent = agent
         self._display, self._pointer_device, self._budget = display, pointer_device, budget
-        ctx = display.context
         self.window_id = (
-            f"x11:{ctx['displayDevice']}:{ctx['displayInode']}:{ctx['revision']}:"
-            f"{display.xid:08x}:{secrets.token_hex(16)}"
+            f"{_window_prefix(display.context)}{display.xid:08x}:{secrets.token_hex(16)}"
         )
         self._pointer = None
 
@@ -147,13 +182,7 @@ class Confirmation:
                 status = self._agent.emergency_status(
                     timeout=min(0.5, remaining(self._budget)), cancel=self._budget.cancel
                 )
-                if (
-                    status["state"] != "locked"
-                    or status["generation"] != expected_generation
-                    or status["requiresManualTakeover"]
-                    or status["cleanup"] not in {"succeeded", "notRequired"}
-                ):
-                    raise DeskWeaveError("RESOURCE_DENIED", "急停代次或清理状态已变化。")
+                check_status(status, expected_generation)
                 next_check = time.monotonic() + 0.2
 
         revalidate()

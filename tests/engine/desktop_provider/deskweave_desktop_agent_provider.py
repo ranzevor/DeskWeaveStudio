@@ -90,7 +90,14 @@ def configure_desktop_agent(local, workspace):
     if sys.platform == "darwin":
         mode = "--test-native-emergency-hotkey"
     elif sys.platform == "linux":
-        if (
+        if os.environ.get("XDG_SESSION_TYPE") == "x11":
+            if (
+                os.environ.get("XAUTHORITY") != str(root / "X11 test authority")
+                or not os.environ.get("DISPLAY", "").startswith(":")
+                or os.environ.get("WAYLAND_DISPLAY")
+            ):
+                raise AssertionError("Expected the private Xvfb display and its own authority")
+        elif (
             os.environ.get("XDG_RUNTIME_DIR") != str(root / "wayland")
             or os.environ.get("WAYLAND_DISPLAY") != "wayland-0"
             or os.environ.get("DBUS_SESSION_BUS_ADDRESS") != f"unix:path={root}/bus"

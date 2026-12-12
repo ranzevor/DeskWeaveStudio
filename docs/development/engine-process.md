@@ -10,11 +10,13 @@
 
 发行启动配置由安装组合提供。[进程示例](../../examples/engine/process.py)从当前开发环境构造清单，包含应用、公共契约、依赖及包元数据。
 
-带有受信 Windows、macOS 或 KDE 窗口授权的启动计划使用独立 Engine 的桌面 Agent。安装方将一个名为 `deskweave_desktop_agent_provider.py` 的 Python 源文件登记在 **Engine** 安装清单。Engine 在核验启动计划、宿主进程和安装身份后，从登记的具体路径加载经摘要核验的源码。该组件须提供 `configure_desktop_agent(local, workspace)` 上下文管理器，返回当前 Agent 的 `Installation` 和 `AgentAuthority`。其中 `local` 是当前 Engine 的原生进程绑定，`workspace` 是已打开的工作空间。签名回调由安装方连接其受保护的授权服务，沿用现有启动签名和本地确认签名接口。工作空间内的文件和业务连接均不能指定权限组件或签名程序。
+带有受信 Windows、macOS、KDE 或 X11 窗口授权的启动计划使用独立 Engine 的桌面 Agent。安装方将一个名为 `deskweave_desktop_agent_provider.py` 的 Python 源文件登记在 **Engine** 安装清单。Engine 在核验启动计划、宿主进程和安装身份后，从登记的具体路径加载经摘要核验的源码。该组件须提供 `configure_desktop_agent(local, workspace)` 上下文管理器，返回当前 Agent 的 `Installation` 和 `AgentAuthority`。其中 `local` 是当前 Engine 的原生进程绑定，`workspace` 是已打开的工作空间。签名回调由安装方连接其受保护的授权服务，沿用现有启动签名和本地确认签名接口。工作空间内的文件和业务连接均不能指定权限组件或签名程序。
 
 当启动计划包含 macOS 窗口角色时，AppKit 窗口和系统本地认证保留在获授权的窗口进程中。独立 Engine 不需要加载 PyObjC，通过已认证的宿主控制连接复核窗口，再使用自身的 Agent 连接申请确认登记与兑换。
 
 当启动计划包含 KDE 窗口角色时，启动器还从当前登录会话选取 `XDG_SESSION_ID`、`XDG_SESSION_TYPE`、`XDG_RUNTIME_DIR`、`WAYLAND_DISPLAY` 和 `DBUS_SESSION_BUS_ADDRESS`，按 Agent 的 Linux 会话规则过滤后传给独立 Engine。Engine 以 Portal 后端接入 Agent。窗口宿主通过受信控制连接取得 Agent 核实的合成器身份，在自己进程的原线程连接 KWin。工作空间启动命令不接受调用者指定的显示端点、组件路径或窗口代号。
+
+X11 窗口角色按同一过滤规则传递 `XDG_SESSION_ID`、`XDG_SESSION_TYPE`、本地 `DISPLAY` 和 `XAUTHORITY`。未指定 `XAUTHORITY` 时，启动器从绝对的用户主目录路径推导 `.Xauthority`，只传递文件路径。指定了 `WAYLAND_DISPLAY` 或会话类型为 Wayland 时，启动器不把兼容显示交给 X11 确认流程。
 
 Engine 取得经过认证的 Agent 连接后才发布就绪位置，退出时先关闭 Agent 连接，再释放签名服务资源。缺少权限组件或安装清单中存在多个同名候选时，窗口确认计划的启动返回 `SESSION_UNAVAILABLE`。纯业务启动计划沿用既有启动流程。
 

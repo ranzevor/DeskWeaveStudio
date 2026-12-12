@@ -83,6 +83,47 @@ def bind_macos_window(host, timeout, cancel):
             raise
 
 
+def _read_binding(host, method, budget, validate_context):
+    result = host.control._call(
+        method,
+        {"deadline": budget.deadline},
+        timeout=remaining(budget),
+        cancel=budget.cancel,
+    )
+    wire.fields(result, ("binding", "context"))
+    _validate_binding(result["binding"])
+    validate_context(result["context"], checkpoint=budget.check_time)
+    return result
+
+
+def bind_x11_window(host, xid, pointer_device, timeout, cancel):
+    if not host.grant.binding.x11_emergency_window:
+        raise _window_host_required()
+    if sys.platform != "linux":
+        raise DeskWeaveError("CAPABILITY_NOT_IMPLEMENTED", "此确认窗口需要 Linux X11 桌面。")
+    from deskweave.engine import _x11_emergency as x11
+
+    from ._x11_emergency import X11HostWindow
+
+    x11.validate_window_request(xid, pointer_device)
+    budget = Budget(timeout, Cancellation(cancel, host.control._stopped))
+    budget.deadline = min(budget.deadline, host.grant.binding.expires_at)
+
+    def read_binding():
+        return _read_binding(host, "host.emergency.xorg.context", budget, x11.validate_context)
+
+    original = read_binding()
+    display = x11.Display(original["context"], xid, budget)
+    try:
+        if read_binding() != original:
+            raise DeskWeaveError("ACCESS_DENIED", "X11 桌面或窗口授权已变化。")
+        display.check_origin(budget)
+        return X11HostWindow(host, original["binding"], display, pointer_device)
+    except BaseException:
+        display.close()
+        raise
+
+
 def bind_kde_window(host, timeout, cancel):
     if not host.grant.binding.kde_emergency_window:
         raise _window_host_required()
@@ -94,16 +135,7 @@ def bind_kde_window(host, timeout, cancel):
     budget.deadline = min(budget.deadline, host.grant.binding.expires_at)
 
     def read_binding():
-        result = host.control._call(
-            "host.emergency.kde.context",
-            {"deadline": budget.deadline},
-            timeout=remaining(budget),
-            cancel=budget.cancel,
-        )
-        wire.fields(result, ("binding", "context"))
-        _validate_binding(result["binding"])
-        validate_context(result["context"], checkpoint=budget.check_time)
-        return result
+        return _read_binding(host, "host.emergency.kde.context", budget, validate_context)
 
     original = read_binding()
     native = NativeWindow(original["context"], budget)
@@ -131,9 +163,13 @@ class HostEmergencyWindow(Resource):
             agent_epoch=self.agent_epoch, timeout=timeout, cancel=cancel
         )
 
-    def confirm_rearm(self, expected_generation: int, *, timeout=30, cancel=None):
+    @staticmethod
+    def _validate_generation(expected_generation):
         if type(expected_generation) is not int or not 0 <= expected_generation <= 2**53 - 1:
             raise ValueError("急停确认代次无效。")
+
+    def confirm_rearm(self, expected_generation: int, *, timeout=30, cancel=None):
+        self._validate_generation(expected_generation)
         control = self._host.control
         budget = Budget(timeout, Cancellation(cancel, control._stopped))
         native = self._native
@@ -154,7 +190,7 @@ class HostEmergencyWindow(Resource):
             native = Confirmation(native, budget)
         return self._confirm_rearm(native, expected_generation, budget)
 
-    def _confirm_rearm(self, native, expected_generation, budget):
+    def _confirm_rearm(self, native, expected_generation, budget, *, x11_probe=None):
         control = self._host.control
         prompted = accepted = may_submit = False
         local_error = None
@@ -181,6 +217,8 @@ class HostEmergencyWindow(Resource):
                     native.check_foreground()
                     if command["windowCommand"] == "confirm":
                         prompted = True
+                        if x11_probe is not None:
+                            x11_probe.nonce = nonce
                         if native.confirm_rearm(expected_generation, budget.check_time) is not True:
                             raise DeskWeaveError("CANCELLED", "已取消解除急停。")
                         native.check_foreground()
@@ -189,6 +227,9 @@ class HostEmergencyWindow(Resource):
                     if command["windowCommand"] == "submit":
                         may_submit = True
             except DeskWeaveError as error:
+                if x11_probe is not None and x11_probe.interrupted:
+                    # A missing or malformed nested reply leaves the frame stream unusable.
+                    raise
                 local_error = error
             return {"windowReply": nonce, "ok": local_error is None}
 
@@ -199,6 +240,7 @@ class HostEmergencyWindow(Resource):
                 "host.emergency.rearm",
                 {
                     "binding": self._binding,
+                    **({"xorgContext": self._native.context} if x11_probe is not None else {}),
                     "windowId": native.window_id,
                     "generation": expected_generation,
                     "deadline": budget.deadline,
@@ -258,12 +300,15 @@ class _WindowPeer:
             },
             budget=self.budget,
         )
-        reply = self.channel.receive(budget=self.budget)
+        reply = self._read_reply(command, nonce)
         wire.fields(reply, ("windowReply", "ok"))
         if reply["windowReply"] != nonce or type(reply["ok"]) is not bool:
             raise DeskWeaveError("AUTHENTICATION_FAILED", "急停窗口核验应答不匹配。")
         if not reply["ok"]:
             raise DeskWeaveError("RESOURCE_DENIED", "当前窗口未确认解除急停。")
+
+    def _read_reply(self, command, nonce):
+        return self.channel.receive(budget=self.budget)
 
     def check_submission(self):
         self._request("submit")
@@ -282,14 +327,22 @@ def dispatch_emergency(runtime, state, method, params, budget):
     host, engine = state.host, runtime.authority.engine
     reading = method == "host.emergency.status"
     binding_kde = method == "host.emergency.kde.context"
-    if not host.binding.emergency_window or (binding_kde and not host.binding.kde_emergency_window):
+    binding_x11 = method == "host.emergency.xorg.context"
+    if (
+        not host.binding.emergency_window
+        or (binding_kde and not host.binding.kde_emergency_window)
+        or (binding_x11 and not host.binding.x11_emergency_window)
+    ):
         raise _window_host_required()
     if reading:
         wire.fields(params, ("agentEpoch", "deadline"))
-    elif binding_kde:
+    elif binding_kde or binding_x11:
         wire.fields(params, ("deadline",))
     else:
-        wire.fields(params, ("binding", "windowId", "generation", "deadline"))
+        fields = ("binding", "windowId", "generation", "deadline")
+        wire.fields(
+            params, (*fields, "xorgContext") if host.binding.x11_emergency_window else fields
+        )
     deadline = params["deadline"]
     if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline <= 0:
         raise DeskWeaveError("INVALID_ARGUMENT", "窗口操作期限无效。")
@@ -350,6 +403,12 @@ def dispatch_emergency(runtime, state, method, params, budget):
         finally:
             runtime.guard.release()
 
+    if binding_x11:
+        from deskweave.engine._x11_emergency import read_context
+
+        context = read_context(agent, budget)
+        check_authorization()
+        return {"binding": binding, "context": context}
     if binding_kde:
         context = read_kde_context(agent, budget)
         check_authorization()
@@ -377,7 +436,20 @@ def dispatch_emergency(runtime, state, method, params, budget):
 
         check_window_context(read_kde_context(agent, budget), window_id)
         check_authorization()
-    window = _WindowPeer(state.channel, window_id, params["generation"], budget)
+    if host.binding.x11_emergency_window:
+        from ._x11_emergency import X11WindowPeer
+
+        window = X11WindowPeer(
+            state.channel,
+            window_id,
+            params["generation"],
+            budget,
+            params["xorgContext"],
+            agent,
+            check_authorization,
+        )
+    else:
+        window = _WindowPeer(state.channel, window_id, params["generation"], budget)
     return confirm_window_rearm(
         engine,
         credential.client_id,

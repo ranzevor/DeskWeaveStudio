@@ -81,6 +81,7 @@ class HostBinding:
     windows_emergency_window: bool = False
     kde_emergency_window: bool = False
     macos_emergency_window: bool = False
+    x11_emergency_window: bool = False
     digest: str = field(init=False, repr=False)
 
     def __post_init__(self):
@@ -109,6 +110,16 @@ class HostBinding:
             and (self.peer.platform != "macos" or not self.policy.local or self.epoch is not None)
         ):
             raise ValueError("解除急停需要启动计划显式登记的本地 macOS 窗口宿主。")
+        if type(self.x11_emergency_window) is not bool or (
+            self.x11_emergency_window
+            and (
+                self.peer.platform != "linux"
+                or not self.policy.local
+                or self.epoch is not None
+                or self.kde_emergency_window
+            )
+        ):
+            raise ValueError("解除急停需要启动计划单独登记的本地 X11 窗口宿主。")
         if (
             type(self.directory) is not tuple
             or len(self.directory) != 2
@@ -124,6 +135,7 @@ class HostBinding:
             self.windows_emergency_window
             or self.kde_emergency_window
             or self.macos_emergency_window
+            or self.x11_emergency_window
         )
 
     def as_dict(self):
@@ -140,6 +152,7 @@ class HostBinding:
             **({"windowsEmergencyWindow": True} if self.windows_emergency_window else {}),
             **({"kdeEmergencyWindow": True} if self.kde_emergency_window else {}),
             **({"macosEmergencyWindow": True} if self.macos_emergency_window else {}),
+            **({"x11EmergencyWindow": True} if self.x11_emergency_window else {}),
             "epoch": self.epoch,
             "version": self.version,
         }
@@ -150,7 +163,12 @@ class HostBinding:
 
         window_fields = (
             name
-            for name in ("windowsEmergencyWindow", "kdeEmergencyWindow", "macosEmergencyWindow")
+            for name in (
+                "windowsEmergencyWindow",
+                "kdeEmergencyWindow",
+                "macosEmergencyWindow",
+                "x11EmergencyWindow",
+            )
             if type(value) is dict and name in value
         )
         wire.fields(
@@ -187,6 +205,7 @@ class HostBinding:
             value.get("windowsEmergencyWindow", False),
             value.get("kdeEmergencyWindow", False),
             value.get("macosEmergencyWindow", False),
+            value.get("x11EmergencyWindow", False),
         )
 
 
@@ -266,6 +285,10 @@ class StartupPlan:
                 raise ValueError("启动计划包含重复宿主。")
             identities.add(value.grant_id)
             processes.add(value.peer.process_id)
+        if any(item.binding.kde_emergency_window for item in self.hosts) and any(
+            item.binding.x11_emergency_window for item in self.hosts
+        ):
+            raise ValueError("同一启动计划不能混用 KDE Wayland 与 X11 窗口角色。")
 
     def select(self, grant, local, checkpoint=lambda: None):
         checkpoint()
@@ -305,6 +328,7 @@ class StartupAuthority:
         windows_emergency_window=False,
         kde_emergency_window=False,
         macos_emergency_window=False,
+        x11_emergency_window=False,
         timeout=30.0,
         cancel=None,
     ):
@@ -337,6 +361,7 @@ class StartupAuthority:
                 windows_emergency_window=windows_emergency_window,
                 kde_emergency_window=kde_emergency_window,
                 macos_emergency_window=macos_emergency_window,
+                x11_emergency_window=x11_emergency_window,
             )
             grant = HostGrant(binding, secrets.token_bytes(32))
             self._hosts[peer.identity.process_id] = HostRegistration(
