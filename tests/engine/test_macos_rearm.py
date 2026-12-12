@@ -5,6 +5,8 @@ from __future__ import annotations
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -319,17 +321,18 @@ class MacEmergencyTests(unittest.TestCase):
             # A queued unrelated source must not hide the next activation.
             pending.extend([lambda: None, lambda: callback(sender)])
 
-        def snapshot(_option, _number):
-            # The last foreground probe has already seen the original window.
-            self.graphics.CGWindowListCopyWindowInfo.side_effect = None
-            pending.extend([timer, timer, timer])
-            inject()
-            return [self.info]
+        probe = mac._HostChecks.check_foreground
 
-        def appkit_snapshot(_option, _number):
-            self.graphics.CGWindowListCopyWindowInfo.side_effect = None
-            self.next_event.side_effect = (object(), object(), None)
-            return [self.info]
+        def queue_after_probe(host):
+            # Target the last dispatch before writing, even if authorization also reads the window.
+            probe(host)
+            if boundary == "timer":
+                pending.extend([timer, timer, timer])
+                inject()
+            else:
+                events = iter((object(), object()))
+                self.next_event.side_effect = lambda *_: next(events, None)
+                self.app.sendEvent_.side_effect = dispatch
 
         def dispatch(event):
             dispatch_threads.append(threading.current_thread())
@@ -355,14 +358,13 @@ class MacEmergencyTests(unittest.TestCase):
                 request.poll.return_value = bytes(64)
             _signature_result(request, budget)
             guarded = GuardedFrameWrite(budget, threading.Event())
-            with sender:
+            with sender, ExitStack() as scope:
                 if (kind, "write") == (stage, boundary):
                     inject()
-                if (kind, "timer") == (stage, boundary):
-                    self.graphics.CGWindowListCopyWindowInfo.side_effect = snapshot
-                if (kind, "appkit") == (stage, boundary):
-                    self.graphics.CGWindowListCopyWindowInfo.side_effect = appkit_snapshot
-                    self.app.sendEvent_.side_effect = dispatch
+                if kind == stage and boundary in ("timer", "appkit"):
+                    scope.enter_context(
+                        patch.object(mac._HostChecks, "check_foreground", queue_after_probe)
+                    )
                 try:
                     guarded.before_write()
                 except DeskWeaveError:
@@ -451,6 +453,40 @@ class MacEmergencyTests(unittest.TestCase):
                     self.assertEqual(wrote, [] if stage == "register" else ["register"])
                     self.assertEqual(refused, [True])
                     self.assertEqual(threads, [threading.main_thread()] * 2)
+
+    def test_last_dispatch_rechecks_window_and_console_without_notifications(self):
+        changes = (
+            (self.info, "alpha", 0, "RESOURCE_DENIED"),
+            (self.info, "onscreen", False, "RESOURCE_DENIED"),
+            (self.console, "CGSSessionScreenIsLocked", True, "SESSION_UNAVAILABLE"),
+            (self.info, "alpha", 0.5, None),
+        )
+        for stage, boundary, change in product(
+            ("register", "redeem"), ("timer", "appkit"), changes
+        ):
+            state, key, value, error = change
+            with (
+                self.subTest(stage=stage, boundary=boundary, key=key, value=value),
+                patch.dict(state),
+            ):
+                binding = self.bind()
+
+                def update(_lock, target=state, field=key, new=value):
+                    target[field] = new
+
+                wrote, refused, threads = self._queue_during_send(stage, boundary, update)
+                if error is None:
+                    self.assertEqual(
+                        binding.confirm_rearm(12), {"state": "armed", "generation": 13}
+                    )
+                    self.assertEqual(wrote, ["register", "redeem"])
+                    self.assertEqual(refused, [])
+                else:
+                    self.assert_error(error, binding.confirm_rearm, 12)
+                    self.assertEqual(wrote, [] if stage == "register" else ["register"])
+                    self.assertEqual(refused, [True])
+                self.assertEqual(threads, [threading.main_thread()] * 2)
+                self.assertEqual(state[key], value)
 
     def test_appkit_event_while_waiting_invalidates_even_if_approved_by_callback(self):
         binding = self.bind()

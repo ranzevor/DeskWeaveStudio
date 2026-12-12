@@ -362,6 +362,9 @@ class MacEmergencyWindow(EmergencyWindow):
         def authorize():
             _check_session(engine, self._session, budget)
             _check_bound_agent(engine, self._agent, self._binding)
+            # The final authorization drains AppKit after the previous foreground probe.
+            # Visibility and console lock can change without a window notification.
+            self._native.check_foreground()
 
         if not _confirming.acquire(blocking=False):
             raise DeskWeaveError("RESOURCE_DENIED", "当前 macOS 宿主正在确认解除急停。")
