@@ -16,6 +16,25 @@ from .control import ControlSession, remaining
 from .launch import ENTRY, PythonLaunch
 
 
+def _engine_environment(launch, coordination):
+    env = launch.environment()
+    if coordination is not None and any(
+        host.binding.kde_emergency_window for host in coordination.plan.hosts
+    ):
+        from deskweave.agent import _sanitize_linux_session_env
+
+        # Only a startup plan naming a KDE window host needs the Wayland/Portal session.
+        keys = (
+            "XDG_SESSION_ID",
+            "XDG_SESSION_TYPE",
+            "XDG_RUNTIME_DIR",
+            "WAYLAND_DISPLAY",
+            "DBUS_SESSION_BUS_ADDRESS",
+        )
+        env.update(_sanitize_linux_session_env({k: os.environ[k] for k in keys if k in os.environ}))
+    return env
+
+
 class EngineProcess(ControlSession):
     def __init__(
         self,
@@ -73,7 +92,7 @@ class EngineProcess(ControlSession):
             self._process = subprocess.Popen(
                 launch.command(),
                 cwd=ENTRY.parent,
-                env=launch.environment(),
+                env=_engine_environment(launch, _coordination),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

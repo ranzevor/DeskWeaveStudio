@@ -446,7 +446,7 @@ class CoordinationCase(unittest.TestCase):
             operation()
         self.assertEqual(caught.exception.code, code)
 
-    @unittest.skipUnless(sys.platform == "win32", "此用例需要 Windows 窗口宿主。")
+    @unittest.skipUnless(sys.platform in {"win32", "linux"}, "此用例需要 Windows 或 KDE 窗口宿主。")
     def test_window_plan_requires_an_installed_desktop_provider(self):
         authority = StartupAuthority(self.identity, self.launch.installation)
         window = authority.register_host(
@@ -454,7 +454,8 @@ class CoordinationCase(unittest.TestCase):
             ConnectionPolicy(set(), local=True),
             lifetime=60,
             manager=True,
-            windows_emergency_window=True,
+            windows_emergency_window=sys.platform == "win32",
+            kde_emergency_window=sys.platform == "linux",
         )
         self.error(
             "SESSION_UNAVAILABLE",
@@ -842,8 +843,11 @@ class CoordinationCase(unittest.TestCase):
         binding = self.grant.binding.as_dict()
         self.assertNotIn("windowsEmergencyWindow", binding)
         self.assertFalse(HostBinding.from_dict(binding).windows_emergency_window)
+        self.assertNotIn("kdeEmergencyWindow", binding)
+        self.assertFalse(HostBinding.from_dict(binding).kde_emergency_window)
         for method, params in (
             ("host.emergency.status", {"agentEpoch": None, "deadline": time.monotonic() + 30}),
+            ("host.emergency.kde.context", {"deadline": time.monotonic() + 30}),
             (
                 "host.emergency.rearm",
                 {
@@ -858,24 +862,27 @@ class CoordinationCase(unittest.TestCase):
                 session.control._call(method, params)
             self.assertEqual(denied.exception.code, "ACCESS_DENIED")
         self.error("ACCESS_DENIED", lambda: session.bind_windows_emergency_window(123))
+        self.error("ACCESS_DENIED", session.bind_kde_emergency_window)
         hosted = self.helper_host("ordinary-host")
-        with self.assertRaises(DeskWeaveError) as invalid:
-            session.control._call(
-                "host.register.begin",
-                {
-                    "peer": hosted.binding.identity.as_dict(),
-                    "installation": wire.manifest_header(hosted.binding.installation),
-                    "policy": self.grant.binding.policy.as_dict(),
-                    "lifetime": 40,
-                    "manager": True,
-                    "windowsEmergencyWindow": True,
-                },
-            )
-        self.assertEqual(invalid.exception.code, "INVALID_ARGUMENT")
+        for field in ("windowsEmergencyWindow", "kdeEmergencyWindow"):
+            with self.subTest(field=field), self.assertRaises(DeskWeaveError) as invalid:
+                session.control._call(
+                    "host.register.begin",
+                    {
+                        "peer": hosted.binding.identity.as_dict(),
+                        "installation": wire.manifest_header(hosted.binding.installation),
+                        "policy": self.grant.binding.policy.as_dict(),
+                        "lifetime": 40,
+                        "manager": True,
+                        field: True,
+                    },
+                )
+            self.assertEqual(invalid.exception.code, "INVALID_ARGUMENT")
         grant = session.register_host(
             hosted.binding, ConnectionPolicy({"workflow.read"}), lifetime=40
         )
         self.assertFalse(grant.binding.windows_emergency_window)
+        self.assertFalse(grant.binding.kde_emergency_window)
         self.query(session)
 
     def test_runtime_delegation_can_attach_and_is_revocable(self):

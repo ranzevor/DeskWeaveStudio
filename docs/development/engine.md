@@ -46,7 +46,22 @@ with engine.bind_kde_emergency_window(session) as window:
     result = window.confirm_rearm(expected_generation, timeout=30)
 ```
 
-该入口面向 KWin 6.6.7，要求在目标会话启用 [KWin 可选组件](../../native/kwin-rearm/CMakeLists.txt)，并为受信宿主配置 Agent 本地急停签名。组件依赖同版本 KWin SDK、Qt 6 Widgets 和 libudev。可确认的设备为 logind 裸机座席上、普通桌面账户没有原始设备写权限的物理 USB 鼠标。KWin 在原窗口所属显示器的可见区域呈现待解除的代次。只有提示已呈现后发生的按下和释放才参与确认，两者须来自当前座席同一只可核实的物理 USB 鼠标，并完整落在按钮内。原窗口失焦、关闭、会话变化，或取消、超时，均需重新绑定。当前 Linux 入口面向嵌入 Engine 的宿主。需要人工接管时须先完成相应的接管流程。
+该入口面向 KWin 6.6.7，要求在目标会话启用 [KWin 可选组件](../../native/kwin-rearm/CMakeLists.txt)，并为受信宿主配置 Agent 本地急停签名。组件依赖同版本 KWin SDK、Qt 6 Widgets 和 libudev。可确认的设备为 logind 裸机座席上、普通桌面账户没有原始设备写权限的物理 USB 鼠标。KWin 在原窗口所属显示器的可见区域呈现待解除的代次。只有提示已呈现后发生的按下和释放才参与确认，两者须来自当前座席同一只可核实的物理 USB 鼠标，并完整落在按钮内。原窗口失焦、关闭、会话变化，或取消、超时，均需重新绑定。需要人工接管时须先完成相应的接管流程。
+
+使用独立 Engine 时，启动器在启动计划中为实际窗口进程[授予 KDE 窗口角色](workspace-coordination.md#可信启动与宿主授权)，并在 [Engine 安装清单](engine-process.md#启动配置)登记桌面 Agent 权限组件。窗口进程在其原线程绑定自己的前台窗口，让用户在 KWin 提示中核对本次代次。
+
+```python
+with host_session.bind_kde_emergency_window(timeout=10) as window:
+    status = window.status()
+    if (
+        status["state"] == "locked"
+        and status["cleanup"] in {"succeeded", "notRequired"}
+        and not status["requiresManualTakeover"]
+    ):
+        result = window.confirm_rearm(status["generation"], timeout=30)
+```
+
+独立 Engine 在核对窗口、授权和 Agent 连接后申请登记和兑换。因连接中断丢失最终回执时，使用原 `window.agent_epoch` 在重新认证的宿主上调用 `host_session.emergency_status(agent_epoch=...)`，核实状态后再决定后续操作。
 
 在 Windows 上，嵌入 Engine 并拥有前台顶层窗口的受信宿主在该窗口的 UI 线程调用 `Engine.bind_windows_emergency_window(session, hwnd)`。`session` 是此 Engine 已登记的本地客户端会话，`hwnd` 是宿主自己创建的窗口。启动 Agent 时在 `AgentAuthority` 配置 `submit_local_emergency_signature`，由同一受信控制面签发登记与兑换声明。宿主把用户正在查看的急停代次传给窗口绑定。
 
@@ -133,7 +148,7 @@ DESKWEAVE_AGENT_TEST_REQUIRED=1 DESKWEAVE_WAYLAND_HOTKEY_TEST=1 \
   uv run --frozen python tools/test_engine.py -k test_wayland_ tests.engine.test_lease -v
 ```
 
-KDE 本地解除专项将组件安装到临时目录，只对隔离 KWin 设置插件路径。在 Ubuntu 26.04 安装[工作流所列开发包和桌面依赖](../../.github/workflows/engine.yml)后，在仓库根目录运行以下命令。第一个用例核对原窗口、取消、虚拟点击和组件缺失时的锁定状态。第二个用例在独立测试进程中为当前请求提供合成的肯定应答，核对真实原窗口、登记及兑换签名、旧回执和新租约准入。两项各自启动隔离桌面。
+KDE 本地解除专项将组件安装到临时目录，只对隔离 KWin 设置插件路径。在 Ubuntu 26.04 安装[工作流所列开发包和桌面依赖](../../.github/workflows/engine.yml)后，在仓库根目录运行以下命令。前两项验证嵌入式宿主，后两项由独立 Engine 启动 Agent，窗口进程绑定前台窗口，另一个连接核对 Agent 的真实状态。各项分别启动隔离桌面。拒绝用例覆盖失焦、取消和虚拟点击。成功用例仅合成当次肯定应答，核对真实原窗口、登记及兑换签名、旧回执和新租约准入。
 
 ```sh
 cmake -S native/kwin-rearm -B target/kwin-rearm-build -G Ninja -DCMAKE_INSTALL_PREFIX=/usr
@@ -144,6 +159,8 @@ export DESKWEAVE_AGENT_TEST_REQUIRED=1 DESKWEAVE_WAYLAND_HOTKEY_TEST=1
 suite=tests.engine.test_lease.DesktopLeaseAgentIntegrationTests
 uv run --frozen python tools/test_engine.py "$suite.test_kde_native_rearm_rejects_virtual_input_and_preserves_locked_agent" -v
 uv run --frozen python tools/test_engine.py "$suite.test_kde_native_rearm_with_synthetic_confirmation_rearms_and_admits_new_lease" -v
+uv run --frozen python tools/test_engine.py "$suite.test_independent_kde_host_rejects_untrusted_confirmation" -v
+uv run --frozen python tools/test_engine.py "$suite.test_independent_kde_host_rearms_with_synthetic_confirmation" -v
 ```
 
 macOS 人工接管专项使用测试宿主签名和合成租约，核对正常清理后的解除，以及接管被拒绝时的锁定、原租约和输入段回执。CI 在专用前台窗口按测试 Agent 的实际输入监控授权运行。缺少授权时核对权限拒绝，跳过按住输入子用例。已有输入监控授权时，专项先验证全部键鼠松开仍保留急停锁。Python 测试进程拥有 Quartz 事件发送权限时，再向前台窗口合成空格和鼠标左键的按住、松开，核对窗口收到的按下事件和后台 Agent 的回复。缺少发送权限时仅跳过这两个合成输入子用例。在专用交互式 Mac 上，按上方说明签名测试 Agent、授予其输入监控权限并运行下列命令，按窗口提示用实体键鼠操作。
