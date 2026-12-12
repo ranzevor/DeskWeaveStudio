@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import secrets
 import sys
 import time
@@ -14,7 +15,7 @@ from deskweave.domain.execution_control import (
 from deskweave.engine.emergency import confirm_window_rearm, read_kde_context
 from deskweave.errors import DeskWeaveError
 from deskweave.process import _wire as wire
-from deskweave.process.control import RemoteFailure, remaining
+from deskweave.process.control import RemoteFailure, acquire_control, dispatching_for, remaining
 from deskweave.transport.native._common import Budget, Cancellation, Resource
 
 
@@ -36,7 +37,12 @@ def _validate_binding(binding):
 def read_window_status(host, agent_epoch, timeout, cancel):
     if not host.grant.binding.emergency_window:
         raise _window_host_required()
-    budget = Budget(timeout, Cancellation(cancel, host.control._stopped))
+    return _read_window_status(
+        host, agent_epoch, Budget(timeout, Cancellation(cancel, host.control._stopped))
+    )
+
+
+def _read_window_status(host, agent_epoch, budget):
     result = host.control._call(
         "host.emergency.status",
         {"agentEpoch": agent_epoch, "deadline": budget.deadline},
@@ -47,6 +53,34 @@ def read_window_status(host, agent_epoch, timeout, cancel):
     _validate_binding(result["binding"])
     validate_emergency_status_result(result["status"])
     return result
+
+
+def bind_macos_window(host, timeout, cancel):
+    if not host.grant.binding.macos_emergency_window:
+        raise _window_host_required()
+    from deskweave.engine import _macos_emergency as mac
+
+    budget = Budget(timeout, Cancellation(cancel, host.control._stopped))
+    budget.deadline = min(budget.deadline, host.grant.binding.expires_at)
+
+    def bind(checks):
+        original = _read_window_status(host, None, budget)["binding"]
+        checks.check_foreground()
+        current = _read_window_status(host, original["agentEpoch"], budget)["binding"]
+        if current != original:
+            raise DeskWeaveError("ACCESS_DENIED", "macOS 窗口或客户端授权已变化。")
+        checks.check_foreground()
+        return original
+
+    with mac.window_interaction(), dispatching_for(host.control):
+        budget.check_time()
+        native = mac.NativeWindow(budget)
+        try:
+            binding = mac.run_control_exchange(native, budget, bind)
+            return HostEmergencyWindow(host, binding, native)
+        except BaseException:
+            native.close()
+            raise
 
 
 def bind_kde_window(host, timeout, cancel):
@@ -103,11 +137,25 @@ class HostEmergencyWindow(Resource):
         control = self._host.control
         budget = Budget(timeout, Cancellation(cancel, control._stopped))
         native = self._native
+        if self._host.grant.binding.macos_emergency_window:
+            from deskweave.engine import _macos_emergency as mac
+
+            budget.deadline = min(budget.deadline, self._host.grant.binding.expires_at)
+            with mac.window_interaction(), dispatching_for(control):
+                return mac.run_control_exchange(
+                    native,
+                    budget,
+                    lambda checks: self._confirm_rearm(checks, expected_generation, budget),
+                )
         if self._host.grant.binding.kde_emergency_window:
             from deskweave.engine._kde_emergency import Confirmation
 
             budget.deadline = min(budget.deadline, self._host.grant.binding.expires_at)
             native = Confirmation(native, budget)
+        return self._confirm_rearm(native, expected_generation, budget)
+
+    def _confirm_rearm(self, native, expected_generation, budget):
+        control = self._host.control
         prompted = accepted = may_submit = False
         local_error = None
 
@@ -144,7 +192,7 @@ class HostEmergencyWindow(Resource):
                 local_error = error
             return {"windowReply": nonce, "ok": local_error is None}
 
-        budget.acquire(control._lock)
+        acquire_control(control, budget)
         try:
             native.check_foreground()
             result = control._exchange(
@@ -320,6 +368,10 @@ def dispatch_emergency(runtime, state, method, params, budget):
     window_id = params["windowId"]
     if type(window_id) is not str or not 1 <= len(window_id) <= 128 or "\x00" in window_id:
         raise DeskWeaveError("INVALID_ARGUMENT", "急停窗口身份无效。")
+    if host.binding.macos_emergency_window and not re.fullmatch(
+        r"macos:[1-9][0-9]*:[0-9a-f]{32}", window_id
+    ):
+        raise DeskWeaveError("RESOURCE_DENIED", "此授权仅适用于原 macOS 窗口。")
     if host.binding.kde_emergency_window:
         from deskweave.engine._kde_emergency import check_window_context
 

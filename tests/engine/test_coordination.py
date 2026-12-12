@@ -446,7 +446,7 @@ class CoordinationCase(unittest.TestCase):
             operation()
         self.assertEqual(caught.exception.code, code)
 
-    @unittest.skipUnless(sys.platform in {"win32", "linux"}, "此用例需要 Windows 或 KDE 窗口宿主。")
+    @unittest.skipUnless(sys.platform in {"win32", "linux", "darwin"}, "此用例需要窗口宿主。")
     def test_window_plan_requires_an_installed_desktop_provider(self):
         authority = StartupAuthority(self.identity, self.launch.installation)
         window = authority.register_host(
@@ -456,6 +456,7 @@ class CoordinationCase(unittest.TestCase):
             manager=True,
             windows_emergency_window=sys.platform == "win32",
             kde_emergency_window=sys.platform == "linux",
+            macos_emergency_window=sys.platform == "darwin",
         )
         self.error(
             "SESSION_UNAVAILABLE",
@@ -845,6 +846,8 @@ class CoordinationCase(unittest.TestCase):
         self.assertFalse(HostBinding.from_dict(binding).windows_emergency_window)
         self.assertNotIn("kdeEmergencyWindow", binding)
         self.assertFalse(HostBinding.from_dict(binding).kde_emergency_window)
+        self.assertNotIn("macosEmergencyWindow", binding)
+        self.assertFalse(HostBinding.from_dict(binding).macos_emergency_window)
         for method, params in (
             ("host.emergency.status", {"agentEpoch": None, "deadline": time.monotonic() + 30}),
             ("host.emergency.kde.context", {"deadline": time.monotonic() + 30}),
@@ -863,8 +866,9 @@ class CoordinationCase(unittest.TestCase):
             self.assertEqual(denied.exception.code, "ACCESS_DENIED")
         self.error("ACCESS_DENIED", lambda: session.bind_windows_emergency_window(123))
         self.error("ACCESS_DENIED", session.bind_kde_emergency_window)
+        self.error("ACCESS_DENIED", session.bind_macos_emergency_window)
         hosted = self.helper_host("ordinary-host")
-        for field in ("windowsEmergencyWindow", "kdeEmergencyWindow"):
+        for field in ("windowsEmergencyWindow", "kdeEmergencyWindow", "macosEmergencyWindow"):
             with self.subTest(field=field), self.assertRaises(DeskWeaveError) as invalid:
                 session.control._call(
                     "host.register.begin",
@@ -883,6 +887,7 @@ class CoordinationCase(unittest.TestCase):
         )
         self.assertFalse(grant.binding.windows_emergency_window)
         self.assertFalse(grant.binding.kde_emergency_window)
+        self.assertFalse(grant.binding.macos_emergency_window)
         self.query(session)
 
     def test_runtime_delegation_can_attach_and_is_revocable(self):
