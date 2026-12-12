@@ -17,7 +17,7 @@ from deskweave.errors import DeskWeaveError
 from deskweave.transport.native._common import Budget, GuardedFrameWrite
 
 
-class MacEmergencyTests(unittest.TestCase):
+class MacEmergencyFixture(unittest.TestCase):
     def setUp(self):
         self.session = Session("session", "client", frozenset(), None, True)
         self.agent = Mock(
@@ -129,6 +129,8 @@ class MacEmergencyTests(unittest.TestCase):
         self.agent.register_emergency_confirmation.assert_not_called()
         self.agent.redeem_emergency_confirmation.assert_not_called()
 
+
+class MacEmergencyTests(MacEmergencyFixture):
     def test_unsupported_platform_or_missing_extra_does_not_prompt(self):
         mac.sys.platform = "linux"
         self.assert_error("CAPABILITY_NOT_IMPLEMENTED", self.bind)

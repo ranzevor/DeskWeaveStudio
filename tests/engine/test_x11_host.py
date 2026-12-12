@@ -443,6 +443,19 @@ class X11HostTests(unittest.TestCase):
         self.assertEqual(self.display.finish_input.call_count, 2)
         self.prompt.assert_not_called()
 
+    def test_invalid_generation_consumes_the_binding_without_a_control_exchange(self):
+        for invalid in (True, -1, 2**53, 1.0):
+            with self.subTest(generation=invalid), self.bind() as window:
+                with self.assertRaises(ValueError):
+                    window.confirm_rearm(invalid)
+                with self.assertRaises(DeskWeaveError):
+                    window.confirm_rearm(17)
+        self.assertFalse(
+            any(frame.get("method") == "host.emergency.rearm" for frame in self.host_channel.sent)
+        )
+        self.prompt.assert_not_called()
+        self.agent.register_emergency_confirmation.assert_not_called()
+
     def test_final_window_check_rejects_before_submission(self):
         delivered = []
 

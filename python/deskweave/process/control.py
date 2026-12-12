@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import contextmanager
 
 from deskweave.errors import DeskWeaveError
 from deskweave.transport.native import NativeClient, ProcessBinding, connect
@@ -16,6 +17,25 @@ from deskweave.transport.native._common import (
 from deskweave.transport.protocol import ClientCredential, ConnectionPolicy
 
 from . import _wire as wire
+
+_window_callback = threading.local()
+
+
+@contextmanager
+def dispatching_for(control):
+    """This thread services a worker using the same serialized control connection."""
+    previous = getattr(_window_callback, "control", None)
+    _window_callback.control = control
+    try:
+        yield
+    finally:
+        _window_callback.control = previous
+
+
+def acquire_control(control, budget):
+    if getattr(_window_callback, "control", None) is control:
+        raise DeskWeaveError("RESOURCE_DENIED", "窗口确认期间不能同步重入当前控制连接。")
+    budget.acquire(control._lock)
 
 
 class RemoteFailure(DeskWeaveError):
@@ -137,7 +157,7 @@ class ControlSession(Resource):
 
     def _call(self, method, params, *, timeout=30.0, cancel=None):
         budget = Budget(timeout, cancel)
-        budget.acquire(self._lock)
+        acquire_control(self, budget)
         try:
             return self._exchange(method, params, budget)
         finally:
@@ -155,7 +175,7 @@ class ControlSession(Resource):
         if type(peer) is not ProcessBinding or type(policy) is not ConnectionPolicy:
             raise TypeError("客户端授权需要受控进程登记和连接策略。")
         budget = Budget(timeout, cancel)
-        budget.acquire(self._lock)
+        acquire_control(self, budget)
         begun = False
         try:
             peer.check(budget.check_time)

@@ -80,6 +80,7 @@ class HostBinding:
     version: int = 1
     windows_emergency_window: bool = False
     kde_emergency_window: bool = False
+    macos_emergency_window: bool = False
     x11_emergency_window: bool = False
     digest: str = field(init=False, repr=False)
 
@@ -104,6 +105,11 @@ class HostBinding:
             and (self.peer.platform != "linux" or not self.policy.local or self.epoch is not None)
         ):
             raise ValueError("解除急停需要启动计划显式登记的本地 KDE 窗口宿主。")
+        if type(self.macos_emergency_window) is not bool or (
+            self.macos_emergency_window
+            and (self.peer.platform != "macos" or not self.policy.local or self.epoch is not None)
+        ):
+            raise ValueError("解除急停需要启动计划显式登记的本地 macOS 窗口宿主。")
         if type(self.x11_emergency_window) is not bool or (
             self.x11_emergency_window
             and (
@@ -126,7 +132,10 @@ class HostBinding:
     @property
     def emergency_window(self):
         return (
-            self.windows_emergency_window or self.kde_emergency_window or self.x11_emergency_window
+            self.windows_emergency_window
+            or self.kde_emergency_window
+            or self.macos_emergency_window
+            or self.x11_emergency_window
         )
 
     def as_dict(self):
@@ -142,6 +151,7 @@ class HostBinding:
             "manager": self.manager,
             **({"windowsEmergencyWindow": True} if self.windows_emergency_window else {}),
             **({"kdeEmergencyWindow": True} if self.kde_emergency_window else {}),
+            **({"macosEmergencyWindow": True} if self.macos_emergency_window else {}),
             **({"x11EmergencyWindow": True} if self.x11_emergency_window else {}),
             "epoch": self.epoch,
             "version": self.version,
@@ -153,7 +163,12 @@ class HostBinding:
 
         window_fields = (
             name
-            for name in ("windowsEmergencyWindow", "kdeEmergencyWindow", "x11EmergencyWindow")
+            for name in (
+                "windowsEmergencyWindow",
+                "kdeEmergencyWindow",
+                "macosEmergencyWindow",
+                "x11EmergencyWindow",
+            )
             if type(value) is dict and name in value
         )
         wire.fields(
@@ -189,6 +204,7 @@ class HostBinding:
             value["version"],
             value.get("windowsEmergencyWindow", False),
             value.get("kdeEmergencyWindow", False),
+            value.get("macosEmergencyWindow", False),
             value.get("x11EmergencyWindow", False),
         )
 
@@ -311,6 +327,7 @@ class StartupAuthority:
         manager=False,
         windows_emergency_window=False,
         kde_emergency_window=False,
+        macos_emergency_window=False,
         x11_emergency_window=False,
         timeout=30.0,
         cancel=None,
@@ -343,6 +360,7 @@ class StartupAuthority:
                 manager,
                 windows_emergency_window=windows_emergency_window,
                 kde_emergency_window=kde_emergency_window,
+                macos_emergency_window=macos_emergency_window,
                 x11_emergency_window=x11_emergency_window,
             )
             grant = HostGrant(binding, secrets.token_bytes(32))

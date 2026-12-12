@@ -8,7 +8,7 @@ import secrets
 import sys
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 
 from deskweave.engine.emergency import (
     EmergencyWindow,
@@ -34,6 +34,23 @@ def _unavailable():
 def _require_main_thread():
     if threading.current_thread() is not threading.main_thread():
         raise _denied()
+
+
+def _require_host():
+    if sys.platform != "darwin":
+        raise DeskWeaveError("CAPABILITY_NOT_IMPLEMENTED", "此确认窗口需要 macOS 桌面。")
+    _require_main_thread()
+
+
+@contextmanager
+def window_interaction():
+    _require_host()
+    if not _confirming.acquire(blocking=False):
+        raise DeskWeaveError("RESOURCE_DENIED", "当前 macOS 宿主正在确认解除急停。")
+    try:
+        yield
+    finally:
+        _confirming.release()
 
 
 def _frameworks():
@@ -319,7 +336,7 @@ class _HostChecks:
                 interval = self._budget.check_time()
                 # A run-loop callback may be closing the Agent on the main thread
                 # and waiting for this sender to release its locks.
-                if not self._agent.running:
+                if self._agent is not None and not self._agent.running:
                     raise _unavailable()
                 wait((reply,), timeout=interval)
             self._budget.check_time()
@@ -333,9 +350,31 @@ class _HostChecks:
         with ThreadPoolExecutor(max_workers=1) as worker:
             result = worker.submit(send)
             result.add_done_callback(lambda _done: self._jobs.put(None))
-            while (job := self._jobs.get()) is not None:
+            idle_error = None
+            while True:
+                # The independent Engine can spend time in IPC or a signer between
+                # window requests. Keep dispatching even when no request is ready.
+                if self._agent is None and idle_error is None:
+                    try:
+                        job = self._jobs.get(timeout=0.025)
+                    except queue.Empty:
+                        try:
+                            self._native.drain(self._budget)
+                            self._native.check_foreground()
+                        except BaseException as error:
+                            # Refuse the next check. If submission already happened,
+                            # only the Engine can report the outcome of the operation.
+                            idle_error = error
+                        continue
+                else:
+                    job = self._jobs.get()
+                if job is None:
+                    break
                 check, reply = job
                 if not reply.set_running_or_notify_cancel():
+                    continue
+                if idle_error is not None:
+                    reply.set_exception(idle_error)
                     continue
                 try:
                     self._native.drain(self._budget)
@@ -346,6 +385,12 @@ class _HostChecks:
                 else:
                     reply.set_result(answer)
             return result.result()
+
+
+def run_control_exchange(native, budget, exchange):
+    """Use the worker for host IPC and the main thread for AppKit and LocalAuthentication."""
+    checks = _HostChecks(native, None, budget)
+    return checks.run(lambda: exchange(checks))
 
 
 class MacEmergencyWindow(EmergencyWindow):
@@ -366,9 +411,7 @@ class MacEmergencyWindow(EmergencyWindow):
             # Visibility and console lock can change without a window notification.
             self._native.check_foreground()
 
-        if not _confirming.acquire(blocking=False):
-            raise DeskWeaveError("RESOURCE_DENIED", "当前 macOS 宿主正在确认解除急停。")
-        try:
+        with window_interaction():
             host = _HostChecks(self._native, self._agent, budget)
             return host.run(
                 lambda: confirm_window_rearm(
@@ -380,14 +423,10 @@ class MacEmergencyWindow(EmergencyWindow):
                     lambda: host.on_main(authorize),
                 )
             )
-        finally:
-            _confirming.release()
 
 
 def bind_macos_emergency_window(engine, session, *, timeout, cancel):
-    if sys.platform != "darwin":
-        raise DeskWeaveError("CAPABILITY_NOT_IMPLEMENTED", "此确认窗口需要 macOS 桌面。")
-    _require_main_thread()
+    _require_host()
     budget = Budget(timeout, Cancellation(cancel, engine._desktop_stopping))
     _check_session(engine, session, budget)
     budget.acquire(engine._desktop_lock)

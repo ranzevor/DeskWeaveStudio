@@ -39,12 +39,27 @@ Rust 工作空间位于 `rust/`，包含端口与格式模型 `platform-api`、�
 
 M1 的四类后端提供只读会话和权限探测及能力查询。Windows 和 Linux X11 `Ctrl+Alt+Pause`、macOS `Ctrl+Alt+F12` 从独立的控制路径触发急停、租约撤销和输入清理。Wayland Portal 后端使用系统确认的实际快捷键，KDE 首选 `Ctrl+Shift+F9`，其他 Wayland 桌面首选 `Ctrl+Alt+Pause`。原生快捷键与可信本地确认交互就绪后方可开放原生输入。原生输入、采集和录制驱动属于 M3。Engine 运行服务接入后将同步 Agent 急停状态。
 
-在 macOS 上，嵌入 Engine 的受信宿主安装 `deskweave[macos-rearm]`，从源码开发时使用 `uv sync --frozen --extra macos-rearm`。启动桌面 Agent 时配置 `AgentAuthority.submit_local_emergency_signature`。在 AppKit 主线程使用已登记的本地会话，当前主窗口须已取得键盘焦点。Agent 通信和签名请求由本次调用的串行工作线程执行，签名入口须支持在该线程提交、轮询和关闭请求。窗口检查、宿主会话复核和系统认证均在主线程执行。确认期间主线程继续派发 AppKit 事件，切窗或关闭原窗口会使绑定失效，重复调用会被拒绝。传入用户正在查看的急停代次。
+在 macOS 上，受信窗口宿主安装 `deskweave[macos-rearm]`，从源码开发时使用 `uv sync --frozen --extra macos-rearm`。嵌入 Engine 的宿主启动桌面 Agent 时配置 `AgentAuthority.submit_local_emergency_signature`。在 AppKit 主线程使用已登记的本地会话，当前主窗口须已取得键盘焦点。Agent 通信和签名请求由本次调用的串行工作线程执行，签名入口须支持在该线程提交、轮询和关闭请求。窗口检查、宿主会话复核和系统认证均在主线程执行。确认期间主线程继续派发 AppKit 事件，切窗或关闭原窗口会使绑定失效，重复调用会被拒绝。传入用户正在查看的急停代次。
 
 ```python
 with engine.bind_macos_emergency_window(session) as window:
     result = window.confirm_rearm(expected_generation, timeout=30)
 ```
+
+使用独立 Engine 时，启动器为实际窗口进程[授予 macOS 窗口角色](workspace-coordination.md#可信启动与宿主授权)，在 [Engine 安装清单](engine-process.md#启动配置)登记桌面 Agent 权限组件。窗口进程在 AppKit 主线程绑定当前前台主窗口，并显示要确认的急停代次。
+
+```python
+with host_session.bind_macos_emergency_window(timeout=10) as window:
+    status = window.status()
+    if (
+        status["state"] == "locked"
+        and status["cleanup"] in {"succeeded", "notRequired"}
+        and not status["requiresManualTakeover"]
+    ):
+        result = window.confirm_rearm(status["generation"], timeout=30)
+```
+
+控制通信在工作线程执行，主线程继续派发 AppKit 事件。绑定和确认各自的时限包括等待控制连接和主线程的时间，并受宿主授权有效期限制。派发事件时同步重入同一控制连接会收到 `RESOURCE_DENIED`，可在窗口操作返回后再查询。若兑换结果不确定，使用原 `window.agent_epoch` 在已重新认证的宿主上调用 `host_session.emergency_status(agent_epoch=...)`。
 
 核对系统提示中的代次后，按提示使用 Touch ID 或可用的配对伴随设备确认。当前 Mac 缺少可用认证方式、用户取消、切换窗口或登录会话时，急停保持锁定。窗口失效后需重新绑定。若兑换已经提交但回执丢失，先查询 `emergency.status` 核对实际状态与代次。该入口仅处理清理已确认且无需人工接管的急停。
 
@@ -212,13 +227,15 @@ uv run --frozen python tools/test_engine.py "$suite.test_independent_kde_host_re
 uv run --frozen python tools/test_engine.py "$suite.test_independent_kde_host_rearms_with_synthetic_confirmation" -v
 ```
 
-macOS 本地确认专项分别验证过时代次、切换窗口再切回、点击切换窗口和禁止交互时的拒绝。合成点击只进入测试进程的 AppKit 事件队列，由测试窗口接收并激活另一测试窗口。CI 的肯定路径仅替代系统认证答复，继续检查原窗口、两次签名、Agent 解除、新租约准入和旧回执。要验证系统提示与真实用户批准，请在已启用 Touch ID 或配对伴随设备认证的专用 Mac 会话中构建并按上方说明签名测试 Agent，保持 `Ctrl+Alt+F12` 可注册，执行下列命令，在系统提示中核对测试窗口显示的代次并确认。
+macOS 本地确认专项分别在嵌入式和独立窗口宿主上验证过时代次、切换窗口再切回、点击切换窗口和禁止交互时的拒绝。独立窗口用例另用一条观察连接核对同一 Agent 的实际状态和原租约回执。合成点击只进入测试进程的 AppKit 事件队列，由测试窗口接收并激活另一测试窗口。CI 的肯定路径仅替代系统认证答复，继续检查原窗口、两次签名、Agent 解除、新租约准入和旧回执。要验证系统提示与真实用户批准，请在已启用 Touch ID 或配对伴随设备认证的专用 Mac 会话中构建并按上方说明签名测试 Agent，保持 `Ctrl+Alt+F12` 可注册，执行下列命令，在系统提示中核对测试窗口显示的代次并确认。
 
 ```bash
 DESKWEAVE_MACOS_REARM_TEST=manual DESKWEAVE_AGENT_TEST_REQUIRED=1 \
   uv run --frozen --extra macos-rearm python -m unittest \
   tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_macos_native_rearm_requires_active_window_and_current_authentication -v
 ```
+
+验证独立窗口宿主时，将上方用例名改为 `test_independent_macos_host_requires_active_window_and_current_authentication`。
 
 macOS 人工接管专项使用测试宿主签名和合成租约，核对正常清理后的解除，以及接管被拒绝时的锁定、原租约和输入段回执。CI 在专用前台窗口按测试 Agent 的实际输入监控授权运行。缺少授权时核对权限拒绝，跳过按住输入子用例。已有输入监控授权时，专项先验证全部键鼠松开仍保留急停锁。Python 测试进程拥有 Quartz 事件发送权限时，再向前台窗口合成空格和鼠标左键的按住、松开，核对窗口收到的按下事件和后台 Agent 的回复。缺少发送权限时仅跳过这两个合成输入子用例。在专用交互式 Mac 上，按上方说明签名测试 Agent、授予其输入监控权限并运行下列命令，按窗口提示用实体键鼠操作。
 

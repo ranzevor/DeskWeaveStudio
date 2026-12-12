@@ -35,6 +35,7 @@ class X11HostWindow(HostEmergencyWindow):
         self._used = True
         probe = _StatusProbe(control._control, budget)
         with x11.confirmation_scope(self._native, self._pointer_device, probe, budget) as native:
+            self._validate_generation(expected_generation)
             return self._confirm_rearm(native, expected_generation, budget, x11_probe=probe)
 
     def close(self):

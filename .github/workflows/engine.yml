@@ -223,6 +223,9 @@ jobs:
               "test_macos_native_rearm_rejects_stale_generation_and_queued_window_switch",
               "test_macos_native_rearm_rejects_unattended_authentication",
               "test_macos_native_rearm_requires_active_window_and_current_authentication",
+              "test_independent_macos_host_rejects_stale_generation_and_queued_window_switch",
+              "test_independent_macos_host_rejects_unattended_authentication",
+              "test_independent_macos_host_requires_active_window_and_current_authentication",
           ):
               result = subprocess.run([*args, f"{suite}.{case}"])
               if result.returncode:
@@ -285,7 +288,7 @@ jobs:
           uv run --locked python -c "import pathlib, subprocess; wheel, = pathlib.Path('dist').glob('*.whl'); subprocess.run(['uv', 'run', '--no-project', '--isolated', '--refresh-package', 'deskweave', '--python', '3.12', '--with', str(wheel), 'python', 'examples/engine/workspace.py'], check=True)"
       - name: Test installed service contracts
         run: >-
-          uv run --locked python -c "import pathlib, subprocess; wheel, = pathlib.Path('dist').glob('*.whl'); subprocess.run(['uv', 'run', '--no-project', '--isolated', '--refresh-package', 'deskweave', '--python', '3.12', '--with', str(wheel), 'python', 'tools/test_engine.py', 'tests.engine.test_runs', 'tests.engine.test_runtime', 'tests.engine.test_run_service', 'tests.engine.test_assets', 'tests.engine.test_boundaries', 'tests.engine.test_content', 'tests.engine.test_processing', 'tests.engine.test_connection', 'tests.engine.test_native', 'tests.engine.test_process', 'tests.engine.test_coordination', 'tests.engine.test_coordination_state', 'tests.engine.test_agent', 'tests.engine.test_platform', 'tests.engine.test_lease', 'tests.engine.test_x11_binding', 'tests.engine.test_x11_host', '-q'], check=True)"
+          uv run --locked python -c "import pathlib, subprocess; wheel, = pathlib.Path('dist').glob('*.whl'); subprocess.run(['uv', 'run', '--no-project', '--isolated', '--refresh-package', 'deskweave', '--python', '3.12', '--with', str(wheel), 'python', 'tools/test_engine.py', 'tests.engine.test_runs', 'tests.engine.test_runtime', 'tests.engine.test_run_service', 'tests.engine.test_assets', 'tests.engine.test_boundaries', 'tests.engine.test_content', 'tests.engine.test_processing', 'tests.engine.test_connection', 'tests.engine.test_native', 'tests.engine.test_process', 'tests.engine.test_coordination', 'tests.engine.test_coordination_state', 'tests.engine.test_agent', 'tests.engine.test_platform', 'tests.engine.test_lease', 'tests.engine.test_macos_host', 'tests.engine.test_x11_binding', 'tests.engine.test_x11_host', '-q'], check=True)"
       - name: Run installed content transfer example
         run: >-
           uv run --locked python -c "import pathlib, subprocess; wheel, = pathlib.Path('dist').glob('*.whl'); subprocess.run(['uv', 'run', '--no-project', '--isolated', '--refresh-package', 'deskweave', '--python', '3.12', '--with', str(wheel), 'python', 'examples/engine/content_transfer.py'], check=True)"
