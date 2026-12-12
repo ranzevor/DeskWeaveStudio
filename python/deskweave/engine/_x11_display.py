@@ -282,19 +282,36 @@ class Display:
 
     def _reply(self, budget, opcode, minor=0, data=b""):
         self._request(budget, opcode, minor, data)
+        rejection = None
         while True:
             packet = self._read(budget, 32)
             if packet[0] == 1:
                 reply_to, words = unpack_from("<HI", packet, 2)
                 if reply_to != self._sequence or words > self.width * self.height:
+                    self._child_focus = False
                     raise denied()
                 # Finish this reply before checking held input. A nested request
                 # in the event handler would lose the outstanding sequence.
                 reply = packet + self._read(budget, 4 * words)
-                if self._cancelled and not self._finishing:
-                    raise DeskWeaveError("CANCELLED", "已取消解除急停。")
+                if not self._finishing:
+                    if rejection is not None:
+                        raise rejection
+                    if self._cancelled:
+                        raise DeskWeaveError("CANCELLED", "已取消解除急停。")
                 return reply
-            self._event(packet)
+            try:
+                self._event(packet)
+            except DeskWeaveError as error:
+                # Only fixed-size events can be drained. Real focus changes, X errors
+                # and unknown framing end the wait without another request.
+                kind = packet[0] & 0x7F
+                fixed_event = 2 <= kind <= 34 or kind >= 64
+                if not self._child_focus or packet[0] in (9, 10) or not fixed_event:
+                    self._child_focus = False
+                    raise
+                # Keep the veto, but read through this reply so finish_input can
+                # still check for held input while the child retains focus.
+                rejection = error
 
     def _event(self, packet):
         kind = packet[0]

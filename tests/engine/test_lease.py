@@ -763,7 +763,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             _,
         ):
             generation = locked["generation"]
-            for action in ("enter", "button", "stop"):
+            for action in ("enter", "cover", "button", "stop"):
                 with (
                     self.subTest(action=action),
                     server.connect() as other,
@@ -780,11 +780,17 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                             other.hold_button(1) if action == "button" else other.hold_key(0xFF0D)
                         )
                         with edge:
+                            if action == "cover":
+                                child = other.focused_window()
+                                other.cover_prompt()
+                                still_focused = other.focused_window()
                             started.set()
+                            if action == "cover":
+                                self.assertEqual(still_focused, child)
                             if action == "stop":
                                 other.press_shortcut()
                             # Leave the press outstanding across several server round trips.
-                            time.sleep(0.9 if action == "enter" else 0.35)
+                            time.sleep(0.9 if action in ("enter", "cover") else 0.35)
 
                     def begin(pool=pool, hold=hold, jobs=jobs, started=started):
                         jobs.append(pool.submit(hold))

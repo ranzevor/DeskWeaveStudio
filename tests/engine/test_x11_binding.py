@@ -352,10 +352,11 @@ class X11HostTests(unittest.TestCase):
                 with self.assertRaises(DeskWeaveError):
                     display._event(invalid)
 
-    def test_cancel_drains_the_current_reply_then_waits_out_key_repeat_and_held_clicks(self):
+    @staticmethod
+    def _focused_display():
         display = object.__new__(x11.Display)
-        display.root, display.prompt = 1, 25
-        display._child_focus = True
+        display.root, display.xid, display.prompt = 1, 14, 25
+        display._child_focus = display._visible = True
         display._finishing = display._cancelled = display._entering_prompt = False
         display._buttons = set()
         display._max_words, display._sequence = 65535, 0
@@ -365,6 +366,11 @@ class X11HostTests(unittest.TestCase):
         def reply(sequence, payload):
             stream.write(struct.pack("<BBHI", 1, 1, sequence, len(payload) // 4 - 6) + payload)
 
+        display._read = lambda budget, n: stream.read(n)
+        return display, stream, reply
+
+    def test_cancel_drains_the_current_reply_then_waits_out_key_repeat_and_held_clicks(self):
+        display, stream, reply = self._focused_display()
         focus = struct.pack("<I20x", 25)
         stream.write(bytes([2, 36]) + bytes(30))
         reply(1, focus)
@@ -382,7 +388,6 @@ class X11HostTests(unittest.TestCase):
         reply(9, bytes(24))
         reply(10, bytes(32))
         stream.seek(0)
-        display._read = lambda budget, n: stream.read(n)
         with self.assertRaises(DeskWeaveError) as cancelled:
             display._focus(Budget(1))
         self.assertEqual(cancelled.exception.code, "CANCELLED")
@@ -399,6 +404,66 @@ class X11HostTests(unittest.TestCase):
         display._held = Mock(return_value=True)
         display.finish_input(Budget(1, _cancelled()))
         display._held.assert_called_once()
+
+    def test_window_changes_veto_confirmation_but_preserve_held_input_checks(self):
+        changes = (
+            struct.pack("<BxxxIB23x", 15, 25, 1),  # Partially obscured.
+            struct.pack("<BxxxIB23x", 15, 25, 2),
+            struct.pack("<BxxxII20x", 22, 14, 14),
+            struct.pack("<BxxxII20x", 22, 25, 25),
+            bytes([90]) + bytes(31),  # Display extension event.
+            bytes([2 | 128, 36]) + bytes(30),
+        )
+        for change, stage in itertools.product(changes, ("alone", "after_key", "finishing")):
+            with self.subTest(event=change, stage=stage):
+                display, stream, reply = self._focused_display()
+                if stage != "alone":
+                    stream.write(bytes([2, 36]) + bytes(30))
+                if stage != "finishing":
+                    stream.write(change)
+                    # Restoring visibility must not undo the veto.
+                    stream.write(struct.pack("<BxxxIB23x", 15, 25, 0))
+                reply(1, bytes(32))  # QueryKeymap includes eight bytes beyond the header.
+                if stage == "finishing":
+                    stream.write(change)
+                focus = struct.pack("<I20x", display.prompt)
+                reply(2, focus)
+                reply(3, bytes(24))
+                reply(4, bytes(4) + bytes([16]) + bytes(27))
+                stream.write(bytes([3, 36]) + bytes(30))
+                reply(5, focus)
+                reply(6, bytes(24))
+                reply(7, bytes(32))
+                stream.seek(0)
+                with self.assertRaises(DeskWeaveError) as rejected:
+                    display._reply(Budget(1), 44)
+                expected = "CANCELLED" if stage == "finishing" else "RESOURCE_DENIED"
+                self.assertEqual(rejected.exception.code, expected)
+                with patch.object(x11.time, "sleep") as sleep:
+                    display.finish_input(Budget(1))
+                    sleep.assert_called_once()
+                requests = [call.args[1][0] for call in display._send.call_args_list]
+                self.assertEqual(requests, [44, 43, 38, 44, 43, 38, 44])
+                self.assertFalse(stream.read())
+
+    def test_focus_loss_and_protocol_errors_stop_input_checks_immediately(self):
+        for packet in (
+            struct.pack("<BxxxIB23x", 10, 25, 0),  # FocusOut.
+            bytes(32),  # X error.
+            bytes([35]) + bytes(31),  # Unsupported generic event.
+            struct.pack("<BBHI24x", 1, 1, 2, 0),  # Wrong reply sequence.
+        ):
+            with self.subTest(packet=packet):
+                display, stream, reply = self._focused_display()
+                stream.write(packet)
+                reply(1, struct.pack("<I20x", display.prompt))
+                stream.seek(0)
+                with self.assertRaises(DeskWeaveError) as denied:
+                    display._focus(Budget(1))
+                self.assertEqual(denied.exception.code, "RESOURCE_DENIED")
+                display.finish_input(Budget(1))
+                display._send.assert_called_once()
+                self.assertEqual(stream.tell(), 32)
 
     def test_single_unscaled_output_covers_the_current_root_and_cannot_change(self):
         display = object.__new__(x11.Display)
