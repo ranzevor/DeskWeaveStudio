@@ -69,6 +69,8 @@ Agent 在 AppKit 主事件循环中独占注册 `Ctrl+Alt+F12`，由独立于本
 
 全局屏幕位置通过各显示区域的实际映射转换，Retina backing pixel 与 Quartz 点分别保存；不硬编码 2×。屏幕采集使用 ScreenCaptureKit，每个输出的帧尺寸、方向与内容区域建立对应映射。镜像显示合并输入区域，采集内容与当前显示代次绑定。
 
+嵌入 Engine 的 macOS 宿主在 AppKit 主线程绑定前台主窗口，核对 WindowServer 中的窗口编号、进程、可见状态和当前控制台用户。失焦、隐藏到其他空间、睡眠或会话切换会使绑定失效。宿主在每次签名和首次写入前处理主循环中待派发的失效通知，再复核绑定。切换至其他应用后立即切回也须重新绑定。宿主通过 [LocalAuthentication](https://developer.apple.com/documentation/localauthentication/lapolicy/deviceownerauthenticationwithbiometricsorcompanion) 发起带急停代次的系统认证。macOS 14 上对应[生物识别或 Apple Watch 策略](https://developer.apple.com/documentation/localauthentication/lapolicy/deviceownerauthenticationwithbiometricsorwatch)。选择该策略是为了让本地用户通过 Touch ID 或配对的伴随设备主动批准。键盘输入的设备口令、普通按钮通知和合成 Quartz 事件均不能替代本次认证。每次请求使用独立的认证上下文，关闭 [Touch ID 解锁结果复用](https://developer.apple.com/documentation/localauthentication/lacontext/touchidauthenticationallowablereuseduration)。
+
 人工接管在核验前后检查当前进程所属的控制台会话、急停注册代次和 Agent 自身的输入监控授权。Quartz 的 `kCGEventSourceStateCombinedSessionState` 汇总当前登录会话内各输入来源的状态。Agent 按需读取虚拟键码和协议支持的五个鼠标按钮，仅返回是否观察到按住输入。各项查询的时刻不同，读数也不能确认较早的释放已生效。[Quartz 会话输入状态](https://developer.apple.com/documentation/coregraphics/cgeventsourcestateid) [Quartz 键鼠查询](https://developer.apple.com/documentation/coregraphics/cgeventsource)
 
 输入监听、辅助功能/事件发送、屏幕录制权限分别检测。可信本地界面提供系统授权入口；拒绝或撤销只关闭受影响能力。event tap 超时被禁用或系统事件源中断时结束该录制分段，重新启用后创建新分段，不能把缺口前后连接成完整笔画。应用升级保持 bundle 身份与签名关系，权限检查以实际持有该权限的进程为准。

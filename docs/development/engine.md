@@ -39,6 +39,15 @@ Rust 工作空间位于 `rust/`，包含端口与格式模型 `platform-api`、�
 
 M1 的四类后端提供只读会话和权限探测及能力查询。Windows 和 Linux X11 `Ctrl+Alt+Pause`、macOS `Ctrl+Alt+F12` 从独立的控制路径触发急停、租约撤销和输入清理。Wayland Portal 后端使用系统确认的实际快捷键，KDE 首选 `Ctrl+Shift+F9`，其他 Wayland 桌面首选 `Ctrl+Alt+Pause`。原生快捷键与可信本地确认交互就绪后方可开放原生输入。原生输入、采集和录制驱动属于 M3。Engine 运行服务接入后将同步 Agent 急停状态。
 
+在 macOS 上，嵌入 Engine 的受信宿主安装 `deskweave[macos-rearm]`，从源码开发时使用 `uv sync --frozen --extra macos-rearm`。启动桌面 Agent 时配置 `AgentAuthority.submit_local_emergency_signature`。在 AppKit 主线程使用已登记的本地会话，当前主窗口须已取得键盘焦点。Agent 通信和签名请求由本次调用的串行工作线程执行，签名入口须支持在该线程提交、轮询和关闭请求。窗口检查、宿主会话复核和系统认证均在主线程执行。传入用户正在查看的急停代次。
+
+```python
+with engine.bind_macos_emergency_window(session) as window:
+    result = window.confirm_rearm(expected_generation, timeout=30)
+```
+
+核对系统提示中的代次后，按提示使用 Touch ID 或可用的配对伴随设备确认。当前 Mac 缺少可用认证方式、用户取消、切换窗口或登录会话时，急停保持锁定。窗口失效后需重新绑定。若兑换已经提交但回执丢失，先查询 `emergency.status` 核对实际状态与代次。该入口仅处理清理已确认且无需人工接管的急停。
+
 在 KDE Wayland 上，拥有当前前台原生 Wayland 顶层窗口的嵌入宿主可绑定本地确认。宿主在原线程调用以下入口，传入自己的本地会话和用户正在查看的急停代次。
 
 ```python
@@ -144,6 +153,14 @@ export DESKWEAVE_AGENT_TEST_REQUIRED=1 DESKWEAVE_WAYLAND_HOTKEY_TEST=1
 suite=tests.engine.test_lease.DesktopLeaseAgentIntegrationTests
 uv run --frozen python tools/test_engine.py "$suite.test_kde_native_rearm_rejects_virtual_input_and_preserves_locked_agent" -v
 uv run --frozen python tools/test_engine.py "$suite.test_kde_native_rearm_with_synthetic_confirmation_rearms_and_admits_new_lease" -v
+```
+
+macOS 本地确认专项在独立 AppKit 窗口中核对切换窗口再切回、过时代次和禁止交互时的拒绝。CI 的肯定路径仅替代系统认证答复，继续检查原窗口、两次签名、Agent 解除、新租约准入和旧回执。要验证系统提示与真实用户批准，请在已启用 Touch ID 或配对伴随设备认证的专用 Mac 会话中构建并按上方说明签名测试 Agent，保持 `Ctrl+Alt+F12` 可注册，执行下列命令，在系统提示中核对测试窗口显示的代次并确认。
+
+```bash
+DESKWEAVE_MACOS_REARM_TEST=manual DESKWEAVE_AGENT_TEST_REQUIRED=1 \
+  uv run --frozen --extra macos-rearm python -m unittest \
+  tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_macos_native_rearm_requires_active_window_and_current_authentication -v
 ```
 
 macOS 人工接管专项使用测试宿主签名和合成租约，核对正常清理后的解除，以及接管被拒绝时的锁定、原租约和输入段回执。CI 在专用前台窗口按测试 Agent 的实际输入监控授权运行。缺少授权时核对权限拒绝，跳过按住输入子用例。已有输入监控授权时，专项先验证全部键鼠松开仍保留急停锁。Python 测试进程拥有 Quartz 事件发送权限时，再向前台窗口合成空格和鼠标左键的按住、松开，核对窗口收到的按下事件和后台 Agent 的回复。缺少发送权限时仅跳过这两个合成输入子用例。在专用交互式 Mac 上，按上方说明签名测试 Agent、授予其输入监控权限并运行下列命令，按窗口提示用实体键鼠操作。

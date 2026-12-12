@@ -2429,6 +2429,131 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
 
     @unittest.skipUnless(
         sys.platform == "darwin"
+        and os.environ.get("DESKWEAVE_MACOS_REARM_TEST") in {"ci", "manual"},
+        "此回归需要独立的 AppKit 宿主与专用 macOS 测试会话。",
+    )
+    def test_macos_native_rearm_requires_active_window_and_current_authentication(self):
+        from contextlib import closing, nullcontext
+
+        from deskweave.engine import _macos_emergency as mac
+        from tests.engine.macos_rearm_fixture import foreground_windows
+
+        automatic = os.environ["DESKWEAVE_MACOS_REARM_TEST"] == "ci"
+        if automatic:
+            self.assertEqual(os.environ.get("RUNNER_ENVIRONMENT"), "github-hosted")
+        self._require_macos_hotkey_session()
+        claims = []
+
+        def sign_local(claim, budget):
+            claims.append(loads(claim))
+            return _SignatureRequest(claim, budget)
+
+        authority = agent.AgentAuthority(
+            (self.local,), _SignatureRequest, submit_local_emergency_signature=sign_local
+        )
+        with (
+            closing(Engine(Workspace(self.root / "macos-host", create=True))) as engine,
+            foreground_windows() as (owner, switch_and_return),
+        ):
+            with _agent_fixture_mode(self.agent_installation, "--test-native-emergency-hotkey"):
+                client = engine.start_desktop_agent(
+                    self.local, self.agent_installation, authority, idle_grace=0.1
+                )
+            self.assertNotEqual(client.pid, os.getpid())
+            self._hotkey_ready(client, "macos-quartz")
+            session = engine.open_session("macos-rearm-test", set(), local=True)
+            armed = client.emergency_status()
+            segment = "before-macos-rearm"
+            lease = self._hotkey_lease(client, segment_id=segment)
+            old_id, old_generation, target, operation = lease
+            client.call("emergency.stop", {})
+            locked = self._assert_emergency_lease(client, lease, armed["generation"])
+            generation = locked["generation"]
+            terminal = client.lease_status(old_id)
+            payload_hash = compute_segment_payload_hash(target, operation)
+            receipt = client.segment_status(segment, payload_hash)
+            self.assertEqual(receipt["state"], "sent")
+            self.assertFalse(locked["requiresManualTakeover"])
+
+            with engine.bind_macos_emergency_window(session) as window:
+                with patch.object(mac, "_context") as create:
+                    with self.assertRaises(DeskWeaveError) as stale:
+                        window.confirm_rearm(generation - 1)
+                    self.assertEqual(stale.exception.code, "RESOURCE_DENIED")
+                    switch_and_return()
+                    with self.assertRaises(DeskWeaveError) as focus:
+                        window.confirm_rearm(generation)
+                    self.assertEqual(focus.exception.code, "RESOURCE_DENIED")
+                    create.assert_not_called()
+
+            with engine.bind_macos_emergency_window(session) as window:
+                context = mac._context(window._native.authentication)
+                context.setInteractionNotAllowed_(True)
+                probe = Mock(wraps=context)
+                with patch.object(mac, "_context", return_value=probe):
+                    with self.assertRaises(DeskWeaveError) as denied:
+                        window.confirm_rearm(generation)
+                self.assertIn(
+                    denied.exception.code, {"RESOURCE_DENIED", "CAPABILITY_NOT_IMPLEMENTED"}
+                )
+                probe.evaluatePolicy_localizedReason_reply_.assert_called_once()
+                probe.invalidate.assert_called_once_with()
+            self.assertEqual(claims, [])
+            self.assertEqual(client.emergency_status(), locked)
+
+            owner.setTitle_(f"DeskWeaveStudio · 确认解除第 {generation} 代急停")
+            with engine.bind_macos_emergency_window(session) as window:
+                confirmation = nullcontext()
+                if automatic:
+                    # Only replace the affirmative LocalAuthentication reply in CI.
+                    context = Mock(wraps=mac._context(window._native.authentication))
+
+                    def approve(policy, reason, reply):
+                        self.assertEqual(policy, 4)
+                        self.assertIn(f"解除第 {generation} 代桌面急停", reason)
+                        reply(True, None)
+
+                    context.evaluatePolicy_localizedReason_reply_.side_effect = approve
+                    confirmation = patch.object(mac, "_context", return_value=context)
+                with confirmation:
+                    result = window.confirm_rearm(generation)
+                if automatic:
+                    context.evaluatePolicy_localizedReason_reply_.assert_called_once()
+                    context.invalidate.assert_called_once_with()
+                origin = {
+                    "windowId": window._native.window_id,
+                    "clientId": session.client_id,
+                    "workspaceId": engine.workspace.id,
+                    "sessionId": client.session,
+                    "agentEpoch": client.epoch,
+                }
+            self.assertEqual(result, {"state": "armed", "generation": generation + 1})
+            self.assertEqual(
+                client.emergency_status(),
+                {**result, "cleanup": "notRequired", "requiresManualTakeover": False},
+            )
+            self.assertEqual(
+                [claim["authorization"]["kind"] for claim in claims], ["register", "redeem"]
+            )
+            for claim in claims:
+                self.assertEqual(claim["purpose"], "emergency.rearm")
+                self.assertEqual(claim["expectedGeneration"], generation)
+                self.assertEqual(claim["origin"], origin)
+            fresh = client.lease_acquire("after-macos-rearm", [target], wait_ms=0)
+            try:
+                self.assertNotEqual(fresh["leaseId"], old_id)
+                with self.assertRaises(DeskWeaveError) as obsolete:
+                    client.segment_submit(
+                        old_id, old_generation, "expired-macos-input", target, operation
+                    )
+                self.assertEqual(obsolete.exception.code, "LEASE_EXPIRED")
+                self.assertEqual(client.lease_status(old_id), terminal)
+                self.assertEqual(client.segment_status(segment, payload_hash), receipt)
+            finally:
+                client.lease_release(fresh["leaseId"], fresh["generation"], "finished")
+
+    @unittest.skipUnless(
+        sys.platform == "darwin"
         and os.environ.get("DESKWEAVE_MACOS_TAKEOVER_TEST") in {"ci", "manual"},
         "此回归需要专用前台 macOS 测试窗口。",
     )
