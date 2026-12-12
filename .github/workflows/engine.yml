@@ -145,6 +145,11 @@ jobs:
         run: uv run --locked ruff check python tests examples/engine
       - name: Check Python formatting
         run: uv run --locked ruff format --check python tests examples/engine
+      - name: Install isolated X11 confirmation test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb libxtst6 libxcomposite1 fonts-noto-cjk
       - name: Test Linux X11 native emergency shortcut and takeover
         if: runner.os == 'Linux'
         env:
@@ -159,6 +164,15 @@ jobs:
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_x11_native_hotkey_disconnect_revokes_lease_and_restores_only_shortcut
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_x11_native_takeover_rejects_held_and_unverified_input
           tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_x11_native_hotkey_reports_session_authorization_failure -v
+      - name: Test trusted X11 rearm in a private display
+        if: runner.os == 'Linux'
+        env:
+          DESKWEAVE_X11_HOTKEY_TEST: '1'
+        run: >-
+          uv run --locked python tools/test_engine.py
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_x11_rearm_rejects_virtual_and_interrupted_prompts
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_x11_rearm_keeps_held_input_out_of_the_host
+          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_x11_rearm_with_synthetic_mouse_preserves_receipts -v
       - name: Test macOS native emergency shortcut
         if: runner.os == 'macOS'
         env:

@@ -35,7 +35,7 @@ pub use ports::{
     InputEmitter, InputRecorder, KdeWindowContext, MonotonicClock, NativeInputAction, ProbeCancel,
     ProbeDeadline, RecordedBatch, RecordingConfig, RecordingHandle, SubmissionOutcome,
     TargetBinding, TargetDescriptor, TargetKind, TargetStatus, TargetToken, UnimplementedPorts,
-    roi_inside_bounds,
+    X11WindowContext, roi_inside_bounds,
 };
 pub use topology::{
     AffineTransform2D, DisplayLocalTopology, DisplayPoint, DisplayTopology, InputProfile,

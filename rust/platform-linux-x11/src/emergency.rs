@@ -1,4 +1,6 @@
 use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(target_os = "linux")]
+use std::sync::{OnceLock, mpsc};
 use std::time::Instant;
 
 use deskweave_platform_api::{
@@ -6,7 +8,7 @@ use deskweave_platform_api::{
     FeatureStatus, PlatformError, ProbeDeadline,
 };
 #[cfg(target_os = "linux")]
-use deskweave_platform_api::{FeatureReason, FeatureState, NextAction};
+use deskweave_platform_api::{FeatureReason, FeatureState, NextAction, X11WindowContext};
 
 use crate::X11Display as X11HotkeyDisplay;
 
@@ -82,6 +84,60 @@ struct HotkeyStatus {
     readiness_lost: bool,
 }
 
+#[cfg(target_os = "linux")]
+impl HotkeyStatus {
+    fn window_context(&self) -> Result<X11WindowContext, PlatformError> {
+        self.availability.require_ready()?;
+        let Some(display) = self
+            .display
+            .filter(|d| self.availability == Availability::Ready(*d))
+        else {
+            return Err(PlatformError::session_unavailable(
+                "X11 急停监听与桌面端点不匹配。",
+            ));
+        };
+        let socket = display.endpoint;
+        Ok(X11WindowContext {
+            display_number: display.number,
+            screen: u8::try_from(display.screen)
+                .map_err(|_| PlatformError::session_unavailable("X11 屏幕编号无效。"))?,
+            display_device: socket.dev.to_string(),
+            display_inode: socket.ino.to_string(),
+            display_ctime_ns: u64::try_from(
+                i128::from(socket.ctime) * 1_000_000_000 + i128::from(socket.ctime_nsec),
+            )
+            .map_err(|_| PlatformError::session_unavailable("X11 端点时间无效。"))?
+            .to_string(),
+            revision: self.revision.to_string(),
+        })
+    }
+
+    fn check_origin(&self, binding: &EmergencyConfirmationBinding) -> Result<(), PlatformError> {
+        let Some(origin) = binding.origin.window_id.strip_prefix("x11:") else {
+            return Ok(());
+        };
+        let context = self.window_context()?;
+        let prefix = format!(
+            "{}:{}:{}:",
+            context.display_device, context.display_inode, context.revision
+        );
+        if let Some((xid, nonce)) = origin.strip_prefix(&prefix).and_then(|s| s.split_once(':'))
+            && xid.len() == 8
+            && xid != "00000000"
+            && nonce.len() == 32
+            && xid
+                .bytes()
+                .chain(nonce.bytes())
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Ok(());
+        }
+        Err(PlatformError::session_unavailable(
+            "X11 窗口所属的桌面或急停监听已变化。",
+        ))
+    }
+}
+
 struct Shared {
     latch: EmergencyLatch,
     status: Mutex<HotkeyStatus>,
@@ -148,11 +204,19 @@ impl Shared {
 #[cfg(target_os = "linux")]
 type SessionProbe = dyn Fn(&ProbeDeadline) -> Option<X11HotkeyDisplay> + Send + Sync;
 
+#[cfg(target_os = "linux")]
+struct WindowProbe {
+    budget: ProbeDeadline,
+    reply: mpsc::SyncSender<Option<X11HotkeyDisplay>>,
+}
+
 /// Shares the process-local emergency latch across the Linux session dispatcher.
 pub struct X11Emergency {
     shared: Arc<Shared>,
     #[cfg(target_os = "linux")]
     probe: Arc<SessionProbe>,
+    #[cfg(target_os = "linux")]
+    window_probes: OnceLock<Option<mpsc::SyncSender<WindowProbe>>>,
 }
 
 impl X11Emergency {
@@ -182,11 +246,95 @@ impl X11Emergency {
             }),
             #[cfg(target_os = "linux")]
             probe: Arc::new(probe),
+            #[cfg(target_os = "linux")]
+            window_probes: OnceLock::new(),
         }
     }
 
     pub fn begin_session_probe(&self) -> u64 {
         self.shared.begin_session_probe()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn probe_status(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<MutexGuard<'_, HotkeyStatus>, PlatformError> {
+        // File-backed session data can block inside the kernel past a deadline.
+        // One worker per port reads it. Only this caller may publish an observation
+        // or touch the latch, and only before the caller's deadline.
+        let mut budget = probe.child();
+        budget.deadline = Some(Instant::now() + budget.effective_timeout(native::PROBE_BUDGET)?);
+        let unavailable = || PlatformError::session_unavailable("X11 桌面端点探测暂不可用。");
+        let queue = self
+            .window_probes
+            .get_or_init(|| {
+                let (sender, queue) = mpsc::sync_channel::<WindowProbe>(1);
+                let read = Arc::clone(&self.probe);
+                std::thread::Builder::new()
+                    .name("deskweave-x11-window".into())
+                    .spawn(move || {
+                        for task in queue {
+                            if task.budget.check().is_ok() {
+                                let result = read(&task.budget);
+                                let _ = task.reply.send(result);
+                            }
+                        }
+                    })
+                    .ok()?;
+                Some(sender)
+            })
+            .as_ref()
+            .ok_or_else(unavailable)?;
+        let sequence = self.begin_session_probe();
+        let (reply, result) = mpsc::sync_channel(1);
+        queue
+            .try_send(WindowProbe {
+                budget: budget.clone(),
+                reply,
+            })
+            .map_err(|_| unavailable())?;
+        let display = loop {
+            let wait = budget.effective_timeout(std::time::Duration::from_millis(10))?;
+            match result.recv_timeout(wait) {
+                Ok(display) => break display,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    budget.check()?;
+                    return Err(unavailable());
+                }
+            }
+        };
+        budget.check()?;
+        let status = self.shared.observe_session(sequence, display);
+        if display.is_none() || status.display != display {
+            return Err(PlatformError::session_unavailable("原 X11 会话已失效。"));
+        }
+        Ok(status)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_window(
+        &self,
+        binding: &EmergencyConfirmationBinding,
+        deadline: Instant,
+    ) -> Result<MutexGuard<'_, HotkeyStatus>, PlatformError> {
+        if !binding.origin.window_id.starts_with("x11:") {
+            return Ok(self.shared.current());
+        }
+        if binding.scope != deskweave_platform_api::EmergencyConfirmationScope::Rearm {
+            return Err(PlatformError::new(
+                "RESOURCE_DENIED",
+                "X11 本地确认不能用于人工接管。",
+            ));
+        }
+        let probe = ProbeDeadline::new(
+            Some(deadline.min(Instant::now() + native::PROBE_BUDGET)),
+            None,
+        );
+        let status = self.probe_status(&probe)?;
+        status.check_origin(binding)?;
+        Ok(status)
     }
 
     pub fn observe_shortcut(
@@ -216,6 +364,11 @@ impl EmergencyControl for X11Emergency {
         self.shared.current().selected
     }
 
+    #[cfg(target_os = "linux")]
+    fn x11_window_context(&self, probe: &ProbeDeadline) -> Result<X11WindowContext, PlatformError> {
+        self.probe_status(probe)?.window_context()
+    }
+
     fn require_hotkey(&self) -> Result<(), PlatformError> {
         self.shared.current().availability.require_ready()
     }
@@ -238,6 +391,9 @@ impl EmergencyControl for X11Emergency {
         expected_generation: u64,
         binding: EmergencyConfirmationBinding,
     ) -> Result<(String, u64), PlatformError> {
+        #[cfg(target_os = "linux")]
+        let _status = self.check_window(&binding, Instant::now() + native::PROBE_BUDGET)?;
+        #[cfg(not(target_os = "linux"))]
         let _status = self.shared.current();
         self.shared
             .latch
@@ -251,10 +407,35 @@ impl EmergencyControl for X11Emergency {
         binding: &EmergencyConfirmationBinding,
         deadline: Instant,
     ) -> Result<(), PlatformError> {
+        #[cfg(target_os = "linux")]
+        let _status = self.check_window(binding, deadline)?;
+        #[cfg(not(target_os = "linux"))]
         let _status = self.shared.current();
         self.shared
             .latch
             .check_confirmation(expected_generation, grant, binding, deadline)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare_rearm<'a>(
+        &'a self,
+        expected_generation: u64,
+        grant: &'a str,
+        binding: &'a EmergencyConfirmationBinding,
+        deadline: Instant,
+    ) -> Result<Option<deskweave_platform_api::ports::PreparedRearm<'a>>, PlatformError> {
+        if !binding.origin.window_id.starts_with("x11:") {
+            return Ok(None);
+        }
+        let deadline = deadline.min(Instant::now() + native::PROBE_BUDGET);
+        drop(self.check_window(binding, deadline)?);
+        Ok(Some(Box::new(move || {
+            let status = self.shared.current();
+            status.check_origin(binding)?;
+            self.shared
+                .latch
+                .rearm(expected_generation, grant, binding, deadline)
+        })))
     }
 
     fn rearm(
@@ -264,6 +445,9 @@ impl EmergencyControl for X11Emergency {
         binding: &EmergencyConfirmationBinding,
         deadline: Instant,
     ) -> Result<u64, PlatformError> {
+        #[cfg(target_os = "linux")]
+        let _status = self.check_window(binding, deadline)?;
+        #[cfg(not(target_os = "linux"))]
         let _status = self.shared.current();
         self.shared
             .latch
@@ -275,6 +459,183 @@ impl EmergencyControl for X11Emergency {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn x11_origin_reprobes_the_socket_without_waiting_for_the_listener() {
+        use deskweave_platform_api::{
+            EmergencyConfirmationOrigin, EmergencyConfirmationScope, EmergencyState,
+        };
+
+        let original = X11HotkeyDisplay::new(
+            ":15.1",
+            crate::X11SocketIdentity {
+                dev: 1,
+                ino: 2,
+                ctime: 3,
+                ctime_nsec: 4,
+            },
+        )
+        .unwrap();
+        let mut replaced = original;
+        replaced.endpoint.ctime_nsec += 1;
+        for step in [
+            "register",
+            "check",
+            "rearm",
+            "prepare",
+            "interrupt",
+            "accept",
+        ] {
+            let current = Arc::new(Mutex::new(original));
+            let observed = current.clone();
+            let emergency = X11Emergency::with_session_probe(move |probe| {
+                assert!(probe.remaining().is_some_and(|d| d <= native::PROBE_BUDGET));
+                Some(*observed.lock().unwrap())
+            });
+            emergency.observe_shortcut(emergency.begin_session_probe(), Some(original));
+            let mut status = emergency.shared.current();
+            status.selected = true;
+            emergency
+                .shared
+                .update(&mut status, Availability::Ready(original), None);
+            let revision = status.revision;
+            drop(status);
+            let generation = emergency.trigger_lock().unwrap();
+            let binding = EmergencyConfirmationBinding {
+                origin: EmergencyConfirmationOrigin {
+                    agent_epoch: "epoch".into(),
+                    session_id: "session".into(),
+                    workspace_id: "workspace".into(),
+                    client_id: "client".into(),
+                    window_id: format!(
+                        "x11:1:2:{revision}:00ab210f:c1e8f04d4d4d4afbbbfaf6288bca4581"
+                    ),
+                },
+                scope: EmergencyConfirmationScope::Rearm,
+            };
+            let until = Instant::now() + Duration::from_secs(1);
+            if step == "register" {
+                *current.lock().unwrap() = replaced;
+                assert!(emergency.confirm_locally(generation, binding).is_err());
+            } else {
+                let (grant, _) = emergency
+                    .confirm_locally(generation, binding.clone())
+                    .unwrap();
+                if matches!(step, "interrupt" | "accept") {
+                    let commit = emergency
+                        .prepare_rearm(generation, &grant, &binding, until)
+                        .unwrap()
+                        .unwrap();
+                    if step == "accept" {
+                        assert_eq!(commit().unwrap(), generation + 1);
+                        assert_eq!(emergency.state(), EmergencyState::Armed);
+                        continue;
+                    }
+                    emergency.trigger_lock().unwrap();
+                    assert!(commit().is_err());
+                } else {
+                    *current.lock().unwrap() = replaced;
+                    match step {
+                        "check" => assert!(
+                            emergency
+                                .check_confirmation(generation, &grant, &binding, until)
+                                .is_err()
+                        ),
+                        "rearm" => assert!(
+                            emergency
+                                .rearm(generation, &grant, &binding, until)
+                                .is_err()
+                        ),
+                        "prepare" => assert!(
+                            emergency
+                                .prepare_rearm(generation, &grant, &binding, until)
+                                .is_err()
+                        ),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            assert_eq!(emergency.state(), EmergencyState::Locked);
+            assert_eq!(emergency.generation(), generation + 1);
+        }
+    }
+
+    #[test]
+    fn x11_origin_requires_the_same_socket_and_uninterrupted_shortcut() {
+        use deskweave_platform_api::{EmergencyConfirmationOrigin, EmergencyConfirmationScope};
+
+        let display = X11HotkeyDisplay::new(
+            ":15.1",
+            crate::X11SocketIdentity {
+                dev: 1,
+                ino: 2,
+                ctime: 3,
+                ctime_nsec: 4,
+            },
+        )
+        .unwrap();
+        let emergency = X11Emergency::with_session_probe(move |_| Some(display));
+        emergency.observe_shortcut(emergency.begin_session_probe(), Some(display));
+        let ready = || {
+            let mut status = emergency.shared.current();
+            status.selected = true;
+            emergency
+                .shared
+                .update(&mut status, Availability::Ready(display), None);
+        };
+        ready();
+        let context = || {
+            emergency
+                .x11_window_context(&ProbeDeadline::unlimited())
+                .unwrap()
+        };
+        let initial = context();
+        assert_eq!((initial.display_number, initial.screen), (15, 1));
+        assert_eq!(initial.display_ctime_ns, "3000000004");
+        let generation = emergency.trigger_lock().unwrap();
+        let binding = EmergencyConfirmationBinding {
+            origin: EmergencyConfirmationOrigin {
+                agent_epoch: "epoch".into(),
+                session_id: "session".into(),
+                workspace_id: "workspace".into(),
+                client_id: "client".into(),
+                window_id: format!(
+                    "x11:1:2:{}:00ab210f:c1e8f04d4d4d4afbbbfaf6288bca4581",
+                    initial.revision
+                ),
+            },
+            scope: EmergencyConfirmationScope::Rearm,
+        };
+        let mut invalid = binding.clone();
+        invalid.origin.window_id = invalid.origin.window_id.replace("x11:1:2:", "x11:1:3:");
+        assert!(emergency.confirm_locally(generation, invalid).is_err());
+        let (grant, _) = emergency
+            .confirm_locally(generation, binding.clone())
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(1);
+        emergency
+            .check_confirmation(generation, &grant, &binding, until)
+            .unwrap();
+        emergency.shared.update(
+            &mut emergency.shared.current(),
+            Availability::SessionUnavailable,
+            None,
+        );
+        ready();
+        assert_ne!(initial.revision, context().revision);
+        assert_eq!(
+            emergency
+                .rearm(generation, &grant, &binding, until)
+                .unwrap_err()
+                .code,
+            "SESSION_UNAVAILABLE"
+        );
+        assert!(
+            emergency
+                .check_confirmation(generation, &grant, &binding, until)
+                .is_err()
+        );
+    }
 
     #[test]
     fn observing_session_loss_invalidates_emergency_readiness_before_the_worker_polls() {

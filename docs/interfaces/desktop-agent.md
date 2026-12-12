@@ -34,6 +34,7 @@ workspace 与 run 标识用于所有权核对，不替代连接授权。能力�
 | resource.seal | uploadId | 已验证、不可变的资源句柄 |
 | resource.open | resourceId、offset、length | 限定范围的只读资源连接 |
 | emergency.stop | 空参数 | 全桌面锁定代次与清理状态 |
+| emergency.xorg.context | [空参数](../../examples/control/agent-x11-window-context.json) | 本地 X11 的显示编号、屏幕、套接字身份及快捷键就绪版本 |
 | emergency.kde.context | [空参数](../../examples/control/agent-kde-window-context.json) | 当前 KDE Wayland 显示套接字设备号和 inode、实际合成器 PID 及快捷键就绪版本 |
 | emergency.status | 空参数 | 当前急停状态、代次、清理结果与人工接管标志 |
 | emergency.rearm | 预期代次、本地确认能力、宿主签名 | 清理已确认后的就绪代次 |
@@ -76,6 +77,8 @@ Agent 从认证连接直接处理 `emergency.stop`，输入段工作线程达到
 Windows 和 Linux X11 的全局 `Ctrl+Alt+Pause` 与 macOS 的全局 `Ctrl+Alt+F12` 触发同一急停流程。`desktop.capabilities` 中的 `control.globalShortcut` 在注册成功且监听就绪时为 `available`。快捷键注册冲突时能力返回 `denied` / `BACKEND_UNAVAILABLE`，X11 授权失败时返回 `denied` / `PERMISSION_DENIED`。`lease.acquire` 在验证目标绑定前检查快捷键，冲突或 X11 授权失败时返回 `RESOURCE_DENIED` 并说明具体原因。会话或输入桌面失效时能力返回 `sessionUnavailable` / `SESSION_INACTIVE`，租约准入返回 `SESSION_UNAVAILABLE`。已就绪的快捷键失效会锁定急停、撤销租约并启动清理，状态通过 `emergency.status` 查询。X11 会话恢复后重新注册快捷键，解除锁定仍须使用急停解除流程。
 
 Wayland Portal 后端在 KDE 上请求 `Ctrl+Shift+F9`，在其他桌面请求 `Ctrl+Alt+Pause`。用户可在系统授权界面选择或更改组合。`control.globalShortcut` 仅在桌面返回实际急停绑定后报告 `available`。等待或取消授权时为 `permissionRequired`，明确拒绝或未分配快捷键时为 `denied`，缺少全局快捷键协议时为 `unsupported`。移除已生效的绑定或关闭 Portal 会话会撤销就绪并触发急停。重新取得有效绑定后，原租约仍已撤销，解除锁定沿用同一套本地确认协议。
+
+X11 嵌入宿主通过认证连接调用 `emergency.xorg.context`。Agent 复核原生快捷键监听和本地显示端点，返回 `displayNumber`、`screen` 两个整数，以及无前导零的 64 位无符号整数十进制字符串 `displayDevice`、`displayInode`、`displayCtimeNs`（状态更改时间，纳秒）和 `revision`。宿主核对同一套接字和本进程的前台 XID。签名中的窗口标识绑定显示设备号、inode、就绪版本、XID 与本次绑定的随机值。登记、复核和解除时 Agent 再次检查端点和就绪版本。旧 Agent 的 `METHOD_UNAVAILABLE` 由宿主映射为 `CAPABILITY_NOT_IMPLEMENTED`，不签发确认。
 
 内嵌 Engine 的 KDE 窗口宿主通过 Agent 的认证连接读取 `emergency.kde.context`。`displayDevice`、`displayInode` 和 `revision` 是无前导零的无符号十进制字符串，`compositorPid` 是正整数。Agent 复核显示端点与已就绪的 Portal 快捷键会话。宿主以该 PID 核对可选 KWin 组件的连接及每条回复。窗口标识绑定显示端点、合成器、就绪版本及原窗口 UUID。签名登记和兑换时 Agent 复核这组标识，原会话失效后须重新绑定。旧 Agent 返回 `METHOD_UNAVAILABLE`，宿主向调用者报告 `CAPABILITY_NOT_IMPLEMENTED`。
 
