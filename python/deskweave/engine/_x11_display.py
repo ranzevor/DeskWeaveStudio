@@ -98,7 +98,9 @@ class Display:
         self._visible = False
         self._entering_prompt = False
         self._pointer_out = False
+        # Remember the focus transition even after input polling must stop.
         self._child_focus = False
+        self._can_poll_input = True
         self._cancelled = False
         self._finishing = False
         self._buttons = set()
@@ -288,7 +290,7 @@ class Display:
             if packet[0] == 1:
                 reply_to, words = unpack_from("<HI", packet, 2)
                 if reply_to != self._sequence or words > self.width * self.height:
-                    self._child_focus = False
+                    self._can_poll_input = False
                     raise denied()
                 # Finish this reply before checking held input. A nested request
                 # in the event handler would lose the outstanding sequence.
@@ -307,7 +309,7 @@ class Display:
                 kind = packet[0] & 0x7F
                 fixed_event = 2 <= kind <= 34 or kind >= 64
                 if not self._child_focus or packet[0] in (9, 10) or not fixed_event:
-                    self._child_focus = False
+                    self._can_poll_input = False
                     raise
                 # Keep the veto, but read through this reply so finish_input can
                 # still check for held input while the child retains focus.
@@ -362,6 +364,7 @@ class Display:
     def _focus(self, budget):
         focus = unpack_from("<I", self._reply(budget, 43), 8)[0]
         if self._entering_prompt or focus != (self.prompt if self._child_focus else self.xid):
+            self._can_poll_input = False
             raise denied()
 
     def _attributes(self, budget, window):
@@ -426,7 +429,7 @@ class Display:
     def finish_input(self, budget):
         # A repeat can generate KeyRelease even while QueryKeymap reports a
         # held key. Keep the grab only while this child still has focus.
-        if not self._child_focus:
+        if not self._child_focus or not self._can_poll_input:
             return
         self._finishing = True
         try:

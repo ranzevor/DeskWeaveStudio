@@ -356,7 +356,7 @@ class X11HostTests(unittest.TestCase):
     def _focused_display():
         display = object.__new__(x11.Display)
         display.root, display.xid, display.prompt = 1, 14, 25
-        display._child_focus = display._visible = True
+        display._child_focus = display._visible = display._can_poll_input = True
         display._finishing = display._cancelled = display._entering_prompt = False
         display._buttons = set()
         display._max_words, display._sequence = 65535, 0
@@ -400,6 +400,7 @@ class X11HostTests(unittest.TestCase):
         display._reply = Mock(return_value=bytes(32))
         display.finish_input(Budget(1))
         display._reply.assert_called_once()
+        display, _, _ = self._focused_display()
         display._focus = Mock()
         display._held = Mock(return_value=True)
         display.finish_input(Budget(1, _cancelled()))
@@ -449,6 +450,7 @@ class X11HostTests(unittest.TestCase):
     def test_focus_loss_and_protocol_errors_stop_input_checks_immediately(self):
         for packet in (
             struct.pack("<BxxxIB23x", 10, 25, 0),  # FocusOut.
+            struct.pack("<BBH4xI20x", 1, 1, 1, 14),  # Focus now belongs to the parent.
             bytes(32),  # X error.
             bytes([35]) + bytes(31),  # Unsupported generic event.
             struct.pack("<BBHI24x", 1, 1, 2, 0),  # Wrong reply sequence.
@@ -462,6 +464,8 @@ class X11HostTests(unittest.TestCase):
                     display._focus(Budget(1))
                 self.assertEqual(denied.exception.code, "RESOURCE_DENIED")
                 display.finish_input(Budget(1))
+                self.assertTrue(display._child_focus)
+                self.assertFalse(display._entering_prompt)
                 display._send.assert_called_once()
                 self.assertEqual(stream.tell(), 32)
 
