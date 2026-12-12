@@ -42,6 +42,7 @@
 
 ### 修复
 
+- Windows 上的 `system.capabilities` 直接读取本机架构，避免首次调用同步查询 WMI 耗尽桌面能力请求的时限。
 - 正时长的指针移动从本次准入取得的实时位置开始。探测失败时在派发前返回原始错误。另一输入段先通过准入时，较早的观测作废，调用方可以查询后重试。
 - 桌面租约恢复期间，确认授权到期或本次探测取消时，Agent 释放本次已按下的输入。释放成功后保留原暂停检查点，失败时标记为 `uncertain`。首次提交恢复指针或按下事件即消耗确认授权。原生提交效果不明时返回 `uncertain`，租约拥有者会话可重放原请求并取得原结果。
 - macOS 原生探测容量达到上限时，公开同步探测返回 `DESKTOP_BUSY`，能力查询报告 `BACKEND_UNAVAILABLE` 而不 panic；SessionProbeCache 按 revision 条件提交，避免旧 refresh 覆盖较新的 session observation。

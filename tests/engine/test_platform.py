@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import ctypes
 import hashlib
 import os
 import secrets
@@ -12,7 +13,7 @@ import time
 import unittest
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from deskweave import agent
 from deskweave.adapters.workspace import Workspace
@@ -159,6 +160,105 @@ class PlatformContractTests(unittest.TestCase):
                 else:
                     with self.assertRaises(DeskWeaveError):
                         validate_record_start(request, context)
+
+    def test_windows_tag_uses_the_native_machine_even_for_an_emulated_process(self):
+        from deskweave.domain._windows_arch import _host_arch
+
+        for process, native, expected in (
+            (0, 0x8664, "x64"),
+            (0x014C, 0x8664, "x64"),
+            (0, 0xAA64, "arm64"),
+            (0x8664, 0xAA64, "arm64"),
+        ):
+            with self.subTest(process=process, native=native):
+                kernel = Mock()
+                kernel.GetCurrentProcess.return_value = 17
+
+                def query(handle, guest, host, process=process, native=native):
+                    self.assertEqual(handle, 17)
+                    ctypes.cast(guest, ctypes.POINTER(ctypes.c_uint16))[0] = process
+                    ctypes.cast(host, ctypes.POINTER(ctypes.c_uint16))[0] = native
+                    return 1
+
+                kernel.IsWow64Process2.side_effect = query
+                self.assertEqual(_host_arch(kernel), expected)
+                kernel.GetNativeSystemInfo.assert_not_called()
+
+    def test_windows_native_system_info_handles_missing_or_failed_machine_query(self):
+        from deskweave.domain._windows_arch import _host_arch, _SystemInfo
+
+        # GetNativeSystemInfo writes the complete SYSTEM_INFO record.
+        self.assertEqual(
+            ctypes.sizeof(_SystemInfo), 48 if ctypes.sizeof(ctypes.c_void_p) == 8 else 36
+        )
+        for fallback, arch, expected in (
+            ("missing", 9, "x64"),
+            ("failed", 12, "arm64"),
+            ("unknown", 9, "x64"),
+        ):
+            with self.subTest(fallback=fallback):
+                kernel = Mock()
+                if fallback == "missing":
+                    del kernel.IsWow64Process2
+                else:
+                    kernel.IsWow64Process2.return_value = int(fallback == "unknown")
+
+                def system_info(info, arch=arch):
+                    ctypes.cast(info, ctypes.POINTER(ctypes.c_uint16))[0] = arch
+
+                kernel.GetNativeSystemInfo.side_effect = system_info
+                self.assertEqual(_host_arch(kernel), expected)
+                kernel.GetNativeSystemInfo.assert_called_once()
+
+    @unittest.skipUnless(sys.platform == "win32", "此用例需要 Windows 原生架构查询。")
+    def test_windows_capabilities_reaches_desktop_lock_without_wmi(self):
+        from deskweave.domain._windows_arch import windows_architecture
+
+        windows_architecture.cache_clear()
+        self.addCleanup(windows_architecture.cache_clear)
+        now = 0.0
+        waits = []
+
+        def slow_machine():
+            nonlocal now
+            now += 0.5
+            return "AMD64"
+
+        def wait_for_lock(*, timeout):
+            nonlocal now
+            waits.append(timeout)
+            now += timeout
+            return False
+
+        with tempfile.TemporaryDirectory() as directory:
+            engine = Engine(Workspace(Path(directory) / "ws", create=True), monotonic=lambda: now)
+            try:
+                session = engine.open_session(
+                    "first-query", set(), capabilities={"platform-capabilities-v1"}
+                )
+                with (
+                    patch("platform.machine", side_effect=slow_machine) as machine,
+                    patch.object(engine, "_desktop_lock", acquire=wait_for_lock),
+                ):
+                    response = engine.dispatch(
+                        session.id,
+                        {
+                            "protocolVersion": "1.0",
+                            "kind": "request",
+                            "id": "first-capabilities",
+                            "session": session.id,
+                            "workspace": engine.workspace.id,
+                            "method": "system.capabilities",
+                            "deadlineMs": 40,
+                            "params": {},
+                        },
+                    )
+                self.assertFalse(response["ok"])
+                self.assertEqual(response["error"]["code"], "DEADLINE_EXCEEDED")
+                self.assertEqual(waits, [0.04])
+                machine.assert_not_called()
+            finally:
+                engine.close()
 
     def test_system_capabilities_without_agent_omits_desktop(self):
         with tempfile.TemporaryDirectory() as directory:

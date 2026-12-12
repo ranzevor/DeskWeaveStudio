@@ -8,6 +8,9 @@ from collections.abc import Callable
 from deskweave.contracts import validate
 from deskweave.errors import DeskWeaveError
 
+if sys.platform == "win32":
+    from deskweave.domain._windows_arch import windows_architecture
+
 _BACKEND_OS = {
     "windows-win32": "windows",
     "macos-quartz": "macos",
@@ -34,11 +37,9 @@ _RECORD_FEATURES = (
 
 def current_platform_tag() -> str:
     if sys.platform == "win32":
-        os_name = "windows"
-    elif sys.platform == "darwin":
-        os_name = "macos"
-    else:
-        os_name = "linux"
+        # platform.machine() can block on WMI inside the request deadline.
+        return f"windows-{windows_architecture()}"
+    os_name = "macos" if sys.platform == "darwin" else "linux"
     machine = _platform.machine().lower()
     arch = "arm64" if machine in {"arm64", "aarch64"} else "x64"
     return f"{os_name}-{arch}"
