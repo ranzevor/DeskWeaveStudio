@@ -8,7 +8,7 @@ use async_io::Timer;
 use deskweave_platform_api::{
     EmergencyConfirmationBinding, EmergencyControl, EmergencyHotkey, EmergencyHotkeyEvent,
     EmergencyHotkeyListener, EmergencyLatch, EmergencySnapshot, FeatureReason, FeatureState,
-    FeatureStatus, NextAction, PlatformError, PlatformOs, ProbeDeadline,
+    FeatureStatus, KdeWindowContext, NextAction, PlatformError, PlatformOs, ProbeDeadline,
 };
 use futures_lite::future;
 
@@ -173,6 +173,59 @@ struct State {
     lost: bool,
 }
 
+impl State {
+    fn kde_context(&self) -> Result<KdeWindowContext, PlatformError> {
+        self.availability.require_ready()?;
+        let target = self
+            .target
+            .as_ref()
+            .ok_or_else(|| PlatformError::session_unavailable("Wayland 急停会话已变化。"))?;
+        let peer = self.kwin.ok_or_else(|| {
+            PlatformError::capability_not_implemented(
+                "当前 Wayland 会话未提供经核验的 KWin 合成器。",
+            )
+        })?;
+        Ok(KdeWindowContext {
+            display_device: target.display.dev.to_string(),
+            display_inode: target.display.ino.to_string(),
+            compositor_pid: peer.server,
+            revision: self.revision.to_string(),
+        })
+    }
+
+    fn check_kde_origin(
+        &self,
+        binding: &EmergencyConfirmationBinding,
+    ) -> Result<(), PlatformError> {
+        let Some(origin) = binding.origin.window_id.strip_prefix("kde:") else {
+            return Ok(());
+        };
+        let context = self.kde_context()?;
+        let prefix = format!(
+            "{}:{}:{}:{}:",
+            context.display_device, context.display_inode, context.compositor_pid, context.revision
+        );
+        if origin
+            .strip_prefix(&prefix)
+            .is_some_and(canonical_window_uuid)
+        {
+            return Ok(());
+        }
+        Err(PlatformError::session_unavailable(
+            "KDE 窗口所属的合成器或急停监听已变化。",
+        ))
+    }
+}
+
+fn canonical_window_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value != "00000000-0000-0000-0000-000000000000"
+        && value.bytes().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == b'-',
+            _ => c.is_ascii_digit() || (b'a'..=b'f').contains(&c),
+        })
+}
+
 struct Shared {
     latch: EmergencyLatch,
     state: Mutex<State>,
@@ -301,6 +354,21 @@ impl EmergencyControl for PortalEmergency {
         self.shared.latch.snapshot()
     }
 
+    fn kde_window_context(&self, probe: &ProbeDeadline) -> Result<KdeWindowContext, PlatformError> {
+        probe.check()?;
+        let sequence = self.begin_session_probe();
+        let facts = (self.probe)(probe)?;
+        probe.check()?;
+        let target = Target::from_facts(&facts);
+        let state = self.shared.observe(sequence, target.clone());
+        if target.is_none() || state.target != target {
+            return Err(PlatformError::session_unavailable(
+                "Wayland 急停会话或桌面端点已变化。",
+            ));
+        }
+        state.kde_context()
+    }
+
     fn native_hotkey_selected(&self) -> bool {
         self.shared.current().selected
     }
@@ -318,7 +386,8 @@ impl EmergencyControl for PortalEmergency {
         expected_generation: u64,
         binding: EmergencyConfirmationBinding,
     ) -> Result<(String, u64), PlatformError> {
-        let _state = self.shared.current();
+        let state = self.shared.current();
+        state.check_kde_origin(&binding)?;
         self.shared
             .latch
             .confirm_locally(expected_generation, binding)
@@ -331,7 +400,8 @@ impl EmergencyControl for PortalEmergency {
         binding: &EmergencyConfirmationBinding,
         deadline: Instant,
     ) -> Result<(), PlatformError> {
-        let _state = self.shared.current();
+        let state = self.shared.current();
+        state.check_kde_origin(binding)?;
         self.shared
             .latch
             .check_confirmation(expected_generation, grant, binding, deadline)
@@ -344,7 +414,8 @@ impl EmergencyControl for PortalEmergency {
         binding: &EmergencyConfirmationBinding,
         deadline: Instant,
     ) -> Result<u64, PlatformError> {
-        let _state = self.shared.current();
+        let state = self.shared.current();
+        state.check_kde_origin(binding)?;
         self.shared
             .latch
             .rearm(expected_generation, grant, binding, deadline)
@@ -539,6 +610,80 @@ mod tests {
             wayland_socket_path: Some(PathBuf::from("/test/display")),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn kde_window_confirmation_expires_with_the_observed_compositor_or_hotkey_revision() {
+        use deskweave_platform_api::{EmergencyConfirmationOrigin, EmergencyConfirmationScope};
+        let port = PortalEmergency::new(Arc::new(|_| Ok(facts(true))));
+        port.observe(port.begin_session_probe(), &facts(true));
+        {
+            let mut state = port.shared.current();
+            state.selected = true;
+            port.shared.update(&mut state, Availability::Ready);
+        }
+        let context = || port.kde_window_context(&ProbeDeadline::unlimited());
+        assert_eq!(context().unwrap_err().code, "CAPABILITY_NOT_IMPLEMENTED");
+        port.shared.current().kwin = Some(takeover::KWinPeer {
+            listener: 17,
+            server: 18,
+        });
+        let original = context().unwrap();
+        assert_eq!(
+            (
+                &original.display_device[..],
+                &original.display_inode[..],
+                original.compositor_pid
+            ),
+            ("1", "2", 18)
+        );
+        let binding = EmergencyConfirmationBinding {
+            origin: EmergencyConfirmationOrigin {
+                agent_epoch: "epoch".into(),
+                session_id: "session".into(),
+                workspace_id: "workspace".into(),
+                client_id: "client".into(),
+                window_id: format!(
+                    "kde:1:2:18:{}:d596a927-2603-4d82-bb53-aaa8cc8ceb55",
+                    original.revision
+                ),
+            },
+            scope: EmergencyConfirmationScope::Rearm,
+        };
+        let generation = port.trigger_lock().unwrap();
+        let (grant, _) = port.confirm_locally(generation, binding.clone()).unwrap();
+        let mut malformed = binding.clone();
+        malformed.origin.window_id.push('x');
+        assert!(port.confirm_locally(generation, malformed).is_err());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        port.check_confirmation(generation, &grant, &binding, deadline)
+            .unwrap();
+        port.shared.current().kwin = Some(takeover::KWinPeer {
+            listener: 17,
+            server: 19,
+        });
+        assert_eq!(
+            port.rearm(generation, &grant, &binding, deadline)
+                .unwrap_err()
+                .code,
+            "SESSION_UNAVAILABLE"
+        );
+        {
+            let mut state = port.shared.current();
+            state.kwin = Some(takeover::KWinPeer {
+                listener: 17,
+                server: 18,
+            });
+            port.shared
+                .update(&mut state, Availability::SessionUnavailable);
+            port.shared.update(&mut state, Availability::Ready);
+        }
+        assert_ne!(context().unwrap().revision, original.revision);
+        assert!(
+            port.confirm_locally(port.snapshot().generation, binding)
+                .is_err()
+        );
+        assert_eq!(port.snapshot().state, EmergencyState::Locked);
     }
 
     #[test]

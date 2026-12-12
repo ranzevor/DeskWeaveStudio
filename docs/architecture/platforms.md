@@ -85,6 +85,8 @@ Agent 在独立控制线程连接当前本地 X11 会话，在各屏幕的根窗
 
 ## Linux Wayland 后端
 
+KDE Wayland 的可选 KWin 组件在合成器内核对前台原生窗口、调用进程和座席。同一原窗口上的确认按钮仅接受可核实的物理 USB 指针完整点击。设备来源取自 KWin 的 libinput 事件，结合当前座席、内核设备路径和 USB 控制器核对。组件默认关闭，需要与运行中的 KWin 6.6.7 匹配。原始设备向桌面账户开放写权限时，设备来源无法核实，组件拒绝解除。在隔离或嵌套桌面中，虚拟点击会被拒绝。宿主和 Agent 复核代次、清理结果和合成器身份后，通过原有本地签名协议解除急停。
+
 在已注册快捷键的 KDE Portal 会话中，人工接管按请求连接经核验的显示端点，使用 `org_kde_kwin_keystate` 第 5 版的 `fetchStates` 查询修饰键。Agent 按系统报告区分按住、粘滞和锁定，用内核对端及实际回复进程绑定原 KWin，并在读数后复核注册状态。此接口的读数只用于识别按住的修饰键。普通按键、鼠标按钮以及旧释放是否已排空仍需其他证明。[KDE 修饰键协议](https://invent.kde.org/libraries/plasma-wayland-protocols/-/blob/master/src/protocols/keystate.xml)
 
 `linux-wayland-portal` 通过桌面的 GlobalShortcuts Portal 建立急停会话。KDE 首选 `Ctrl+Shift+F9`，其他 Wayland 桌面首选 `Ctrl+Alt+Pause`。用户可在桌面设置中选择其他组合，Agent 以系统确认的实际绑定判定就绪。其他应用处于前台时，该会话的急停事件直接触发锁定和租约清理。已就绪的绑定被移除或 Portal 会话失效时，同样锁定急停。Agent 定期向当前 Portal 会话核对已生效的绑定，并通过 systemd-logind 监视所属图形登录的锁屏和切换。用户服务管理器可以承载此用户的总线。存在多个图形登录时，Agent 还需核实快捷键与总线均属于当前桌面。无法确定归属或观察锁屏状态时，原生输入保持关闭。重新取得绑定后仍须按急停协议解除锁定。 [GlobalShortcuts Portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html)

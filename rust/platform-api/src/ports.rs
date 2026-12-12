@@ -658,6 +658,16 @@ pub trait EmergencyHotkeyListener {
     fn run_until(&mut self, _finished: &dyn Fn() -> bool) {}
 }
 
+/// The Wayland socket and live KWin server authenticated by the Agent's Portal listener.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KdeWindowContext {
+    pub display_device: String,
+    pub display_inode: String,
+    pub compositor_pid: u32,
+    pub revision: String,
+}
+
 /// Port 9: Independent emergency stop control & native global hotkey boundary.
 pub trait EmergencyControl: Send + Sync {
     fn snapshot(&self) -> EmergencySnapshot;
@@ -683,6 +693,14 @@ pub trait EmergencyControl: Send + Sync {
                 "原生急停快捷键未就绪。",
             ))
         }
+    }
+    fn kde_window_context(
+        &self,
+        _probe: &ProbeDeadline,
+    ) -> Result<KdeWindowContext, PlatformError> {
+        Err(PlatformError::capability_not_implemented(
+            "当前桌面未提供 KDE 本地急停窗口确认。",
+        ))
     }
     /// Starts native registration. The port reports when registration is ready.
     /// `ReadinessLost` follows locking and invalidating local confirmations.

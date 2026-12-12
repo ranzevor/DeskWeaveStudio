@@ -1,0 +1,8 @@
+{
+    "KPlugin": {
+        "Id": "deskweave_kde_rearm",
+        "Name": "DeskWeaveStudio local confirmation",
+        "Description": "Confirm an emergency rearm from the original Wayland control window",
+        "EnabledByDefault": false
+    }
+}

@@ -1382,6 +1382,12 @@
     "expected": "pass"
   },
   {
+    "file": "control/agent-kde-window-context.json",
+    "schema": "agent.schema.json",
+    "semantic": "none",
+    "expected": "pass"
+  },
+  {
     "file": "control/agent-emergency-status.json",
     "schema": "agent.schema.json",
     "semantic": "none",

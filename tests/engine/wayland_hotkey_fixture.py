@@ -135,7 +135,7 @@ def fault_portal(bus, mode):
 
 
 @contextmanager
-def kwin_portal(root, *, via_wrapper=False):
+def kwin_portal(root, *, via_wrapper=False, rearm_stage=None):
     from tests.engine.x11_hotkey_fixture import XvfbDisplay, write_authority
 
     authority = root / "Xauthority"
@@ -190,16 +190,23 @@ def kwin_portal(root, *, via_wrapper=False):
             ):
                 os.environ.pop(key, None)
             arguments = ["--x11-display", display.display, "--no-lockscreen"]
+            if rearm_stage is not None:
+                arguments.extend(["--width", "640", "--height", "480"])
             if via_wrapper:
                 # The Plasma wrapper picks wayland-0 in this empty runtime directory.
                 command = ["/usr/bin/kwin_wayland_wrapper", *arguments]
             else:
                 command = ["/usr/bin/kwin_wayland", "--socket", "wayland-0", *arguments]
+            compositor_env = {"QT_QPA_PLATFORM": "xcb", "PATH": "/usr/bin:/bin"}
+            if rearm_stage is not None:
+                (plugin,) = rearm_stage.glob("**/kwin/plugins/deskweave_kde_rearm.so")
+                compositor_env["QT_PLUGIN_PATH"] = str(plugin.parents[2])
+                (root / "config/kwinrc").write_text(
+                    "[Plugins]\ndeskweave_kde_rearmEnabled=true\n", encoding="utf-8"
+                )
             with (
                 private_bus(root, system_services=True),
-                child(
-                    command, env={**os.environ, "QT_QPA_PLATFORM": "xcb", "PATH": "/usr/bin:/bin"}
-                ) as launcher,
+                child(command, env={**os.environ, **compositor_env}) as launcher,
             ):
                 focus_kwin_window()
                 if via_wrapper:
@@ -227,30 +234,29 @@ def kwin_portal(root, *, via_wrapper=False):
         display.stop()
 
 
-def check_kwin_socket_handoff(wrapper_pid, endpoint):
-    def owner_pid(name):
-        subprocess.run(
-            ["gdbus", "wait", "--session", "--timeout", "10", name], check=True, timeout=12
-        )
-        result = subprocess.check_output(
-            [
-                "busctl",
-                f"--address={os.environ['DBUS_SESSION_BUS_ADDRESS']}",
-                "--json=short",
-                "call",
-                "org.freedesktop.DBus",
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus",
-                "GetConnectionUnixProcessID",
-                "s",
-                name,
-            ],
-            timeout=5,
-        )
-        return json.loads(result)["data"][0]
+def session_bus_owner_pid(name):
+    subprocess.run(["gdbus", "wait", "--session", "--timeout", "10", name], check=True, timeout=12)
+    result = subprocess.check_output(
+        [
+            "busctl",
+            f"--address={os.environ['DBUS_SESSION_BUS_ADDRESS']}",
+            "--json=short",
+            "call",
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "GetConnectionUnixProcessID",
+            "s",
+            name,
+        ],
+        timeout=5,
+    )
+    return json.loads(result)["data"][0]
 
-    kwin_pid = owner_pid("org.kde.KWin")
-    if owner_pid("org.kde.KWinWrapper") != wrapper_pid:
+
+def check_kwin_socket_handoff(wrapper_pid, endpoint):
+    kwin_pid = session_bus_owner_pid("org.kde.KWin")
+    if session_bus_owner_pid("org.kde.KWinWrapper") != wrapper_pid:
         raise AssertionError("The launched wrapper does not own org.kde.KWinWrapper")
     status = Path(f"/proc/{kwin_pid}/status").read_text()
     if f"PPid:\t{wrapper_pid}" not in status.splitlines():

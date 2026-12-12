@@ -296,6 +296,12 @@ class Engine:
 
         return bind_windows_emergency_window(self, session, hwnd)
 
+    def bind_kde_emergency_window(self, session: Session, *, timeout=10, cancel=None):
+        """Bind this host's currently focused native Wayland window through KWin."""
+        from deskweave.engine.emergency import bind_kde_emergency_window
+
+        return bind_kde_emergency_window(self, session, timeout=timeout, cancel=cancel)
+
     def close(self) -> None:
         with self._mutex:
             self._draining = True
