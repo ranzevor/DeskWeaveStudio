@@ -177,9 +177,22 @@ jobs:
         if: runner.os == 'macOS'
         env:
           DESKWEAVE_MACOS_REARM_TEST: ci
-        run: >-
-          uv run --locked --extra macos-rearm python -m unittest
-          tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_macos_native_rearm_requires_active_window_and_current_authentication -v
+        shell: python
+        run: |
+          import subprocess
+
+          suite = "tests.engine.test_lease.DesktopLeaseAgentIntegrationTests"
+          args = ["uv", "run", "--locked", "--extra", "macos-rearm", "python", "-m", "unittest", "-v"]
+          status = 0
+          for case in (
+              "test_macos_native_rearm_rejects_stale_generation_and_queued_window_switch",
+              "test_macos_native_rearm_rejects_unattended_authentication",
+              "test_macos_native_rearm_requires_active_window_and_current_authentication",
+          ):
+              result = subprocess.run([*args, f"{suite}.{case}"])
+              if result.returncode:
+                  status = result.returncode
+          raise SystemExit(status)
       - name: Test macOS native manual takeover
         if: runner.os == 'macOS'
         env:

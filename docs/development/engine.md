@@ -39,7 +39,7 @@ Rust 工作空间位于 `rust/`，包含端口与格式模型 `platform-api`、�
 
 M1 的四类后端提供只读会话和权限探测及能力查询。Windows 和 Linux X11 `Ctrl+Alt+Pause`、macOS `Ctrl+Alt+F12` 从独立的控制路径触发急停、租约撤销和输入清理。Wayland Portal 后端使用系统确认的实际快捷键，KDE 首选 `Ctrl+Shift+F9`，其他 Wayland 桌面首选 `Ctrl+Alt+Pause`。原生快捷键与可信本地确认交互就绪后方可开放原生输入。原生输入、采集和录制驱动属于 M3。Engine 运行服务接入后将同步 Agent 急停状态。
 
-在 macOS 上，嵌入 Engine 的受信宿主安装 `deskweave[macos-rearm]`，从源码开发时使用 `uv sync --frozen --extra macos-rearm`。启动桌面 Agent 时配置 `AgentAuthority.submit_local_emergency_signature`。在 AppKit 主线程使用已登记的本地会话，当前主窗口须已取得键盘焦点。Agent 通信和签名请求由本次调用的串行工作线程执行，签名入口须支持在该线程提交、轮询和关闭请求。窗口检查、宿主会话复核和系统认证均在主线程执行。传入用户正在查看的急停代次。
+在 macOS 上，嵌入 Engine 的受信宿主安装 `deskweave[macos-rearm]`，从源码开发时使用 `uv sync --frozen --extra macos-rearm`。启动桌面 Agent 时配置 `AgentAuthority.submit_local_emergency_signature`。在 AppKit 主线程使用已登记的本地会话，当前主窗口须已取得键盘焦点。Agent 通信和签名请求由本次调用的串行工作线程执行，签名入口须支持在该线程提交、轮询和关闭请求。窗口检查、宿主会话复核和系统认证均在主线程执行。确认期间主线程继续派发 AppKit 事件，切窗或关闭原窗口会使绑定失效，重复调用会被拒绝。传入用户正在查看的急停代次。
 
 ```python
 with engine.bind_macos_emergency_window(session) as window:
@@ -155,7 +155,7 @@ uv run --frozen python tools/test_engine.py "$suite.test_kde_native_rearm_reject
 uv run --frozen python tools/test_engine.py "$suite.test_kde_native_rearm_with_synthetic_confirmation_rearms_and_admits_new_lease" -v
 ```
 
-macOS 本地确认专项在独立 AppKit 窗口中核对切换窗口再切回、过时代次和禁止交互时的拒绝。CI 的肯定路径仅替代系统认证答复，继续检查原窗口、两次签名、Agent 解除、新租约准入和旧回执。要验证系统提示与真实用户批准，请在已启用 Touch ID 或配对伴随设备认证的专用 Mac 会话中构建并按上方说明签名测试 Agent，保持 `Ctrl+Alt+F12` 可注册，执行下列命令，在系统提示中核对测试窗口显示的代次并确认。
+macOS 本地确认专项分别验证过时代次、切换窗口再切回、点击切换窗口和禁止交互时的拒绝。合成点击只进入测试进程的 AppKit 事件队列，由测试窗口接收并激活另一测试窗口。CI 的肯定路径仅替代系统认证答复，继续检查原窗口、两次签名、Agent 解除、新租约准入和旧回执。要验证系统提示与真实用户批准，请在已启用 Touch ID 或配对伴随设备认证的专用 Mac 会话中构建并按上方说明签名测试 Agent，保持 `Ctrl+Alt+F12` 可注册，执行下列命令，在系统提示中核对测试窗口显示的代次并确认。
 
 ```bash
 DESKWEAVE_MACOS_REARM_TEST=manual DESKWEAVE_AGENT_TEST_REQUIRED=1 \

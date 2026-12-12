@@ -48,7 +48,12 @@ class MacEmergencyTests(unittest.TestCase):
             )
         )
         self.kit = Mock()
-        self.loop = Mock(kCFRunLoopRunTimedOut=3, kCFRunLoopRunHandledSource=4)
+        self.loop = Mock(
+            kCFRunLoopRunFinished=1,
+            kCFRunLoopRunStopped=2,
+            kCFRunLoopRunTimedOut=3,
+            kCFRunLoopRunHandledSource=4,
+        )
         self.loop.CFRunLoopRunInMode.return_value = self.loop.kCFRunLoopRunTimedOut
         self.loop.CFRunLoopGetNextTimerFireDate.return_value = 0.0
         self.loop.CFAbsoluteTimeGetCurrent.return_value = 10.0
@@ -96,6 +101,8 @@ class MacEmergencyTests(unittest.TestCase):
         }.items():
             getattr(self.window, method).return_value = result
         self.app = self.kit.NSApplication.sharedApplication()
+        self.next_event = self.app.nextEventMatchingMask_untilDate_inMode_dequeue_
+        self.next_event.return_value = None
         self.app.isActive.return_value = True
         self.app.keyWindow.return_value = self.app.mainWindow.return_value = self.window
         self.workspace = self.kit.NSWorkspace.sharedWorkspace()
@@ -319,6 +326,16 @@ class MacEmergencyTests(unittest.TestCase):
             inject()
             return [self.info]
 
+        def appkit_snapshot(_option, _number):
+            self.graphics.CGWindowListCopyWindowInfo.side_effect = None
+            self.next_event.side_effect = (object(), object(), None)
+            return [self.info]
+
+        def dispatch(event):
+            dispatch_threads.append(threading.current_thread())
+            if len(dispatch_threads) == 2:
+                callback(sender)
+
         def send(kind, kwargs):
             self.assertIsNot(threading.current_thread(), threading.main_thread())
             budget = Budget(5, cancel=kwargs["cancel"], checkpoint=kwargs["revalidate"])
@@ -343,6 +360,9 @@ class MacEmergencyTests(unittest.TestCase):
                     inject()
                 if (kind, "timer") == (stage, boundary):
                     self.graphics.CGWindowListCopyWindowInfo.side_effect = snapshot
+                if (kind, "appkit") == (stage, boundary):
+                    self.graphics.CGWindowListCopyWindowInfo.side_effect = appkit_snapshot
+                    self.app.sendEvent_.side_effect = dispatch
                 try:
                     guarded.before_write()
                 except DeskWeaveError:
@@ -410,6 +430,77 @@ class MacEmergencyTests(unittest.TestCase):
                     self.assertEqual(refused, [] if boundary == "signature" else [True])
                     self.assertEqual(threads, [threading.main_thread()] * 2)
 
+    def test_appkit_window_close_or_switch_dispatched_before_each_guarded_write(self):
+        for stage in ("register", "redeem"):
+            for name in (
+                self.kit.NSWindowWillCloseNotification,
+                self.kit.NSWindowDidResignKeyNotification,
+            ):
+                with self.subTest(stage=stage, name=name):
+                    self.next_event.side_effect = None
+                    binding = self.bind()
+                    invalidate = next(
+                        call.args[3]
+                        for call in reversed(self.register.call_args_list)
+                        if call.args[0] is name
+                    )
+                    wrote, refused, threads = self._queue_during_send(
+                        stage, "appkit", lambda _lock, notify=invalidate: notify(None)
+                    )
+                    self.assert_error("RESOURCE_DENIED", binding.confirm_rearm, 12)
+                    self.assertEqual(wrote, [] if stage == "register" else ["register"])
+                    self.assertEqual(refused, [True])
+                    self.assertEqual(threads, [threading.main_thread()] * 2)
+
+    def test_appkit_event_while_waiting_invalidates_even_if_approved_by_callback(self):
+        binding = self.bind()
+        event = object()
+
+        def evaluate(_policy, _reason, reply):
+            self.next_event.return_value = event
+
+            def dispatch(queued):
+                self.assertIs(queued, event)
+                binding.close()
+                reply(True, None)
+
+            self.app.sendEvent_.side_effect = dispatch
+
+        self.evaluate.side_effect = evaluate
+        self.assert_error("RESOURCE_DENIED", binding.confirm_rearm, 12)
+        self.context.invalidate.assert_called_once_with()
+        self.app.sendEvent_.assert_called_once_with(event)
+        self.assert_unsigned()
+
+    def test_appkit_dispatches_pending_click_at_bind_even_after_stopped_run_loop(self):
+        event = object()
+        self.next_event.side_effect = (event, None)
+        self.loop.CFRunLoopRunInMode.return_value = self.loop.kCFRunLoopRunStopped
+
+        def switch(queued):
+            self.assertIs(queued, event)
+            for call in self.register.call_args_list:
+                if call.args[0] is self.kit.NSWindowDidResignKeyNotification:
+                    call.args[3](None)
+
+        self.app.sendEvent_.side_effect = switch
+        self.assert_error("RESOURCE_DENIED", self.bind)
+        self.app.sendEvent_.assert_called_once_with(event)
+        self.assert_unsigned()
+
+    def test_stopped_run_loop_is_retried_without_invalidating_console(self):
+        self.loop.CFRunLoopRunInMode.side_effect = (
+            self.loop.kCFRunLoopRunStopped,
+            self.loop.kCFRunLoopRunTimedOut,
+        )
+        self.bind()
+        self.assertEqual(self.next_event.call_count, 2)
+        for call in self.next_event.call_args_list:
+            mask, _date, mode, dequeue = call.args
+            self.assertIs(mask, self.kit.NSAnyEventMask)
+            self.assertIs(mode, self.foundation.NSDefaultRunLoopMode)
+            self.assertTrue(dequeue)
+
     def test_pending_revocation_and_cancellation_before_redeem_are_observed(self):
         cancel = threading.Event()
         for code, action in (
@@ -443,6 +534,7 @@ class MacEmergencyTests(unittest.TestCase):
 
     def test_future_timer_does_not_block_idle_turn_or_wait_for_its_fire_date(self):
         binding = self.bind()
+        self.loop.CFRunLoopRunInMode.reset_mock()
         self.loop.CFRunLoopGetNextTimerFireDate.return_value = 11.0
         binding._native.drain(Budget(1))
         poll = self.loop.CFRunLoopRunInMode

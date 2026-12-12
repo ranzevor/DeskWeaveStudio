@@ -66,9 +66,12 @@ def _active_session(graphics):
 
 
 class NativeWindow:
-    def __init__(self):
+    def __init__(self, budget):
         _require_main_thread()
         kit, self._loop, foundation, self.authentication, self._graphics = _frameworks()
+        self._event_mask = kit.NSAnyEventMask
+        self._event_mode = foundation.NSDefaultRunLoopMode
+        self._date = foundation.NSDate
         if not foundation.NSThread.isMainThread():
             raise _denied()
         self._session = _active_session(self._graphics)
@@ -116,6 +119,7 @@ class NativeWindow:
                 None,
                 activated,
             )
+            self.drain(budget)
             self.check_foreground()
         except BaseException:
             self.close()
@@ -176,13 +180,18 @@ class NativeWindow:
             raise
 
     def poll(self, seconds):
-        loop = self._loop
-        status = loop.CFRunLoopRunInMode(loop.kCFRunLoopDefaultMode, seconds, True)
-        if status == loop.kCFRunLoopRunHandledSource:
-            return True
-        if status == loop.kCFRunLoopRunTimedOut:
+        # The run loop alone does not dispatch an AppKit click to its window.
+        event = self._app.nextEventMatchingMask_untilDate_inMode_dequeue_(
+            self._event_mask,
+            self._date.dateWithTimeIntervalSinceNow_(seconds),
+            self._event_mode,
+            True,
+        )
+        if event is None:
             return False
-        raise _unavailable()
+        self._app.sendEvent_(event)
+        self._app.updateWindows()
+        return True
 
     def drain(self, budget):
         # Foreground probes alone miss a switch away and back during signing.
@@ -194,7 +203,14 @@ class NativeWindow:
         while not self._invalid.is_set():
             interval = min(0.001, budget.check_time())
             fire = loop.CFRunLoopGetNextTimerFireDate(current, loop.kCFRunLoopDefaultMode)
-            if self.poll(interval):
+            status = loop.CFRunLoopRunInMode(loop.kCFRunLoopDefaultMode, interval, True)
+            if self._invalid.is_set():
+                break
+            # AppKit can wake a nested run loop to deliver an event. Stopped
+            # does not establish a change to the console login session.
+            if self.poll(min(0.001, budget.check_time())):
+                continue
+            if status not in (loop.kCFRunLoopRunTimedOut, loop.kCFRunLoopRunFinished):
                 continue
             if not fire or fire > loop.CFAbsoluteTimeGetCurrent():
                 break
@@ -379,7 +395,7 @@ def bind_macos_emergency_window(engine, session, *, timeout, cancel):
         binding = agent.epoch, agent.session
     finally:
         engine._desktop_lock.release()
-    native = NativeWindow()
+    native = NativeWindow(budget)
     try:
         _check_session(engine, session, budget)
         _check_bound_agent(engine, agent, binding)

@@ -6,12 +6,20 @@ import os
 import time
 from contextlib import contextmanager
 
+import AppKit
+import Foundation
+
+
+class DeskWeaveRearmSwitchView(AppKit.NSView):
+    """A click in our test process focuses the other owned window."""
+
+    def mouseDown_(self, event):
+        self.clicked = True
+        self.destination.makeKeyAndOrderFront_(None)
+
 
 @contextmanager
 def foreground_windows():
-    import AppKit
-    import Foundation
-
     app = AppKit.NSApplication.sharedApplication()
     app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyRegular)
     app.finishLaunching()
@@ -66,7 +74,31 @@ def foreground_windows():
             focus(other)
             focus(owner)
 
-        yield owner, switch_and_return
+        def queue_switch_click():
+            view = DeskWeaveRearmSwitchView.alloc().initWithFrame_(owner.contentView().bounds())
+            view.destination = other
+            view.clicked = False
+            owner.contentView().addSubview_(view)
+            selector = (
+                "mouseEventWithType_location_modifierFlags_timestamp_windowNumber_"
+                "context_eventNumber_clickCount_pressure_"
+            )
+            click = getattr(AppKit.NSEvent, selector)(
+                AppKit.NSEventTypeLeftMouseDown,
+                (40, 40),
+                0,
+                time.monotonic(),
+                owner.windowNumber(),
+                None,
+                1,
+                1,
+                1.0,
+            )
+            # Only the local NSApplication queue receives this synthetic click.
+            app.postEvent_atStart_(click, True)
+            return view
+
+        yield owner, switch_and_return, queue_switch_click
     finally:
         for window in reversed(windows):
             window.close()
