@@ -658,6 +658,18 @@ pub trait EmergencyHotkeyListener {
     fn run_until(&mut self, _finished: &dyn Fn() -> bool) {}
 }
 
+/// Socket and screen bound to the live X11 shortcut registration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct X11WindowContext {
+    pub display_number: u16,
+    pub screen: u8,
+    pub display_device: String,
+    pub display_inode: String,
+    pub display_ctime_ns: String,
+    pub revision: String,
+}
+
 /// The Wayland socket and live KWin server authenticated by the Agent's Portal listener.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -667,6 +679,9 @@ pub struct KdeWindowContext {
     pub compositor_pid: u32,
     pub revision: String,
 }
+
+/// A one-shot, nonblocking commit after the native origin has been probed.
+pub type PreparedRearm<'a> = Box<dyn FnOnce() -> Result<u64, PlatformError> + 'a>;
 
 /// Port 9: Independent emergency stop control & native global hotkey boundary.
 pub trait EmergencyControl: Send + Sync {
@@ -693,6 +708,14 @@ pub trait EmergencyControl: Send + Sync {
                 "原生急停快捷键未就绪。",
             ))
         }
+    }
+    fn x11_window_context(
+        &self,
+        _probe: &ProbeDeadline,
+    ) -> Result<X11WindowContext, PlatformError> {
+        Err(PlatformError::capability_not_implemented(
+            "当前桌面未提供 X11 本地急停窗口确认。",
+        ))
     }
     fn kde_window_context(
         &self,
@@ -726,6 +749,17 @@ pub trait EmergencyControl: Send + Sync {
         binding: &EmergencyConfirmationBinding,
         deadline: Instant,
     ) -> Result<(), PlatformError>;
+    /// Ports that need native I/O prepare ordinary rearm outside the lease lock.
+    /// The returned operation rechecks the binding and generation under the lock.
+    fn prepare_rearm<'a>(
+        &'a self,
+        _expected_generation: u64,
+        _grant: &'a str,
+        _binding: &'a EmergencyConfirmationBinding,
+        _deadline: Instant,
+    ) -> Result<Option<PreparedRearm<'a>>, PlatformError> {
+        Ok(None)
+    }
     fn rearm(
         &self,
         expected_generation: u64,

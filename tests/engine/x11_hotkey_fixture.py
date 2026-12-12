@@ -7,6 +7,7 @@ import os
 import select
 import struct
 import subprocess
+import sys
 from contextlib import contextmanager, nullcontext
 
 
@@ -72,6 +73,33 @@ class XvfbDisplay:
                 self.process = None
 
     @contextmanager
+    def foreign_window(self):
+        script = (
+            "import sys\n"
+            "from tests.engine.x11_hotkey_fixture import X11Client\n"
+            "client = X11Client(sys.argv[1])\n"
+            "print(client.focus_window(width=600, height=380), flush=True)\n"
+            "sys.stdin.buffer.read(1)\n"
+        )
+        with subprocess.Popen(
+            [sys.executable, "-c", script, self.display],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        ) as owner:
+            try:
+                if not select.select([owner.stdout], [], [], 5)[0]:
+                    raise AssertionError("Foreign X11 window did not take focus")
+                yield int(owner.stdout.readline())
+            finally:
+                owner.stdin.close()
+                try:
+                    owner.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    owner.kill()
+                    owner.wait(timeout=3)
+                    raise
+
+    @contextmanager
     def connect(self):
         client = X11Client(self.display)
         try:
@@ -104,6 +132,8 @@ class X11Client:
                 window,
             ),
             (self.x11.XMapWindow, integer, pointer, window),
+            (self.x11.XSelectInput, integer, pointer, window, c.c_long),
+            (self.x11.XCheckWindowEvent, integer, pointer, window, c.c_long, pointer),
             (self.x11.XSetInputFocus, integer, pointer, window, integer, c.c_ulong),
             (self.x11.XGetInputFocus, integer, pointer, c.POINTER(window), c.POINTER(integer)),
             (
@@ -142,6 +172,15 @@ class X11Client:
             (self.x11.XkbLockModifiers, integer, pointer, c.c_uint, c.c_uint, c.c_uint),
             (self.xtest.XTestFakeKeyEvent, integer, pointer, c.c_uint, integer, c.c_ulong),
             (self.xtest.XTestFakeButtonEvent, integer, pointer, c.c_uint, integer, c.c_ulong),
+            (
+                self.xtest.XTestFakeMotionEvent,
+                integer,
+                pointer,
+                integer,
+                integer,
+                integer,
+                c.c_ulong,
+            ),
         )
         for function, result, *args in functions:
             function.restype = result
@@ -157,12 +196,62 @@ class X11Client:
             raise AssertionError(f"The Xvfb test keyboard has no keycode for {keysym:#x}")
         return keycode
 
-    def focus_window(self):
-        window = self.x11.XCreateSimpleWindow(self.connection, self.root, 0, 0, 100, 100, 0, 0, 0)
+    def focus_window(self, *, width=100, height=100, x=0, y=0):
+        window = self.x11.XCreateSimpleWindow(
+            self.connection, self.root, x, y, width, height, 0, 0, 0
+        )
         self.x11.XMapWindow(self.connection, window)
         self.x11.XSetInputFocus(self.connection, window, 2, 0)
         self.x11.XSync(self.connection, False)
         return window
+
+    def watch_input(self, xid):
+        self.x11.XSelectInput(self.connection, xid, 0xF)
+        self.x11.XSync(self.connection, False)
+
+    def take_input(self, xid):
+        event = (c.c_long * 24)()
+        events = []
+        self.x11.XSync(self.connection, False)
+        while self.x11.XCheckWindowEvent(self.connection, xid, 0xF, c.byref(event)):
+            events.append(c.cast(event, c.POINTER(c.c_int))[0])
+        return events
+
+    @contextmanager
+    def redirect(self, xid):
+        lib = c.CDLL("libXcomposite.so.1")
+        for function in (lib.XCompositeRedirectWindow, lib.XCompositeUnredirectWindow):
+            function.argtypes = (c.c_void_p, c.c_ulong, c.c_int)
+            function.restype = None
+        lib.XCompositeQueryVersion.argtypes = (c.c_void_p, c.POINTER(c.c_int), c.POINTER(c.c_int))
+        lib.XCompositeQueryVersion.restype = c.c_int
+        major, minor = c.c_int(), c.c_int()
+        if not lib.XCompositeQueryVersion(self.connection, c.byref(major), c.byref(minor)):
+            raise AssertionError("Xvfb lacks the Composite extension")
+        lib.XCompositeRedirectWindow(self.connection, xid, 1)  # CompositeRedirectManual
+        self.x11.XSync(self.connection, False)
+        try:
+            yield
+        finally:
+            lib.XCompositeUnredirectWindow(self.connection, xid, 1)
+            self.x11.XSync(self.connection, False)
+
+    def move(self, x, y):
+        if not self.xtest.XTestFakeMotionEvent(self.connection, 0, x, y, 0):
+            raise AssertionError("XTEST could not move the pointer on the private display")
+        self.x11.XSync(self.connection, False)
+
+    def click(self, x, y):
+        self.move(x, y)
+        with self.hold_button(1):
+            pass
+
+    def cover_prompt(self):
+        window = self.x11.XCreateSimpleWindow(
+            self.connection, self.root, 100, 70, 200, 120, 0, 0, 0
+        )
+        self.x11.XMapWindow(self.connection, window)
+        self.x11.XSync(self.connection, False)
 
     def focused_window(self):
         window, revert = c.c_ulong(), c.c_int()

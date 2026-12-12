@@ -1164,10 +1164,13 @@ impl LeaseCoordinator {
         action: EmergencyAction,
         desktop: &dyn DesktopSession,
     ) -> Result<(String, u64), PlatformError> {
-        let state = self.state.lock().unwrap();
+        let state;
         let scope = match action {
             EmergencyAction::Rearm => EmergencyConfirmationScope::Rearm,
-            EmergencyAction::CompleteTakeover => state.emergency_takeover_scope()?,
+            EmergencyAction::CompleteTakeover => {
+                state = self.state.lock().unwrap();
+                state.emergency_takeover_scope()?
+            }
         };
         desktop.emergency().confirm_locally(
             expected_generation,
@@ -1188,37 +1191,63 @@ impl LeaseCoordinator {
             grant,
             origin,
         } = request;
-        let state = self.state.lock().unwrap();
-        if Instant::now() >= deadline {
+        let check_active = || {
+            if Instant::now() >= deadline {
+                return Err(
+                    PlatformError::new("DEADLINE_EXCEEDED", "急停解除请求已超时。")
+                        .with_retry("afterQuery"),
+                );
+            }
+            if is_unavailable() {
+                return Err(PlatformError::new(
+                    "RESOURCE_DENIED",
+                    "当前 Agent 连接不可接受急停解除。",
+                ));
+            }
+            Ok(())
+        };
+        let lock_active = || {
+            let state = self.state.lock().unwrap();
+            check_active()?;
+            Ok(state)
+        };
+        let binding;
+        let (state, prepared) = match action {
+            EmergencyAction::Rearm => {
+                check_active()?;
+                binding = EmergencyConfirmationBinding {
+                    origin,
+                    scope: EmergencyConfirmationScope::Rearm,
+                };
+                let prepared = desktop.emergency().prepare_rearm(
+                    expected_generation,
+                    grant,
+                    &binding,
+                    deadline,
+                )?;
+                (lock_active()?, prepared)
+            }
+            EmergencyAction::CompleteTakeover => {
+                let state = lock_active()?;
+                binding = EmergencyConfirmationBinding {
+                    origin,
+                    scope: state.emergency_takeover_scope()?,
+                };
+                (state, None)
+            }
+        };
+        if action == EmergencyAction::Rearm
+            && (state.current_lease.is_some()
+                || !matches!(
+                    state.emergency_cleanup(),
+                    CleanupOutcome::Succeeded | CleanupOutcome::NotRequired
+                ))
+        {
             return Err(
-                PlatformError::new("DEADLINE_EXCEEDED", "急停解除请求已超时。")
+                PlatformError::new("RESOURCE_DENIED", "急停输入清理尚未确认。")
                     .with_retry("afterQuery"),
             );
         }
-        if is_unavailable() {
-            return Err(PlatformError::new(
-                "RESOURCE_DENIED",
-                "当前 Agent 连接不可接受急停解除。",
-            ));
-        }
-        let scope = match action {
-            EmergencyAction::Rearm => {
-                if state.current_lease.is_some()
-                    || !matches!(
-                        state.emergency_cleanup(),
-                        CleanupOutcome::Succeeded | CleanupOutcome::NotRequired
-                    )
-                {
-                    return Err(
-                        PlatformError::new("RESOURCE_DENIED", "急停输入清理尚未确认。")
-                            .with_retry("afterQuery"),
-                    );
-                }
-                EmergencyConfirmationScope::Rearm
-            }
-            EmergencyAction::CompleteTakeover => state.emergency_takeover_scope()?,
-        };
-        let binding = EmergencyConfirmationBinding { origin, scope };
         let mut state = if action == EmergencyAction::CompleteTakeover {
             desktop.emergency().check_confirmation(
                 expected_generation,
@@ -1246,10 +1275,12 @@ impl LeaseCoordinator {
         } else {
             state
         };
-        let generation =
-            desktop
+        let generation = match prepared {
+            Some(commit) => commit()?,
+            None => desktop
                 .emergency()
-                .rearm(expected_generation, grant, &binding, deadline)?;
+                .rearm(expected_generation, grant, &binding, deadline)?,
+        };
         if action == EmergencyAction::CompleteTakeover {
             let mut lease = state.current_lease.take().unwrap();
             state.generation += 1;
@@ -9711,6 +9742,46 @@ mod tests {
         };
 
         (fake, leases, ctx, acq, receipt_key, run)
+    }
+
+    #[test]
+    fn emergency_takeover_rejects_expired_or_closed_requests_before_inspecting_leases() {
+        let (desktop, _, ctx, ..) = setup_synthetic_segment_run(
+            "session",
+            "workspace",
+            "takeover",
+            "expired",
+            0,
+            LeaseState::Uncertain,
+            false,
+        );
+        let coordinator = LeaseCoordinator::new();
+        let unlock = |deadline, closed| {
+            coordinator
+                .handle_emergency_unlock(
+                    EmergencyUnlock {
+                        action: EmergencyAction::CompleteTakeover,
+                        expected_generation: 0,
+                        grant: "grant",
+                        origin: EmergencyConfirmationOrigin {
+                            agent_epoch: ctx.agent_epoch.clone(),
+                            session_id: ctx.session_id.clone(),
+                            workspace_id: ctx.workspace_id.clone(),
+                            window_id: "window".into(),
+                            client_id: "client".into(),
+                        },
+                    },
+                    desktop.as_ref(),
+                    &|| closed,
+                    deadline,
+                )
+                .unwrap_err()
+        };
+        assert_eq!(unlock(Instant::now(), false).code, "DEADLINE_EXCEEDED");
+        assert_eq!(
+            unlock(Instant::now() + Duration::from_secs(1), true).message,
+            "当前 Agent 连接不可接受急停解除。"
+        );
     }
 
     #[test]

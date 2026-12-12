@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 import unicodedata
@@ -301,6 +302,18 @@ class Engine:
         from deskweave.engine.emergency import bind_windows_emergency_window
 
         return bind_windows_emergency_window(self, session, hwnd)
+
+    def bind_x11_emergency_window(
+        self, session: Session, xid: int, *, pointer_device: str, timeout=10, cancel=None
+    ):
+        """Bind the host's foreground X11 window and explicitly selected local mouse."""
+        if sys.platform != "linux":
+            raise DeskWeaveError("CAPABILITY_NOT_IMPLEMENTED", "此确认窗口需要 Linux X11 桌面。")
+        from deskweave.engine._x11_emergency import bind_x11_emergency_window
+
+        return bind_x11_emergency_window(
+            self, session, xid, pointer_device=pointer_device, timeout=timeout, cancel=cancel
+        )
 
     def bind_kde_emergency_window(self, session: Session, *, timeout=10, cancel=None):
         """Bind this host's currently focused native Wayland window through KWin."""

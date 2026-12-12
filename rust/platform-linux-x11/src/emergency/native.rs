@@ -22,7 +22,7 @@ use crate::connection::{self, OpenError, X11Connection};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
 const SESSION_INTERVAL: Duration = Duration::from_millis(200);
-const PROBE_BUDGET: Duration = Duration::from_millis(120);
+pub(super) const PROBE_BUDGET: Duration = Duration::from_millis(120);
 const EXIT_BUDGET: Duration = Duration::from_secs(1);
 const READY_TTL: Duration = Duration::from_millis(650);
 

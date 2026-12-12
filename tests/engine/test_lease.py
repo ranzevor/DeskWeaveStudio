@@ -595,6 +595,304 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
     def test_x11_native_hotkey_stops_lease_from_another_window(self):
         self._assert_x11_hotkey_in_foreground()
 
+    @contextmanager
+    def _x11_rearm_host(self, *, during_sign=None):
+        from contextlib import closing
+
+        display = self._isolated_x11_display()
+        claims = []
+
+        def sign_local(claim, budget):
+            claims.append(loads(claim))
+            if during_sign is not None:
+                during_sign(front, claims[-1]["authorization"]["kind"])
+            return _SignatureRequest(claim, budget)
+
+        authority = agent.AgentAuthority(
+            (self.local,), _SignatureRequest, submit_local_emergency_signature=sign_local
+        )
+        with (
+            display.connect() as front,
+            closing(Engine(Workspace(self.root / "x11-host", create=True))) as engine,
+        ):
+            with _agent_fixture_mode(self.agent_installation, "--test-native-emergency-hotkey"):
+                client = engine.start_desktop_agent(
+                    self.local, self.agent_installation, authority, idle_grace=0.1
+                )
+            self.assertTrue(client.created)
+            self._hotkey_ready(client)
+            session = engine.open_session("x11-rearm-test", set(), local=True)
+            armed = client.emergency_status()
+            lease = self._hotkey_lease(client)
+            front.focus_window(width=600, height=380)
+            front.press_shortcut()
+            locked = self._assert_emergency_lease(client, lease, armed["generation"])
+            self.assertFalse(locked["requiresManualTakeover"])
+            yield display, front, engine, session, client, claims, locked, lease
+
+    @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归使用独立的 Xvfb 显示。")
+    def test_x11_rearm_rejects_virtual_and_interrupted_prompts(self):
+        from tests.engine.x11_rearm_fixture import PRESS, RELEASE, TO_ACCEPT, Mouse
+
+        with self._x11_rearm_host() as (server, front, engine, session, client, claims, locked, _):
+            generation = locked["generation"]
+
+            def bind(xid):
+                return engine.bind_x11_emergency_window(
+                    session, xid, pointer_device="/dev/input/event0"
+                )
+
+            # Xvfb may own a verified host window, but it cannot establish a physical seat.
+            xid = front.focused_window()
+            with bind(xid) as window, self.assertRaises(DeskWeaveError) as denied:
+                window.confirm_rearm(generation)
+            self.assertEqual(denied.exception.code, "RESOURCE_DENIED")
+            with self.assertRaises(DeskWeaveError):
+                bind(front.root)
+            with bind(xid) as window, self.assertRaises(DeskWeaveError) as stale:
+                window.confirm_rearm(generation + 1)
+            self.assertEqual(stale.exception.code, "RESOURCE_DENIED")
+            with server.foreign_window() as foreign:
+                self.assertEqual(front.focused_window(), foreign)
+                with self.assertRaises(DeskWeaveError) as wrong_owner:
+                    bind(foreign)
+                self.assertEqual(wrong_owner.exception.code, "RESOURCE_DENIED")
+            for action in ("redirect", "offscreen"):
+                with (
+                    self.subTest(action=action),
+                    server.connect() as compositor,
+                    ExitStack() as stack,
+                ):
+                    xid = front.focus_window(
+                        width=600, height=380, x=200 if action == "offscreen" else 0
+                    )
+                    if action == "redirect":
+                        stack.enter_context(compositor.redirect(xid))
+                    mouse = Mouse(TO_ACCEPT, PRESS, RELEASE)
+                    with (
+                        bind(xid) as window,
+                        patch(
+                            "deskweave.engine._x11_emergency.PhysicalPointer", return_value=mouse
+                        ),
+                        self.assertRaises(DeskWeaveError) as error,
+                    ):
+                        window.confirm_rearm(generation)
+                    self.assertEqual(error.exception.code, "RESOURCE_DENIED")
+                    self.assertTrue(mouse.closed)
+                    self.assertEqual(client.emergency_status(), locked)
+                    self.assertEqual(claims, [])
+            for action, reason in (
+                ("enter", "CANCELLED"),
+                ("XTEST", "CANCELLED"),
+                ("escape", "CANCELLED"),
+                ("focus", "RESOURCE_DENIED"),
+                ("cover", "RESOURCE_DENIED"),
+            ):
+                with self.subTest(action=action), server.connect() as other:
+                    xid = front.focus_window(width=600, height=380)
+                    if action == "escape":
+                        front.move(32, 32)
+                    else:
+                        front.move(390, 240)
+                    front.watch_input(xid)
+                    # The fake X11 click lands inside the affirmative button. The separate
+                    # mouse stays on cancel, even if its button edges coincide with XTEST.
+                    inject = {
+                        "XTEST": lambda: other.click(390, 240),
+                        "escape": lambda: other.press_keys(0xFF1B),
+                        "enter": lambda: other.press_keys(0xFF0D),
+                        "focus": other.focus_window,
+                        "cover": other.cover_prompt,
+                    }[action]
+                    mouse = Mouse(inject, PRESS, RELEASE)
+                    with (
+                        bind(xid) as window,
+                        patch(
+                            "deskweave.engine._x11_emergency.PhysicalPointer", return_value=mouse
+                        ),
+                        self.assertRaises(DeskWeaveError) as error,
+                    ):
+                        window.confirm_rearm(generation)
+                    self.assertEqual(error.exception.code, reason)
+                    self.assertNotIn(inject, mouse.frames)
+                    self.assertTrue(window._native._child_focus)
+                    self.assertFalse(window._native._entering_prompt)
+                    if action == "focus":
+                        self.assertNotEqual(front.focused_window(), xid)
+                    self.assertEqual(front.take_input(xid), [])
+                    self.assertTrue(mouse.closed)
+                    self.assertEqual(client.emergency_status(), locked)
+                    self.assertEqual(claims, [])
+
+            # The native global shortcut must remain live in the modal child.
+            xid = front.focus_window(width=600, height=380)
+            with (
+                bind(xid) as window,
+                patch(
+                    "deskweave.engine._x11_emergency.PhysicalPointer",
+                    return_value=Mouse(front.press_shortcut, TO_ACCEPT, PRESS, RELEASE),
+                ),
+                self.assertRaises(DeskWeaveError),
+            ):
+                window.confirm_rearm(generation)
+            after = self._wait_for_hotkey_test(
+                client.emergency_status, lambda s: s["generation"] > generation
+            )
+            self.assertEqual(after["state"], "locked")
+            self.assertEqual(claims, [])
+
+    @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归使用独立的 Xvfb 显示。")
+    def test_x11_rearm_keeps_held_input_out_of_the_host(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        from tests.engine.x11_rearm_fixture import PRESS, RELEASE, TO_ACCEPT, Mouse
+
+        def on_sign(_, kind):
+            if kind == "redeem":
+                begin()
+
+        with self._x11_rearm_host(during_sign=on_sign) as (
+            server,
+            front,
+            engine,
+            session,
+            client,
+            claims,
+            locked,
+            _,
+        ):
+            generation = locked["generation"]
+            for action in ("enter", "cover", "button", "stop"):
+                with (
+                    self.subTest(action=action),
+                    server.connect() as other,
+                    ThreadPoolExecutor(max_workers=1) as pool,
+                ):
+                    xid = front.focus_window(width=600, height=380)
+                    front.watch_input(xid)
+                    started = Event()
+                    jobs = []
+                    before = len(claims)
+
+                    def hold(action=action, other=other, started=started):
+                        edge = (
+                            other.hold_button(1) if action == "button" else other.hold_key(0xFF0D)
+                        )
+                        with edge:
+                            if action == "cover":
+                                child = other.focused_window()
+                                other.cover_prompt()
+                                still_focused = other.focused_window()
+                            started.set()
+                            if action == "cover":
+                                self.assertEqual(still_focused, child)
+                            if action == "stop":
+                                other.press_shortcut()
+                            # Leave the press outstanding across several server round trips.
+                            time.sleep(0.9 if action in ("enter", "cover") else 0.35)
+
+                    def begin(pool=pool, hold=hold, jobs=jobs, started=started):
+                        jobs.append(pool.submit(hold))
+                        self.assertTrue(started.wait(3))
+
+                    frames = (TO_ACCEPT, PRESS, RELEASE)
+                    mouse = Mouse(*frames) if action == "button" else Mouse(begin, *frames)
+                    with (
+                        engine.bind_x11_emergency_window(
+                            session, xid, pointer_device="/dev/input/event0"
+                        ) as window,
+                        patch(
+                            "deskweave.engine._x11_emergency.PhysicalPointer", return_value=mouse
+                        ),
+                        self.assertRaises(DeskWeaveError),
+                    ):
+                        window.confirm_rearm(generation, timeout=5)
+                    self.assertEqual(len(jobs), 1)
+                    jobs[0].result(timeout=3)
+                    self.assertEqual(front.take_input(xid), [])
+                    self.assertTrue(mouse.closed)
+                    self.assertEqual(
+                        [claim["authorization"]["kind"] for claim in claims[before:]],
+                        ["register", "redeem"] if action == "button" else [],
+                    )
+                    if action == "stop":
+                        after = self._wait_for_hotkey_test(
+                            client.emergency_status, lambda s: s["generation"] > generation
+                        )
+                        self.assertEqual(after["state"], "locked")
+                    else:
+                        self.assertEqual(client.emergency_status(), locked)
+
+    @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归使用独立的 Xvfb 显示。")
+    def test_x11_rearm_with_synthetic_mouse_preserves_receipts(self):
+        from tests.engine.x11_rearm_fixture import PRESS, RELEASE, TO_ACCEPT, Mouse
+
+        with self._x11_rearm_host(during_sign=lambda front, _: front.click(390, 240)) as (
+            _,
+            front,
+            engine,
+            session,
+            client,
+            claims,
+            locked,
+            lease,
+        ):
+            old, old_generation, target, operation = lease
+            generation = locked["generation"]
+            terminal = client.lease_status(old)
+            digest = compute_segment_payload_hash(target, operation)
+            receipt = client.segment_status("before-hotkey", digest)
+            self.assertEqual(receipt["state"], "sent")
+            xid = front.focused_window()
+            front.watch_input(xid)
+            front.press_keys(0xFF0D)
+            front.click(390, 240)
+            self.assertEqual(front.take_input(xid), [2, 3, 4, 5])
+            mouse = Mouse(TO_ACCEPT, PRESS, RELEASE)
+            with (
+                engine.bind_x11_emergency_window(
+                    session, xid, pointer_device="/dev/input/event0"
+                ) as window,
+                patch("deskweave.engine._x11_emergency.PhysicalPointer", return_value=mouse),
+            ):
+                result = window.confirm_rearm(generation)
+                with self.assertRaises(DeskWeaveError):
+                    window.confirm_rearm(generation)
+            self.assertTrue(mouse.closed)
+            self.assertEqual(front.take_input(xid), [])
+            self.assertFalse(mouse.frames)
+            self.assertEqual(result, {"state": "armed", "generation": generation + 1})
+            self.assertEqual(
+                [claim["authorization"]["kind"] for claim in claims], ["register", "redeem"]
+            )
+            origin = claims[0]["origin"]
+            self.assertTrue(origin["windowId"].startswith("x11:"))
+            self.assertIn(f":{xid:08x}:", origin["windowId"])
+            for claim in claims:
+                self.assertEqual(claim["purpose"], "emergency.rearm")
+                self.assertEqual(claim["expectedGeneration"], generation)
+                self.assertEqual(
+                    claim["origin"],
+                    {
+                        "windowId": origin["windowId"],
+                        "clientId": session.client_id,
+                        "workspaceId": engine.workspace.id,
+                        "sessionId": client.session,
+                        "agentEpoch": client.epoch,
+                    },
+                )
+            fresh = client.lease_acquire("after-x11-rearm", [target], wait_ms=0)
+            try:
+                self.assertNotEqual(fresh["leaseId"], old)
+                with self.assertRaises(DeskWeaveError) as obsolete:
+                    client.segment_submit(old, old_generation, "old-after-x11", target, operation)
+                self.assertEqual(obsolete.exception.code, "LEASE_EXPIRED")
+                self.assertEqual(client.lease_status(old), terminal)
+                self.assertEqual(client.segment_status("before-hotkey", digest), receipt)
+            finally:
+                client.lease_release(fresh["leaseId"], fresh["generation"])
+
     @unittest.skipUnless(_X11_HOTKEY_TEST, "此回归使用独立的 Xvfb 显示。")
     def test_x11_native_takeover_rejects_held_and_unverified_input(self):
         self.authority = agent.AgentAuthority(

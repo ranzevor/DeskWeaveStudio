@@ -435,12 +435,12 @@ fn execute_validated_request(
             id,
             leases.handle_emergency_status(params, desktop, req.deadline),
         ),
-        "emergency.kde.context" => {
+        "emergency.kde.context" | "emergency.xorg.context" => {
             if !params.is_empty() {
                 return serialize_error(
                     id,
                     "INVALID_ARGUMENT",
-                    "KDE 窗口上下文查询不接受额外参数。",
+                    "窗口上下文查询不接受额外参数。",
                     "never",
                 );
             }
@@ -448,7 +448,11 @@ fn execute_validated_request(
                 Some(req.deadline),
                 Some(session_stop.probe_cancel()),
             );
-            serialize_result(id, desktop.emergency().kde_window_context(&probe))
+            if req.method == "emergency.xorg.context" {
+                serialize_result(id, desktop.emergency().x11_window_context(&probe))
+            } else {
+                serialize_result(id, desktop.emergency().kde_window_context(&probe))
+            }
         }
         "emergency.rearm" | "emergency.takeover.complete" => {
             let action = if req.method == "emergency.rearm" {
@@ -1049,6 +1053,7 @@ fn serve_session_with_coordinator<S: SessionStream + 'static>(
                         | "target.bind"
                         | "desktop.topology"
                         | "emergency.kde.context"
+                        | "emergency.xorg.context"
                         | "emergency.takeover.complete" => {
                             let Some(guard) =
                                 try_acquire_worker_slot(&in_flight_query, MAX_IN_FLIGHT_QUERY)
@@ -3417,6 +3422,8 @@ mod tests {
 
     struct ScriptedDesktop {
         inner: FakeDesktopSession,
+        #[cfg(target_os = "linux")]
+        x11: Option<deskweave_platform_linux_x11::X11Emergency>,
         submit_outcomes: Mutex<VecDeque<Result<SubmissionOutcome, PlatformError>>>,
         verify_outcomes: Mutex<VecDeque<Result<TargetStatus, PlatformError>>>,
         bind_overrides: Mutex<VecDeque<Result<TargetDescriptor, PlatformError>>>,
@@ -3458,6 +3465,8 @@ mod tests {
         fn new(caps: CapabilitySnapshot, topology: Result<DisplayTopology, PlatformError>) -> Self {
             Self {
                 inner: FakeDesktopSession::new(caps, topology),
+                #[cfg(target_os = "linux")]
+                x11: None,
                 submit_outcomes: Mutex::new(VecDeque::new()),
                 verify_outcomes: Mutex::new(VecDeque::new()),
                 bind_overrides: Mutex::new(VecDeque::new()),
@@ -3857,6 +3866,10 @@ mod tests {
         }
 
         fn emergency(&self) -> &dyn deskweave_platform_api::EmergencyControl {
+            #[cfg(target_os = "linux")]
+            if let Some(ref port) = self.x11 {
+                return port;
+            }
             self.inner.emergency()
         }
 
@@ -4382,6 +4395,106 @@ mod tests {
             }
             drop(client);
             server.join().unwrap().unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stalled_x11_origin_probe_cannot_strand_stop_or_session_shutdown() {
+        for method in [
+            "emergency.xorg.context",
+            "agent.confirmation.register",
+            "emergency.rearm",
+        ] {
+            let (topology, capabilities) = macos_topology_and_caps();
+            let mut desktop = ScriptedDesktop::new(capabilities, Ok(topology));
+            let (entered, started) = mpsc::channel();
+            let (release, gate) = mpsc::channel();
+            let gate = Mutex::new(gate);
+            desktop.x11 = Some(
+                deskweave_platform_linux_x11::X11Emergency::with_session_probe(move |_| {
+                    let _ = entered.send(());
+                    let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(6));
+                    None
+                }),
+            );
+            let desktop = Arc::new(desktop);
+            let leases = Arc::new(LeaseCoordinator::new());
+            let stop = StopSignal::new().unwrap();
+            let ctx = initial_ctx();
+            let (mut client, server) = emergency_session(&ctx, &desktop, &leases, &stop);
+            let mut origin = emergency_origin(&ctx);
+            origin.window_id = "x11:1:2:1:00ab210f:c1e8f04d4d4d4afbbbfaf6288bca4581".into();
+            let generation = desktop.emergency().trigger_lock().unwrap();
+            if method == "emergency.rearm" {
+                let error = leases
+                    .handle_emergency_unlock(
+                        EmergencyUnlock {
+                            action: EmergencyAction::Rearm,
+                            expected_generation: generation,
+                            grant: "1",
+                            origin: origin.clone(),
+                        },
+                        desktop.as_ref(),
+                        &|| true,
+                        Instant::now() + Duration::from_secs(1),
+                    )
+                    .unwrap_err();
+                assert_eq!(error.code, "RESOURCE_DENIED");
+                assert!(started.try_recv().is_err());
+            }
+            let request = match method {
+                "emergency.xorg.context" => emergency_request(&ctx, "query", method, json!({})),
+                "emergency.rearm" => emergency_request(
+                    &ctx,
+                    "unlock",
+                    method,
+                    emergency_unlock_params(&origin, generation, method, &"1".repeat(32), "unlock"),
+                ),
+                _ => {
+                    let challenge = client_rpc(
+                        &mut client,
+                        &json!({"kind":"agent.confirmation.challenge.request"}),
+                        &stop,
+                    )
+                    .unwrap();
+                    let proof = signed_emergency_proof(
+                        &origin,
+                        generation,
+                        "emergency.rearm",
+                        json!({"kind":"register", "nonce":challenge["nonce"]}),
+                    );
+                    json!({"kind":method, "version":VERSION, "claim":proof["claim"], "signature":proof["signature"]})
+                }
+            };
+            let (mut reader, mut writer) = client.split().unwrap();
+            write_json_frame(&mut writer, &request, &stop).unwrap();
+            started.recv_timeout(Duration::from_secs(2)).unwrap();
+            write_json_frame(
+                &mut writer,
+                &emergency_request(&ctx, "urgent", "emergency.stop", json!({})),
+                &stop,
+            )
+            .unwrap();
+            let mut reply = read_json_frame(&mut reader, &stop).unwrap();
+            if reply["replyTo"] != "urgent" {
+                assert!(
+                    reply["code"] == "DEADLINE_EXCEEDED"
+                        || reply["error"]["code"] == "DEADLINE_EXCEEDED"
+                );
+                reply = read_json_frame(&mut reader, &stop).unwrap();
+            }
+            assert_eq!(reply["replyTo"], "urgent");
+            assert_eq!(reply["result"]["generation"], generation + 1);
+            drop(writer);
+            let until = Instant::now() + Duration::from_secs(1);
+            while !server.is_finished() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(server.is_finished(), "{method} held the connection open");
+            server.join().unwrap().unwrap();
+            release.send(()).unwrap();
+            assert_eq!(desktop.emergency().generation(), generation + 1);
         }
     }
 
