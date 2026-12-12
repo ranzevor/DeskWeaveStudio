@@ -7,7 +7,7 @@ import time
 from deskweave.errors import DeskWeaveError
 from deskweave.process import EngineProcess, PythonLaunch
 from deskweave.process import _wire as wire
-from deskweave.process.control import ControlSession, RemoteFailure, remaining
+from deskweave.process.control import ControlSession, RemoteFailure, acquire_control, remaining
 from deskweave.transport.native import ProcessBinding, connect
 from deskweave.transport.native._common import (
     Budget,
@@ -128,7 +128,7 @@ class HostSession(Resource):
 
     def register_host(self, peer, policy, *, lifetime, manager=False, timeout=30.0, cancel=None):
         budget = Budget(timeout, cancel)
-        budget.acquire(self.control._lock)
+        acquire_control(self.control, budget)
         begun = False
         try:
             peer.check(budget.check_time)
@@ -188,6 +188,12 @@ class HostSession(Resource):
         from .emergency import bind_kde_window
 
         return bind_kde_window(self, timeout, cancel)
+
+    def bind_macos_emergency_window(self, *, timeout=10, cancel=None):
+        """Bind the authorized host's foreground AppKit window on its main thread."""
+        from .emergency import bind_macos_window
+
+        return bind_macos_window(self, timeout, cancel)
 
     def diagnostics(self, *, timeout=30.0):
         return self.control._call("host.diagnostics", {}, timeout=timeout)["text"]

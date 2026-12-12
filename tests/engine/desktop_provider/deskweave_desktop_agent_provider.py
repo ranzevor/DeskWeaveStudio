@@ -1,4 +1,4 @@
-"""Installation component for isolated Windows and KDE Agent integration tests."""
+"""Installation component for isolated window-host Agent integration tests."""
 
 from __future__ import annotations
 
@@ -46,16 +46,29 @@ class Signature:
 def configure_desktop_agent(local, workspace):
     image = _BUILD / ("deskweave-agent" + _SUFFIX)
     schema = _ROOT / "contracts/agent.schema.json"
+    requirement = None
+    if sys.platform == "darwin":
+        signed = subprocess.run(
+            ["/usr/bin/codesign", "-d", "-r-", str(image)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        requirement = (signed.stdout + signed.stderr).split("designated => ", 1)[1].splitlines()[0]
     installation = Installation(
         InstalledFile(image, digest_file(image)[0]),
         (InstalledFile(schema, digest_file(schema)[0]),),
+        requirement,
     )
     root = workspace.path.parent
     runtime = root / "agent-runtime"
     scope = hashlib.sha256(os.fsencode(runtime)).hexdigest()
     popen = subprocess.Popen
     mode = "--test-emergency-desktop"
-    if sys.platform == "linux":
+    if sys.platform == "darwin":
+        mode = "--test-native-emergency-hotkey"
+    elif sys.platform == "linux":
         if (
             os.environ.get("XDG_RUNTIME_DIR") != str(root / "wayland")
             or os.environ.get("WAYLAND_DISPLAY") != "wayland-0"
@@ -66,7 +79,7 @@ def configure_desktop_agent(local, workspace):
 
     def sign_local(claim, budget):
         signature = Signature(claim, budget)
-        if sys.platform == "linux":
+        if sys.platform in {"darwin", "linux"}:
             data = loads(claim)
             # The host checks the signed origin without receiving a nonce, grant or signature.
             observation = {

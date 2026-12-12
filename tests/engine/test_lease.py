@@ -1314,18 +1314,8 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             yield display, engine, session, client, claims
 
     @contextmanager
-    def _independent_kde_host(self):
-        from tests.engine.wayland_hotkey_fixture import kwin_portal
-
-        # Start the independent Engine first. Only its authorized provider may launch the
-        # fixture Agent. The test process observes that Agent through a second connection.
-        with (
-            kwin_portal(
-                self.root, via_wrapper=True, rearm_stage=_ROOT / "target/kwin-rearm-stage"
-            ) as display,
-            socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as signed,
-            ExitStack() as resources,
-        ):
+    def _signed_window_claims(self):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as signed:
             signed.bind(str(self.root / "signed-rearm"))
             signed.setblocking(False)
 
@@ -1337,6 +1327,21 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                     except BlockingIOError:
                         return claims
 
+            yield read_claims
+
+    @contextmanager
+    def _independent_kde_host(self):
+        from tests.engine.wayland_hotkey_fixture import kwin_portal
+
+        # Start the independent Engine first. Only its authorized provider may launch the
+        # fixture Agent. The test process observes that Agent through a second connection.
+        with (
+            kwin_portal(
+                self.root, via_wrapper=True, rearm_stage=_ROOT / "target/kwin-rearm-stage"
+            ) as display,
+            self._signed_window_claims() as read_claims,
+            ExitStack() as resources,
+        ):
             host, _, _ = self._open_emergency_host(resources, kde_emergency_window=True)
             observer = resources.enter_context(
                 agent.AgentProcess(
@@ -2873,16 +2878,39 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             require_foreground()
         self.assertEqual(process.wait(timeout=5), 0)
 
-    def _macos_rearm_fixture(self):
+    def _independent_macos_host(self):
+        from deskweave.coordination.emergency import read_window_status
+        from deskweave.process import _wire as wire
+
+        read_claims = self.stack.enter_context(self._signed_window_claims())
+        host, _, _ = self._open_emergency_host(self.stack, macos_emergency_window=True)
+        # The provider uses the resolved workspace path, including /private/var on macOS.
+        scope = hashlib.sha256(os.fsencode(self.runtime.resolve(strict=True))).hexdigest()
+        self.stack.enter_context(patch.object(agent, "_scope", return_value=scope))
+        observer = self.stack.enter_context(
+            agent.AgentProcess(
+                self.local,
+                self.agent_installation,
+                self.authority,
+                workspace_id="macos-host-observer",
+            )
+        )
+        self.assertFalse(observer.created)
+        self.assertNotIn(observer.pid, (os.getpid(), host.peer.process_id))
+        status = read_window_status(host, observer.epoch, 10, None)
+        self.assertEqual(status["status"], observer.emergency_status())
+        credential = wire.credential(host.control._call("host.client", {}))
+        source = {
+            "clientId": credential.client_id,
+            "workspaceId": host.workspace,
+            "sessionId": status["binding"]["agentSession"],
+        }
+        self.assertNotEqual(source["sessionId"], observer.session)
+        return host.bind_macos_emergency_window, observer, read_claims, source
+
+    def _embedded_macos_host(self):
         from contextlib import closing
-        from types import SimpleNamespace
 
-        from tests.engine.macos_rearm_fixture import foreground_windows
-
-        automatic = os.environ["DESKWEAVE_MACOS_REARM_TEST"] == "ci"
-        if automatic:
-            self.assertEqual(os.environ.get("RUNNER_ENVIRONMENT"), "github-hosted")
-        self._require_macos_hotkey_session()
         claims = []
 
         def sign_local(claim, budget):
@@ -2895,14 +2923,33 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         engine = self.stack.enter_context(
             closing(Engine(Workspace(self.root / "macos-host", create=True)))
         )
-        windows = self.stack.enter_context(foreground_windows())
         with _agent_fixture_mode(self.agent_installation, "--test-native-emergency-hotkey"):
             client = engine.start_desktop_agent(
                 self.local, self.agent_installation, authority, idle_grace=0.1
             )
+        session = engine.open_session("macos-rearm-test", set(), local=True)
+        source = {
+            "clientId": session.client_id,
+            "workspaceId": engine.workspace.id,
+            "sessionId": client.session,
+        }
+        return lambda: engine.bind_macos_emergency_window(session), client, lambda: claims, source
+
+    def _macos_rearm_fixture(self, *, independent=False):
+        from types import SimpleNamespace
+
+        from tests.engine.macos_rearm_fixture import foreground_windows
+
+        automatic = os.environ["DESKWEAVE_MACOS_REARM_TEST"] == "ci"
+        if automatic:
+            self.assertEqual(os.environ.get("RUNNER_ENVIRONMENT"), "github-hosted")
+        self._require_macos_hotkey_session()
+        windows = self.stack.enter_context(foreground_windows())
+        bind, client, read_claims, source = (
+            self._independent_macos_host() if independent else self._embedded_macos_host()
+        )
         self.assertNotEqual(client.pid, os.getpid())
         self._hotkey_ready(client, "macos-quartz")
-        session = engine.open_session("macos-rearm-test", set(), local=True)
         armed = client.emergency_status()
         segment = "before-macos-rearm"
         lease = self._hotkey_lease(client, segment_id=segment)
@@ -2910,10 +2957,11 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         locked = self._assert_emergency_lease(client, lease, armed["generation"])
         self.assertFalse(locked["requiresManualTakeover"])
         return SimpleNamespace(
-            engine=engine,
-            session=session,
+            bind=bind,
+            source=source,
+            independent=independent,
             client=client,
-            claims=claims,
+            read_claims=read_claims,
             locked=locked,
             lease=lease,
             segment=segment,
@@ -2923,13 +2971,18 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
 
     @unittest.skipUnless(_MACOS_REARM_TEST, "此回归需要独立的 AppKit 宿主与专用 macOS 测试会话。")
     def test_macos_native_rearm_rejects_stale_generation_and_queued_window_switch(self):
+        self._assert_macos_window_switch(self._macos_rearm_fixture())
+
+    @unittest.skipUnless(_MACOS_REARM_TEST, "此回归需要独立的 AppKit 宿主与专用 macOS 测试会话。")
+    def test_independent_macos_host_rejects_stale_generation_and_queued_window_switch(self):
+        self._assert_macos_window_switch(self._macos_rearm_fixture(independent=True))
+
+    def _assert_macos_window_switch(self, fixture):
         from deskweave.engine import _macos_emergency as mac
 
-        fixture = self._macos_rearm_fixture()
-        engine, session = fixture.engine, fixture.session
         generation = fixture.locked["generation"]
         _owner, switch_and_return, queue_switch_click = fixture.windows
-        with engine.bind_macos_emergency_window(session) as window:
+        with fixture.bind() as window:
             with patch.object(mac, "_context") as create:
                 with self.assertRaises(DeskWeaveError) as stale:
                     window.confirm_rearm(generation - 1)
@@ -2940,22 +2993,28 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                 self.assertEqual(focus.exception.code, "RESOURCE_DENIED")
                 create.assert_not_called()
 
-        with engine.bind_macos_emergency_window(session) as window:
+        with fixture.bind() as window:
             view = queue_switch_click()
             with patch.object(mac, "_context", side_effect=AssertionError("失焦后不应提示认证")):
                 with self.assertRaises(DeskWeaveError) as focus:
                     window.confirm_rearm(generation)
             self.assertTrue(view.clicked)
             self.assertEqual(focus.exception.code, "RESOURCE_DENIED")
-        self.assertEqual(fixture.claims, [])
+        self.assertEqual(fixture.read_claims(), [])
         self.assertEqual(fixture.client.emergency_status(), fixture.locked)
 
     @unittest.skipUnless(_MACOS_REARM_TEST, "此回归需要独立的 AppKit 宿主与专用 macOS 测试会话。")
     def test_macos_native_rearm_rejects_unattended_authentication(self):
+        self._assert_macos_unattended_authentication(self._macos_rearm_fixture())
+
+    @unittest.skipUnless(_MACOS_REARM_TEST, "此回归需要独立的 AppKit 宿主与专用 macOS 测试会话。")
+    def test_independent_macos_host_rejects_unattended_authentication(self):
+        self._assert_macos_unattended_authentication(self._macos_rearm_fixture(independent=True))
+
+    def _assert_macos_unattended_authentication(self, fixture):
         from deskweave.engine import _macos_emergency as mac
 
-        fixture = self._macos_rearm_fixture()
-        with fixture.engine.bind_macos_emergency_window(fixture.session) as window:
+        with fixture.bind() as window:
             context = mac._context(window._native.authentication)
             context.setInteractionNotAllowed_(True)
             probe = Mock(wraps=context)
@@ -2969,18 +3028,23 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                     self.fail("禁止交互时不能解除急停。")
             probe.evaluatePolicy_localizedReason_reply_.assert_called_once()
             probe.invalidate.assert_called_once_with()
-        self.assertEqual(fixture.claims, [])
+        self.assertEqual(fixture.read_claims(), [])
         self.assertEqual(fixture.client.emergency_status(), fixture.locked)
 
     @unittest.skipUnless(_MACOS_REARM_TEST, "此回归需要独立的 AppKit 宿主与专用 macOS 测试会话。")
     def test_macos_native_rearm_requires_active_window_and_current_authentication(self):
+        self._assert_macos_current_authentication(self._macos_rearm_fixture())
+
+    @unittest.skipUnless(_MACOS_REARM_TEST, "此回归需要独立的 AppKit 宿主与专用 macOS 测试会话。")
+    def test_independent_macos_host_requires_active_window_and_current_authentication(self):
+        self._assert_macos_current_authentication(self._macos_rearm_fixture(independent=True))
+
+    def _assert_macos_current_authentication(self, fixture):
         from contextlib import nullcontext
 
         from deskweave.engine import _macos_emergency as mac
 
-        fixture = self._macos_rearm_fixture()
-        engine, session, client = fixture.engine, fixture.session, fixture.client
-        claims, automatic, locked = fixture.claims, fixture.automatic, fixture.locked
+        client, automatic, locked = fixture.client, fixture.automatic, fixture.locked
         owner, _, _ = fixture.windows
         segment = fixture.segment
         old_id, old_generation, target, operation = fixture.lease
@@ -2990,7 +3054,10 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         receipt = client.segment_status(segment, payload_hash)
         self.assertEqual(receipt["state"], "sent")
         owner.setTitle_(f"DeskWeaveStudio · 确认解除第 {generation} 代急停")
-        with engine.bind_macos_emergency_window(session) as window:
+        with fixture.bind() as window:
+            if fixture.independent:
+                self.assertEqual(window.agent_epoch, client.epoch)
+                self.assertEqual(window.status(), locked)
             confirmation = nullcontext()
             if automatic:
                 # Only replace the affirmative LocalAuthentication reply in CI.
@@ -3008,13 +3075,14 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             if automatic:
                 context.evaluatePolicy_localizedReason_reply_.assert_called_once()
                 context.invalidate.assert_called_once_with()
+            if fixture.independent:
+                self.assertEqual(window.status(), client.emergency_status())
             origin = {
                 "windowId": window._native.window_id,
-                "clientId": session.client_id,
-                "workspaceId": engine.workspace.id,
-                "sessionId": client.session,
+                **fixture.source,
                 "agentEpoch": client.epoch,
             }
+        claims = fixture.read_claims()
         self.assertEqual(result, {"state": "armed", "generation": generation + 1})
         self.assertEqual(
             client.emergency_status(),
