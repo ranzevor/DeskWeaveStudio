@@ -666,7 +666,6 @@ impl Drop for ProbeSlotGuard {
 }
 
 struct ProbeFinishGuard {
-    slot: Option<ProbeSlotGuard>,
     completed: bool,
     failed: Arc<AtomicBool>,
     wait_cv: Arc<Condvar>,
@@ -677,7 +676,6 @@ impl Drop for ProbeFinishGuard {
         if !self.completed {
             self.failed.store(true, Ordering::Release);
         }
-        drop(self.slot.take());
         self.wait_cv.notify_all();
     }
 }
@@ -891,12 +889,16 @@ impl ProbeExecutor {
         let w_probe = worker_probe;
         let job: ProbeJob = Box::new(move || {
             let mut finish = ProbeFinishGuard {
-                slot: Some(slot),
                 completed: false,
                 failed: w_failed,
                 wait_cv: Arc::clone(&w_cv),
             };
-            let value = f(desktop.as_ref(), &w_probe);
+            // The caller can poll the result without waiting for notification.
+            // Release capacity before publishing either a value or an unwind.
+            let value = {
+                let _slot = slot;
+                f(desktop.as_ref(), &w_probe)
+            };
             *r_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
@@ -9602,6 +9604,94 @@ mod tests {
         }
     }
 
+    fn fake_desktop() -> Arc<FakeDesktopSession> {
+        let topo_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/platform/macos-topology.json");
+        let topology: DisplayTopology =
+            serde_json::from_slice(&fs::read(topo_path).unwrap()).unwrap();
+        let caps = CapabilitySnapshot {
+            os: PlatformOs::Macos,
+            arch: PlatformArch::Arm64,
+            backend: BackendKind::MacosQuartz,
+            backend_version: "0.1.0".to_owned(),
+            generation: 1,
+            topology_version: Some(topology.version()),
+            topology_coverage: TopologyCoverage::All,
+            trajectory_versions: vec![TrajectoryVersion::V1_0, TrajectoryVersion::V1_1],
+            features: FeatureSet::all(FeatureStatus::available()),
+        };
+        Arc::new(FakeDesktopSession::new(caps, Ok(topology)))
+    }
+
+    fn assert_probe_publication_order(panic_in_probe: bool) {
+        use std::sync::mpsc;
+
+        let executor = ProbeExecutor::with_limit(1);
+        let desktop = fake_desktop();
+        let bound = Duration::from_secs(5);
+        let (step_tx, step_rx) = mpsc::channel();
+        let (proceed, gate) = mpsc::channel();
+        let (returned, response) = mpsc::channel();
+
+        // Hold the pool mutex across the end of the probe. The caller polls
+        // independently of notification, but must not observe completion yet.
+        let outcome = std::thread::scope(|scope| {
+            let executor = &executor;
+            let target = desktop.clone();
+            scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(1);
+                let probe = ProbeDeadline::new(Some(deadline), None);
+                let result = executor.run(target, probe, move |_, budget| {
+                    step_tx.send(budget.check()).unwrap();
+                    gate.recv_timeout(bound).unwrap();
+                    step_tx.send(budget.check()).unwrap();
+                    assert!(!panic_in_probe, "synthetic probe panic");
+                });
+                returned.send(result).unwrap();
+            });
+            step_rx.recv_timeout(bound).unwrap().unwrap();
+            let state = executor.pool.0.lock().unwrap();
+            assert_eq!(state.busy_workers, 1);
+            proceed.send(()).unwrap();
+            step_rx.recv_timeout(bound).unwrap().unwrap();
+            let outcome = response.recv_timeout(bound);
+            drop(state);
+            outcome.unwrap()
+        });
+        assert_eq!(outcome.unwrap_err().code, "DEADLINE_EXCEEDED");
+
+        // The timed-out caller did not own the slot. Let the worker return it,
+        // then verify that a fresh result leaves capacity immediately reusable.
+        let (lock, changed) = &*executor.pool;
+        let (state, _) = changed
+            .wait_timeout_while(lock.lock().unwrap(), bound, |state| state.busy_workers != 0)
+            .unwrap();
+        assert_eq!(state.busy_workers, 0);
+        drop(state);
+        let next = ProbeDeadline::new(Some(Instant::now() + bound), None);
+        let result = executor.run(desktop, next, move |_, _| {
+            assert!(!panic_in_probe, "synthetic probe panic");
+            42
+        });
+        if panic_in_probe {
+            assert_eq!(result.unwrap_err().code, "INTERNAL_ERROR");
+        } else {
+            assert_eq!(result.unwrap(), 42);
+        }
+        assert_eq!(executor.busy_workers(), 0);
+        let _next_slot = executor.reserve_slot().unwrap();
+    }
+
+    #[test]
+    fn probe_slot_is_released_before_publishing_success() {
+        assert_probe_publication_order(false);
+    }
+
+    #[test]
+    fn probe_slot_is_released_before_publishing_worker_failure() {
+        assert_probe_publication_order(true);
+    }
+
     fn setup_synthetic_segment_run(
         session_id: &str,
         workspace_id: &str,
@@ -9618,22 +9708,7 @@ mod tests {
         (String, String),
         SegmentRun,
     ) {
-        let topo_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../examples/platform/macos-topology.json");
-        let topology: DisplayTopology =
-            serde_json::from_slice(&fs::read(topo_path).unwrap()).unwrap();
-        let caps = CapabilitySnapshot {
-            os: PlatformOs::Macos,
-            arch: PlatformArch::Arm64,
-            backend: BackendKind::MacosQuartz,
-            backend_version: "0.1.0".to_owned(),
-            generation: 1,
-            topology_version: Some(topology.version()),
-            topology_coverage: TopologyCoverage::All,
-            trajectory_versions: vec![TrajectoryVersion::V1_0, TrajectoryVersion::V1_1],
-            features: FeatureSet::all(FeatureStatus::available()),
-        };
-        let fake = Arc::new(FakeDesktopSession::new(caps, Ok(topology)));
+        let fake = fake_desktop();
         fake.register_grant(
             "grant-a",
             TargetDescriptor {

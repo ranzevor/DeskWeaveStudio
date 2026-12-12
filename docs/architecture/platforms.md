@@ -27,6 +27,8 @@ Rust 的 platform-api 定义 DesktopSession、CapabilitySnapshot、DisplayTopolo
 
 [平台契约](../../contracts/platform.schema.json)定义 desktop.capabilities 的 Agent 结果。Engine 通过 system.capabilities.desktop 提供当前能力摘要，包含系统、CPU 架构、后端、后端版本、能力代次、拓扑版本、显示覆盖范围和轨迹格式版本。没有启动原生后端时不构造 available；已登记但未实现的后端返回 unimplemented。
 
+Agent 在线程池执行原生探测时，先归还本次探测占用的并发名额，再向调用方返回结果或报告工作线程异常。调用方因超时或取消先行返回时，名额仍由正在执行的探测持有，直到该次探测结束。
+
 能力字段是固定的十二项：显示屏/窗口采集，物理位置/相对量/键盘/全部显示屏录制，绝对/相对/键盘/Unicode 输入，全局控制快捷键和目标激活。每项具有 state、reason、nextAction。state 区分 available、permissionRequired、denied、unsupported、unimplemented、sessionUnavailable；原因和操作对应具体能力。读取能力不自动触发系统授权弹窗。
 
 录制开始、运行准备、实际发送和恢复分别核对当前代次。权限撤销、Portal 关闭、合成器重启、桌面切换、输入设备消失或拓扑变化使相关能力失效，停止接收或发送并进入既有中断/释放流程。访问具体窗口或显示屏还需验证对应目标令牌。
