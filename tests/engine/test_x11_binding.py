@@ -307,26 +307,50 @@ class X11HostTests(unittest.TestCase):
             display._event(struct.pack("<BxxxIB23x", 15, 25, 1))
 
     def test_only_the_expected_modal_child_focus_transition_is_accepted(self):
-        display = object.__new__(x11.Display)
-        display.xid, display.prompt = 14, 25
-        display._child_focus = False
-        display._entering_prompt = True
-        for kind, detail, xid, mode in (
-            (10, 0, 14, 0),
-            (10, 2, 14, 1),
-            (10, 2, 99, 0),
-            (9, 0, 25, 0),
-        ):
+        def event(kind, detail, window, mode=0, sequence=17):
+            return struct.pack("<BBHIB23x", kind, detail, sequence, window, mode)
+
+        pointer = event(10, 5, 25)
+        parent = event(10, 2, 14)
+        child = event(9, 0, 25)
+        for inside in (False, True):
+            display = object.__new__(x11.Display)
+            display.xid, display.prompt = 14, 25
+            display._focus_sequence = 17
+            display._child_focus = display._entering_prompt = display._pointer_out = False
             with self.assertRaises(DeskWeaveError):
-                display._event(struct.pack("<BBxxIB23x", kind, detail, xid, mode))
-        display._event(struct.pack("<BBxxIB23x", 10, 2, 14, 0))
-        display._event(struct.pack("<BBxxIB23x", 9, 0, 25, 0))
-        self.assertTrue(display._child_focus)
-        self.assertFalse(display._entering_prompt)
-        display._event(bytes([2]) + bytes(31))
-        self.assertTrue(display._cancelled)
-        with self.assertRaises(DeskWeaveError):
-            display._event(struct.pack("<BBxxIB23x", 10, 2, 14, 0))
+                display._event(pointer)
+            display._entering_prompt = True
+            for invalid in (
+                event(10, 0, 14),
+                event(10, 2, 14, mode=1),
+                event(10, 2, 99),
+                event(10, 2, 14, sequence=16),
+                event(10, 5, 14),
+                event(10, 5, 25, mode=1),
+                event(10, 5, 25, sequence=18),
+                event(10 | 128, 5, 25),
+                child,
+            ):
+                with self.subTest(inside=inside, event=invalid), self.assertRaises(DeskWeaveError):
+                    display._event(invalid)
+            if inside:
+                display._event(pointer)
+                with self.assertRaises(DeskWeaveError):
+                    display._event(pointer)
+            display._event(parent)
+            for invalid in (pointer, parent, event(9, 0, 25, sequence=18), event(9 | 128, 0, 25)):
+                with self.assertRaises(DeskWeaveError):
+                    display._event(invalid)
+            display._event(child)
+            self.assertEqual(display._pointer_out, inside)
+            self.assertTrue(display._child_focus)
+            self.assertFalse(display._entering_prompt)
+            display._event(bytes([2]) + bytes(31))
+            self.assertTrue(display._cancelled)
+            for invalid in (pointer, parent, child):
+                with self.assertRaises(DeskWeaveError):
+                    display._event(invalid)
 
     def test_cancel_drains_the_current_reply_then_waits_out_key_repeat_and_held_clicks(self):
         display = object.__new__(x11.Display)

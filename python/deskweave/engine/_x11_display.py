@@ -97,6 +97,7 @@ class Display:
         self.prompt = None
         self._visible = False
         self._entering_prompt = False
+        self._pointer_out = False
         self._child_focus = False
         self._cancelled = False
         self._finishing = False
@@ -308,10 +309,23 @@ class Display:
             else:
                 self._buttons.discard(packet[1])
             return
-        if self._entering_prompt and packet[8] == 0:
-            # Only accept the single transition from the original window to its
-            # modal child (NotifyInferior, then NotifyAncestor). Never grab keys.
+        if (
+            self._entering_prompt
+            and packet[8] == 0
+            and unpack_from("<H", packet, 2)[0] == self._focus_sequence
+        ):
+            # With the pointer over the new child, Xorg first removes its
+            # pointer focus. NotifyInferior and NotifyAncestor remain mandatory.
             window = unpack_from("<I", packet, 4)[0]
+            if (
+                kind == 10
+                and packet[1] == 5
+                and window == self.prompt
+                and not self._child_focus
+                and not self._pointer_out
+            ):
+                self._pointer_out = True
+                return
             if kind == 10 and packet[1] == 2 and window == self.xid and not self._child_focus:
                 self._child_focus = True
                 return
@@ -469,8 +483,9 @@ class Display:
         self.idle(budget)
         # RevertToParent restores the original client when the prompt is destroyed,
         # without stealing focus back if another window has already taken it.
-        self._entering_prompt = True
         self._request(budget, 42, 2, pack("<II", self.prompt, 0))
+        self._focus_sequence = self._sequence
+        self._entering_prompt = True
         self._focus(budget)
         self.idle(budget)
 

@@ -686,6 +686,10 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             ):
                 with self.subTest(action=action), server.connect() as other:
                     xid = front.focus_window(width=600, height=380)
+                    if action == "escape":
+                        front.move(32, 32)
+                    else:
+                        front.move(390, 240)
                     front.watch_input(xid)
                     # The fake X11 click lands inside the affirmative button. The separate
                     # mouse stays on cancel, even if its button edges coincide with XTEST.
@@ -706,6 +710,9 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                     ):
                         window.confirm_rearm(generation)
                     self.assertEqual(error.exception.code, reason)
+                    self.assertNotIn(inject, mouse.frames)
+                    self.assertTrue(window._native._child_focus)
+                    self.assertFalse(window._native._entering_prompt)
                     if action == "focus":
                         self.assertNotEqual(front.focused_window(), xid)
                     self.assertEqual(front.take_input(xid), [])

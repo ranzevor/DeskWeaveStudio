@@ -236,9 +236,13 @@ class X11Client:
             lib.XCompositeUnredirectWindow(self.connection, xid, 1)
             self.x11.XSync(self.connection, False)
 
-    def click(self, x, y):
+    def move(self, x, y):
         if not self.xtest.XTestFakeMotionEvent(self.connection, 0, x, y, 0):
             raise AssertionError("XTEST could not move the pointer on the private display")
+        self.x11.XSync(self.connection, False)
+
+    def click(self, x, y):
+        self.move(x, y)
         with self.hold_button(1):
             pass
 
