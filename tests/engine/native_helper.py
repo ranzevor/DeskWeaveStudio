@@ -5,10 +5,11 @@ from __future__ import annotations
 import base64
 import json
 import os
+import sqlite3
 import sys
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 from deskweave.adapters.workspace import Workspace
@@ -27,6 +28,46 @@ from deskweave.transport.protocol import ConnectionPolicy
 
 def output(value):
     print(json.dumps(value), flush=True)
+
+
+def wait_sites(threads):
+    """Only report code positions of the requested test threads, never frame data."""
+    frames = sys._current_frames()
+    sites = []
+    for thread in threads:
+        frame = frames.get(thread.ident)
+        stack = []
+        while frame is not None and len(stack) < 6:
+            module = frame.f_globals.get("__name__", "")
+            if module.startswith("deskweave."):
+                stack.append(f"{module}.{frame.f_code.co_name}:{frame.f_lineno}")
+            frame = frame.f_back
+        if stack:
+            sites.append(" <- ".join(stack))
+    return sites
+
+
+def start_progress(workers, workspace):
+    background = [
+        thread
+        for thread in threading.enumerate()
+        if thread.name in {"deskweave-runtime", "deskweave-ipc-expiry"}
+    ]
+    positions = wait_sites([*workers, *background])
+    # The request can commit before its response arrives. Observe only the
+    # synthetic receipt's presence at sampling time, without waiting on the writer.
+    database = workspace.path / "data" / "workspace.db"
+    try:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+            saved = (
+                db.execute(
+                    "SELECT 1 FROM command_receipt WHERE request_id='start' AND method='run.start'"
+                ).fetchone()
+                is not None
+            )
+    except sqlite3.Error:
+        saved = None
+    return {"positions": positions, "receipt": saved}
 
 
 def main():
@@ -91,6 +132,8 @@ def main():
                     worker = threading.Thread(target=serve, args=(channel,))
                     workers.append(worker)
                     worker.start()
+                elif command["action"] == "start-progress":
+                    output(start_progress(workers, engine.workspace))
                 elif command["action"] == "crash":
                     os._exit(0)
                 elif command["action"] == "expire":
