@@ -13,13 +13,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from deskweave.adapters.effect_schema import check_input_schema, initialize_input_schema
+from deskweave.adapters.effect_schema import check_versioned_schema, initialize_versioned_schema
 from deskweave.adapters.receipts import find_receipt, replay_receipt, write_receipt
 from deskweave.adapters.workspace_files import only_engine_locks, publish_new
 from deskweave.errors import DeskWeaveError
 from deskweave.json import digest, dumps, loads
 
-_STORAGE_VERSION = 9
+_STORAGE_VERSION = 10
 
 
 def utc_time(timestamp: float | None = None) -> str:
@@ -207,7 +207,7 @@ class Workspace:
     @staticmethod
     def _initialize_storage(transaction) -> None:
         with transaction as connection:
-            check_input_schema(connection)
+            check_versioned_schema(connection)
             register_workspace_sql(connection)
             statements = [
                 "CREATE TABLE IF NOT EXISTS workflow (id TEXT PRIMARY KEY, name"
@@ -321,7 +321,7 @@ class Workspace:
             from deskweave.adapters.run_leases import initialize_run_leases
 
             initialize_run_leases(connection)
-            initialize_input_schema(connection)
+            initialize_versioned_schema(connection)
             connection.execute(f"PRAGMA user_version={_STORAGE_VERSION}")
 
     @staticmethod
@@ -536,6 +536,20 @@ class Workspace:
                         raise
         finally:
             self._set_lock_wait(connection)
+
+    def require_independent(self, *, allow_budget=False):
+        # A reentrant write would only release a savepoint. External work
+        # must wait for an independent commit, not an outer caller's decision.
+        if not self._mutex.acquire(blocking=False):
+            return
+        try:
+            db = self._connection
+            if db is not None and (
+                db.in_transaction or (not allow_budget and self._progress is not None)
+            ):
+                raise DeskWeaveError("RESOURCE_DENIED", "此操作需要在工作空间事务以外独立执行。")
+        finally:
+            self._mutex.release()
 
     @contextmanager
     def serialized(self):
@@ -784,14 +798,15 @@ class Workspace:
         }
 
     @contextmanager
-    def _backup_gate(self, checkpoint, *, register=False):
+    def _backup_gate(self, checkpoint, *, register=False, publication=None):
         # Never wait for publication while holding the writer mutex. Cancellation
         # callbacks can themselves need the workspace and run outside both locks.
+        second = self._mutex if register else publication
         end = time.monotonic() + 2
         while True:
             checkpoint()
             if self._backup_lock.acquire(blocking=False):
-                if not register or self._mutex.acquire(blocking=False):
+                if second is None or second.acquire(blocking=False):
                     break
                 self._backup_lock.release()
             remaining = end - time.monotonic()
@@ -803,8 +818,8 @@ class Workspace:
                 raise DeskWeaveError("WORKSPACE_CLOSED", "工作空间已关闭。")
             yield
         finally:
-            if register:
-                self._mutex.release()
+            if second is not None:
+                second.release()
             self._backup_lock.release()
 
     @contextmanager

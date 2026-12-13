@@ -1,4 +1,4 @@
-"""Workspace storage for input segments, pause checkpoints and resume decisions."""
+"""Versioned workspace tables for input, pause, resume and backup operations."""
 
 from deskweave.errors import DeskWeaveError
 
@@ -106,9 +106,71 @@ _PAUSE = {
     ),
 }
 
+
+def _uuid4(column):
+    return (
+        f"typeof({column})='text' AND length({column})=32 AND instr({column},char(0))=0 "
+        f"AND {column} NOT GLOB '*[^a-f0-9]*' AND substr({column},13,1)='4' "
+        f"AND substr({column},17,1) IN ('8','9','a','b')"
+    )
+
+
+def _positive(column):
+    return f"typeof({column})='integer' AND {column} BETWEEN 1 AND 9007199254740991"
+
+
+def _timestamp(column):
+    return (
+        f"typeof({column})='text' AND length({column})=20 AND instr({column},char(0))=0 "
+        f"AND strftime('%Y-%m-%dT%H:%M:%SZ',{column},'+0 days') IS {column}"
+    )
+
+
+_OPERATION = {
+    "operation": (
+        "CREATE TABLE operation ("
+        f"id TEXT PRIMARY KEY NOT NULL CHECK({_uuid4('id')}),"
+        "method TEXT NOT NULL CHECK(method='workspace.backup'),"
+        f"workspace_id TEXT NOT NULL CHECK({_identifier('workspace_id')}),"
+        f"owner_client_id TEXT NOT NULL CHECK({_identifier('owner_client_id')}),"
+        f"authorization_ref TEXT NOT NULL CHECK({_identifier('authorization_ref')}),"
+        f"authorization_version INTEGER NOT NULL CHECK({_positive('authorization_version')}),"
+        f"params_hash TEXT NOT NULL CHECK({_hash('params_hash')}),"
+        f"backup_id TEXT NOT NULL UNIQUE CHECK({_uuid4('backup_id')}),"
+        f"output_ref TEXT NOT NULL CHECK({_hash('output_ref')}),"
+        "state TEXT NOT NULL CHECK(state IN "
+        "('queued','running','cancelling','succeeded','failed','cancelled','uncertain')),"
+        f"state_version INTEGER NOT NULL CHECK({_positive('state_version')}),"
+        "effect_stage TEXT NOT NULL CHECK(effect_stage IN "
+        "('queued','copying','publishing','published')),"
+        f"checkpoint_hash TEXT NOT NULL CHECK({_hash('checkpoint_hash')}),"
+        f"result_hash TEXT CHECK(result_hash IS NULL OR ({_hash('result_hash')})),"
+        f"error_hash TEXT CHECK(error_hash IS NULL OR ({_hash('error_hash')})),"
+        "cancel_requested_at TEXT CHECK(cancel_requested_at IS NULL OR "
+        f"({_timestamp('cancel_requested_at')})),"
+        f"created_at TEXT NOT NULL CHECK({_timestamp('created_at')}),"
+        f"finished_at TEXT CHECK(finished_at IS NULL OR ({_timestamp('finished_at')})),"
+        "CHECK((result_hash IS NOT NULL)=(state='succeeded')),"
+        "CHECK((error_hash IS NOT NULL)=(state IN ('failed','cancelled','uncertain'))),"
+        "CHECK((finished_at IS NOT NULL)=(state IN ('succeeded','failed','cancelled'))))"
+    ),
+    "operation_state": "CREATE INDEX operation_state ON operation(state,id)",
+    "object_event": (
+        "CREATE TABLE object_event ("
+        "scope TEXT NOT NULL CHECK(scope='operation'),"
+        "object_id TEXT NOT NULL REFERENCES operation(id),"
+        f"seq INTEGER NOT NULL CHECK({_positive('seq')}),"
+        "kind TEXT NOT NULL CHECK(kind='operation.state.changed'),"
+        f"payload_hash TEXT NOT NULL CHECK({_hash('payload_hash')}),"
+        f"occurred_at TEXT NOT NULL CHECK({_timestamp('occurred_at')}),"
+        "PRIMARY KEY(scope,object_id,seq))"
+    ),
+}
+
 _FORMATS = (
     (8, _SCHEMA, {"effect_intent": ["u"], "run_effect_version": ["c", "pk"]}, "输入段"),
     (9, _PAUSE, {"pause_record": ["c", "pk"], "resume_plan": ["pk"]}, "暂停与继续"),
+    (10, _OPERATION, {"operation": ["pk", "u"], "object_event": ["pk"]}, "作业与事件"),
 )
 
 
@@ -135,7 +197,7 @@ def _validate(connection, schema, tables, label, objects):
             raise DeskWeaveError("STORAGE_CORRUPT", f"工作空间的{label}唯一约束不符。")
 
 
-def check_input_schema(connection):
+def check_versioned_schema(connection):
     # Check names before dropping any old query tables, indexes or triggers.
     version = connection.execute("PRAGMA user_version").fetchone()[0]
     for since, schema, tables, label in _FORMATS:
@@ -146,7 +208,7 @@ def check_input_schema(connection):
             raise DeskWeaveError("STORAGE_CORRUPT", f"旧版工作空间中已有同名的{label}对象。")
 
 
-def initialize_input_schema(connection):
+def initialize_versioned_schema(connection):
     version = connection.execute("PRAGMA user_version").fetchone()[0]
     for since, schema, tables, label in _FORMATS:
         if version < since:

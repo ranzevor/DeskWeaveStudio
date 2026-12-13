@@ -259,7 +259,23 @@ DESKWEAVE_MACOS_HOTKEY_TEST=manual DESKWEAVE_AGENT_TEST_REQUIRED=1 \
 
 ## 工作空间备份与恢复
 
-存储层内部入口位于 `deskweave.adapters.backup`。调用方传入已选定的本地目录。目标的父目录须存在，目标自身须尚未创建，且不能位于来源目录内。两个入口都不注册公开方法或创建外部作业。
+### 启动和查询备份作业
+
+对已打开的工作空间，本地宿主先选择一个不存在的目标目录。父目录必须存在，目标不能位于源工作空间内。嵌入宿主在具有 `workspace.manage` 权限的本地会话上调用 `engine.grant_backup_output(session, destination, lifetime=300)`，`destination` 为绝对路径。独立进程使用[备份目录授权与结果核定](workspace-coordination.md#备份目录授权与结果核定)。目录授权只在原会话可用，期限以秒计，作业复制期间仍须有效。
+
+作业准入、取消和结果核定都需要独立提交。嵌入宿主应在工作空间事务外调用这些接口。
+
+嵌入宿主通过 `engine.revoke_client(client_id)` 通知 Engine 撤权。`Engine.open_session` 的 `revalidate` 回调在复制期间、等待发布锁时和进入最终提交前检查授权。持锁核对文件期间不会回调宿主，此时仅改变回调的内部条件无法通知 Engine。发布清单前仍检查目录授权期限、显式撤权和关闭信号。
+
+业务连接以 `{"outputGrant": grant}` 调用 `workspace.backup`，得到 `operationId` 后，用 `operation.get` 查询或 `operation.cancel` 请求取消。两个方法的参数都是 `{"operationId": operation_id}`。同一工作空间的备份逐项执行，最多保留 16 个待处理或正在收尾的作业。每个 Engine 最多同时保留 128 个未使用的目录选择。超过上限返回 `LIMIT_EXCEEDED`。准入失败时没有派发复制，已受理的作业和请求回执不会因业务连接断开而删除。
+
+重连后先以原身份查询 `request.status`。已受理的备份和取消各自保留第一次应答。作业成功后在 `operation.get` 的 `result` 中取得清单摘要、备份编号、对象数和总字节数。收到 `cancelling` 后继续查询至收尾完成。发布已经完成时，取消返回原成功结果。
+
+异常退出时，尚未进入清单发布阶段的作业按 `PROCESS_INTERRUPTED` 结束。已接受的取消完成收尾。无法判断清单是否发布时，作业保持 `uncertain`。原授权仍有效时，嵌入宿主可通过 `engine.verify_backup_output(session, operation_id, destination)` 在原位置只读核对备份。核对成功返回更新后的作业快照，位置或内容不符时保留未核定状态。授权、还原和回执的关系见[工作空间备份作业](../design/persistence-transactions.md#工作空间备份作业)。
+
+### 使用存储接口恢复到新目录
+
+存储层内部入口位于 `deskweave.adapters.backup`。调用方传入已选定的本地目录。直接调用这两个函数不创建服务作业。恢复目前通过存储接口执行。
 
 ```python
 from deskweave.adapters.backup import backup_workspace, restore_workspace
@@ -274,13 +290,13 @@ restored = restore_workspace(
 
 备份需要 Python 的 [SQLite 序列化接口](https://docs.python.org/3.12/library/sqlite3.html#sqlite3.Connection.serialize)。页数乘以页大小超过 [SQLite 单次分配上限](https://www.sqlite.org/compile.html#max_allocation_size) 2,147,483,391 字节时返回 `LIMIT_EXCEEDED`。峰值内存随数据库快照大小线性增长，序列化时 SQLite 的连续缓冲区和 Python 字节串可能同时占用内存。临时库也可能使用磁盘空间。运行库不支持序列化或分配内存失败时返回 `STORAGE_ERROR`。独立存放的资产和文档按摘要分块复制，不计入数据库序列化上限。
 
-`restore_workspace` 支持格式 8 和 9 的完整备份。恢复到新目录时保留原数据库版本，成功时 `opened` 为 `false`，注册位置和现有连接不变。首次显式打开格式 8 的恢复副本时，Engine 将它升级到格式 9。两个结果中的 `manifestResource` 都相对于所选备份目录，指向同一份 `manifest.json`。提供 `expected_manifest_sha256` 可将恢复绑定到指定清单。省略时仍逐项核对[完整备份格式](../design/storage.md#完整备份格式)及内容一致性。
+`restore_workspace` 支持格式 8、9、10 的完整备份。恢复到新目录时保留原数据库版本，成功时 `opened` 为 `false`，注册位置和现有连接不变。首次显式打开格式 8、9 的恢复副本时，Engine 将它升级到格式 10。两个结果中的 `manifestResource` 都相对于所选备份目录，指向同一份 `manifest.json`。提供 `expected_manifest_sha256` 可将恢复绑定到指定清单。省略时仍逐项核对[完整备份格式](../design/storage.md#完整备份格式)及内容一致性。
 
 两个入口都可传入无参 `checkpoint`，在等待工作空间、复制、校验和目录同步期间检查取消或期限。SQLite 单次序列化在调用前后检查取消。回调抛出 `DeskWeaveError("CANCELLED", ...)` 时中止。完成标记暂存并刷新后再检查一次取消，随后重新核对目录和已校验文件，独占发布备份清单或恢复目录的 `workspace.json`。
 
 提交前失败或取消时保留未完成目录，重试另选新目录。标记重命名后若目录同步、身份核验或收尾失败，可能已经存在完整结果。收到 `STORAGE_ERROR` 且 `retry=afterQuery` 时先核对原目标目录、完成标记和内容完整性，再决定是否需要重新执行。
 
-在临时合成工作空间运行 `uv run --frozen python -m unittest tests.engine.test_workspace_backup tests.engine.test_workspace_backup_failures tests.engine.test_pause_backup -q`，覆盖并发保存、历史版本、恢复后编辑、引用缺失、版本不兼容、目录替换和取消。
+在临时合成工作空间运行 `uv run --frozen python -m unittest tests.engine.test_workspace_backup tests.engine.test_workspace_backup_failures tests.engine.test_pause_backup tests.engine.test_operation_migration tests.engine.test_backup_jobs tests.engine.test_backup_job_recovery tests.engine.test_backup_host -q`，覆盖并发保存、历史版本、恢复后编辑、引用缺失、格式升级、目录替换、取消、回执丢失和进程中断。
 
 ## 测试时钟
 
@@ -300,7 +316,9 @@ restored = restore_workspace(
 | workspace.open | [启动器连接](workspace-coordination.md#本地目录授权与工作空间打开)兑换一次性目录授权，返回工作空间身份、描述文件格式与业务权限 |
 | workspace.catalog | 流程、资产与运行目录的名称、状态筛选，以及排序和分页 |
 | query.read / query.close | 诊断、运行准备需求、运行帧与副作用集合筛选、稳定序号、总数、快照和释放 |
-| request.status | 按当前权限查询本客户端的工作空间打开、保存或运行请求 |
+| workspace.backup | 用原会话的一次性目录授权登记备份作业，返回作业编号 |
+| operation.get / operation.cancel | 以原客户端及授权版本查询备份作业或请求取消 |
+| request.status | 按当前权限查询本客户端的工作空间打开、备份、取消、保存或运行请求 |
 | content.begin / content.write / content.seal | 预留容量、顺序分块上传、校验编码与摘要、按用途封存 JSON |
 | content.discard | 按 uploadId 或 resourceId 释放当前会话的临时内容；参数互斥、重复释放幂等 |
 | asset.read | 固定资产版本的范围读取，返回带摘要和期限的私有资源 |
@@ -343,7 +361,7 @@ restored = restore_workspace(
 
 表达式预览的完整参数和结果各限 256KiB，目录、版本和诊断查询的完整结果也限 256KiB。预算从方法 Schema 的 `x-maxUtf8Bytes` 读取，保留 `$ref` 同层注解。分页在达到字节上限前结束本页，游标从最后返回项之后继续；单项放不入页面时返回 `QUERY_ITEM_TOO_LARGE`。实际游标位置合计最多一百万条。
 
-工作空间数据库使用格式 9。打开格式 1～8 时，Engine 在独占工作空间的同一事务中补齐目录索引、版本引用、回执归属、执行状态、运行视图、输入租约、输入段、效果历史、暂停记录和继续计划。已有版本、内容与保存回执保持不变。升级失败会回滚，排除故障后可以重新打开。升级成功后，最高支持格式 8 的 Engine 会以 `SCHEMA_UNSUPPORTED` 拒绝打开该库。
+工作空间数据库使用格式 10。打开格式 1～9 时，Engine 在独占工作空间的同一事务中补齐目录索引、版本引用、回执归属、执行状态、运行视图、输入租约、输入段、效果历史、暂停记录、继续计划、作业及其状态事件。已有版本、内容与保存回执保持不变。升级失败会回滚，排除故障后可以重新打开。升级成功后，最高支持格式 9 的 Engine 会以 `SCHEMA_UNSUPPORTED` 拒绝打开该库。
 
 Engine 启动时把未完成的运行标为 `interrupted`，取消未完成帧，保留已提交的结果和原请求回执。临时计划、查询、变量快照与事件订阅失效。旧租约的释放结果尚未确认时，新输入受到限制，纯逻辑流程仍可启动。重连条件见[运行服务的桌面急停处理](execution-core.md#桌面急停)。
 

@@ -168,6 +168,22 @@ class HostSession(Resource):
     def status(self, *, timeout=30.0):
         return self.control.status(timeout=timeout)
 
+    def grant_backup_output(
+        self, client, destination, *, lifetime=300, timeout=30.0, cancel=None
+    ) -> str:
+        """Bind one selected backup destination to this host's current business session."""
+        from .backup import grant_output
+
+        return grant_output(self, client, destination, lifetime, timeout, cancel)
+
+    def verify_backup_output(
+        self, client, operation_id, destination, *, timeout=30.0, cancel=None
+    ) -> dict:
+        """Reconcile an existing backup at its original destination without dispatching it."""
+        from .backup import verify_output
+
+        return verify_output(self, client, operation_id, destination, timeout, cancel)
+
     def emergency_status(self, *, agent_epoch=None, timeout=10, cancel=None):
         from .emergency import read_window_status
 

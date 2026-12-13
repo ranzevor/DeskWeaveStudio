@@ -1,4 +1,4 @@
-"""SQLite snapshots and immutable content references for workspace formats 8 and 9."""
+"""SQLite snapshots and immutable content references for workspace formats 8 to 10."""
 
 from __future__ import annotations
 
@@ -8,13 +8,13 @@ from contextlib import closing, contextmanager
 from functools import lru_cache
 from pathlib import Path
 
-from deskweave.adapters.effect_schema import check_input_schema
+from deskweave.adapters.effect_schema import check_versioned_schema
 from deskweave.adapters.run_commands import read_plan_result
 from deskweave.adapters.run_leases import initialize_run_leases
 from deskweave.adapters.workspace import _STORAGE_VERSION, Workspace, register_workspace_sql
 from deskweave.errors import DeskWeaveError
 
-RESTORABLE_VERSIONS = (8, 9)
+RESTORABLE_VERSIONS = (8, 9, 10)
 
 # Request, segment, pause and resume digests and chunk checksums authenticate
 # other data. Only the following columns identify immutable workspace objects.
@@ -28,9 +28,19 @@ _REFERENCES = """
         UNION ALL SELECT payload_hash, NULL, 1 FROM run_event
         UNION ALL SELECT value_hash, NULL, 1 FROM execution_value
         UNION ALL SELECT labels_hash, NULL, 1 FROM execution_value
+        {operations}
     )
     SELECT hash, min(size), max(size), max(document) FROM refs
     GROUP BY hash ORDER BY hash
+"""
+
+
+# params_hash and output_ref identify a request and its selected destination.
+_OPERATION_REFERENCES = """
+        UNION ALL SELECT checkpoint_hash, NULL, 1 FROM operation
+        UNION ALL SELECT result_hash, NULL, 1 FROM operation WHERE result_hash IS NOT NULL
+        UNION ALL SELECT error_hash, NULL, 1 FROM operation WHERE error_hash IS NOT NULL
+        UNION ALL SELECT payload_hash, NULL, 1 FROM object_event
 """
 
 
@@ -66,14 +76,12 @@ def _current_structure():
 
 def _check_structure(db, version):
     expected, migrated_receipt = _current_structure()
-    if version == 8:
-        # Format 9 added only these tables and their indexes. Keep the original
-        # declarations for all other tables, including their positional columns.
-        expected = {
-            key: item
-            for key, item in expected.items()
-            if item[0] not in ("pause_record", "resume_plan")
-        }
+    # Formats 9 and 10 added new tables and indexes without reshaping older tables.
+    if version < 10:
+        omit = {"operation", "object_event"}
+        if version < 9:
+            omit.update(("pause_record", "resume_plan"))
+        expected = {key: item for key, item in expected.items() if item[0] not in omit}
     actual = _structure(db)
     receipt = ("table", "command_receipt")
     if actual.get(receipt) == migrated_receipt:
@@ -262,8 +270,8 @@ def checked_snapshot(path, workspace_id, checkpoint, *, manifest_version=None):
         db.set_progress_handler(progress, 1000)
         try:
             version = _check_version(db, manifest_version)
-            check_input_schema(db)
-            initialize_run_leases(db)  # Both supported formats only validate the existing table.
+            check_versioned_schema(db)
+            initialize_run_leases(db)  # All supported formats only validate the existing table.
             _check_structure(db, version)
             if (
                 db.execute("PRAGMA integrity_check(1)").fetchone() != ("ok",)
@@ -287,7 +295,9 @@ def checked_snapshot(path, workspace_id, checkpoint, *, manifest_version=None):
 
 
 def references(db):
-    for identity, size, other_size, document in db.execute(_REFERENCES):
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    query = _REFERENCES.format(operations=_OPERATION_REFERENCES if version >= 10 else "")
+    for identity, size, other_size, document in db.execute(query):
         if (
             type(identity) is not str
             or len(identity) != 64

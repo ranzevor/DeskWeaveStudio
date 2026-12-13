@@ -136,6 +136,10 @@ class Engine:
         self._sessions: dict[str, Session] = {}
         self._closing_sessions: dict[str, Session] = {}
         self._collections: dict[str, dict] = {}
+        from deskweave.engine.backup_jobs import BackupJobs
+
+        self.backups = BackupJobs(self)
+        self.backups.recover()
         self._methods: dict[str, Method] = {}
         self.register(
             "expression.preview",
@@ -173,6 +177,9 @@ class Engine:
         )
         self.register("query.close", self._close_query, set())
         self.register("request.status", self._request_status, set())
+        self.register("workspace.backup", self.backups.start, {"workspace.manage"}, local=True)
+        self.register("operation.get", self.backups.get, {"workspace.manage"}, local=True)
+        self.register("operation.cancel", self.backups.cancel, {"workspace.manage"}, local=True)
         self.register("content.begin", self._content_begin, set())
         self.register("content.write", self._content_write, set())
         self.register("content.seal", self._content_seal, set())
@@ -297,7 +304,7 @@ class Engine:
 
     @property
     def has_work(self):
-        return self.runs.busy.is_set()
+        return self.runs.busy.is_set() or self.backups.busy.is_set()
 
     def begin_idle_shutdown(self):
         with self._mutex:
@@ -306,6 +313,54 @@ class Engine:
             self._draining = True
             self._desktop_stopping.set()
             return True
+
+    def grant_backup_output(
+        self,
+        session: Session,
+        destination,
+        *,
+        lifetime=300,
+        timeout=30,
+        cancel=None,
+        authorize=None,
+        expected_parent=None,
+        revalidate=None,
+        not_after=None,
+    ) -> str:
+        """Register a local selection for one backup in this session."""
+        return self.backups.grant(
+            session,
+            destination,
+            lifetime=lifetime,
+            timeout=timeout,
+            cancel=cancel,
+            authorize=authorize,
+            expected_parent=expected_parent,
+            revalidate=revalidate,
+            not_after=not_after,
+        )
+
+    def verify_backup_output(
+        self,
+        session: Session,
+        operation_id,
+        destination,
+        *,
+        timeout=30,
+        cancel=None,
+        authorize=None,
+        expected_parent=None,
+    ) -> dict:
+        """Reconcile an interrupted manifest publication using the original output."""
+        return self.backups.verify(
+            session,
+            operation_id,
+            destination,
+            timeout=timeout,
+            cancel=cancel,
+            authorize=authorize,
+            expected_parent=expected_parent,
+        )
 
     def start_desktop_agent(
         self,
@@ -388,6 +443,10 @@ class Engine:
             self._draining = True
             self._desktop_stopping.set()
         failures = []
+        try:
+            self.backups.close()
+        except BaseException as error:
+            failures.append(error)
         with self._desktop_lock:
             self._desktop_caps_future = None
             self._desktop_caps_agent = None
@@ -421,6 +480,7 @@ class Engine:
         self._raise_cleanup(failures)
 
     def client_exited(self, client_id):
+        self.backups.stop_client(client_id)
         self.runs.client_exited(client_id)
 
     def revoke_client(self, client_id: str) -> None:
@@ -428,6 +488,7 @@ class Engine:
             revoked = self._revocations.pop(client_id, None)
             if revoked is not None:
                 revoked.set()
+            self.backups.stop_client(client_id)
             self.runs.revoke_client(client_id)
             failures = []
             for session in tuple({**self._sessions, **self._closing_sessions}.values()):
@@ -452,6 +513,7 @@ class Engine:
                 self._closing_sessions[session.id] = session
             failures = []
             releases = [
+                self.backups.release,
                 self.inspection.release,
                 self.run_api.release,
                 self.run_queries.release,
@@ -541,7 +603,7 @@ class Engine:
                     and not session.local
                 ):
                     raise DeskWeaveError("ACCESS_DENIED", "当前客户端没有此操作权限。")
-                if self._draining and name in {"run.start", "run.prepare"}:
+                if self._draining and name in {"run.start", "run.prepare", "workspace.backup"}:
                     raise DeskWeaveError("WORKSPACE_CLOSED", "执行服务正在关闭。")
                 if desktop_status:
                     return method.handler(
@@ -1311,6 +1373,7 @@ class Engine:
         return result
 
     def _request_status(self, session, params, _request_id):
+        self.backups.settle_admission(session, params["requestId"])
         with self.workspace.transaction() as connection:
             row = find_receipt(connection, session.client_id, params["requestId"])
         if row is not None:
@@ -1330,6 +1393,11 @@ class Engine:
                     access.authorization_version,
                 ):
                     raise DeskWeaveError("ACCESS_DENIED", "当前授权不能读取此请求回执。")
+            elif row["subject_kind"] == "operation" and row["method"] in {
+                "workspace.backup",
+                "operation.cancel",
+            }:
+                return self.backups.status(session, row)
             elif row["method"] == "workspace.open":
                 self._checked_open_receipt(
                     row, session, session.client_id, session.authorization_version

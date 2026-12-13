@@ -9,7 +9,7 @@ import re
 import sqlite3
 import uuid
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 
@@ -26,9 +26,11 @@ from deskweave.adapters.backup_files import (
 )
 from deskweave.adapters.backup_references import check_bindings, check_plans
 from deskweave.adapters.backup_snapshot import RESTORABLE_VERSIONS, checked_snapshot
+from deskweave.adapters.operation_records import check_history as check_operations
 from deskweave.adapters.workspace import _STORAGE_VERSION, Workspace, utc_time
 from deskweave.errors import DeskWeaveError
 from deskweave.json import MAX_FRAME, dumps, loads
+from deskweave.json import digest as json_digest
 
 _MANIFEST = "manifest.json"
 _DESCRIPTOR = "descriptor.json"
@@ -176,6 +178,7 @@ def _payload(source, target, workspace_id, descriptor, checkpoint, database, *, 
 
         with _stored_data():
             check_control_history(db, read_document, checkpoint)
+            check_operations(db, workspace_id, read_document, checkpoint)
             bindings = check_bindings(db, read_document, checkpoint)
             check_plans(db, workspace_id, read_document, checkpoint, byte_length, bindings)
     result = {
@@ -212,8 +215,25 @@ def _check_workspace(workspace, source):
             raise DeskWeaveError("RESOURCE_DENIED", "工作空间锁或数据库已被替换。")
 
 
+def _summary(manifest, raw):
+    return {
+        "backupId": manifest["backupId"],
+        "workspaceId": manifest["workspaceId"],
+        "formatVersion": manifest["formatVersion"],
+        "manifestResource": _MANIFEST,
+        "manifestSha256": hashlib.sha256(raw).hexdigest(),
+        "objectCount": manifest["objectCount"],
+        "totalBytes": manifest["totalBytes"],
+        "completedAt": manifest["completedAt"],
+    }
+
+
 def backup_workspace(
-    workspace: Workspace, destination: Path, *, checkpoint: Callable[[], None] = lambda: None
+    workspace: Workspace,
+    destination: Path,
+    *,
+    checkpoint: Callable[[], None] = lambda: None,
+    _job=None,
 ) -> dict:
     """Create a complete snapshot under a previously nonexistent directory."""
 
@@ -231,7 +251,8 @@ def backup_workspace(
     ):
         _check_workspace(workspace, source)
         descriptor = _descriptor(source, "workspace.json", workspace.id)
-        with layout(destination, source=source) as target:
+        selection = {} if _job is None else {"selected_parent": _job.parent}
+        with layout(destination, source=source, **selection) as target:
             target.root.write(_DESCRIPTOR, descriptor, exclusive=True, limit=MAX_FRAME)
             check()
             _check_workspace(workspace, source)
@@ -240,7 +261,7 @@ def backup_workspace(
             payload = _payload(source, target, workspace.id, descriptor, check, database)
             manifest = {
                 "manifestVersion": _FORMAT,
-                "backupId": uuid.uuid4().hex,
+                "backupId": uuid.uuid4().hex if _job is None else _job.backup_id,
                 "workspaceId": workspace.id,
                 "formatVersion": workspace.format_version,
                 "storageVersion": _STORAGE_VERSION,
@@ -252,11 +273,26 @@ def backup_workspace(
             raw = dumps(manifest)
             check()
             target.verify(payload["objectCount"], writing=True, checkpoint=check)
+            result = _summary(manifest, raw)
+            if _job is not None:
+                # Persist the identity and result before making the manifest visible.
+                # Never acquire the SQLite writer while holding the publication lock.
+                _job.prepared(result, json_digest(list(target.root.identity)))
 
             @contextmanager
             def commit(temporary):
-                # Revalidate the bound objects after the last cancellation callback.
-                with workspace._backup_gate(check):
+                # In a service job the file inventory can outlast the grant.
+                # Authorize after that scan and after any wait for cancellation.
+                fence = None
+                if _job is not None:
+                    target.verify(
+                        payload["objectCount"], writing=True, pending=temporary, checkpoint=check
+                    )
+                    fence = _job.fence
+                with workspace._backup_gate(check, publication=fence):
+                    # A lock wait, or the last authorization check, can coincide
+                    # with a change to the destination. Recheck the exact members
+                    # and file versions without invoking callbacks in the gate.
                     target.verify(payload["objectCount"], writing=True, pending=temporary)
                     _check_workspace(workspace, source)
                     if (
@@ -264,19 +300,49 @@ def backup_workspace(
                         or read_metadata(target.root, _DESCRIPTOR) != descriptor
                     ):
                         raise DeskWeaveError("RESOURCE_DENIED", "工作空间描述已改变。")
-                    yield
+                    with nullcontext() if _job is None else _job.publication():
+                        yield
 
             publish(target.root, _MANIFEST, raw, commit)
-            return {
-                "backupId": manifest["backupId"],
-                "workspaceId": workspace.id,
-                "formatVersion": workspace.format_version,
-                "manifestResource": _MANIFEST,
-                "manifestSha256": hashlib.sha256(raw).hexdigest(),
-                "objectCount": payload["objectCount"],
-                "totalBytes": payload["totalBytes"],
-                "completedAt": manifest["completedAt"],
-            }
+            return result
+
+
+@contextmanager
+def checked_publication(path, parent, saved, *, checkpoint):
+    """Read an uncertain publication in place. Never create or repair its files."""
+    with _storage_errors(), layout(path, selected_parent=parent) as selected:
+        checkpoint()
+        if json_digest(list(selected.root.identity)) != saved["directory"]:
+            raise DeskWeaveError("RESOURCE_DENIED", "备份目录已改变，请核对原作业。")
+        expected = saved["publication"]
+        raw, manifest = _manifest(selected, expected["manifestSha256"])
+        if _summary(manifest, raw) != expected:
+            raise DeskWeaveError("STORAGE_CORRUPT", "备份完成清单与原作业不一致。")
+        descriptor = _descriptor(selected, _DESCRIPTOR, expected["workspaceId"])
+        selected.verify(manifest["objectCount"], checkpoint=checkpoint)
+        _payload(
+            selected,
+            selected,
+            expected["workspaceId"],
+            descriptor,
+            checkpoint,
+            (manifest["databaseSha256"], manifest["databaseBytes"]),
+            manifest=manifest,
+        )
+
+        def recheck():
+            # The writer may have been busy since we read the payload. Retain the
+            # directory handles and verify file versions inside the settlement.
+            selected.verify(manifest["objectCount"], checkpoint=checkpoint, recheck=True)
+            if (
+                read_metadata(selected.root, _MANIFEST) != raw
+                or read_metadata(selected.root, _DESCRIPTOR) != descriptor
+            ):
+                raise DeskWeaveError("RESOURCE_DENIED", "备份在核对期间已改变。")
+            selected.check()
+            checkpoint()
+
+        yield recheck
 
 
 def restore_workspace(
