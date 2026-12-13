@@ -7,7 +7,7 @@ import re
 import secrets
 import sys
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from deskweave.adapters.workspace_files import only_engine_locks
@@ -50,10 +50,22 @@ class OwnedFile(Resource):
 
 
 class Directory(Resource):
-    def __init__(self, path, *, principal=None, _parent=None):
-        self.path = (
-            Path(path).resolve(strict=True) if _parent is None else _parent.path / self._name(path)
-        )
+    def __init__(self, path, *, principal=None, _parent=None, _mode="ensure"):
+        if _parent is None:
+            self.path = Path(path).resolve(strict=True)
+        else:
+            if _mode == "ensure":
+                self._name(path)
+            elif (
+                _mode not in {"existing", "exclusive"}
+                or not path
+                or path in {".", ".."}
+                or "\x00" in path
+                or Path(path).name != path
+                or (os.name == "nt" and (":" in path or path.endswith((".", " "))))
+            ):
+                raise DeskWeaveError("INVALID_ARGUMENT", "工作空间目录名称无效。")
+            self.path = _parent.path / path
         self._lock = threading.RLock()
         self._closed = False
         self.stopped = threading.Event()
@@ -65,7 +77,7 @@ class Directory(Resource):
             if _parent is None:
                 self._raw = backend.Directory(self.path, principal=principal)
             else:
-                self._raw = backend.Directory(path, parent=_parent._raw)
+                self._raw = backend.Directory(path, parent=_parent._raw, mode=_mode)
             self.identity = self._raw.identity
         except InitializationError as error:
             self._raw = error.resource
@@ -136,12 +148,19 @@ class Directory(Resource):
             self._streams.add(result)
             return result
 
+    def take_file(self, name, *, write=False, create=False):
+        """Transfer lifetime to the workspace, independent of directory teardown."""
+        with self._lock:
+            owned = self.open(name, write=write, create=create)
+            self._streams.remove(owned)
+            return owned.stream
+
     @contextmanager
-    def subdirectory(self, name):
+    def subdirectory(self, name, *, mode="ensure"):
         with self._lock:
             self.check()
             try:
-                child = Directory(name, _parent=self)
+                child = Directory(name, _parent=self, _mode=mode)
             except InitializationError as error:
                 self._failed.add(error.resource)
                 raise
@@ -179,6 +198,19 @@ class Directory(Resource):
                         raise DeskWeaveError("RESOURCE_DENIED", "工作空间文件已改变。")
                 self.check()
 
+    def sync(self):
+        self.check()
+        if sys.platform != "win32":
+            os.fsync(self._raw.fd)
+
+    def entries(self):
+        self.check()
+        target = self.path if sys.platform == "win32" else self._raw.fd
+        with os.scandir(target) as entries:
+            for entry in entries:
+                yield entry.name
+        self.check()
+
     def only_engine_locks(self):
         with self._lock:
             self.check()
@@ -197,13 +229,20 @@ class Directory(Resource):
         self.check()
         return data
 
-    def write(self, name, data, *, exclusive=False):
-        if type(data) is not bytes or len(data) > 16384:
-            raise ValueError("协调记录应为不超过 16KiB 的字节。")
+    def _matches_file(self, name, held):
+        try:
+            with self._raw.open(name) as current:
+                return backend.file_identity(held) == backend.file_identity(current)
+        except (OSError, DeskWeaveError):
+            return False
+
+    def write(self, name, data, *, exclusive=False, limit=16384, commit_guard=None):
+        if type(data) is not bytes or len(data) > limit:
+            raise ValueError("协调记录应为限制范围内的字节。")
         name = self._name(name)
         temporary = ".tmp-" + secrets.token_hex(16)
         stream = self.open(temporary, write=True, exclusive=True, delete=True)
-        published = False
+        published = attempted = False
         try:
             offset = 0
             while offset < len(data):
@@ -213,24 +252,56 @@ class Directory(Resource):
                 offset += count
             stream.flush()
             os.fsync(stream.fileno())
-            with self._lock:
+            guard = commit_guard(temporary) if commit_guard is not None else nullcontext()
+            with guard, self._lock:
                 self.check()
+                if commit_guard is not None:
+                    stream.seek(0)
+                    if (
+                        not self._matches_file(temporary, stream)
+                        or read_bounded(stream, limit) != data
+                    ):
+                        raise DeskWeaveError("RESOURCE_DENIED", "待发布的工作空间记录已改变。")
+                attempted = True
                 self._raw.replace(stream, temporary, name, exclusive=exclusive)
                 published = True
                 self.check()
+                if commit_guard is not None:
+                    stream.close()
         except BaseException as error:
+            uncertain = False
             try:
                 with self._lock:
-                    if not published:
+                    # A failed directory sync can follow a successful rename.
+                    # On Windows an unlink by handle could then delete the result.
+                    remove = not published
+                    if commit_guard is not None and remove:
+                        remove = self._matches_file(temporary, stream)
+                        if attempted and not remove:
+                            published = self._matches_file(name, stream)
+                            uncertain = not published
+                    if remove:
                         self._pending_removals[stream] = temporary
                         self.remove_pending(stream)
                     else:
                         stream.close()
             except BaseException as closing:
                 raise BaseExceptionGroup("协调记录写入与清理失败。", [error, closing]) from None
+            if (
+                commit_guard is not None
+                and (published or uncertain)
+                and isinstance(error, Exception)
+            ):
+                message = (
+                    "完成标记已发布，确认失败，请核对目标目录。"
+                    if published
+                    else "无法确认完成标记的发布结果，请核对目标目录。"
+                )
+                raise DeskWeaveError("STORAGE_ERROR", message, retry="afterQuery") from error
             raise
         else:
-            stream.close()
+            if commit_guard is None:
+                stream.close()
 
     def remove(self, name, *, matches):
         try:

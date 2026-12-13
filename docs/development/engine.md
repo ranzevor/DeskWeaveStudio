@@ -257,6 +257,31 @@ DESKWEAVE_MACOS_HOTKEY_TEST=manual DESKWEAVE_AGENT_TEST_REQUIRED=1 \
   tests.engine.test_lease.DesktopLeaseAgentIntegrationTests.test_macos_native_hotkey_stops_lease_from_another_window -v
 ```
 
+## 工作空间备份与恢复
+
+存储层内部入口位于 `deskweave.adapters.backup`。调用方传入已选定的本地目录。目标的父目录须存在，目标自身须尚未创建，且不能位于来源目录内。两个入口都不注册公开方法或创建外部作业。
+
+```python
+from deskweave.adapters.backup import backup_workspace, restore_workspace
+
+backup = backup_workspace(workspace, backup_path)
+restored = restore_workspace(
+    backup_path, new_workspace_path, expected_manifest_sha256=backup["manifestSha256"]
+)
+```
+
+`backup_workspace` 接收已打开的 `Workspace`。从其事务或请求预算内部调用会被拒绝。备份先固定一个已提交的 SQLite 读快照，数据库复制结束即释放读事务。在途备份最后退出前保留工作空间写锁文件的所有权。关闭工作空间会中止尚未提交的备份。
+
+备份需要 Python 的 [SQLite 序列化接口](https://docs.python.org/3.12/library/sqlite3.html#sqlite3.Connection.serialize)。页数乘以页大小超过 [SQLite 单次分配上限](https://www.sqlite.org/compile.html#max_allocation_size) 2,147,483,391 字节时返回 `LIMIT_EXCEEDED`。峰值内存随数据库快照大小线性增长，序列化时 SQLite 的连续缓冲区和 Python 字节串可能同时占用内存。临时库也可能使用磁盘空间。运行库不支持序列化或分配内存失败时返回 `STORAGE_ERROR`。独立存放的资产和文档按摘要分块复制，不计入数据库序列化上限。
+
+`restore_workspace` 只从完整备份恢复，成功时 `opened` 为 `false`，注册位置和现有连接不变。两个结果中的 `manifestResource` 都相对于所选备份目录，指向同一份 `manifest.json`。提供 `expected_manifest_sha256` 可将恢复绑定到指定清单。省略时仍逐项核对[完整备份格式](../design/storage.md#完整备份格式)及内容一致性。
+
+两个入口都可传入无参 `checkpoint`，在等待工作空间、复制、校验和目录同步期间检查取消或期限。SQLite 单次序列化在调用前后检查取消。回调抛出 `DeskWeaveError("CANCELLED", ...)` 时中止。完成标记暂存并刷新后再检查一次取消，随后重新核对目录和已校验文件，独占发布备份清单或恢复目录的 `workspace.json`。
+
+提交前失败或取消时保留未完成目录，重试另选新目录。标记重命名后若目录同步、身份核验或收尾失败，可能已经存在完整结果。收到 `STORAGE_ERROR` 且 `retry=afterQuery` 时先核对原目标目录、完成标记和内容完整性，再决定是否需要重新执行。
+
+在临时合成工作空间运行 `uv run --frozen python -m unittest tests.engine.test_workspace_backup tests.engine.test_workspace_backup_failures -q`，覆盖并发保存、历史版本、恢复后编辑、引用缺失、版本不兼容、目录替换和取消。
+
 ## 测试时钟
 
 服务功能测试通过 `EngineCase.make_engine()` 注入可控的墙上时间与单调时钟，重开工作空间沿用同一时钟来源。容量、分页、内容和持久化用例按数据与状态断言；超时用例显式推进单调时钟，检查截止前、截止点、回滚和恢复。并发用例通过锁竞争事件确认第二个请求已经等待，再推进第一个请求的预算。查询响应阶段的回归覆盖首屏与续页、结果校验与完整响应编码，并核对快照及游标回滚、配额恢复与原游标重试。
@@ -293,7 +318,7 @@ DESKWEAVE_MACOS_HOTKEY_TEST=manual DESKWEAVE_AGENT_TEST_REQUIRED=1 \
 
 ## 服务调用
 
-`Workspace(path, create=True)` 只在空目录创建工作空间；已有工作空间使用 `Workspace(path)`。实例持有操作系统文件锁，直到关闭才释放；同一目录的别名解析到相同位置。数据库事务与内容发布分开，文件写入失败或提交前超时不会更新流程头版本。
+`Workspace(path, create=True)` 只在空目录创建工作空间；已有工作空间使用 `Workspace(path)`。实例持有操作系统文件锁，关闭且在途备份退出后释放；同一目录的别名解析到相同位置。数据库事务与内容发布分开，文件写入失败或提交前超时不会更新流程头版本。
 
 `Engine.open_session` 由受信启动器或适配器调用，传入已认证的稳定客户端身份、权限、流程范围和已协商的 `capabilities`。使用内容传输时传入 `capabilities={"contentRefsV1"}`；能力选择独立于用途权限。`ConnectionAuthority` 与 `ClientConnection` 实现[连接认证](../interfaces/connection.md)，验证票据和双向应答后调用此入口，并传入 `authorization_version`；原生适配器提供已核验对端身份。网络消息不能创建会话或覆盖这些字段。`dispatch` 使用会话身份和公共消息信封；连接的 `authorize` 回调覆盖解析、处理、提交检查和响应编码。返回值符合公共响应契约。
 
