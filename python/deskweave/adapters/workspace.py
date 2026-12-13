@@ -14,6 +14,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from deskweave.adapters.receipts import find_receipt, replay_receipt, write_receipt
+from deskweave.adapters.workspace_files import only_engine_locks, publish_new
 from deskweave.errors import DeskWeaveError
 from deskweave.json import digest, dumps, loads
 
@@ -33,6 +34,7 @@ class Workspace:
         create: bool = False,
         name: str = "工作空间",
         _identity: str | None = None,
+        _directory=None,
     ):
         if _identity is not None and (type(_identity) is not str or not 1 <= len(_identity) <= 128):
             raise ValueError("工作空间身份无效。")
@@ -45,19 +47,39 @@ class Workspace:
         self._progress = None
         self._connection: sqlite3.Connection | None = None
         self._lock_file = None
-        if create:
+
+        def check_directory():
+            if _directory is not None:
+                if self.path != _directory.path:
+                    raise DeskWeaveError("RESOURCE_DENIED", "工作空间目录已改变。")
+                _directory.check()
+
+        def initializable():
+            if _directory is not None:
+                return _directory.only_engine_locks()
+            return only_engine_locks(self.path)
+
+        check_directory()
+        if create and _directory is None:
             self.path.mkdir(parents=True, exist_ok=True)
         if not self.path.is_dir():
             raise DeskWeaveError("WORKSPACE_NOT_FOUND", "工作空间目录不存在。")
         descriptor = self.path / "workspace.json"
-        if not descriptor.exists() and not create:
-            raise DeskWeaveError("WORKSPACE_NOT_FOUND", "目录中没有工作空间。")
+        if not descriptor.exists():
+            if not create:
+                raise DeskWeaveError("WORKSPACE_NOT_FOUND", "目录中没有工作空间。")
+            if not initializable() and not descriptor.exists():
+                raise DeskWeaveError("INVALID_ARGUMENT", "新工作空间需要空目录。")
         try:
             lock_path = self.path / ".engine.lock"
             if lock_path.is_symlink() or descriptor.is_symlink():
                 raise DeskWeaveError("RESOURCE_DENIED", "工作空间元数据不能使用符号链接。")
-            self._lock_file = lock_path.open("a+b")
-            if lock_path.stat().st_size == 0:
+            self._lock_file = (
+                _directory.open(".engine.lock", write=True, create=True)
+                if _directory is not None
+                else lock_path.open("a+b")
+            )
+            if os.fstat(self._lock_file.fileno()).st_size == 0:
                 self._lock_file.write(b"0")
                 self._lock_file.flush()
             self._lock_file.seek(0)
@@ -74,49 +96,81 @@ class Workspace:
                 raise DeskWeaveError(
                     "WORKSPACE_BUSY", "工作空间已由另一个 Engine 打开。"
                 ) from error
+            check_directory()
             if not descriptor.exists():
-                if any(
-                    item.name not in {".engine.lock", ".engine-start.lock"}
-                    for item in self.path.iterdir()
-                ):
+                if not create:
+                    raise DeskWeaveError("WORKSPACE_NOT_FOUND", "目录中没有工作空间。")
+                if not initializable():
                     raise DeskWeaveError("INVALID_ARGUMENT", "新工作空间需要空目录。")
                 if not 1 <= len(name.strip()) <= 120:
                     raise DeskWeaveError("INVALID_ARGUMENT", "工作空间名称长度应为 1～120。")
-                self._atomic_write(
-                    descriptor,
-                    dumps(
-                        {
-                            "formatVersion": "1.0",
-                            "id": _identity or uuid.uuid4().hex,
-                            "name": name.strip(),
-                            "createdAt": utc_time(),
-                        }
-                    ),
+                data = dumps(
+                    {
+                        "formatVersion": "1.0",
+                        "id": _identity or uuid.uuid4().hex,
+                        "name": name.strip(),
+                        "createdAt": utc_time(),
+                    }
                 )
-            if descriptor.stat().st_size > 1048576:
-                raise DeskWeaveError("STORAGE_CORRUPT", "工作空间元数据超过大小限制。")
-            metadata = loads(descriptor.read_bytes())
+                try:
+                    if _directory is None:
+                        self._atomic_write(descriptor, data, exclusive=True)
+                    else:
+                        _directory.write("workspace.json", data, exclusive=True)
+                except FileExistsError as error:
+                    raise DeskWeaveError("RESOURCE_DENIED", "工作空间描述文件已出现。") from error
+            if _directory is not None:
+                data = _directory.read("workspace.json", limit=1048576)
+                if data is None:
+                    raise DeskWeaveError("RESOURCE_DENIED", "工作空间元数据已改变。")
+            else:
+                if descriptor.stat().st_size > 1048576:
+                    raise DeskWeaveError("STORAGE_CORRUPT", "工作空间元数据超过大小限制。")
+                data = descriptor.read_bytes()
+            metadata = loads(data)
             if type(metadata) is not dict or metadata.get("formatVersion") != "1.0":
                 raise DeskWeaveError("SCHEMA_UNSUPPORTED", "工作空间格式不受支持。")
             if type(metadata.get("id")) is not str or not 1 <= len(metadata["id"]) <= 128:
                 raise DeskWeaveError("INVALID_ARGUMENT", "工作空间身份无效。")
             self.id = metadata["id"]
+            self.format_version = metadata["formatVersion"]
             if _identity is not None and self.id != _identity:
                 raise DeskWeaveError("RESOURCE_DENIED", "工作空间身份已改变。")
-            for directory in ("data", "objects/sha256", "staging", "recovery", "exports"):
-                location = self.path / directory
-                if not location.resolve().is_relative_to(self.path):
-                    raise DeskWeaveError("RESOURCE_DENIED", "工作空间目录指向了外部位置。")
-                location.mkdir(parents=True, exist_ok=True)
-            if (self.path / "data/workspace.db").is_symlink():
-                raise DeskWeaveError("RESOURCE_DENIED", "工作空间数据库不能使用符号链接。")
-            connection = sqlite3.connect(
-                self.path / "data/workspace.db",
-                timeout=2,
-                isolation_level=None,
-                check_same_thread=False,
-            )
-            self._connection = connection
+            if _directory is None:
+                for directory in ("data", "objects/sha256", "staging", "recovery", "exports"):
+                    location = self.path / directory
+                    if not location.resolve().is_relative_to(self.path):
+                        raise DeskWeaveError("RESOURCE_DENIED", "工作空间目录指向了外部位置。")
+                    location.mkdir(parents=True, exist_ok=True)
+                if (self.path / "data/workspace.db").is_symlink():
+                    raise DeskWeaveError("RESOURCE_DENIED", "工作空间数据库不能使用符号链接。")
+                self._connection = sqlite3.connect(
+                    self.path / "data/workspace.db",
+                    timeout=2,
+                    isolation_level=None,
+                    check_same_thread=False,
+                )
+            else:
+                with (
+                    _directory.subdirectory("data") as storage,
+                    _directory.subdirectory("objects") as objects,
+                    objects.subdirectory("sha256"),
+                    _directory.subdirectory("staging"),
+                    _directory.subdirectory("recovery"),
+                    _directory.subdirectory("exports"),
+                    storage.writable_file("workspace.db") as database,
+                ):
+                    check_directory()
+                    # Only the bound file above may be created. SQLite must find it in place.
+                    self._connection = sqlite3.connect(
+                        database.as_uri() + "?mode=rw",
+                        uri=True,
+                        timeout=2,
+                        isolation_level=None,
+                        check_same_thread=False,
+                    )
+                check_directory()
+            connection = self._connection
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys=ON")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
@@ -329,7 +383,7 @@ class Workspace:
             )
 
     @staticmethod
-    def _atomic_write(path: Path, data: bytes) -> None:
+    def _atomic_write(path: Path, data: bytes, *, exclusive=False) -> None:
         with NamedTemporaryFile(dir=path.parent, prefix=".writing-", delete=False) as stream:
             temporary = Path(stream.name)
             try:
@@ -341,7 +395,10 @@ class Workspace:
                 temporary.unlink(missing_ok=True)
                 raise
         try:
-            os.replace(temporary, path)
+            if exclusive:
+                publish_new(temporary, path)
+            else:
+                os.replace(temporary, path)
             if os.name != "nt":
                 descriptor = os.open(path.parent, os.O_RDONLY)
                 try:
@@ -419,8 +476,18 @@ class Workspace:
                 connection.set_progress_handler(outer_progress, 1000 if outer_progress else 0)
 
     @contextmanager
-    def transaction(self, *, deadline: float | None = None, clock=time.monotonic, authorize=None):
-        with self._mutex:
+    def _bounded_lock(self, acquire):
+        acquire(self._mutex)
+        try:
+            yield
+        finally:
+            self._mutex.release()
+
+    @contextmanager
+    def transaction(
+        self, *, deadline: float | None = None, clock=time.monotonic, authorize=None, acquire=None
+    ):
+        with self._mutex if acquire is None else self._bounded_lock(acquire):
             if self._closed or self._connection is None:
                 raise DeskWeaveError("WORKSPACE_CLOSED", "工作空间已关闭。")
             connection = self._connection

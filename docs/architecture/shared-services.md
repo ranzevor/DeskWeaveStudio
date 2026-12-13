@@ -47,6 +47,7 @@ Engine 使用单一处理器注册表。启动时核对服务方法与处理器�
 
 | 业务 | 共用方法与规则 |
 |---|---|
+| 工作空间打开 | 启动器使用 `workspace.open` 兑换目录授权，Engine 在已认证的宿主控制连接上核对实际工作空间和业务客户端权限，登记打开回执 |
 | 流程读取、校验和保存 | workflow.read/validate/save/revisions；相同定义、依赖、诊断和版本事务 |
 | 表达式预览与运行求值 | 本地编辑使用 expression.preview；预览和各入口启动的运行共用领域求值器与类型规则 |
 | 运行准备与控制 | run.prepare/start/pause/resume/stop/snapshot；相同计划、控制版本、状态机和清理 |

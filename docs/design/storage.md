@@ -38,7 +38,7 @@ workspace.json 保存格式版本、工作空间身份和创建信息，不保�
 | frame | id、run_id、parent_id、workflow_id、revision_id、state、node_id、state_hash、outputs_hash；根调用与父调用均限定在同一运行 |
 | run_workflow_ref / run_asset_ref | run_id 与具体流程或资产版本；唯一强引用与反向索引 |
 | run_event | run_id、seq、kind、occurred_at、payload_hash；run_id+seq 唯一 |
-| command_receipt | client_id、request_id、method、subject_kind、subject_id、authorization_ref、authorization_version、payload_hash、result、created_at、retain_until；前两项唯一，subject_kind/subject_id 绑定流程、运行或作业 |
+| command_receipt | client_id、request_id、method、subject_kind、subject_id、authorization_ref、authorization_version、payload_hash、result、created_at、retain_until；前两项唯一，subject_kind/subject_id 绑定工作空间、流程、运行或作业 |
 | operation | id、method、owner_client_id、authorization_ref、params_hash、state、state_version、effect_stage、checkpoint_hash、result_hash、error_hash、cancel_requested_at、created_at、finished_at |
 | object_event | scope、object_id、seq、kind、payload_hash、occurred_at；scope+object_id+seq 唯一 |
 | effect_intent | segment_id、run_id、node_id、attempt、target_version、state、agent_receipt |
@@ -80,6 +80,10 @@ workspace.json 保存格式版本、工作空间身份和创建信息，不保�
 Engine 使用唯一写入队列和有限数据库等待，启用外键及唯一约束。WAL 仅在实际运行库完成版本核查后启用；构建矩阵固定含相关并发修复的 SQLite。重要版本和效果记录采用可靠持久化设置，普通进度可合批。
 
 格式 7 在既有工作空间独占锁下为运行增加输入租约表，建表与版本号在同一事务中提交。申请、授予和释放分别记录已知结果。异常退出后仍需核对的租约会阻止新输入。恢复时不复用旧连接、租约或确认授权。运行状态与原租约结果的处理见[执行内核](../development/execution-core.md#桌面急停)。
+
+首次新建工作空间时，嵌入式和独立 Engine 都在写入新锁文件前检查目录内容。`workspace.json` 只在目标不存在时发布。并发出现的描述文件保留原件，调用方重新核对工作空间身份。已有工作空间的不可变内容发布与发现记录更新沿用各自的写入规则。
+
+工作空间打开沿用格式 7 的 `command_receipt`。主题为 `workspace` 和实际工作空间 ID，权限引用与版本来自稳定业务客户端。目录能力只参与原请求摘要计算，回执不保存所选路径或能力原文。重查时核对同一工作空间、客户端、本地管理权限及授权版本。
 
 ## 草稿与冲突
 

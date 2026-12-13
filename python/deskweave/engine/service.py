@@ -22,7 +22,7 @@ from deskweave.adapters.assets import Assets
 from deskweave.adapters.content import MAX_CONTENT, Content, ContentStore
 from deskweave.adapters.dependencies import Dependencies
 from deskweave.adapters.execution import ExecutionStore
-from deskweave.adapters.receipts import find_receipt
+from deskweave.adapters.receipts import find_receipt, replay_receipt, write_receipt
 from deskweave.adapters.run_commands import RunCommand
 from deskweave.adapters.workspace import Workspace, utc_time
 from deskweave.contracts import method_schema, schema_contents, validate
@@ -1178,6 +1178,73 @@ class Engine:
             return _PendingCapabilities(base)
         return base
 
+    def _opened_workspace(self, policy):
+        if not policy.local or "workspace.manage" not in policy.permissions:
+            raise DeskWeaveError("ACCESS_DENIED", "打开工作空间需要本地工作空间管理权限。")
+        return {
+            "workspaceId": self.workspace.id,
+            "formatVersion": self.workspace.format_version,
+            "permissions": sorted(policy.permissions),
+        }
+
+    def _checked_open_receipt(self, row, policy, client_id, version):
+        expected = self._opened_workspace(policy)
+        if (
+            row["subject_kind"] != "workspace"
+            or row["subject_id"] != self.workspace.id
+            or row["authorization_ref"] != client_id
+            or row["authorization_version"] != version
+        ):
+            raise DeskWeaveError("ACCESS_DENIED", "当前授权不能读取此工作空间回执。")
+        if loads(row["result"], checkpoint=self.workspace.check_deadline) != expected:
+            raise DeskWeaveError("STORAGE_CORRUPT", "工作空间回执与原授权不匹配。")
+        return expected
+
+    def _record_workspace_open(
+        self,
+        grant,
+        request_id,
+        payload_hash,
+        *,
+        replay_only,
+        deadline,
+        authorize,
+        acquire,
+        check_object,
+    ):
+        """Finish a launcher admission on the authenticated host control connection."""
+        result = self._opened_workspace(grant.policy)
+        with self.workspace.transaction(
+            deadline=deadline, clock=self.monotonic, authorize=authorize, acquire=acquire
+        ) as connection:
+            check_object()
+            row = find_receipt(connection, grant.client_id, request_id)
+            if row is not None:
+                replay_receipt(row, "workspace.open", payload_hash, self.workspace.check_deadline)
+                return self._checked_open_receipt(row, grant.policy, grant.client_id, grant.version)
+            if replay_only:
+                raise DeskWeaveError("ACCESS_DENIED", "无法读取原工作空间回执。")
+            validate(
+                method_schema("workspace.open", "result"),
+                result,
+                checkpoint=self.workspace.check_deadline,
+            )
+            write_receipt(
+                connection,
+                client_id=grant.client_id,
+                request_id=request_id,
+                method="workspace.open",
+                subject_kind="workspace",
+                subject_id=self.workspace.id,
+                payload_hash=payload_hash,
+                result=result,
+                created_at=utc_time(self.clock()),
+                authorization_ref=grant.client_id,
+                authorization_version=grant.version,
+            )
+            check_object()
+        return result
+
     def _request_status(self, session, params, _request_id):
         with self.workspace.transaction() as connection:
             row = find_receipt(connection, session.client_id, params["requestId"])
@@ -1196,6 +1263,10 @@ class Engine:
                     access.authorization_version,
                 ):
                     raise DeskWeaveError("ACCESS_DENIED", "当前授权不能读取此请求回执。")
+            elif row["method"] == "workspace.open":
+                self._checked_open_receipt(
+                    row, session, session.client_id, session.authorization_version
+                )
             elif row["subject_kind"] == "workflow" and row["method"] == "workflow.save":
                 self._authorize_workflow(session, row["subject_id"])
                 if "workflow.write" not in session.permissions:

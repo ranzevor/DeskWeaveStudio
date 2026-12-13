@@ -6,6 +6,8 @@
 
 `WorkspaceIdentity` 持有实际目录对象，记录文件系统身份和工作空间身份。空目录绑定实际目录对象，启动计划预分配工作空间身份；Engine 在持有写锁时创建并核对相同身份，失败重试沿用该身份。规范路径用于定位；大小写、符号链接及目录别名按实际对象归并。目录在打开过程中被替换时终止本次操作。
 
+新建前先检查目录内容。原有启动锁或写锁可保留，其他普通文件会阻止新建。前一启动器正在初始化时，等待方在取得启动锁后重新核对工作空间。首次发布 `workspace.json` 只允许目标尚不存在，遇到并发发布时保留原文件。协调启动通过选定目录的句柄逐级建立子目录并打开数据库文件，SQLite 以 [`mode=rw`](https://www.sqlite.org/uri.html) 打开已绑定的文件。工作空间改名或数据库对象被替换时，本次打开失败。
+
 启动锁位于工作空间的 `.engine-start.lock`，与 Engine 的 `.engine.lock` 分别管理启动竞争和数据库写入。锁文件持续保留；锁的占用由操作系统释放。不同工作空间分别竞争自己的启动锁。
 
 发现记录按用户、系统会话及实际目录身份直接定位。记录包含协议版本、工作空间身份、Engine 进程身份、实例 epoch 和端点地址，使用有界编码和原子替换。宿主授权、恢复密钥及业务票据经受保护的继承通道或已认证控制连接交付。
@@ -29,6 +31,23 @@ X11 宿主只在本地选择鼠标设备。在绑定原窗口前后，宿主通�
 已经接入的受信宿主可通过 `HostSession.register_host` 登记另一个实际进程，并将授权交付该进程。接收端先核对内核报告的对端及已登记进程，再执行宿主授权的双向挑战。挑战绑定目录对象、工作空间、Engine epoch、双方进程身份和随机数。通用解释器与磁盘上的安装文件不作为未知进程自行登记的权限来源。
 
 权限、流程范围、本地编辑属性和委托能力均受签发方上限约束。`manager=True` 增加对其他受控进程的登记和宿主管理操作，业务权限仍受自身策略上限约束。管理宿主可撤销自己及其委托树，其他委托树分别管理。宿主授权与普通业务客户端登记分别识别；接入授权不能改变其他宿主的权限或请求归属。授权到期和撤销在关闭连接前批量使对应宿主及其派生宿主的业务权限与票据失效。宿主进程退出回收其直接能力，其他仍有效的派生宿主继续运行，并保持原始到期时间。
+
+## 本地目录授权与工作空间打开
+
+受信启动器把原生选择器确认的实际目录交给 `WorkspaceIdentity`，为发起窗口或本次命令创建独立的 `WorkspaceBootstrap(coordinator, selected, grant, lifetime=..., plan=None, create=False)`。启动器保管此对象及宿主材料。窗口关闭或命令结束时调用 `close()`，取消在途打开并使未使用的选择失效。宿主对选中对象的引用要保留到兑换结束。
+
+- `grant` 绑定已登记的当前进程、实例 epoch、安装、目录和工作空间。其策略要求 `local=True` 和 `workspace.manage`。启动管理角色 `manager=True` 单独决定能否使用启动计划。
+- `lifetime` 是选择有效秒数，受宿主授权期限限制。已有实例可用自身接入授权连接。首次启动需要同一工作空间的封存计划。已批准在空目录新建时，启动器还须传入 `create=True`，由计划预分配工作空间身份。
+- `open(request_id=..., deadline_ms=30000, cancel=None)` 装配 `workspace=bootstrap` 的 `workspace.open` 请求。使用完整信封的宿主可以调用 `dispatch(request, cancel=...)`。连接的 `session` 和 `directory_grant` 只在本次启动器连接内使用，后者绑定到 `params.directoryGrant`。业务参数不能指定路径、创建选项或权限。
+- 成功响应的 `workspaceId` 是实际工作空间身份，`formatVersion` 取自 `workspace.json`，`permissions` 取自 Engine 核验的当前稳定业务客户端。成功后通过 `take_host()` 取走一次 `HostSession`，用 `connect()` 打开独立业务连接。未移交的宿主随启动器连接关闭。
+
+启动器在开始协调前把目录授权绑定到请求 ID。等待启动锁时关闭原选择会取消等待。Engine 在已认证的宿主控制连接上核对工作空间和业务授权。回执事务在宿主登记锁之外等待工作空间，受原请求预算和授权期限限制。事务准入、提交前及结果交付时复核目录对象。
+
+同一选择上的并发重试串行处理，同一请求只读取原回执，其他请求不能再次消费该授权。宿主移交前，控制连接失效时停止交付。移交后，启动器重试通过临时控制连接重新认证原 Engine 实例和业务授权。取消这次重试只关闭临时连接。
+
+取消可能发生在目录初始化或回执提交之后。打开失败或响应丢失时，先在已有授权下用原稳定客户端查询 `request.status`。需要重新打开时重新选择目录，已初始化的工作空间沿用原身份。
+
+[合成示例](../../examples/engine/coordination.py)用临时目录代表原生选择结果，演示从启动器打开到业务查询及空闲退出的完整流程。
 
 ## 启动与共享发布
 
@@ -88,7 +107,7 @@ X11 宿主只在本地选择鼠标设备。在绑定原窗口前后，宿主通�
 
 ```bash
 uv run --frozen python examples/engine/coordination.py
-uv run --frozen python tools/test_engine.py tests.engine.test_coordination tests.engine.test_coordination_state -v
+uv run --frozen python tools/test_engine.py tests.engine.test_coordination tests.engine.test_coordination_state tests.engine.test_workspace_open -v
 ```
 
 ## 并发读取与发现记录替换

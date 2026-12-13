@@ -12,7 +12,12 @@ if __package__:
 else:
     from process import development_launch
 
-from deskweave.coordination import StartupAuthority, WorkspaceCoordinator, WorkspaceIdentity
+from deskweave.coordination import (
+    StartupAuthority,
+    WorkspaceBootstrap,
+    WorkspaceCoordinator,
+    WorkspaceIdentity,
+)
 from deskweave.transport.native import ProcessBinding
 from deskweave.transport.protocol import ConnectionPolicy
 
@@ -32,7 +37,7 @@ def main():
         authority = StartupAuthority(identity, launch.installation)
         grant = authority.register_host(
             local,
-            ConnectionPolicy({"workflow.read"}),
+            ConnectionPolicy({"workflow.read", "workspace.manage"}, local=True),
             lifetime=60,
             manager=True,
         )
@@ -45,7 +50,13 @@ def main():
                 idle_grace=0.1,
             )
         )
-        first = coordinator.open(identity, grant, plan=plan, create=True)
+        with WorkspaceBootstrap(
+            coordinator, identity, grant, plan=plan, create=True, lifetime=30
+        ) as bootstrap:
+            opened = bootstrap.open(request_id="example-request")
+            if not opened["ok"]:
+                raise RuntimeError(opened["error"])
+            first = bootstrap.take_host()
         process = first.control
         try:
             with coordinator.open(identity, grant, create=True) as second:
@@ -60,6 +71,8 @@ def main():
                     )
                     if not result["ok"]:
                         raise RuntimeError(result["error"])
+                    if result["result"]["result"] != opened["result"]:
+                        raise RuntimeError("工作空间打开回执不一致。")
         finally:
             coordinator.close()
             if process.wait() != 0:
