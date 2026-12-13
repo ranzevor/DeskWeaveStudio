@@ -31,7 +31,7 @@ uv sync --frozen
 uv run --frozen python examples/engine/workspace.py
 ```
 
-The example saves, reads and validates a workflow and previews an expression in a temporary workspace. Run `uv run --frozen python examples/engine/content_transfer.py` for the [large-workflow example](examples/engine/content_transfer.py), including chunked upload, resource reads and cleanup. Run `uv run --frozen python examples/engine/process.py` for controlled process startup, saving and reconnecting. Run `uv run --frozen python examples/engine/coordination.py` to share an Engine across host sessions, continue using it after the initiating session closes, and release it when idle. See [Engine development (zh-Hans)](docs/development/engine.md) for available methods and development commands.
+The example saves, reads and validates a workflow and previews an expression in a temporary workspace. Run `uv run --frozen python examples/engine/content_transfer.py` for the [large-workflow example](examples/engine/content_transfer.py), including chunked upload, resource reads and cleanup. Run `uv run --frozen python examples/engine/process.py` for controlled process startup, saving and reconnecting. Run `uv run --frozen python examples/engine/coordination.py` to open a temporary workspace with a [local directory grant](docs/development/workspace-coordination.md#本地目录授权与工作空间打开), share an Engine across host sessions, continue using it after the initiating session closes, and release it when idle. See [Engine development (zh-Hans)](docs/development/engine.md) for available methods and development commands.
 
 ## Interface prototypes
 

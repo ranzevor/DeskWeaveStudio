@@ -16,7 +16,7 @@ uv run --frozen python examples/engine/process.py
 uv run --frozen python examples/engine/coordination.py
 ```
 
-示例均使用临时工作空间。`workspace.py` 完成流程保存、读取、校验和表达式预览；`content_transfer.py` 上传超过 1MiB 的合成模型，通过引用保存，再分块读取并校验完整模型。`connection.py` 使用合成对端身份，完成字节帧握手、流程保存和重连后的原请求查询。`native_connection.py` 使用实际本机端点，完成认证、保存和重连查询。`process.py` 在独立 Engine 进程中完成相同业务链路，接口见[独立进程](engine-process.md)。`coordination.py` 打开同一工作空间的两个宿主会话，关闭发起会话后继续查询，并在空闲后回收共享进程，接口见[工作空间启动协调](workspace-coordination.md)。原生接口、安装策略及登录会话要求见[原生本机通道](../interfaces/native-transport.md)。示例退出时关闭资源并删除临时数据。
+示例均使用临时工作空间。`workspace.py` 完成流程保存、读取、校验和表达式预览；`content_transfer.py` 上传超过 1MiB 的合成模型，通过引用保存，再分块读取并校验完整模型。`connection.py` 使用合成对端身份，完成字节帧握手、流程保存和重连后的原请求查询。`native_connection.py` 使用实际本机端点，完成认证、保存和重连查询。`process.py` 在独立 Engine 进程中完成相同业务链路，接口见[独立进程](engine-process.md)。`coordination.py` 通过启动器兑换临时目录授权，打开同一工作空间的两个宿主会话，关闭发起会话后继续查询，并在空闲后回收共享进程，接口见[工作空间启动协调](workspace-coordination.md)。原生接口、安装策略及登录会话要求见[原生本机通道](../interfaces/native-transport.md)。示例退出时关闭资源并删除临时数据。
 
 ```bash
 uv run --frozen ruff check python tests examples/engine
@@ -272,9 +272,10 @@ DESKWEAVE_MACOS_HOTKEY_TEST=manual DESKWEAVE_AGENT_TEST_REQUIRED=1 \
 | workflow.read | 读取指定版本；支持 auto、inline 和 resource，协商后大于 256KiB 的模型默认资源化 |
 | workflow.validate | 校验格式、节点、出口、入口、可达性、图环、目标槽、资源类型和参数默认值 |
 | workflow.revisions | 固定快照中的历史版本分页 |
+| workspace.open | [启动器连接](workspace-coordination.md#本地目录授权与工作空间打开)兑换一次性目录授权，返回工作空间身份、描述文件格式与业务权限 |
 | workspace.catalog | 流程、资产与运行目录的名称、状态筛选，以及排序和分页 |
 | query.read / query.close | 诊断、运行准备需求、运行帧与副作用集合筛选、稳定序号、总数、快照和释放 |
-| request.status | 查询当前客户端已提交的保存或运行请求；按当前权限读取结果 |
+| request.status | 按当前权限查询本客户端的工作空间打开、保存或运行请求 |
 | content.begin / content.write / content.seal | 预留容量、顺序分块上传、校验编码与摘要、按用途封存 JSON |
 | content.discard | 按 uploadId 或 resourceId 释放当前会话的临时内容；参数互斥、重复释放幂等 |
 | asset.read | 固定资产版本的范围读取，返回带摘要和期限的私有资源 |

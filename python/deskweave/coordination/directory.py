@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
 import secrets
 import sys
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
+from deskweave.adapters.workspace_files import only_engine_locks
 from deskweave.errors import DeskWeaveError
 from deskweave.json import dumps, loads
 from deskweave.transport.native._common import InitializationError, Resource, closed
@@ -47,16 +50,22 @@ class OwnedFile(Resource):
 
 
 class Directory(Resource):
-    def __init__(self, path, *, principal=None):
-        self.path = Path(path).resolve(strict=True)
+    def __init__(self, path, *, principal=None, _parent=None):
+        self.path = (
+            Path(path).resolve(strict=True) if _parent is None else _parent.path / self._name(path)
+        )
         self._lock = threading.RLock()
         self._closed = False
+        self.stopped = threading.Event()
         self.principal = principal
         self._raw = None
         self._failed, self._streams = set(), set()
         self._pending_removals = {}
         try:
-            self._raw = backend.Directory(self.path, principal=principal)
+            if _parent is None:
+                self._raw = backend.Directory(self.path, principal=principal)
+            else:
+                self._raw = backend.Directory(path, parent=_parent._raw)
             self.identity = self._raw.identity
         except InitializationError as error:
             self._raw = error.resource
@@ -127,6 +136,57 @@ class Directory(Resource):
             self._streams.add(result)
             return result
 
+    @contextmanager
+    def subdirectory(self, name):
+        with self._lock:
+            self.check()
+            try:
+                child = Directory(name, _parent=self)
+            except InitializationError as error:
+                self._failed.add(error.resource)
+                raise
+        try:
+            self.check()
+            child.check()
+            yield child
+        finally:
+            try:
+                child.close()
+            except BaseException:
+                with self._lock:
+                    self._failed.add(child)
+                raise
+
+    @contextmanager
+    def writable_file(self, name):
+        """Create in the held directory, then verify the named file around a path-only API."""
+
+        def selected(*, create=False):
+            try:
+                return self.open(name, write=create, create=create)
+            except OSError as error:
+                if error.errno not in (errno.ENOENT, errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                    raise
+                raise DeskWeaveError("RESOURCE_DENIED", "工作空间文件已改变。") from error
+
+        with selected(create=True) as held:
+            self.check()
+            try:
+                yield self.path / name
+            finally:
+                with selected() as current:
+                    if backend.file_identity(held) != backend.file_identity(current):
+                        raise DeskWeaveError("RESOURCE_DENIED", "工作空间文件已改变。")
+                self.check()
+
+    def only_engine_locks(self):
+        with self._lock:
+            self.check()
+            target = self.path if sys.platform == "win32" else self._raw.fd
+            empty = only_engine_locks(target)
+            self.check()
+            return empty
+
     def read(self, name, *, limit=16384):
         try:
             stream = self.open(name)
@@ -137,7 +197,7 @@ class Directory(Resource):
         self.check()
         return data
 
-    def write(self, name, data):
+    def write(self, name, data, *, exclusive=False):
         if type(data) is not bytes or len(data) > 16384:
             raise ValueError("协调记录应为不超过 16KiB 的字节。")
         name = self._name(name)
@@ -155,7 +215,7 @@ class Directory(Resource):
             os.fsync(stream.fileno())
             with self._lock:
                 self.check()
-                self._raw.replace(stream, temporary, name)
+                self._raw.replace(stream, temporary, name, exclusive=exclusive)
                 published = True
                 self.check()
         except BaseException as error:
@@ -190,6 +250,7 @@ class Directory(Resource):
             return True
 
     def close(self):
+        self.stopped.set()
         with self._lock:
             self._closed = True
             errors = []
@@ -216,9 +277,9 @@ class Directory(Resource):
 
 
 class StartupLock(Resource):
-    def __init__(self, directory, budget, *, name=".engine-start.lock"):
+    def __init__(self, directory, budget, *, name=".engine-start.lock", create=True):
         self.directory = directory
-        self.stream = directory.open(name, write=True, create=True)
+        self.stream = directory.open(name, write=True, create=create)
         self.acquired = False
         wake = budget.cancel or threading.Event()
         try:
@@ -247,17 +308,25 @@ class StartupLock(Resource):
 
 
 class WorkspaceIdentity(Resource):
-    def __init__(self, path, *, create=False):
+    def __init__(self, path, *, create=False, _expected_object=None):
         if type(create) is not bool:
             raise ValueError("工作空间创建选项无效。")
         path = Path(path)
-        if create:
+        # A selected directory must never be recreated from its locator on reopen.
+        if create and _expected_object is None:
             path.mkdir(parents=True, exist_ok=True)
-        self.directory = Directory(path)
+        try:
+            self.directory = Directory(path)
+        except (FileNotFoundError, NotADirectoryError, RuntimeError) as error:
+            if _expected_object is None:
+                raise
+            raise DeskWeaveError("RESOURCE_DENIED", "工作空间目录已改变。") from error
         self.path = self.directory.path
         self.object = self.directory.identity
         self.workspace = None
         try:
+            if _expected_object is not None and self.object != _expected_object:
+                raise DeskWeaveError("RESOURCE_DENIED", "工作空间目录已改变。")
             self.workspace = self.read_workspace()
             if self.workspace is None and not create:
                 raise DeskWeaveError("WORKSPACE_NOT_FOUND", "目录中没有工作空间。")
@@ -288,9 +357,29 @@ class WorkspaceIdentity(Resource):
             raise DeskWeaveError("RESOURCE_DENIED", "工作空间身份已改变。")
         return identity
 
-    def lock(self, budget):
+    def check_creation(self, expected, *, before_lock=False):
+        if self.check(expected, allow_missing=True) is not None:
+            return
+        if self.directory.only_engine_locks():
+            return
+        if before_lock:
+            # The winner may be publishing its descriptor. Recheck under the existing lock.
+            try:
+                with self.directory.open(".engine-start.lock"):
+                    return
+            except FileNotFoundError:
+                pass
+        if self.check(expected, allow_missing=True) is None:
+            raise DeskWeaveError("INVALID_ARGUMENT", "新工作空间需要空目录。")
+
+    def lock(self, budget, *, create=True):
         self.check()
-        return StartupLock(self.directory, budget)
+        try:
+            return StartupLock(self.directory, budget, create=create)
+        except FileNotFoundError as error:
+            if create:
+                raise
+            raise DeskWeaveError("TRANSPORT_CLOSED", "工作空间执行服务尚未启动。") from error
 
     def close(self):
         self.directory.close()

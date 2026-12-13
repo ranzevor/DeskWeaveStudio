@@ -348,10 +348,11 @@ class WorkspaceCoordinator(Resource):
         create=False,
         timeout=30.0,
         cancel=None,
+        _expected_peer=None,
     ):
         if type(identity) is not WorkspaceIdentity or type(grant) is not HostGrant:
             raise TypeError("工作空间接入需要目录对象与宿主授权。")
-        cancel = Cancellation(cancel, self.stopped)
+        cancel = Cancellation(Cancellation(cancel, identity.directory.stopped), self.stopped)
         budget = Budget(timeout, cancel)
         if (
             grant.binding.peer != self.local.identity
@@ -375,20 +376,29 @@ class WorkspaceCoordinator(Resource):
             self.pending += 1
         owned = control = None
         try:
-            owned = WorkspaceIdentity(identity.path, create=create)
-            if owned.object != identity.object:
-                raise DeskWeaveError("RESOURCE_DENIED", "工作空间目录已改变。")
+            identity.check(grant.binding.workspace, allow_missing=create)
+            owned = WorkspaceIdentity(
+                identity.path, create=create, _expected_object=identity.object
+            )
+            if plan is not None and create:
+                owned.check_creation(plan.workspace, before_lock=True)
             discovery = Discovery(owned, self.runtime)
             wake = cancel or threading.Event()
             while True:
                 budget.check_time()
                 owned.check(grant.binding.workspace, allow_missing=create)
                 record = self.read_discovery(discovery)
+                if _expected_peer is not None and (
+                    record is None or record["peer"] != _expected_peer
+                ):
+                    raise closed()
                 failure = None
                 if record is not None:
                     try:
                         control = self.attach(record, grant, budget)
                     except (DeskWeaveError, OSError) as error:
+                        if _expected_peer is not None:
+                            raise
                         failure = error
                         if isinstance(error, DeskWeaveError) and error.code in {
                             "CANCELLED",
@@ -400,7 +410,9 @@ class WorkspaceCoordinator(Resource):
                     else:
                         owned.check(control.workspace)
                         break
-                with owned.lock(budget):
+                budget.check_time()
+                with owned.lock(budget, create=plan is not None):
+                    identity.check(grant.binding.workspace, allow_missing=create)
                     current = self.read_discovery(discovery)
                     if current != record:
                         continue
@@ -421,7 +433,11 @@ class WorkspaceCoordinator(Resource):
                         raise DeskWeaveError("TRANSPORT_CLOSED", "工作空间执行服务已结束。")
                     else:
                         plan.select(grant, self.local, budget.check_time)
-                        owned.check(plan.workspace, allow_missing=create)
+                        if create:
+                            owned.check_creation(plan.workspace)
+                        else:
+                            owned.check(plan.workspace)
+                        identity.check(plan.workspace, allow_missing=create)
                         selected = EngineProcess(
                             self.launch,
                             self.local,
@@ -436,6 +452,8 @@ class WorkspaceCoordinator(Resource):
                         try:
                             budget.check_time()
                             owned.check(selected.workspace)
+                            identity.check(selected.workspace)
+                            budget.check_time()
                             advertised = True
                             discovery.publish(
                                 selected.workspace,
@@ -455,6 +473,8 @@ class WorkspaceCoordinator(Resource):
                     owned.check(control.workspace)
                     break
                 wake.wait(budget.check_time())
+            identity.check(control.workspace)
+            budget.check_time()
             session = HostSession(self, control, grant, owned)
             with self.lock:
                 if self.closed:

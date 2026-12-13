@@ -80,6 +80,7 @@ CreateNamedPipe = api(
 )
 CreateFile = api(KERNEL, "CreateFileW", HANDLE, w.LPCWSTR, DWORD, DWORD, PTR, DWORD, DWORD, HANDLE)
 ConnectNamedPipe = api(KERNEL, "ConnectNamedPipe", w.BOOL, HANDLE, PTR)
+PeekNamedPipe = api(KERNEL, "PeekNamedPipe", w.BOOL, HANDLE, PTR, DWORD, PTR, PTR, PTR)
 ReadFile = api(KERNEL, "ReadFile", w.BOOL, HANDLE, PTR, DWORD, PTR, PTR)
 WriteFile = api(KERNEL, "WriteFile", w.BOOL, HANDLE, PTR, DWORD, PTR, PTR)
 CreateEvent = api(KERNEL, "CreateEventW", HANDLE, PTR, w.BOOL, w.BOOL, w.LPCWSTR)
@@ -290,6 +291,14 @@ class Stream(Resource):
 
     def write(self, data, budget):
         return self._io("write", data, budget)
+
+    def check_connected(self):
+        # Both ends use FILE_FLAG_OVERLAPPED. A zero-length peek consumes no data.
+        with self._condition:
+            if self._closed:
+                raise closed()
+            available = DWORD()
+            checked(PeekNamedPipe(self.handle, None, 0, None, c.byref(available), None))
 
     def peer(self):
         with self._condition:

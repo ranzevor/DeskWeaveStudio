@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import ExitStack
 from dataclasses import replace
@@ -37,6 +38,7 @@ from deskweave.transport.native import (
 )
 from deskweave.transport.native._common import Budget
 from deskweave.transport.protocol import ConnectionPolicy, ConnectionTicket
+from tests.engine.native_helper import observe_frames, wait_sites
 
 
 def installed(path):
@@ -272,6 +274,21 @@ class NativeCase(unittest.TestCase):
         self.assertEqual(server.receive(), message)
         server.send(message)
         self.assertEqual(client.receive(), message)
+
+    def test_connected_check_preserves_a_buffered_frame_and_observes_close(self):
+        for reverse in (False, True):
+            client, server, _listener = self.pair()
+            if reverse:
+                client, server = server, client
+            server.check_connected()
+            message = {"kind": "next", "sample": "下一帧"}
+            client.send(message)
+            server.check_connected()
+            self.assertEqual(server.receive(), message)
+            server.check_connected()
+            client.close()
+            self.error("TRANSPORT_CLOSED", server.check_connected)
+            self.error("TRANSPORT_CLOSED", client.check_connected)
 
     def test_connection_failures_close_read_and_write_channels(self):
         for operation in ("read", "write"):
@@ -951,6 +968,7 @@ class NativeCase(unittest.TestCase):
             self.local.identity,
             peer.identity,
         )
+        self.sample_frames = observe_frames(channel, self.stack)
         return self.stack.enter_context(NativeClient(channel, ticket))
 
     def test_real_process_save_reconnect_status(self):
@@ -1023,14 +1041,22 @@ class NativeCase(unittest.TestCase):
             # Capture before NativeClient closes the transport and joins its reader.
             if isinstance(error, DeskWeaveError) and error.code == "DEADLINE_EXCEEDED":
                 try:
-                    from tests.engine.native_helper import wait_sites
-
+                    failed = time.monotonic_ns()
+                    frames = self.sample_frames()
+                    queued = len(client._responses)
                     reader = wait_sites([client._reader])
                     self.send_control(engine[0], "start-progress")
                     sample = engine[1].get(timeout=1)
+                    round_trip = (time.monotonic_ns() - failed) // 1_000_000
                     error.add_note(
                         f"run.start reader={reader}, server={sample['positions']}, "
                         f"receipt={sample['receipt']}"
+                    )
+                    error.add_note(
+                        f"run.start frames (index, age ms) client={frames}, "
+                        f"server={sample['frames']}, "
+                        f"queued={queued}/{len(client._responses)}, events={len(client._events)}, "
+                        f"failure={client._failure is not None}, sample ms={round_trip}"
                     )
                 except Exception:
                     error.add_note("run.start 的测试进程未返回等待位置。")

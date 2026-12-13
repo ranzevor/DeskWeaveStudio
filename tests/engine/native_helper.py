@@ -30,6 +30,34 @@ def output(value):
     print(json.dumps(value), flush=True)
 
 
+def observe_frames(channel, stack):
+    """Keep only frame counters and their latest transition times on this test connection."""
+    marks = {}
+
+    def watch(name):
+        operation = getattr(channel, name)
+
+        def exchange(*args, **kwargs):
+            number = marks.get(name, (0, 0))[0] + 1
+            marks[name] = number, time.monotonic_ns()
+            result = operation(*args, **kwargs)
+            marks[name + "_done"] = number, time.monotonic_ns()
+            return result
+
+        setattr(channel, name, exchange)
+        stack.callback(delattr, channel, name)
+
+    for name in ("send", "receive"):
+        watch(name)
+
+    def sample():
+        snapshot = marks.copy()
+        now = time.monotonic_ns()
+        return {name: (number, (now - at) // 1_000_000) for name, (number, at) in snapshot.items()}
+
+    return sample
+
+
 def wait_sites(threads):
     """Only report code positions of the requested test threads, never frame data."""
     frames = sys._current_frames()
@@ -104,6 +132,7 @@ def main():
         output({"address": listener.address, "pid": os.getpid()})
         stop = threading.Event()
         channels, workers, errors = [], [], []
+        sample_frames = dict
 
         def serve(channel):
             try:
@@ -119,6 +148,7 @@ def main():
                 if command["action"] == "accept":
                     channel = listener.accept({config["parent"]: peer}, timeout=10)
                     channels.append(channel)
+                    sample_frames = observe_frames(channel, stack)
                     ticket = authority.issue(credential, channel.peer)
                     output(
                         {
@@ -133,7 +163,8 @@ def main():
                     workers.append(worker)
                     worker.start()
                 elif command["action"] == "start-progress":
-                    output(start_progress(workers, engine.workspace))
+                    frame_times = sample_frames()
+                    output({**start_progress(workers, engine.workspace), "frames": frame_times})
                 elif command["action"] == "crash":
                     os._exit(0)
                 elif command["action"] == "expire":

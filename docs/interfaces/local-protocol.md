@@ -86,6 +86,8 @@ Engine 消息结构见 [message.schema.json](../../contracts/message.schema.json
 
 workspace.open 与 workspace.restore 的启动器连接使用 workspace=bootstrap，实际目录能力决定打开或恢复对象；其余命令必须匹配已认证工作空间。恢复仅写入新目录，成功后再打开，不能覆写当前活动库。目录游标绑定工作空间、筛选与目录快照，过期时重新查询，不把重复条目当作新对象。
 
+`workspace.open` 要求可信本地宿主和 `workspace.manage`。启动器把选择器签发的单次目录能力绑定到当前连接，成功后返回工作空间身份、描述文件格式和当前业务权限。相同请求的重试读取原回执。目录授权不会随响应或工作空间连接转交。调用与关闭规则见[本地目录授权与工作空间打开](../development/workspace-coordination.md#本地目录授权与工作空间打开)。
+
 connection.configure 的 keyMode 为 keep、replace 或 none。replace 才接收 writeOnly 的 apiKey，keep 复用已有凭据，none 适用于无密钥的本地服务。服务端不得把密钥回写到结果、配置查询或诊断。connection.test 只返回连接及模型可用性。
 
 input.submit 的 operation 是无出口、无 store 的单个输入节点，target 固定为 main，由 targetToken 绑定。轨迹操作还须提供一个 trajectoryVersions 映射，逻辑键与 operation.params.trajectory 对应，值为已授权资产版本。Engine 构造临时运行、固定依赖并统一登记和清理；请求结束后不跨请求保留按键。需要组合持有时使用完整轨迹或流程。桌面忙时准入即拒绝；deadlineMs 到期或取消仍要核对已发生的效果。

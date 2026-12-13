@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
@@ -15,10 +17,12 @@ from deskweave.coordination.client import BindingOwner
 from deskweave.coordination.server import ControlState, SharedRuntime
 from deskweave.engine.service import Engine
 from deskweave.errors import DeskWeaveError
+from deskweave.json import MAX_FRAME, loads
 from deskweave.process import _wire as wire
 from deskweave.transport.authority import ConnectionAuthority
 from deskweave.transport.native import Installation, InstalledFile
 from deskweave.transport.native._common import Budget
+from deskweave.transport.native.channel import NativeChannel
 from deskweave.transport.protocol import ConnectionPolicy, PeerIdentity
 
 
@@ -139,6 +143,239 @@ class SharedStateCase(unittest.TestCase):
         if host:
             params["manager"] = False
         return self.dispatch(state, "host.register.begin" if host else "register.begin", params)
+
+    def test_workspace_receipt_requires_the_registered_local_management_channel(self):
+        self.stack.enter_context(patch("time.monotonic", side_effect=lambda: self.clock[0]))
+        state = self.state()
+        host = state.host
+        params = {
+            "requestId": "open",
+            "payloadHash": "1" * 64,
+            "replayOnly": False,
+            "deadline": time.monotonic() + 15,
+        }
+        state.channel.peer = host.binding.peer
+        host.channels.add(state.channel)
+        for policy in (
+            ConnectionPolicy({"workspace.manage"}),
+            ConnectionPolicy({"workflow.read"}, local=True),
+        ):
+            host.binding = replace(host.binding, policy=policy)
+            with self.assertRaises(DeskWeaveError) as caught:
+                self.dispatch(state, "host.workspace.receipt", params)
+            self.assertEqual(caught.exception.code, "ACCESS_DENIED")
+        host.binding = replace(
+            host.binding, policy=ConnectionPolicy({"workspace.manage"}, local=True)
+        )
+        host.channels.clear()
+        with self.assertRaises(DeskWeaveError) as caught:
+            self.dispatch(state, "host.workspace.receipt", params)
+        self.assertEqual(caught.exception.code, "ACCESS_DENIED")
+        with self.assertRaises(DeskWeaveError) as caught:
+            self.dispatch(state, "host.workspace.receipt", {**params, "local": True})
+        self.assertEqual(caught.exception.code, "INVALID_ARGUMENT")
+        self.assertIsNone(host.default_client)
+        with self.engine.workspace.transaction() as connection:
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM command_receipt").fetchone()[0], 0
+            )
+
+    def workspace_channel(self):
+        state = self.state()
+        host = state.host
+        permissions = {"workspace.manage"} | {f"service.p{n}" for n in range(63)}
+        host.binding = replace(host.binding, policy=ConnectionPolicy(permissions, local=True))
+        state.channel.peer = host.binding.peer
+        host.channels.add(state.channel)
+        self.runtime.identity.check = Mock()
+        return state, {
+            "requestId": "open",
+            "payloadHash": "1" * 64,
+            "replayOnly": False,
+            "deadline": 115,
+        }
+
+    def test_workspace_receipt_checks_directory_at_boundaries(self):
+        state, params = self.workspace_channel()
+        with patch("time.monotonic", side_effect=lambda: self.clock[0]):
+            for replay in (False, True):
+                self.runtime.identity.check.reset_mock()
+                result = self.dispatch(
+                    state, "host.workspace.receipt", {**params, "replayOnly": replay}
+                )
+                self.assertEqual(len(result["permissions"]), 64)
+                self.assertGreaterEqual(self.runtime.identity.check.call_count, 2)
+                self.assertLessEqual(self.runtime.identity.check.call_count, 3)
+                self.runtime.identity.check.assert_called_with(self.engine.workspace.id)
+
+    def test_workspace_receipt_rechecks_the_object_before_commit(self):
+        state, params = self.workspace_channel()
+        self.runtime.identity.check.side_effect = [
+            None,
+            DeskWeaveError("RESOURCE_DENIED", "selected directory changed"),
+        ]
+        with patch("time.monotonic", return_value=100), self.assertRaises(DeskWeaveError) as caught:
+            self.dispatch(state, "host.workspace.receipt", params)
+        self.assertEqual(caught.exception.code, "RESOURCE_DENIED")
+        with self.engine.workspace.transaction() as connection:
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM command_receipt").fetchone()[0], 0
+            )
+
+    def test_receipt_wait_releases_host_guard_and_observes_deadline_cancel_and_revocation(self):
+        state, params = self.workspace_channel()
+        check = self.authority.check_grant
+        waiting = threading.Event()
+
+        def verify(*args):
+            check(*args)
+            waiting.set()
+
+        with (
+            patch("time.monotonic", side_effect=lambda: self.clock[0]),
+            patch.object(self.authority, "check_grant", verify),
+            ThreadPoolExecutor(max_workers=2) as pool,
+            self.engine.workspace._mutex,
+        ):
+            for reason in ("DEADLINE_EXCEEDED", "CANCELLED", "ACCESS_DENIED"):
+                waiting.clear()
+                cancel = threading.Event()
+                deadline = self.clock[0] + 0.05
+                pending = pool.submit(
+                    self.runtime.dispatch_control,
+                    state,
+                    "host.workspace.receipt",
+                    {**params, "deadline": deadline},
+                    Budget(5, cancel),
+                )
+                self.assertTrue(waiting.wait(2))
+                ping = pool.submit(self.dispatch, self.state(), "ping", {})
+                self.assertEqual(ping.result(timeout=2), {})
+                if reason == "DEADLINE_EXCEEDED":
+                    self.clock[0] = deadline
+                elif reason == "CANCELLED":
+                    cancel.set()
+                else:
+                    self.dispatch(
+                        self.state(), "host.revoke", {"grantId": state.host.binding.grant_id}
+                    )
+                with self.assertRaises(DeskWeaveError) as caught:
+                    pending.result(timeout=2)
+                self.assertEqual(caught.exception.code, reason)
+        self.runtime.identity.check.assert_not_called()
+        with self.engine.workspace.transaction() as connection:
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM command_receipt").fetchone()[0], 0
+            )
+
+    def test_receipt_idle_frame_deadline_does_not_shorten_operation_or_success_reply(self):
+        state, params = self.workspace_channel()
+        channel = state.channel
+        requests, replies = [], []
+
+        def receive(*, budget):
+            self.assertEqual(budget.deadline, self.clock[0] + 30)
+            self.clock[0] += 4
+            number = len(requests)
+            deadline = self.clock[0] + (-1, 60, 120, 27)[number]
+            requests.append(deadline)
+            return {
+                "id": number + 1,
+                "method": "host.workspace.receipt",
+                "params": {
+                    **params,
+                    "requestId": f"open-{number}",
+                    "deadline": deadline,
+                },
+            }
+
+        def delay(_workspace):
+            if len(requests) in {2, 4} and channel.marker != len(requests):
+                channel.marker = len(requests)
+                self.clock[0] += 27
+
+        def send(response, *, budget):
+            budget.check()
+            replies.append(response)
+            if response["ok"]:
+                self.assertEqual(budget.deadline, min(requests[-1], state.host.binding.expires_at))
+            if len(replies) == 4:
+                state.stop = True
+
+        channel.marker = 0
+        channel.receive.side_effect = receive
+        channel.send.side_effect = send
+        self.runtime.identity.check.side_effect = delay
+        with patch("time.monotonic", side_effect=lambda: self.clock[0]):
+            self.runtime.control_messages(
+                channel,
+                state,
+                lambda method, arguments, budget: self.runtime.dispatch_control(
+                    state, method, arguments, budget
+                ),
+            )
+        self.assertEqual([reply["ok"] for reply in replies], [False, True, True, False])
+        for reply in (replies[0], replies[-1]):
+            self.assertEqual(reply["error"]["code"], "DEADLINE_EXCEEDED")
+        self.assertEqual(replies[1]["result"]["workspaceId"], self.engine.workspace.id)
+        with self.engine.workspace.transaction() as connection:
+            rows = connection.execute("SELECT request_id FROM command_receipt ORDER BY request_id")
+            self.assertEqual([row[0] for row in rows], ["open-1", "open-2"])
+
+    def test_workspace_reply_rechecks_the_grant_during_channel_validation(self):
+        state, params = self.workspace_channel()
+        channel = state.channel
+        channel._write_lock = threading.Lock()
+        channel.max_frame_bytes = MAX_FRAME
+        sent = []
+
+        def receive(*, budget):
+            return {
+                "id": len(sent) + 1,
+                "method": "host.workspace.receipt",
+                "params": {**params, "replayOnly": bool(sent)},
+            }
+
+        def validate_peer(checkpoint):
+            checkpoint()
+            if sent:
+                state.stop = True
+                self.assertEqual(
+                    self.registry.revise(
+                        state.host.default_client, ConnectionPolicy(set(), local=True), 1, 30
+                    ),
+                    2,
+                )
+            checkpoint()
+
+        def write(frame, budget):
+            budget.check()
+            sent.append(frame)
+            return len(frame)
+
+        channel.receive.side_effect = receive
+        channel.check.side_effect = validate_peer
+        channel._raw.write.side_effect = write
+        channel.send.side_effect = lambda value, budget: NativeChannel.send(
+            channel, value, budget=budget
+        )
+        with patch("time.monotonic", return_value=100), self.assertRaises(DeskWeaveError) as denied:
+            self.runtime.control_messages(
+                channel,
+                state,
+                lambda method, arguments, budget: self.runtime.dispatch_control(
+                    state, method, arguments, budget
+                ),
+            )
+        self.assertEqual(denied.exception.code, "ACCESS_DENIED")
+        self.assertTrue(state.stop)
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(loads(sent[0][4:])["ok"])
+        with self.engine.workspace.transaction() as connection:
+            rows = connection.execute(
+                "SELECT request_id,authorization_version FROM command_receipt"
+            )
+            self.assertEqual([tuple(row) for row in rows], [("open", 1)])
 
     def test_window_operation_uses_its_deadline_after_idle_receive(self):
         state = self.state()

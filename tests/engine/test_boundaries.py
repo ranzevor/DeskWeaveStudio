@@ -1,13 +1,15 @@
 import json
 import sqlite3
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from deskweave.adapters.framing import FrameDecoder, encode_frame
 from deskweave.contracts import validate, validator
 from deskweave.errors import DeskWeaveError
 from deskweave.json import MAX_FRAME, dumps
+from deskweave.transport.protocol import ConnectionPolicy
 from tests.engine.test_service import EngineCase, workflow
 from tests.engine.test_values import expr, path
 
@@ -259,6 +261,182 @@ class BoundaryTests(EngineCase):
         self.assertEqual(response["error"]["code"], "LIMIT_EXCEEDED")
         self.success("query.close", {"snapshotId": pages[0]["snapshotId"]}, session=sessions[0])
         self.success("workspace.catalog", {"kind": "workflow"}, session=sessions[4])
+
+    @contextmanager
+    def commit_waits(self, *, expire_at=None):
+        writer = self.workspace._connection
+        wait = None
+        commits = []
+
+        def trace(sql):
+            nonlocal wait
+            if sql.startswith("PRAGMA busy_timeout="):
+                wait = int(sql.split("=")[1])
+            elif sql == "COMMIT":
+                commits.append(wait)
+                if expire_at is not None:
+                    self.elapsed[0] = expire_at
+
+        writer.set_trace_callback(trace)
+        try:
+            yield commits
+        finally:
+            writer.set_trace_callback(None)
+
+    def test_open_receipt_commit_uses_remaining_lock_budget(self):
+        grant = SimpleNamespace(
+            policy=ConnectionPolicy({"workspace.manage"}, local=True),
+            client_id="local-host",
+            version=1,
+        )
+        workspace = self.workspace
+        writer = workspace._connection
+
+        def record(request_id="open", *, remaining=0.0625):
+            deadline = self.elapsed[0] + max(1.0, remaining)
+
+            def consumed():
+                self.elapsed[0] = max(self.elapsed[0], deadline - remaining)
+
+            return self.engine._record_workspace_open(
+                grant,
+                request_id,
+                "1" * 64,
+                replay_only=False,
+                deadline=deadline,
+                authorize=lambda: None,
+                acquire=None,
+                check_object=consumed,
+            )
+
+        database = workspace.path / "data" / "workspace.db"
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as reader:
+            reader.execute("BEGIN")
+            reader.execute("SELECT COUNT(*) FROM command_receipt").fetchone()
+            waits = []
+            with (
+                self.commit_waits() as commits,
+                patch("deskweave.adapters.workspace.time") as timer,
+                self.assertRaises(DeskWeaveError) as caught,
+            ):
+                timer.perf_counter.side_effect = lambda: sum(waits)
+                timer.sleep.side_effect = waits.append
+                record()
+            self.assertEqual(caught.exception.code, "DEADLINE_EXCEEDED")
+            self.assertFalse(writer.in_transaction)
+            self.assertAlmostEqual(sum(waits), 0.0625)
+            self.assertTrue(commits)
+            self.assertEqual(set(commits), {0})
+            waits.clear()
+            with (
+                patch("deskweave.adapters.workspace.time") as timer,
+                self.assertRaises(sqlite3.OperationalError) as busy,
+            ):
+                timer.perf_counter.side_effect = lambda: sum(waits)
+                timer.sleep.side_effect = waits.append
+                record(remaining=3.0)
+            self.assertEqual(busy.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+            self.assertAlmostEqual(sum(waits), 2.0)
+            self.assertFalse(writer.in_transaction)
+            self.assertEqual(writer.execute("PRAGMA busy_timeout").fetchone()[0], 2000)
+            with (
+                self.commit_waits(expire_at=self.elapsed[0] + 1.0),
+                self.assertRaises(DeskWeaveError) as expired,
+            ):
+                record()
+            self.assertEqual(expired.exception.code, "DEADLINE_EXCEEDED")
+            self.assertFalse(writer.in_transaction)
+        self.assertEqual(writer.execute("SELECT COUNT(*) FROM command_receipt").fetchone()[0], 0)
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as reader:
+            reader.execute("BEGIN")
+            reader.execute("SELECT COUNT(*) FROM command_receipt").fetchone()
+            with (
+                self.commit_waits() as commits,
+                patch("deskweave.adapters.workspace.time") as timer,
+            ):
+                timer.perf_counter.return_value = 0.0
+                timer.sleep.side_effect = lambda _delay: reader.rollback()
+                self.assertEqual(record()["workspaceId"], workspace.id)
+            self.assertEqual(commits, [0, 0])
+        self.assertEqual(record()["workspaceId"], workspace.id)
+        self.assertEqual(writer.execute("SELECT COUNT(*) FROM command_receipt").fetchone()[0], 1)
+        with self.commit_waits(expire_at=self.elapsed[0] + 1.0):
+            self.assertEqual(record("committed")["workspaceId"], workspace.id)
+        self.assertEqual(writer.execute("SELECT COUNT(*) FROM command_receipt").fetchone()[0], 2)
+
+    def test_database_contention_limit_is_distinct_from_the_request_deadline(self):
+        database = self.workspace.path / "data" / "workspace.db"
+        with (
+            closing(sqlite3.connect(database)) as other,
+            patch("deskweave.adapters.workspace.time") as timer,
+        ):
+            other.execute("BEGIN IMMEDIATE")
+            waits = []
+            timer.perf_counter.side_effect = lambda: sum(waits)
+            timer.sleep.side_effect = waits.append
+            for deadline in (0.125, 5.0):
+                waits.clear()
+                limited = deadline < 2.0
+                failure = DeskWeaveError if limited else sqlite3.OperationalError
+                with self.subTest(deadline=deadline), self.assertRaises(failure) as caught:
+                    with self.workspace.transaction(deadline=deadline, clock=lambda: 0.0):
+                        self.fail("另一写入者仍然持有数据库。")
+                self.assertAlmostEqual(sum(waits), min(deadline, 2.0))
+                if limited:
+                    self.assertEqual(caught.exception.code, "DEADLINE_EXCEEDED")
+                else:
+                    self.assertEqual(caught.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+                self.assertTrue(other.in_transaction)
+                self.assertFalse(self.workspace._connection.in_transaction)
+
+    def test_transaction_respects_the_outer_deadline_and_restores_the_wait(self):
+        workspace = self.workspace
+        writer = workspace._connection
+
+        def clock():
+            return self.elapsed[0]
+
+        with self.commit_waits() as commits:
+            with workspace.budget(0.75, clock):
+                with workspace.transaction(deadline=2.0, clock=clock):
+                    self.elapsed[0] = 0.5
+                self.assertEqual(writer.execute("PRAGMA busy_timeout").fetchone()[0], 250)
+                with workspace.transaction():
+                    self.elapsed[0] = 0.625
+                self.assertEqual(writer.execute("PRAGMA busy_timeout").fetchone()[0], 125)
+        self.assertEqual(commits, [0, 0])
+        self.assertEqual(writer.execute("PRAGMA busy_timeout").fetchone()[0], 2000)
+
+    def test_open_receipt_rechecks_cancellation_while_waiting_for_the_writer(self):
+        database = self.workspace.path / "data" / "workspace.db"
+        grant = SimpleNamespace(
+            policy=ConnectionPolicy({"workspace.manage"}, local=True),
+            client_id="launcher",
+            version=1,
+        )
+
+        def cancel():
+            raise DeskWeaveError("CANCELLED", "已撤回打开请求。")
+
+        with closing(sqlite3.connect(database)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            with self.assertRaises(DeskWeaveError) as caught:
+                self.engine._record_workspace_open(
+                    grant,
+                    "queued",
+                    "2" * 64,
+                    replay_only=False,
+                    deadline=1.0,
+                    authorize=lambda: None,
+                    acquire=None,
+                    check_object=cancel,
+                )
+            self.assertEqual(caught.exception.code, "CANCELLED")
+            self.assertTrue(writer.in_transaction)
+            self.assertFalse(self.workspace._connection.in_transaction)
+            self.assertEqual(
+                writer.execute("SELECT COUNT(*) FROM command_receipt").fetchone()[0], 0
+            )
 
     def test_catalog_deadline_boundaries_roll_back_and_allow_recovery(self):
         self.seed_versions(3)
