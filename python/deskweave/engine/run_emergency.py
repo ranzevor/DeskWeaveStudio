@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import monotonic
 
 from deskweave.adapters.run_leases import unresolved
@@ -71,6 +71,9 @@ class _LeaseAttempt:
 class _Registration:
     revalidate: Callable[[], None]
     released_cleanup: str = "notRequired"
+    paused: bool = False
+    changing: bool = False
+    control_revision: int = 0
 
 
 @dataclass(slots=True, eq=False)
@@ -91,6 +94,11 @@ class _Input:
     goal: str | None = None
     ordinary_cleanup: str | None = None
     lease: tuple[str, int] | None = None
+    expires: float = 0.0
+    renew_sequence: int = 0
+    last_renewal: int = 0
+    restoring_pause: bool = False
+    segments: dict = field(default_factory=dict)
     stopping: bool = False
     finished: bool = False
 
@@ -139,6 +147,7 @@ class RunEmergency:
         self._revoked = set()
         self._leases = leases
         self.effects = None
+        self.controls = None
         self._recovery = 0
         self._saving = {}
         self._writes = {}
@@ -220,6 +229,12 @@ class RunEmergency:
         if run_id in self._ending:
             raise DeskWeaveError("RESOURCE_DENIED", "运行已进入收尾阶段。")
 
+    def _admit_acquire(self, run_id):
+        self._admit(run_id)
+        registration = self._registered.get(run_id)
+        if registration is None or registration.paused or registration.changing:
+            raise DeskWeaveError("RESOURCE_DENIED", "运行已暂停或正在切换输入状态。")
+
     def remove(self, run_id):
         with self._condition:
             self._registered.pop(run_id, None)
@@ -292,7 +307,11 @@ class RunEmergency:
         if cleanup == "failed":
             self._signal(run_id, entry, "failed", "failed")
             return True
-        if stopped or entry.stopping:
+        if (
+            stopped
+            or entry.stopping
+            or (entry.goal is None and (entry.registration.paused or entry.registration.changing))
+        ):
             self._signal(run_id, entry, "cancelled", cleanup)
             return True
         if not entry.planned:
@@ -646,7 +665,7 @@ class RunEmergency:
         with self._condition:
             registration = self._registered.get(run_id) if type(run_id) is str else None
             if registration is not None:
-                self._admit(run_id)
+                self._admit_acquire(run_id)
         connection = _Connection(agent, agent.epoch, agent.session)
         if registration is None:
             return self._external(connection, run_id, budget, request)
@@ -658,7 +677,7 @@ class RunEmergency:
         with self._condition:
             if not self._current(connection) or self._registered.get(run_id) is not registration:
                 raise _unavailable()
-            self._admit(run_id)
+            self._admit_acquire(run_id)
             previous = self._inputs.get(run_id)
             if previous is not None:
                 if previous.stopping or previous.checking or previous.generation != generation:
@@ -687,7 +706,7 @@ class RunEmergency:
                 self._check_recovery(connection, version)
                 if self._inputs.get(run_id) is not entry:
                     raise _unavailable()
-                self._admit(run_id)
+                self._admit_acquire(run_id)
                 if entry.stopping or entry.checking:
                     raise _locked()
                 if writing:
@@ -781,11 +800,12 @@ class RunEmergency:
                 if not self._current(connection) or self._inputs.get(run_id) is not entry:
                     raise _unavailable()
                 self._check_recovery(connection, version)
-                self._admit(run_id)
+                self._admit_acquire(run_id)
                 if entry.stopping or entry.checking:
                     raise _locked()
                 if monotonic() >= expires:
                     raise DeskWeaveError("LEASE_EXPIRED", "输入租约在交付前已过期。")
+                entry.expires = expires
             return result
         except BaseException as error:
             with self._condition:
@@ -891,6 +911,44 @@ class RunEmergency:
 
         return run_id, check
 
+    def mark_segment(self, run_id, params):
+        """Only live input can supply context for a native pause cursor."""
+        with self._condition:
+            entry = self._inputs.get(run_id)
+            if (
+                entry is None
+                or entry.lease != (params["leaseId"], params["generation"])
+                or entry.registration.paused
+                or entry.registration.changing
+                or entry.releasing
+                or entry.stopping
+                or entry.goal is not None
+            ):
+                raise DeskWeaveError("RESOURCE_DENIED", "原租约已不允许发送输入。")
+            entry.segments[params["segmentId"]] = (
+                params["payloadHash"],
+                params["targetToken"],
+                params["operation"]["action"],
+            )
+
+    def finish_segment(self, effect):
+        with self._condition:
+            entry = self._inputs.get(effect.run_id)
+            if entry is not None and entry.lease == (effect.lease_id, effect.generation):
+                entry.segments.pop(effect.segment_id, None)
+
+    def unmanaged_resume(self, agent, lease_id):
+        with self._condition:
+            for current in self._inputs.values():
+                entry = current.attempt.previous if current.acquiring else current
+                if (
+                    entry is not None
+                    and entry.lease is not None
+                    and entry.lease[0] == lease_id
+                    and entry.connection.matches(agent, self._workspace_id)
+                ):
+                    raise DeskWeaveError("RESOURCE_DENIED", "此租约必须通过原运行继续。")
+
     @contextmanager
     def releasing(self, agent, lease_id):
         pending = None
@@ -985,7 +1043,11 @@ class RunEmergency:
             entry.lease = None
             entry.finished = not entry.planned
         elif run_id not in self._ending:
-            if entry.planned:
+            if (
+                entry.registration.paused or entry.registration.changing
+            ) and entry.lease is not None:
+                self._signal(run_id, entry, "cancelled", cleanup)
+            elif entry.planned:
                 entry.releasing = False
                 entry.undelivered = False
                 entry.lease = None
@@ -1169,7 +1231,10 @@ class RunEmergency:
                 )
                 if self._closed.is_set():
                     return
+            next_poll = monotonic() + 0.2
             self._poll()
+            if self.controls is not None:
+                self.controls.heartbeat()
             with self._condition:
                 if not self._closed.is_set():
-                    self._condition.wait(0.2)
+                    self._condition.wait(max(0.001, next_poll - monotonic()))

@@ -1,4 +1,4 @@
-"""SQLite snapshot and immutable content references for workspace format 8."""
+"""SQLite snapshots and immutable content references for workspace formats 8 and 9."""
 
 from __future__ import annotations
 
@@ -8,13 +8,16 @@ from contextlib import closing, contextmanager
 from functools import lru_cache
 from pathlib import Path
 
-from deskweave.adapters.effect_schema import check_run_effects
+from deskweave.adapters.effect_schema import check_input_schema
+from deskweave.adapters.run_commands import read_plan_result
 from deskweave.adapters.run_leases import initialize_run_leases
 from deskweave.adapters.workspace import _STORAGE_VERSION, Workspace, register_workspace_sql
 from deskweave.errors import DeskWeaveError
 
-# Only these columns address files. Request/segment digests and chunk checksums
-# authenticate other data and must not be resolved as workspace objects.
+RESTORABLE_VERSIONS = (8, 9)
+
+# Request, segment, pause and resume digests and chunk checksums authenticate
+# other data. Only the following columns identify immutable workspace objects.
 _REFERENCES = """
     WITH refs(hash, size, document) AS (
         SELECT definition_hash, NULL, 1 FROM revision
@@ -61,8 +64,16 @@ def _current_structure():
         return expected, _structure(reference)[("table", "command_receipt")]
 
 
-def _check_structure(db):
+def _check_structure(db, version):
     expected, migrated_receipt = _current_structure()
+    if version == 8:
+        # Format 9 added only these tables and their indexes. Keep the original
+        # declarations for all other tables, including their positional columns.
+        expected = {
+            key: item
+            for key, item in expected.items()
+            if item[0] not in ("pause_record", "resume_plan")
+        }
     actual = _structure(db)
     receipt = ("table", "command_receipt")
     if actual.get(receipt) == migrated_receipt:
@@ -137,9 +148,43 @@ def _check_history(db):
         raise DeskWeaveError("STORAGE_CORRUPT", "运行、调用帧或输入段与持久化历史不一致。")
 
 
-def _check_version(connection):
-    if connection.execute("PRAGMA user_version").fetchone()[0] != _STORAGE_VERSION:
+def _check_pause_history(db, checkpoint):
+    # A release may already be confirmed while the terminal transition is pending.
+    # Only the current pause is tied to the lease still held in the database.
+    if db.execute(
+        "SELECT 1 FROM pause_record p JOIN run r ON r.id=p.run_id "
+        "LEFT JOIN run_input_lease l ON l.run_id=p.run_id "
+        "WHERE (p.ended_by IS NULL AND (r.state<>'paused' OR r.control_version<>p.control_version "
+        "OR l.agent_epoch IS NOT p.agent_epoch OR l.lease_id IS NOT p.lease_id "
+        "OR l.generation IS NOT p.generation)) "
+        "OR (p.ended_by IS NOT NULL AND p.control_version>=r.control_version) "
+        "UNION ALL SELECT 1 FROM pause_record GROUP BY run_id,control_version HAVING count(*)>1 "
+        "UNION ALL SELECT 1 FROM resume_plan n JOIN pause_record p "
+        "USING(run_id,control_version,pause_id) WHERE n.state='prepared' "
+        "AND p.ended_by IS NOT NULL "
+        "UNION ALL SELECT 1 FROM resume_plan WHERE state='consumed' "
+        "GROUP BY resume_attempt_id HAVING count(*)>1 LIMIT 1"
+    ).fetchone():
+        raise DeskWeaveError("STORAGE_CORRUPT", "暂停检查点与运行、租约或继续计划不一致。")
+
+    for method, run, raw in db.execute(
+        "SELECT c.method,r.id,c.result FROM command_receipt c "
+        "LEFT JOIN run r ON c.subject_kind='run' AND r.id=c.subject_id "
+        "WHERE c.method IN ('run.resume.prepare','run.resume.discard')"
+    ):
+        checkpoint()
+        read_plan_result(db, method, run, raw, checkpoint)
+
+
+def _check_version(connection, manifest_version=None):
+    version = connection.execute("PRAGMA user_version").fetchone()[0]
+    if version not in RESTORABLE_VERSIONS or (
+        manifest_version is None and version != _STORAGE_VERSION
+    ):
         raise DeskWeaveError("SCHEMA_UNSUPPORTED", "备份数据库格式不受支持。")
+    if manifest_version is not None and version != manifest_version:
+        raise DeskWeaveError("STORAGE_CORRUPT", "完成清单与数据库格式版本不一致。")
+    return version
 
 
 def _database_uri(path):
@@ -197,7 +242,7 @@ def snapshot_content(source, checkpoint):
 
 
 @contextmanager
-def checked_snapshot(path, workspace_id, checkpoint):
+def checked_snapshot(path, workspace_id, checkpoint, *, manifest_version=None):
     # Never run workspace initialization or migrations against an incoming backup.
     with closing(sqlite3.connect(_database_uri(path) + "?mode=ro&immutable=1", uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
@@ -216,10 +261,10 @@ def checked_snapshot(path, workspace_id, checkpoint):
 
         db.set_progress_handler(progress, 1000)
         try:
-            _check_version(db)
-            check_run_effects(db)
-            initialize_run_leases(db)  # Format 8 only validates this existing table.
-            _check_structure(db)
+            version = _check_version(db, manifest_version)
+            check_input_schema(db)
+            initialize_run_leases(db)  # Both supported formats only validate the existing table.
+            _check_structure(db, version)
             if (
                 db.execute("PRAGMA integrity_check(1)").fetchone() != ("ok",)
                 or db.execute("PRAGMA foreign_key_check").fetchone() is not None
@@ -232,6 +277,8 @@ def checked_snapshot(path, workspace_id, checkpoint):
             ).fetchone():
                 raise DeskWeaveError("WORKSPACE_MISMATCH", "工作空间回执与备份身份不一致。")
             _check_history(db)
+            if version >= 9:
+                _check_pause_history(db, checkpoint)
             yield db
         except sqlite3.Error as error:
             if interrupted is not None:

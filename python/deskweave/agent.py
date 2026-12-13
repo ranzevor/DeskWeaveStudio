@@ -1790,7 +1790,7 @@ class AgentProcess(Resource):
 
             def exchange(name, args, attempt=None):
                 return self._call_with_budget(
-                    name, args, budget, validate_segment_result, segment_attempt=attempt
+                    name, args, budget, validate_segment_result, command_attempt=attempt
                 )
 
             result = monitor.effects.call(self, method, payload, budget, exchange)
@@ -1806,10 +1806,20 @@ class AgentProcess(Resource):
                     method, payload, budget, validator, lease_attempt=attempt
                 ),
             )
+        if method == "lease.resume" and monitor is not None:
+            monitor.unmanaged_resume(self, payload.get("leaseId"))
         if method == "lease.release" and monitor is not None:
             with monitor.releasing(self, payload.get("leaseId")):
                 return self._call_with_budget(method, payload, budget, validator)
         return self._call_with_budget(method, payload, budget, validator)
+
+    def _run_lease_control(self, method, params, budget, attempt):
+        # Only the run coordinator can supply the original binding and write check.
+        if method not in {"lease.pause", "lease.resume"}:
+            raise ValueError("未知的运行输入控制。")
+        return self._call_with_budget(
+            method, params, budget, validate_lease_snapshot, command_attempt=attempt
+        )
 
     def _call_with_budget(
         self,
@@ -1821,7 +1831,7 @@ class AgentProcess(Resource):
         request_id=None,
         before_submit=None,
         lease_attempt=None,
-        segment_attempt=None,
+        command_attempt=None,
     ):
         if self._stopping.is_set() or self.session is None:
             raise closed()
@@ -1847,9 +1857,9 @@ class AgentProcess(Resource):
             guarded = GuardedFrameWrite(
                 budget, self._stopping, before_submit=lease_attempt.before_submit
             )
-        elif segment_attempt is not None:
+        elif command_attempt is not None:
             guarded = GuardedFrameWrite(
-                budget, self._stopping, before_submit=segment_attempt.before_submit
+                budget, self._stopping, before_submit=command_attempt.before_submit
             )
         elif method in {"emergency.rearm", "emergency.takeover.complete"}:
             guarded = GuardedFrameWrite(budget, self._stopping, before_submit=before_submit)
@@ -1863,7 +1873,7 @@ class AgentProcess(Resource):
         except Exception as error:
             if (
                 lease_attempt is None
-                and segment_attempt is None
+                and command_attempt is None
                 and guarded is not None
                 and guarded.submitted
             ):
@@ -1878,15 +1888,18 @@ class AgentProcess(Resource):
                 # A local decode or transport failure may follow a successful
                 # grant. Only a verified refusal rules it out after submission.
                 lease_attempt.may_be_granted = guarded.submitted
-            if segment_attempt is not None:
-                segment_attempt.submitted = guarded.submitted
+            if command_attempt is not None:
+                command_attempt.submitted = guarded.submitted
         if remote_error is not None:
-            if segment_attempt is not None:
-                segment_attempt.refusal = remote_error.code
-                segment_attempt.not_admitted = (
-                    remote_error.details is not None
-                    and remote_error.details.get("segmentAdmitted") is False
-                )
+            if command_attempt is not None:
+                command_attempt.refusal = remote_error.code
+                if method in {"lease.pause", "lease.resume"}:
+                    command_attempt.refusal_retry = remote_error.retry
+                else:
+                    command_attempt.not_admitted = (
+                        remote_error.details is not None
+                        and remote_error.details.get("segmentAdmitted") is False
+                    )
             if lease_attempt is not None:
                 lease_attempt.may_be_granted = False
             raise remote_error

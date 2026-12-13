@@ -36,11 +36,14 @@ class EffectMigrationTests(EngineCase):
                 (self.other,),
             )
 
-    def format_seven(self):
+    def legacy_format(self, version):
         with self.workspace.transaction() as db:
-            db.execute("DROP TABLE run_effect_version")
-            db.execute("DROP TABLE effect_intent")
-            db.execute("PRAGMA user_version=7")
+            db.execute("DROP TABLE resume_plan")
+            db.execute("DROP TABLE pause_record")
+            if version == 7:
+                db.execute("DROP TABLE run_effect_version")
+                db.execute("DROP TABLE effect_intent")
+            db.execute(f"PRAGMA user_version={version}")
         self.workspace.close()
 
     def contents(self):
@@ -66,6 +69,8 @@ class EffectMigrationTests(EngineCase):
                     "run_input_lease",
                     "effect_intent",
                     "run_effect_version",
+                    "pause_record",
+                    "resume_plan",
                 )
                 if table in tables
             }
@@ -78,8 +83,14 @@ class EffectMigrationTests(EngineCase):
         self.assertEqual(caught.exception.code, code)
         self.assertEqual(self.contents(), original)
 
+    def assert_upgraded(self, previous):
+        version, _, rows = self.contents()
+        self.assertEqual(version, 9)
+        new_tables = ("effect_intent", "run_effect_version", "pause_record", "resume_plan")
+        self.assertEqual(rows, previous | {name: [] for name in new_tables})
+
     def test_upgrade_preserves_runs_receipts_and_leases_without_inventing_effects(self):
-        self.format_seven()
+        self.legacy_format(7)
         version, _, rows = self.contents()
         self.assertEqual(version, 7)
         self.assertEqual(len(rows["run_input_lease"]), 2)
@@ -87,12 +98,10 @@ class EffectMigrationTests(EngineCase):
             with self.subTest(opening=opening), Workspace(self.directory) as workspace:
                 with workspace.transaction() as db:
                     self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
-                version, _, actual = self.contents()
-                self.assertEqual(version, 8)
-                self.assertEqual(actual, rows | {"effect_intent": [], "run_effect_version": []})
+                self.assert_upgraded(rows)
 
     def test_failed_ddl_or_commit_restores_format_seven_then_retries(self):
-        self.format_seven()
+        self.legacy_format(7)
         original = self.contents()
         connect = sqlite3.connect
 
@@ -104,7 +113,7 @@ class EffectMigrationTests(EngineCase):
                 return result
 
             def commit(self):
-                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 8:
+                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 9:
                     self.execute("SELECT segment_id FROM run_effect_version")
                     raise sqlite3.OperationalError("failed after version change")
                 super().commit()
@@ -123,12 +132,10 @@ class EffectMigrationTests(EngineCase):
                     Workspace(self.directory)
                 self.assertEqual(self.contents(), original)
         with Workspace(self.directory):
-            version, _, rows = self.contents()
-            self.assertEqual(version, 8)
-            self.assertEqual(rows, original[2] | {"effect_intent": [], "run_effect_version": []})
+            self.assert_upgraded(original[2])
 
     def test_older_formats_reject_existing_effect_schema_even_if_empty(self):
-        self.workspace.close()
+        self.legacy_format(8)
         with closing(sqlite3.connect(self.database)) as db:
             for version in reversed(range(8)):
                 with self.subTest(version=version):
@@ -138,7 +145,7 @@ class EffectMigrationTests(EngineCase):
                     self.assert_rejected()
 
     def test_reserved_names_checked_before_query_tables_are_dropped(self):
-        self.format_seven()
+        self.legacy_format(7)
         for statement, remove in (
             ("CREATE TABLE EFFECT_INTENT (id TEXT)", "DROP TABLE EFFECT_INTENT"),
             ("CREATE VIEW run_effect_version AS SELECT 1", "DROP VIEW run_effect_version"),
@@ -157,10 +164,10 @@ class EffectMigrationTests(EngineCase):
                 self.assert_rejected()
                 db.execute(remove)
         with Workspace(self.directory):
-            self.assertEqual(self.contents()[0], 8)
+            self.assertEqual(self.contents()[0], 9)
 
     def test_format_eight_requires_original_constraints_and_indexes(self):
-        self.workspace.close()
+        self.legacy_format(8)
         with closing(sqlite3.connect(self.database)) as db:
             schema = db.execute(
                 "SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL "
@@ -200,8 +207,9 @@ class EffectMigrationTests(EngineCase):
             db.execute("INSERT INTO run_effect_version VALUES('segment',0,'not_sent',NULL)")
             db.execute("CREATE INDEX intent_state ON effect_intent(state)")
             db.execute("CREATE INDEX history_state ON run_effect_version(state)")
-        self.workspace.close()
         original = self.contents()
+        self.legacy_format(8)
+        self.assertEqual(self.contents()[0], 8)
         with patch("deskweave.adapters.workspace._STORAGE_VERSION", 7):
             self.assert_rejected("SCHEMA_UNSUPPORTED")
         for table in ("effect_intent", "run_effect_version"):
@@ -229,7 +237,7 @@ class EffectMigrationTests(EngineCase):
             self.assert_rejected()
 
     def test_format_eight_never_recreates_a_missing_effect_table_or_index(self):
-        self.workspace.close()
+        self.legacy_format(8)
         for kind, name in (
             ("INDEX", "effect_run_sequence"),
             ("INDEX", "effect_run_attempt"),
@@ -248,7 +256,7 @@ class EffectMigrationTests(EngineCase):
                 for (sql,) in definitions:
                     db.execute(sql)
         with Workspace(self.directory):
-            self.assertEqual(self.contents()[0], 8)
+            self.assertEqual(self.contents()[0], 9)
 
     def test_workspace_identity_effect_fields_and_historical_intervals(self):
         with self.workspace.transaction() as db:

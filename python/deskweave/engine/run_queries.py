@@ -85,6 +85,9 @@ class RunQueries:
             "cleanup": row["cleanup"],
             "frameCount": row["frame_count"],
             "effectCount": row["effect_count"],
+            "resume": self.engine.runs.control.summary(
+                run_id, row["state"], row["control_version"]
+            ),
             "framesQuery": frames,
             "effectsQuery": effects,
         }

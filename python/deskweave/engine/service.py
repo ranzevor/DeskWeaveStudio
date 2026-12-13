@@ -23,7 +23,13 @@ from deskweave.adapters.content import MAX_CONTENT, Content, ContentStore
 from deskweave.adapters.dependencies import Dependencies
 from deskweave.adapters.execution import ExecutionStore
 from deskweave.adapters.receipts import find_receipt, replay_receipt, write_receipt
-from deskweave.adapters.run_commands import RunCommand
+from deskweave.adapters.run_commands import (
+    CONTROL_METHODS,
+    PLAN_METHODS,
+    RunCommand,
+    read_control_result,
+    read_plan_result,
+)
 from deskweave.adapters.workspace import Workspace, utc_time
 from deskweave.contracts import method_schema, schema_contents, validate
 from deskweave.domain.platform import current_platform_tag
@@ -31,7 +37,7 @@ from deskweave.domain.values import evaluate
 from deskweave.domain.workflow import validate_workflow
 from deskweave.engine.inspection import Inspection
 from deskweave.engine.pagination import Pages
-from deskweave.engine.run_api import RunAPI
+from deskweave.engine.run_api import ResumePreparation, RunAPI
 from deskweave.engine.run_emergency import DesktopAdmission, check_summary
 from deskweave.engine.run_events import RunEvents
 from deskweave.engine.run_manager import RunManager
@@ -118,6 +124,7 @@ class Engine:
         self.runs = RunManager(
             workspace,
             clock=monotonic,
+            wall_clock=clock,
             threaded=threaded,
             desktop_agent=lambda: self._desktop_agent,
         )
@@ -174,6 +181,12 @@ class Engine:
         self.register("asset.read", self._asset_read, {"asset.read"})
         self.register("run.prepare", self.run_api.prepare, {"run.execute"})
         self.register("run.start", self.run_api.start, {"run.execute"})
+        self.register(
+            "run.resume.prepare", self.run_api.prepare_resume, {"run.control"}, local=True
+        )
+        self.register(
+            "run.resume.discard", self.run_api.discard_resume, {"run.control"}, local=True
+        )
         for method in ("run.pause", "run.resume", "run.stop"):
             self.register(method, self.run_api.control, {"run.control"})
         self.register(
@@ -316,6 +329,28 @@ class Engine:
             cancel=cancel,
             idle_grace=idle_grace,
             wayland_backend=wayland_backend,
+        )
+
+    def confirm_run_resume(self, session: Session, plan: dict, confirm, *, timeout=10, cancel=None):
+        """Embedded host entry. The confirmation callback is never provided over business IPC."""
+
+        def authorize():
+            if (
+                type(session) is not Session
+                or self._sessions.get(session.id) is not session
+                or session.local is not True
+                or "run.control" not in session.permissions
+                or self._draining
+            ):
+                raise DeskWeaveError("ACCESS_DENIED", "继续确认需要有效的本地宿主控制会话。")
+            session.revalidate()
+
+        authorize()
+        if type(plan) is not dict or type(plan.get("runId")) is not str:
+            raise DeskWeaveError("INVALID_ARGUMENT", "请提供本次准备的继续计划。")
+        self.runs.runtime.store.check_access(plan["runId"], self.run_access(session), "run.control")
+        return self.runs.control.plans.confirm(
+            session, plan, confirm, authorize, timeout=timeout, cancel=cancel
         )
 
     def bind_macos_emergency_window(self, session: Session, *, timeout=10, cancel=None):
@@ -549,7 +584,9 @@ class Engine:
                         )
                     else:
                         result = method.handler(session, params, request["id"])
-                    if not isinstance(result, (Future, _PendingCapabilities, DesktopAdmission)):
+                    if not isinstance(
+                        result, (Future, _PendingCapabilities, DesktopAdmission, ResumePreparation)
+                    ):
                         response = self._response(header, name, method, result, max_frame_bytes)
             if isinstance(result, DesktopAdmission):
 
@@ -586,6 +623,30 @@ class Engine:
                     self._response_overhead = len(empty) - 2
                     result = result.finish(ticket)
                     response = self._response(header, name, method, result, max_frame_bytes)
+            elif isinstance(result, ResumePreparation):
+                from deskweave.transport.native._common import Budget
+
+                budget = Budget(max(1e-9, deadline - self.monotonic()), self._desktop_stopping)
+
+                def live():
+                    current()
+                    if self.monotonic() >= deadline:
+                        raise DeskWeaveError("DEADLINE_EXCEEDED", "继续计划准备已超时。")
+
+                plans = self.runs.control.plans
+                proposed = plans.propose(result.owner, result.point, budget, live)
+                with (
+                    self._mutex,
+                    self.workspace.budget(deadline, self.monotonic, authorize=current),
+                    plans.report_expiry(budget),
+                ):
+                    response = plans.prepare(
+                        proposed,
+                        result.receipt,
+                        budget,
+                        live,
+                        lambda value: self._response(header, name, method, value, max_frame_bytes),
+                    )
             elif isinstance(result, _PendingCapabilities):
                 payload = result.base
                 desktop = self._query_desktop_capabilities(deadline, current)
@@ -1257,6 +1318,8 @@ class Engine:
                 "run.start",
                 "run.pause",
                 "run.resume",
+                "run.resume.prepare",
+                "run.resume.discard",
                 "run.stop",
             }:
                 access = self.run_access(session)
@@ -1277,11 +1340,33 @@ class Engine:
                     raise DeskWeaveError("ACCESS_DENIED", "当前客户端没有此请求的访问权限。")
             else:
                 raise DeskWeaveError("ACCESS_DENIED", "当前客户端没有此请求的访问权限。")
+        state = "finished" if row else "notReceived"
+        if row and row["method"] in CONTROL_METHODS:
+            with self.workspace.transaction() as db:
+                result = read_control_result(db, row, self.workspace.check_deadline)
+            if "pendingControl" in result:
+                state, result = "uncertain", None
+        elif row and row["method"] in PLAN_METHODS:
+            if not session.local:
+                raise DeskWeaveError("ACCESS_DENIED", "当前连接不能读取本地计划回执。")
+            owner = digest(session.id)
+            with self.workspace.transaction() as db:
+                receipt = read_plan_result(
+                    db,
+                    row["method"],
+                    row["subject_id"],
+                    row["result"],
+                    self.workspace.check_deadline,
+                    owner=owner,
+                )
+                result = self.runs.control.plans.recover(
+                    db, owner, row["subject_id"], receipt, status=True
+                )
+        else:
+            result = loads(row["result"], checkpoint=self.workspace.check_deadline) if row else None
         return {
             "requestId": params["requestId"],
-            "state": "finished" if row else "notReceived",
+            "state": state,
             "operationId": None,
-            "result": loads(row["result"], checkpoint=self.workspace.check_deadline)
-            if row
-            else None,
+            "result": result,
         }

@@ -124,6 +124,8 @@ class RunStorageTests(EngineCase):
             connection,
         ):
             for table in (
+                "resume_plan",
+                "pause_record",
                 "run_effect_version",
                 "effect_intent",
                 "run_input_lease",
@@ -147,7 +149,7 @@ class RunStorageTests(EngineCase):
         self.assertEqual(self.rows("command_receipt"), receipts)
         self.assertEqual(len(self.rows("run_frame_version")), 1)
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 8)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 9)
             self.assertEqual(
                 connection.execute(
                     "SELECT frame_count FROM run_metrics WHERE run_id=?", (run,)
@@ -174,6 +176,8 @@ class RunStorageTests(EngineCase):
         ):
             self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 5)
             for table in (
+                "resume_plan",
+                "pause_record",
                 "run_effect_version",
                 "effect_intent",
                 "run_input_lease",
@@ -217,6 +221,8 @@ class RunStorageTests(EngineCase):
         self.assertEqual(self.runtime.read_state(run, access=self.access)["state"], "succeeded")
         self.runtime.close()
         with self.workspace.transaction() as connection:
+            connection.execute("DROP TABLE resume_plan")
+            connection.execute("DROP TABLE pause_record")
             connection.execute("DROP TABLE run_effect_version")
             connection.execute("DROP TABLE effect_intent")
             connection.execute("DROP TABLE run_input_lease")
@@ -230,7 +236,8 @@ class RunStorageTests(EngineCase):
             self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], version)
             self.assertIsNone(
                 connection.execute(
-                    "SELECT 1 FROM sqlite_master WHERE name='run_input_lease'"
+                    "SELECT 1 FROM sqlite_master WHERE name IN "
+                    "('run_input_lease','effect_intent','run_effect_version','pause_record','resume_plan')"
                 ).fetchone()
             )
             self.assertEqual(self.business_rows(connection), original)
@@ -239,7 +246,7 @@ class RunStorageTests(EngineCase):
         run, original = self.format_six()
         self.workspace = Workspace(self.directory)
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 8)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 9)
             self.assertEqual(
                 [row[1] for row in connection.execute("PRAGMA table_info(run_input_lease)")],
                 ["run_id", "agent_epoch", "lease_id", "generation", "cleanup"],
@@ -255,9 +262,9 @@ class RunStorageTests(EngineCase):
 
         class FailingConnection(sqlite3.Connection):
             def commit(self):
-                if self.execute("PRAGMA user_version").fetchone()[0] == 8:
+                if self.execute("PRAGMA user_version").fetchone()[0] == 9:
                     self.execute("SELECT run_id FROM run_input_lease")
-                    raise sqlite3.OperationalError("format eight commit failed")
+                    raise sqlite3.OperationalError("format nine commit failed")
                 super().commit()
 
         with (
@@ -267,13 +274,13 @@ class RunStorageTests(EngineCase):
                     *args, factory=FailingConnection, **kwargs
                 ),
             ),
-            self.assertRaisesRegex(sqlite3.OperationalError, "format eight commit failed"),
+            self.assertRaisesRegex(sqlite3.OperationalError, "format nine commit failed"),
         ):
             Workspace(self.directory)
         self.assert_original_database(6, original)
         self.workspace = Workspace(self.directory)
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 8)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 9)
             self.assertIsNone(connection.execute("SELECT 1 FROM run_input_lease").fetchone())
             self.assertEqual(self.business_rows(connection), original)
         self.assertEqual(RunStore(self.workspace).read(run)["state"], "succeeded")
@@ -283,15 +290,17 @@ class RunStorageTests(EngineCase):
 
         _, original = self.format_six()
         with closing(sqlite3.connect(self.directory / "data/workspace.db")) as connection:
-            connection.execute("PRAGMA user_version=9")
+            connection.execute("PRAGMA user_version=10")
         with self.assertRaises(DeskWeaveError) as caught:
             Workspace(self.directory)
         self.assertEqual(caught.exception.code, "SCHEMA_UNSUPPORTED")
-        self.assert_original_database(9, original)
+        self.assert_original_database(10, original)
 
     def lease_database(self):
         run = self.accepted()
         with self.workspace.transaction() as db:
+            db.execute("DROP TABLE resume_plan")
+            db.execute("DROP TABLE pause_record")
             db.execute("DROP TABLE run_effect_version")
             db.execute("DROP TABLE effect_intent")
             db.execute("PRAGMA user_version=7")
@@ -811,6 +820,49 @@ class RunPublicTests(EngineCase):
         self.engine.close_session(self.editor.id)
         self.engine.runs.runtime.pump()
         self.assertEqual(self.snapshot(run)["state"], "succeeded")
+        self.assertFalse(self.engine.has_work)
+
+    def test_first_control_after_restart_replays_without_a_new_run(self):
+        from deskweave.engine.service import Engine
+
+        value = definition("wait")
+        value["entry"] = "wait"
+        value["nodes"] = [
+            {
+                "id": "wait",
+                "title": "等待",
+                "action": "time.wait",
+                "params": {"durationMs": 60000},
+                "on": {},
+            }
+        ]
+        run = self.start(value)
+        self.engine.runs.runtime.pump()
+        before = self.snapshot(run)
+        self.assertEqual(before["state"], "running")
+        args = {"runId": run, "expectedControlVersion": before["controlVersion"]}
+        paused = self.control(run, "pause", before["controlVersion"], request_id="saved-pause")
+        self.workspace.close()
+        self.workspace = Workspace(self.directory)
+        self.engine = Engine(self.workspace)
+        self.editor = self.engine.open_session(
+            "runner", {"run.read", "run.control", "workflow.read"}
+        )
+        self.assertIsNone(self.engine.runs.runtime._thread)
+        self.assertEqual(
+            self.success("run.pause", args, request_id="saved-pause", deadline_ms=5000), paused
+        )
+        actual = self.success("run.snapshot", {"runId": run})
+        self.assertEqual(actual["state"], "interrupted")
+        self.assertEqual(
+            self.request(
+                "run.resume",
+                {"runId": run, "expectedControlVersion": actual["controlVersion"]},
+                deadline_ms=5000,
+            )["error"]["code"],
+            "INVALID_ARGUMENT",
+        )
+        self.assertFalse(self.engine.runs.runtime._commands)
         self.assertFalse(self.engine.has_work)
 
     def test_restart_interrupts_active_tree_and_preserves_committed_values(self):

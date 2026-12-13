@@ -1727,7 +1727,7 @@ impl LeaseCoordinator {
         self.refresh_lease_expiry_locked(&mut state, desktop);
 
         let now_us = desktop.clock().now_us();
-        let (pause_expires_at_us, snap) = {
+        let (pause_expires_at_us, lease_expires_at_us, snap) = {
             let lease =
                 require_active_owner_lease_mut(&mut state, &claim.lease_id, claim.generation, ctx)?;
             if lease.state != LeaseState::Paused {
@@ -1751,7 +1751,7 @@ impl LeaseCoordinator {
                     "确认声明与当前暂停检查点不匹配。",
                 ));
             }
-            (lease.pause_expires_at_us, snap)
+            (lease.pause_expires_at_us, lease.expires_at_us, snap)
         };
 
         let requires_restore_target =
@@ -1787,7 +1787,17 @@ impl LeaseCoordinator {
             ));
         }
 
-        let requested_exp = now_us.saturating_add(claim.ttl_ms.saturating_mul(1_000));
+        // The signed plan is one-use. A later heartbeat must not extend its lifetime.
+        let target_ms = paused_target_limit_ms(&state, current_utc_nanos())?;
+        let requested_exp = now_us
+            .saturating_add(claim.ttl_ms.min(target_ms) * 1_000)
+            .min(lease_expires_at_us);
+        if requested_exp.saturating_sub(now_us) < 1_000 {
+            return Err(PlatformError::new(
+                "LEASE_EXPIRED",
+                "原租约剩余时间不足以登记继续确认。",
+            ));
+        }
         let expires_at_us = match pause_expires_at_us {
             Some(limit) => {
                 if now_us >= limit {
@@ -2763,7 +2773,17 @@ impl LeaseCoordinator {
         }
 
         probe_ctx.check()?;
-        let lease = require_active_owner_lease_mut(&mut state, &lease_id, generation, ctx)?;
+        let paused = require_active_owner_lease_mut(&mut state, &lease_id, generation, ctx)?.state
+            == LeaseState::Paused;
+        let target_ms = if paused {
+            paused_target_limit_ms(&state, current_utc_nanos())?
+        } else {
+            LEASE_EXPIRES_IN_MS
+        };
+        let lease = state
+            .current_lease
+            .as_mut()
+            .expect("owner checked under lock");
         let now_us = desktop.clock().now_us();
         if now_us >= lease.expires_at_us {
             self.wait_cv.notify_all();
@@ -2772,7 +2792,7 @@ impl LeaseCoordinator {
                 "桌面租约已过期，拒绝续期。",
             ));
         }
-        let candidate_exp = now_us.saturating_add(LEASE_TTL_US);
+        let candidate_exp = now_us.saturating_add(LEASE_TTL_US.min(target_ms * 1_000));
         let (new_exp, expires_in_ms) = match (lease.state, lease.pause_expires_at_us) {
             (LeaseState::Paused, Some(pause_limit)) => {
                 if now_us >= pause_limit {
@@ -9285,6 +9305,32 @@ fn require_active_owner_lease_mut<'a>(
     ))
 }
 
+// A paused renewal feeds the Engine's resume plan. Bound it by every target,
+// including targets other than the one which received the most recent event.
+// Both callers have just checked the lease owner under the same state lock.
+fn paused_target_limit_ms(state: &CoordinatorState, now_ns: i128) -> Result<u64, PlatformError> {
+    let lease = state
+        .current_lease
+        .as_ref()
+        .expect("owner checked under lock");
+    let mut limit = LEASE_EXPIRES_IN_MS;
+    for token in &lease.targets {
+        let bound = state
+            .bound_targets
+            .get(token)
+            .filter(|bound| bound.owner_workspace == lease.owner_workspace)
+            .ok_or_else(|| PlatformError::target_lost("暂停目标的原授权不可用。"))?;
+        let remaining_ms = bound.expires_at_ns.saturating_sub(now_ns) / 1_000_000;
+        if remaining_ms < 1 {
+            return Err(PlatformError::target_lost(
+                "暂停目标的授权已到期或不足一毫秒。",
+            ));
+        }
+        limit = limit.min(u64::try_from(remaining_ms).unwrap_or(u64::MAX));
+    }
+    Ok(limit)
+}
+
 fn verify_target_expiry_locked(
     state: &CoordinatorState,
     token: &str,
@@ -10061,6 +10107,112 @@ mod tests {
             .require_input_readiness(fake.as_ref(), &["target-native".to_owned()])
             .unwrap_err();
         assert_eq!(error.code, "RESOURCE_DENIED");
+    }
+
+    #[test]
+    fn paused_renewal_and_confirmation_share_the_earliest_target_expiry() {
+        let (fake, leases, ctx, acq, ..) = setup_synthetic_segment_run(
+            "session",
+            "workspace",
+            "run",
+            "segment",
+            0,
+            LeaseState::Active,
+            false,
+        );
+        {
+            let mut state = leases.state.lock().unwrap();
+            let lease = state.current_lease.as_mut().unwrap();
+            lease.in_flight = None;
+            lease.input_target_token = Some("target-a".into());
+        }
+        let params = to_obj(json!({"leaseId": acq.lease_id, "generation": acq.generation}));
+        let snap = leases
+            .handle_lease_pause(&params, &ctx, fake.as_ref(), 5000)
+            .unwrap()
+            .pause_snapshot
+            .unwrap();
+        let claim = ConfirmationClaim {
+            kind: "agent.confirmation".to_owned(),
+            agent_pid: std::process::id(),
+            agent_epoch: ctx.agent_epoch.clone(),
+            owner: ["user".to_owned(), "session".to_owned()],
+            scope: "test".to_owned(),
+            workspace_id: ctx.workspace_id.clone(),
+            purpose: "lease.resume".to_owned(),
+            nonce: [1; 32],
+            lease_id: acq.lease_id,
+            pause_id: snap.pause_id,
+            generation: acq.generation,
+            checkpoint_hash: snap.checkpoint_hash,
+            resume_plan_hash: "a".repeat(64),
+            restore_target_token: Some("target-a".into()),
+            pointer_to_restore: None,
+            ttl_ms: 60_000,
+        };
+        {
+            let mut state = leases.state.lock().unwrap();
+            let mut second = state.bound_targets["target-a"].clone();
+            let now = current_utc_nanos();
+            second.expires_at_ns = now + 500_999_999;
+            state.bound_targets.insert("target-b".into(), second);
+            state
+                .current_lease
+                .as_mut()
+                .unwrap()
+                .targets
+                .push("target-b".into());
+            assert_eq!(paused_target_limit_ms(&state, now).unwrap(), 500);
+            assert_eq!(
+                paused_target_limit_ms(&state, now + 499_999_999).unwrap(),
+                1
+            );
+            assert_eq!(
+                paused_target_limit_ms(&state, now + 500_000_000)
+                    .unwrap_err()
+                    .code,
+                "TARGET_LOST"
+            );
+            state
+                .bound_targets
+                .get_mut("target-b")
+                .unwrap()
+                .expires_at_ns = current_utc_nanos() + 1_900_000_000;
+        }
+        let renewed = leases
+            .handle_lease_renew(&params, &ctx, fake.as_ref())
+            .unwrap();
+        assert!((1..=1900).contains(&renewed.expires_in_ms));
+        let (_, ttl) = leases
+            .register_host_confirmation(&ctx, fake.as_ref(), &claim)
+            .unwrap();
+        assert!(ttl <= renewed.expires_in_ms);
+        {
+            let mut state = leases.state.lock().unwrap();
+            state
+                .bound_targets
+                .get_mut("target-b")
+                .unwrap()
+                .expires_at_ns = current_utc_nanos();
+        }
+        assert_eq!(
+            leases
+                .handle_lease_renew(&params, &ctx, fake.as_ref())
+                .unwrap_err()
+                .code,
+            "TARGET_LOST"
+        );
+        assert_eq!(
+            leases
+                .register_host_confirmation(&ctx, fake.as_ref(), &claim)
+                .unwrap_err()
+                .code,
+            "TARGET_LOST"
+        );
+        assert_eq!(
+            leases.state.lock().unwrap().registered_confirmations.len(),
+            1
+        );
     }
 
     #[test]

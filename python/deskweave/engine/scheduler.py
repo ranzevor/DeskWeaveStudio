@@ -78,6 +78,9 @@ class Runtime:
         self._commands, self._faults = [], {}
         self._signals = {}
         self._interrupts = {}
+        self._operating = {}
+        self._unsettled_resumes = {}
+        self.lease_control = None
         self._input_permits = {}
         self._released_inputs = {}
         self.effect_store = RunEffectStore(workspace, self.effect_version)
@@ -180,6 +183,7 @@ class Runtime:
                     self._draining.is_set()
                     or self._closing
                     or self._input_permits.get(run_id) is not permit
+                    or run_id in self._operating
                     or run_id in self._signals
                     or run_id in self._interrupts.values()
                     or run_id in self._emergencies
@@ -273,6 +277,7 @@ class Runtime:
         with self._condition:
             self._input_permits.pop(run_id, None)
             self._released_inputs.pop(run_id, None)
+            self._unsettled_resumes.pop(run_id, None)
             self._emergencies.pop(run_id, None)
             self._emergency_queue.pop(run_id, None)
             self._cleanup_goals.pop(run_id, None)
@@ -299,7 +304,32 @@ class Runtime:
             ):
                 raise EmergencyPreempted()
 
+    def _continuation(self, run):
+        with self._condition:
+            operation = self._operating.get(run.id)
+            if (
+                run.state == "paused"
+                and operation is not None
+                and operation.command == "resume"
+                and operation.version == run.control_version
+            ):
+                return operation.resumed_at, operation.frozen_at
+            pending = self._unsettled_resumes.get(run.id)
+            if pending is not None and run.state == "paused" and pending[0] == run.control_version:
+                return pending[1], pending[2]
+        return None, None
+
+    def _charge_continuation(self, before, change, now):
+        # While lease.resume drives the remaining events the durable state is
+        # still paused. A preempting stop must account for this active interval.
+        if change.run.state in TERMINAL or change.run.state == "stopping":
+            start, frozen = self._continuation(before)
+            if start is not None:
+                change.run.paused_total = before.paused_total + start - before.paused_at
+                change.run.paused_at = now if frozen is None else frozen
+
     def _commit(self, before, change, now, *, checkpoint=None, **options):
+        self._charge_continuation(before, change, now)
         if change.run.state != before.state:
             # Invalidate queued writes also on a fast pause followed by resume.
             with self._condition:
@@ -319,7 +349,7 @@ class Runtime:
                         change.run.paused_at = now
                 elif change.run.state in TERMINAL and change.cleanup is None:
                     change.cleanup = self.terminal_cleanup(before.id)
-                self.store.commit(before, change, now, checkpoint=check, **options)
+                return self.store.commit(before, change, now, checkpoint=check, **options)
         except EmergencyPreempted:
             if self._executing_frame is not None:
                 self._enqueue(before.id, self._executing_frame.id)
@@ -368,6 +398,7 @@ class Runtime:
                 change.run.state = state
         change.system = True
         change.cleanup = cleanup
+        self._charge_continuation(run, change, now)
         self.store.commit(run, change, now, checkpoint=check)
         self._active[run.id] = change.run
         self._faults.pop(run.id, None)
@@ -398,13 +429,38 @@ class Runtime:
                 return
             if run_id not in self._signals and len(self._signals) >= 64:
                 raise DeskWeaveError("LIMIT_EXCEEDED", "运行生命周期信号数量超过限制。")
+            self._input_permits.pop(run_id, None)
             if self._signals.get(run_id) != "stop":
                 self._signals[run_id] = command
             self._condition.notify()
 
+    def _can_control(self, run_id, command):
+        operation = self._operating.get(run_id)
+        return (
+            operation is None
+            or command == "stop"
+            or (command == "pause" and operation.interruptible())
+        )
+
     def _signal(self, run_id, command):
         self._attempted = run_id
         run = self._active.get(run_id)
+        if command == "pause" and self.lease_control is not None:
+            # Use the same native boundary on loss of an interactive client.
+            if self.lease_control.registered(run_id):
+                row = self.lease_control.manager.lifecycle.read(run_id)
+                with self._condition:
+                    if self._signals.get(run_id) != command:
+                        return True
+                    if row["state"] not in {"running", "preparing", "queued"} and not (
+                        run_id in self._operating and self._can_control(run_id, command)
+                    ):
+                        self._signals.pop(run_id)
+                        return True
+                # Keep the signal through validation and the native reply.
+                return self._command(
+                    (run_id, "pause", row["control_version"], None, None, None, None)
+                )
         if run is None:
             if self.signal_handler is not None:
                 self.signal_handler(run_id, command)
@@ -559,18 +615,20 @@ class Runtime:
             self._publish(change)
             return self.store.snapshot(run_id)
 
-    def control(self, run_id, command, expected_control_version, *, access, receipt=None):
+    def control(
+        self, run_id, command, expected_control_version, *, access, receipt=None, resume=None
+    ):
         if command not in {"pause", "resume", "stop"}:
             raise DeskWeaveError("INVALID_ARGUMENT", "运行控制操作无效。")
         future = Future()
-        with self._condition:
+        with self.workspace.serialized(), self._condition:
             if self._closing or self._draining.is_set():
                 future.set_exception(DeskWeaveError("WORKSPACE_CLOSED", "执行器已关闭。"))
-            elif len(self._commands) >= 64:
+            elif len(self._commands) + len(self._operating) >= 64:
                 future.set_exception(DeskWeaveError("LIMIT_EXCEEDED", "控制请求数量超过限制。"))
             else:
                 self._commands.append(
-                    (run_id, command, expected_control_version, future, access, receipt)
+                    (run_id, command, expected_control_version, future, access, receipt, resume)
                 )
                 if command in {"pause", "stop"}:
                     # Dequeueing starts validation. Keep blocking queued input
@@ -579,93 +637,278 @@ class Runtime:
                 self._condition.notify()
         return future
 
-    def _check_pause_retention(self, run):
-        if run.state == "paused" and self.clock() - run.paused_at >= 1800:
-            raise PauseExpired()
+    def _check_pause_retention(self, run, resumed_at=None, frozen=None):
+        now = self.clock()
+        active = run.active(now)
+        if run.state == "paused":
+            until = now if resumed_at is None else resumed_at
+            if until - run.paused_at >= 1800:
+                raise PauseExpired()
+            active += max(0, (now if frozen is None else frozen) - until)
+        left = run.plan["limits"]["activeMs"] / 1000 - active
+        if left <= 0:
+            raise BudgetExpired()
+        return left
 
-    def _command(self, item):
-        run_id, command, expected, future, access, receipt = item
-        if not future.set_running_or_notify_cancel():
-            return
+    def _join_queued_pause(self, change):
+        run_id = change.run_id
+        with self._condition:
+            if (
+                run_id in self._emergencies
+                or self._signals.get(run_id) == "stop"
+                or self._closing
+                or self._draining.is_set()
+            ):
+                return
+            queued = [cmd for cmd in self._commands if cmd[:2] == (run_id, "pause")]
+        for cmd in queued:
+            with self._condition:
+                if cmd not in self._commands:
+                    continue
+                self._commands.remove(cmd)
+            # Reject stale, cancelled and unauthorized requests as in a normal
+            # tick. Only an admitted pause can join the in-flight continuation.
+            dispatch = self._command(cmd)
+            if change.join is not None:
+                return dispatch
+        with self._condition:
+            client_exit = self._signals.get(run_id) == "pause"
+        if client_exit:
+            return self._command((run_id, "pause", change.version, None, None, None, None))
+
+    def _finish_control(self, item, change, problem):
+        run_id = item[0]
+        dispatch = None
+        # An admitted control holds the workspace until it is queued. Take the
+        # same lock before sampling the queue and keep it through publication.
+        # Native calls themselves run outside both locks.
+        with self._step_lock, self.workspace.serialized():
+            # Check authority, replay and version before preempting a continuation.
+            with self._condition:
+                stops = [cmd for cmd in self._commands if cmd[:2] == (run_id, "stop")]
+                self._commands[:] = [cmd for cmd in self._commands if cmd[:2] != (run_id, "stop")]
+            for stop in stops:
+                self._command(stop)
+            if problem is None and change.interruptible():
+                dispatch = self._join_queued_pause(change)
+            if change.join is not None:
+                join = change.join
+                joined = join.receive(item, change, problem)
+                if joined is not None:
+                    item, change, problem = joined
+                    self._command(item, change, problem)
+                    join.finish()
+            else:
+                self._command(item, change, problem)
+        if callable(dispatch):
+            dispatch()
+
+    def _command(self, item, change=None, failure=None):
+        run_id, command, expected, future, access, receipt, selection = item
+        initial = change is None
+        deferred = False
+        committed = False
+        result = None
+        error = None
         try:
-            self.store.check_access(run_id, access, "run.control")
-            if receipt is not None:
+            if initial and future is not None and not future.set_running_or_notify_cancel():
+                return True
+            if failure is not None:
+                raise failure
+            if access is not None:
+                self.store.check_access(run_id, access, "run.control")
+            if receipt is not None and not (change is not None and change.verified_pair):
                 with self.workspace.transaction(authorize=receipt.check) as connection:
                     replay = receipt.replay(connection, self.workspace.check_deadline)
                 if replay is not None:
-                    future.set_result(replay)
-                    return
+                    result = replay
+                    return True
             self._check_ordinary(run_id)
-            run = self._active.get(run_id)
-            if run is None and self.control_handler is not None:
-                future.set_result(self.control_handler(run_id, command, expected, access, receipt))
-                return
-            if run is None:
-                raise DeskWeaveError("INVALID_ARGUMENT", "运行已结束或尚未接入执行器。")
-            if command == "resume":
-                run.access.check_snapshot(run.plan)
-            if command != "stop":
-                self._check_pause_retention(run)
-            if type(expected) is not int or expected != run.control_version:
-                raise DeskWeaveError("REVISION_CONFLICT", "运行控制版本已变化。")
-            now = self.clock()
-            if command == "stop":
-                change = self.kernel.terminate(run, "cancelled")
-            elif command == "pause":
-                if run.state == "paused":
-
-                    def authorize():
-                        if receipt is not None:
-                            receipt.check()
-                        else:
-                            access.revalidate()
-                        self._check_ordinary(run_id)
-
-                    with self.workspace.transaction(authorize=authorize) as connection:
-                        state = self.store.snapshot(run_id)
-                        if receipt is not None:
-                            receipt.write(connection, receipt.result(state))
-                    future.set_result(state)
-                    return
-                change = Change(
-                    replace(
-                        run, state="paused", paused_at=now, control_version=run.control_version + 1
+            if initial and command != "stop" and self.lease_control is not None:
+                if command == "pause" and run_id in self._operating:
+                    followup = self.lease_control.interrupt(
+                        self._operating[run_id], item, self._finish_control
                     )
-                )
+                    deferred = True
+                    return followup
+                change = self.lease_control.begin(run_id, command, expected, receipt, selection)
+                if change is not None and change.entry is not None:
+                    with self._condition:
+                        self._operating[run_id] = change
+                        self._input_permits.pop(run_id, None)
+
+                    def finish(problem):
+                        self._finish_control(item, change, problem)
+
+                    followup = self.lease_control.dispatch(change, finish)
+                    deferred = True
+                    return followup
+
+            if change is not None:
+                change.check()
+            result = self._apply_command(item, change)
+            committed = True
+        except BudgetExpired:
+            try:
+                active = self._active.get(run_id)
+                if active is not None and active.state in {"paused", "running"}:
+                    self._system_stop(
+                        active,
+                        self.clock(),
+                        "failed",
+                        fault("LIMIT_EXCEEDED", "运行执行预算已耗尽。"),
+                    )
+            except Exception as stopping:
+                error = stopping
             else:
-                if run.state != "paused":
-                    raise DeskWeaveError("INVALID_ARGUMENT", "运行未暂停。")
-                change = Change(
-                    replace(
-                        run,
-                        state="running",
-                        paused_at=None,
-                        paused_total=run.paused_total + now - run.paused_at,
-                        control_version=run.control_version + 1,
-                    )
-                )
-            change.system = command in {"pause", "stop"}
-
-            def checkpoint():
-                access.require("run.control")
-                if command != "stop":
-                    self._check_pause_retention(run)
-
-            self._commit(run, change, self.clock(), checkpoint=checkpoint, receipt=receipt)
-            self._active[run_id] = change.run
-            self._publish(change, all_frames=True)
-            future.set_result(self.store.snapshot(run_id))
+                error = DeskWeaveError("LIMIT_EXCEEDED", "运行主动时间已耗尽。")
         except PauseExpired:
             try:
                 self._system_stop(
-                    run, self.clock(), "cancelled", fault("TIMEOUT", "运行暂停时间超过限制。")
+                    self._active[run_id],
+                    self.clock(),
+                    "cancelled",
+                    fault("TIMEOUT", "运行暂停时间超过限制。"),
                 )
-            except Exception as error:
-                future.set_exception(error)
+            except Exception as stopping:
+                error = stopping
             else:
-                future.set_exception(DeskWeaveError("TIMEOUT", "运行暂停期限已届满。"))
-        except Exception as error:
-            future.set_exception(error)
+                error = DeskWeaveError("TIMEOUT", "运行暂停期限已届满。")
+        except Exception as problem:
+            error = problem
+        finally:
+            if not deferred:
+                if change is not None:
+                    committed = committed or change.committed
+                    if committed and change.verified_pair and error is None:
+                        try:
+                            if receipt is not None:
+                                receipt.check()
+                            error = change.join.resume_reply[1]
+                        except Exception as problem:
+                            error = problem
+                    change.finish(committed)
+                    if not committed:
+                        try:
+                            change.record_refusal(error)
+                        except Exception as problem:
+                            error = problem
+                with self._condition:
+                    if change is not None:
+                        active = self._active.get(run_id)
+                        if (
+                            not committed
+                            and change.submitted
+                            and change.resumed_at is not None
+                            and active is not None
+                            and active.state == "paused"
+                            and active.control_version == expected
+                            and (self._signals.get(run_id) == "stop" or run_id in self._emergencies)
+                        ):
+                            # The control transaction rolled back after a native
+                            # continuation. Carry only its clock into cleanup.
+                            self._unsettled_resumes[run_id] = (
+                                expected,
+                                change.resumed_at,
+                                change.frozen_at,
+                            )
+                        self._operating.pop(run_id, None)
+                    self._interrupts.pop(future, None)
+                    if future is None and self._signals.get(run_id) == command:
+                        del self._signals[run_id]
+                    self._condition.notify_all()
+                if future is None:
+                    # Client exit cannot leave unattended input active.
+                    if error is not None and not committed:
+                        self.signal(run_id, "stop")
+                elif not future.cancelled():
+                    if error is None:
+                        future.set_result(result)
+                    else:
+                        future.set_exception(error)
+        return True
+
+    def _apply_command(self, item, desktop):
+        run_id, command, expected, _future, access, receipt, _selection = item
+        if desktop is not None and desktop.join is not None:
+            receipt = desktop.join.receipt(receipt)
+        run = self._active.get(run_id)
+        if run is None and self.control_handler is not None:
+            extra = {} if desktop is None else {"desktop": desktop}
+            return self.control_handler(run_id, command, expected, access, receipt, **extra)
+        if run is None:
+            raise DeskWeaveError("INVALID_ARGUMENT", "运行已结束或尚未接入执行器。")
+        if command == "resume":
+            run.access.check_snapshot(run.plan)
+        resumed_at = None if desktop is None else desktop.resumed_at
+        frozen = None if desktop is None else desktop.frozen_at
+        if command != "stop":
+            self._check_pause_retention(run, resumed_at, frozen)
+        if type(expected) is not int or expected != run.control_version:
+            raise DeskWeaveError("REVISION_CONFLICT", "运行控制版本已变化。")
+        now = self.clock()
+        if command == "stop":
+            change = self.kernel.terminate(run, "cancelled")
+        elif command == "pause":
+            if run.state == "paused":
+
+                def authorize():
+                    if receipt is not None:
+                        receipt.check()
+                    elif access is not None:
+                        access.revalidate()
+                    self._check_ordinary(run_id)
+
+                with self.workspace.transaction(authorize=authorize) as connection:
+                    state = self.store.snapshot(run_id)
+                    if receipt is not None:
+                        receipt.write(connection, receipt.result(state))
+                return state
+            change = Change(
+                replace(run, state="paused", paused_at=now, control_version=run.control_version + 1)
+            )
+        else:
+            if run.state != "paused":
+                raise DeskWeaveError("INVALID_ARGUMENT", "运行未暂停。")
+            paused_again = desktop is not None and desktop.pause is not None
+            change = Change(
+                replace(
+                    run,
+                    state="paused" if paused_again else "running",
+                    paused_at=frozen if paused_again else None,
+                    paused_total=run.paused_total
+                    + (now if resumed_at is None else resumed_at)
+                    - run.paused_at,
+                    control_version=run.control_version + 1,
+                )
+            )
+        change.system = command in {"pause", "stop"}
+
+        def checkpoint():
+            if access is not None:
+                access.require("run.control")
+            if desktop is not None:
+                desktop.check()
+            if command != "stop":
+                self._check_pause_retention(run, resumed_at, frozen)
+
+        snapshot = self._commit(
+            run,
+            change,
+            self.clock(),
+            checkpoint=checkpoint,
+            receipt=receipt,
+            pause=None if desktop is None else desktop.pause,
+        )
+        if desktop is not None:
+            # The receipt and state are durable. A subsequent read or notification
+            # failure must not compensate an action that actually committed.
+            desktop.committed = True
+        self._active[run_id] = change.run
+        self._publish(change, all_frames=True)
+        if receipt is not None or _future is None:
+            return snapshot
+        return self.store.snapshot(run_id)
 
     def _enqueue(self, run_id, frame_id):
         key = run_id, frame_id
@@ -760,7 +1003,12 @@ class Runtime:
 
     def tick(self):
         try:
-            return self._tick()
+            result = self._tick()
+            if callable(result):
+                # Manually driven runtimes also wait outside the step lock.
+                result()
+                return True
+            return result
         except EmergencyPreempted:
             return True
 
@@ -777,7 +1025,11 @@ class Runtime:
                 if urgent is not None:
                     outcome = self._emergencies[urgent]
                 signal = min(
-                    (item for item in self._signals.items() if item[0] not in self._lease_holds),
+                    (
+                        item
+                        for item in self._signals.items()
+                        if item[0] not in self._lease_holds and self._can_control(*item)
+                    ),
                     key=lambda item: item[1] != "stop",
                     default=None,
                 )
@@ -785,23 +1037,16 @@ class Runtime:
                 self._apply_emergency(urgent, outcome)
                 return True
             if signal is not None:
-                self._signal(*signal)
-                return True
-            command = None
+                return self._signal(*signal) or True
             with self._condition:
-                if self._commands:
-                    index = min(
-                        range(len(self._commands)),
-                        key=lambda i: {"stop": 0, "pause": 1, "resume": 2}[self._commands[i][1]],
-                    )
-                    command = self._commands.pop(index)
+                index = min(
+                    (i for i, item in enumerate(self._commands) if self._can_control(*item[:2])),
+                    key=lambda i: {"stop": 0, "pause": 1, "resume": 2}[self._commands[i][1]],
+                    default=None,
+                )
+                command = None if index is None else self._commands.pop(index)
             if command is not None:
-                try:
-                    self._command(command)
-                finally:
-                    with self._condition:
-                        self._interrupts.pop(command[3], None)
-                return True
+                return self._command(command)
             if self._finish_released(now):
                 return True
             if self.before_tick is not None and self.before_tick():
@@ -822,13 +1067,19 @@ class Runtime:
                         run, now, "cancelled", fault("ACCESS_DENIED", "运行授权已失效。")
                     )
                     return True
-                if run.state == "paused" and now - run.paused_at >= 1800:
+                resumed, frozen = self._continuation(run)
+                if run.state == "paused" and (
+                    (resumed is None and now - run.paused_at >= 1800)
+                    or (frozen is not None and now - frozen >= 1800)
+                ):
                     self._system_stop(
                         run, now, "cancelled", fault("TIMEOUT", "运行暂停时间超过限制。")
                     )
                     return True
-                if run.state != "paused" and (
-                    run.active(now) >= run.plan["limits"]["activeMs"] / 1000
+                end = now if frozen is None else frozen
+                active = run.active(now) + (max(0, end - resumed) if resumed is not None else 0)
+                if (run.state != "paused" or resumed is not None) and (
+                    active >= run.plan["limits"]["activeMs"] / 1000
                 ):
                     self._system_stop(
                         run, now, "failed", fault("LIMIT_EXCEEDED", "运行执行预算已耗尽。")
@@ -843,7 +1094,7 @@ class Runtime:
                     self._enqueue(*key)
             for _ in range(len(self._ready)):
                 key = self._ready.popleft()
-                if self.held_for_lease(key[0]):
+                if key[0] in self._operating or self.held_for_lease(key[0]):
                     self._ready.append(key)
                     continue
                 self._queued.discard(key)
@@ -987,6 +1238,8 @@ class Runtime:
 
     def close(self, *, stop_observer=None):
         self._draining.set()
+        if self.lease_control is not None:
+            self.lease_control.close()
         failures = []
         # Finish publishing the current step before the observer classifies
         # outstanding leases. Join the scheduler only after releasing this lock.
@@ -1021,7 +1274,7 @@ class Runtime:
                 self._released_inputs.clear()
                 self._signals.clear()
                 self._condition.notify_all()
-        for _run_id, _command, _expected, future, _access, _receipt in commands:
+        for _run_id, _command, _expected, future, _access, _receipt, _resume in commands:
             if future.set_running_or_notify_cancel():
                 future.set_exception(DeskWeaveError("WORKSPACE_CLOSED", "执行器已关闭。"))
         if self._thread is not None:

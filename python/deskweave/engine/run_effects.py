@@ -106,6 +106,8 @@ class RunEffects:
             if sample is not None:
                 group.applied = max(group.applied, index)
             self.runtime.effect_version(effect.run_id, version)
+            if current.state not in {"in_flight", "uncertain"}:
+                self.monitor.finish_segment(current)
         return current
 
     def _received(self, effect, result, check_connection, sample):
@@ -206,6 +208,9 @@ class RunEffects:
             return self._lookup(effect, epoch, exchange, check_connection)
 
         def before_submit():
+            # Acquiring the observer lock can outlast the original input permit.
+            # Recheck after the wait, immediately before writing to the Agent.
+            self.monitor.mark_segment(run_id, params)
             authorize()
             running()
 

@@ -13,13 +13,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from deskweave.adapters.effect_schema import check_run_effects, initialize_run_effects
+from deskweave.adapters.effect_schema import check_input_schema, initialize_input_schema
 from deskweave.adapters.receipts import find_receipt, replay_receipt, write_receipt
 from deskweave.adapters.workspace_files import only_engine_locks, publish_new
 from deskweave.errors import DeskWeaveError
 from deskweave.json import digest, dumps, loads
 
-_STORAGE_VERSION = 8
+_STORAGE_VERSION = 9
 
 
 def utc_time(timestamp: float | None = None) -> str:
@@ -207,7 +207,7 @@ class Workspace:
     @staticmethod
     def _initialize_storage(transaction) -> None:
         with transaction as connection:
-            check_run_effects(connection)
+            check_input_schema(connection)
             register_workspace_sql(connection)
             statements = [
                 "CREATE TABLE IF NOT EXISTS workflow (id TEXT PRIMARY KEY, name"
@@ -321,7 +321,7 @@ class Workspace:
             from deskweave.adapters.run_leases import initialize_run_leases
 
             initialize_run_leases(connection)
-            initialize_run_effects(connection)
+            initialize_input_schema(connection)
             connection.execute(f"PRAGMA user_version={_STORAGE_VERSION}")
 
     @staticmethod
@@ -538,6 +538,12 @@ class Workspace:
             self._set_lock_wait(connection)
 
     @contextmanager
+    def serialized(self):
+        """Order a local state transition with request admission, without a SQL transaction."""
+        with self._mutex:
+            yield
+
+    @contextmanager
     def _bounded_lock(self, acquire):
         acquire(self._mutex)
         try:
@@ -554,6 +560,7 @@ class Workspace:
         authorize=None,
         acquire=None,
         check_wait=None,
+        confirm_commit: Callable[[sqlite3.Connection], bool] | None = None,
     ):
         with self._mutex if acquire is None else self._bounded_lock(acquire):
             if self._closed or self._connection is None:
@@ -590,7 +597,17 @@ class Workspace:
                 if savepoint:
                     connection.execute(f"RELEASE SAVEPOINT {savepoint}")
                 else:
-                    self._begin_or_commit(connection, limits, check, commit=True)
+                    try:
+                        self._begin_or_commit(connection, limits, check, commit=True)
+                    except sqlite3.Error:
+                        # A failed acknowledgement can follow either COMMIT or rollback.
+                        # Read back under the same writer lock, never repeat the transaction.
+                        if (
+                            confirm_commit is None
+                            or connection.in_transaction
+                            or not confirm_commit(connection)
+                        ):
+                            raise
             except BaseException:
                 connection.set_progress_handler(None, 0)
                 if (started or savepoint is None) and connection.in_transaction:

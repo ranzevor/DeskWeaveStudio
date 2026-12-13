@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 from deskweave.agent import AgentProcess
 from deskweave.engine.run_emergency import RunEmergency
 from deskweave.errors import DeskWeaveError
+from deskweave.json import digest
 
 ARMED = {
     "state": "armed",
@@ -33,6 +34,39 @@ PENDING = {
 }
 
 
+def pause_status(*, held=(), cursor=None, token=None, identity="point", targets=None):
+    targets = targets or [
+        {"targetToken": token or "target", "targetVersion": "1", "topologyVersion": "1"}
+    ]
+    payload = {
+        "pauseId": identity,
+        "agentEpoch": "epoch",
+        "leaseId": "lease",
+        "generation": 11,
+        "cursor": cursor,
+        "inputTargetToken": token,
+        "pointer": {"x": 42, "y": -1},
+        "targetStateHash": digest(targets),
+        "heldInputsHash": digest(list(held)),
+    }
+    snapshot = {
+        **payload,
+        "targets": targets,
+        "heldInputs": list(held),
+        "createdAt": "2026-01-01T00:00:00Z",
+        "expiresAt": "2099-01-01T00:30:00Z",
+        "checkpointHash": digest(payload),
+    }
+    return {
+        **RELEASED,
+        "generation": 11,
+        "state": "paused",
+        "cleanup": "succeeded" if held else "notRequired",
+        "reason": None,
+        "pauseSnapshot": snapshot,
+    }
+
+
 class _Agent(AgentProcess):
     """Keep the AgentProcess call path and replace only the desktop responses."""
 
@@ -45,6 +79,9 @@ class _Agent(AgentProcess):
         self.emergency_status = Mock(return_value=ARMED)
         self.lease_status = Mock(return_value=RELEASED)
         self.acquire = Mock(side_effect=self._grant)
+        self.pause = Mock(side_effect=self._pause)
+        self.resume = Mock(side_effect=self._resume)
+        self.renew = Mock(side_effect=self._renew)
         self.release = Mock(return_value={"generation": 12, "cleanup": "succeeded"})
 
     def _grant(self, params):
@@ -56,11 +93,37 @@ class _Agent(AgentProcess):
             "expiresInMs": 2000,
         }
 
+    def _renew(self, params):
+        return {**self._grant(self.acquire.call_args.args[0]), **params}
+
+    def _pause(self, _params):
+        status = pause_status(identity=f"point-{self.pause.call_count}")
+        self.lease_status.return_value = status
+        return status
+
+    def _resume(self, params):
+        status = {
+            **RELEASED,
+            "reason": None,
+            "generation": params["generation"],
+            "state": "active",
+            "cleanup": "notRequired",
+            "lastResumeAttemptId": params["resumeAttemptId"],
+        }
+        self.lease_status.return_value = status
+        return status
+
     def _exchange_frame(self, key, outgoing, *, budget, refresh_deadline, guarded_write):
         if guarded_write is not None:
             guarded_write.before_write()
             guarded_write.submitted = True
-        call = {"lease.acquire": self.acquire, "lease.release": self.release}[outgoing["method"]]
+        call = {
+            "lease.acquire": self.acquire,
+            "lease.release": self.release,
+            "lease.pause": self.pause,
+            "lease.resume": self.resume,
+            "lease.renew": self.renew,
+        }[outgoing["method"]]
         reply = {"protocolVersion": "1.0", "kind": "response", "replyTo": key}
         try:
             result = call(outgoing["params"])

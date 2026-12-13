@@ -43,6 +43,26 @@ def _save(workspace, request, value, dependencies=None, base=None):
     )["revision"]
 
 
+def drop_pause_tables(db):
+    db.execute("DROP TABLE resume_plan")
+    db.execute("DROP TABLE pause_record")
+
+
+def update_database_manifest(source, *, storage_version=None):
+    # Match the modified SQLite bytes without changing the object inventory.
+    raw = (source / "data/workspace.db").read_bytes()
+    path = source / "manifest.json"
+    manifest = loads(path.read_bytes())
+    if storage_version is not None:
+        manifest["storageVersion"] = storage_version
+    manifest["totalBytes"] += len(raw) - manifest["databaseBytes"]
+    manifest["databaseBytes"] = len(raw)
+    manifest["databaseSha256"] = hashlib.sha256(raw).hexdigest()
+    data = dumps(manifest)
+    path.write_bytes(data)
+    return data
+
+
 class WorkspaceBackupTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -58,7 +78,7 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(raw).hexdigest(), result["manifestSha256"])
         manifest = loads(raw)
         self.assertEqual(manifest["backupId"], result["backupId"])
-        self.assertEqual(manifest["storageVersion"], 8)
+        self.assertEqual(manifest["storageVersion"], 9)
         self.assertEqual(
             result["totalBytes"],
             sum(
@@ -75,6 +95,10 @@ class WorkspaceBackupTests(unittest.TestCase):
         validate("urn:deskweave:operation-results:1#/$defs/workspace.restore", restored)
         for key in ("workspaceId", "backupId", "formatVersion", "manifestSha256"):
             self.assertEqual(restored[key], result[key])
+        self.assertIs(restored["opened"], False)
+        for root in (self.backup, self.restored):
+            with self.read_snapshot(root) as db:
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
         self.assertFalse((self.restored / ".engine.lock").exists())
         self.assertFalse((self.backup / "workspace.json").exists())
         self.assertEqual(
@@ -83,6 +107,11 @@ class WorkspaceBackupTests(unittest.TestCase):
         )
         self.assertEqual((self.backup / "manifest.json").read_bytes(), raw)
         return result
+
+    @staticmethod
+    def read_snapshot(root):
+        path = (root / "data/workspace.db").resolve(strict=True)
+        return closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True))
 
     def test_empty_workspace_restores_as_an_independently_editable_copy(self):
         self.assertEqual(self.roundtrip()["objectCount"], 0)
@@ -653,6 +682,7 @@ class WorkspaceBackupTests(unittest.TestCase):
             self.assertEqual(
                 db.execute("SELECT min(version) FROM execution_value").fetchone()[0], 1
             )
+            drop_pause_tables(db)
             for table in (
                 "run_effect_version",
                 "effect_intent",
@@ -946,27 +976,86 @@ class WorkspaceBackupTests(unittest.TestCase):
                     run_permissions([action], has_assets=True), base | extra | {"asset.read"}
                 )
 
-    def test_migrated_receipt_column_order_and_old_engine_write_gate(self):
+    def reopen_format_three(self):
         revision = _save(self.workspace, "one", definition())
         # In-place upgrades append these columns after the original receipt fields.
         with self.workspace.transaction() as db:
             for name in ("subject_kind", "authorization_ref", "authorization_version"):
                 db.execute(f"ALTER TABLE command_receipt DROP COLUMN {name}")
             db.execute("ALTER TABLE command_receipt RENAME COLUMN subject_id TO workflow_id")
+            drop_pause_tables(db)
             db.execute("DROP TABLE run_effect_version")
             db.execute("DROP TABLE effect_intent")
             db.execute("DROP TABLE run_input_lease")
             db.execute("PRAGMA user_version=3")
         self.workspace.close()
         self.workspace = self.enterContext(Workspace(self.workspace.path))
+        return revision
+
+    def test_migrated_receipt_column_order_and_old_engine_write_gate(self):
+        revision = self.reopen_format_three()
         self.roundtrip()
-        with patch("deskweave.adapters.workspace._STORAGE_VERSION", 7):
-            with self.assertRaises(DeskWeaveError) as error:
-                Workspace(self.restored)
-            self.assertEqual(error.exception.code, "SCHEMA_UNSUPPORTED")
+        database = self.restored / "data/workspace.db"
+        before = database.read_bytes()
+        for version in (7, 8):
+            with (
+                self.subTest(version=version),
+                patch("deskweave.adapters.workspace._STORAGE_VERSION", version),
+            ):
+                with self.assertRaises(DeskWeaveError) as error, Workspace(self.restored):
+                    self.fail("An older engine opened a format 9 database")
+                self.assertEqual(error.exception.code, "SCHEMA_UNSUPPORTED")
+                self.assertEqual(database.read_bytes(), before)
         with Workspace(self.restored) as copy:
             self.assertEqual(_save(copy, "one", definition()), revision)
             self.assertEqual(copy.read("root", revision)["definition"], definition())
+
+    def assert_format_eight_restore(self, revision):
+        backup_workspace(self.workspace, self.backup)
+        database = self.backup / "data/workspace.db"
+        with closing(sqlite3.connect(database)) as db, db:
+            drop_pause_tables(db)
+            db.execute("PRAGMA user_version=8")
+        manifest = update_database_manifest(self.backup, storage_version=8)
+        digest = hashlib.sha256(manifest).hexdigest()
+        before = database.read_bytes()
+
+        result = restore_workspace(self.backup, self.restored, expected_manifest_sha256=digest)
+        validate("urn:deskweave:operation-results:1#/$defs/workspace.restore", result)
+        self.assertIs(result["opened"], False)
+        self.assertEqual(result["manifestSha256"], digest)
+        self.assertFalse((self.restored / ".engine.lock").exists())
+        self.assertEqual((self.restored / "data/workspace.db").read_bytes(), before)
+        with self.read_snapshot(self.restored) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 8)
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+            self.assertTrue({"effect_intent", "run_effect_version"} <= tables)
+            self.assertFalse({"pause_record", "resume_plan"} & tables)
+            receipts = db.execute("SELECT * FROM command_receipt").fetchall()
+
+        with Workspace(self.restored) as restored:
+            self.assertEqual(restored.id, self.workspace.id)
+            with restored.transaction() as db:
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
+                self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
+                for table in ("pause_record", "resume_plan"):
+                    self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
+                rows = db.execute("SELECT * FROM command_receipt")
+                self.assertEqual([tuple(row) for row in rows], receipts)
+            self.assertEqual(_save(restored, "one", definition()), revision)
+            updated = definition() | {"name": "恢复后编辑"}
+            newer = _save(restored, "two", updated, base=revision)
+        with Workspace(self.restored) as reopened:
+            self.assertEqual(reopened.read("root", revision)["definition"], definition())
+            self.assertEqual(reopened.read("root", newer)["definition"], updated)
+        self.assertEqual(database.read_bytes(), before)
+        self.assertEqual((self.backup / "manifest.json").read_bytes(), manifest)
+
+    def test_format_eight_restore_defers_migration_until_explicit_open(self):
+        self.assert_format_eight_restore(_save(self.workspace, "one", definition()))
+
+    def test_format_eight_restore_keeps_receipts_migrated_from_format_three(self):
+        self.assert_format_eight_restore(self.reopen_format_three())
 
     def test_large_asset_range_reads_and_chunk_verification(self):
         from PIL import Image

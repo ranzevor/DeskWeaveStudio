@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 from deskweave import __version__
+from deskweave.adapters.backup_control import check_control_history
 from deskweave.adapters.backup_files import (
     _DATABASE,
     bound_file,
@@ -24,7 +25,7 @@ from deskweave.adapters.backup_files import (
     transfer_objects,
 )
 from deskweave.adapters.backup_references import check_bindings, check_plans
-from deskweave.adapters.backup_snapshot import checked_snapshot
+from deskweave.adapters.backup_snapshot import RESTORABLE_VERSIONS, checked_snapshot
 from deskweave.adapters.workspace import _STORAGE_VERSION, Workspace, utc_time
 from deskweave.errors import DeskWeaveError
 from deskweave.json import MAX_FRAME, dumps, loads
@@ -122,7 +123,7 @@ def _manifest(source, expected):
         value["manifestVersion"] != _FORMAT
         or value["formatVersion"] != _FORMAT
         or type(value["storageVersion"]) is not int
-        or value["storageVersion"] != _STORAGE_VERSION
+        or value["storageVersion"] not in RESTORABLE_VERSIONS
     ):
         raise DeskWeaveError("SCHEMA_UNSUPPORTED", "备份格式不受支持。")
     if (
@@ -156,7 +157,12 @@ def _payload(source, target, workspace_id, descriptor, checkpoint, database, *, 
     digest, size = transfer(target.data, _DATABASE, checkpoint, expected=expected, length=length)
     with (
         bound_file(target.data, _DATABASE),
-        checked_snapshot(target.data.path / _DATABASE, workspace_id, checkpoint) as db,
+        checked_snapshot(
+            target.data.path / _DATABASE,
+            workspace_id,
+            checkpoint,
+            manifest_version=manifest["storageVersion"] if manifest is not None else None,
+        ) as db,
     ):
         objects, total = transfer_objects(db, source, target, checkpoint)
 
@@ -169,6 +175,7 @@ def _payload(source, target, workspace_id, descriptor, checkpoint, database, *, 
             return target.verified[identity][-1]
 
         with _stored_data():
+            check_control_history(db, read_document, checkpoint)
             bindings = check_bindings(db, read_document, checkpoint)
             check_plans(db, workspace_id, read_document, checkpoint, byte_length, bindings)
     result = {

@@ -1,12 +1,21 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass
 
 from deskweave.adapters.run_commands import RunCommand
 from deskweave.adapters.workspace import utc_time
 from deskweave.engine.run_emergency import DesktopAdmission
+from deskweave.engine.run_resume import Checkpoint, ResumeRequest, _local
 from deskweave.errors import DeskWeaveError
 from deskweave.json import digest
+
+
+@dataclass(frozen=True, slots=True)
+class ResumePreparation:
+    owner: str
+    point: Checkpoint
+    receipt: RunCommand
 
 
 class RunAPI:
@@ -15,6 +24,7 @@ class RunAPI:
         self.plans = {}
 
     def release(self, owner):
+        self.engine.runs.control.plans.release(owner)
         self.plans = {k: v for k, v in self.plans.items() if v["owner"] != owner}
 
     def prepare(self, session, params, _request_id):
@@ -113,9 +123,45 @@ class RunAPI:
             defer_input=True,
         )
 
+    def _plan_request(self, session, method, params, request_id):
+        access = self.engine.run_access(session)
+        self.engine.runs.runtime.store.check_access(params["runId"], access, "run.control")
+        return RunCommand(
+            access,
+            request_id,
+            method,
+            params,
+            deadline=None,
+            clock=self.engine.monotonic,
+            authorize=self.workspace.check_deadline,
+            owner=digest(session.id),
+        )
+
+    def prepare_resume(self, session, params, request_id):
+        run_id = params["runId"]
+        receipt = self._plan_request(session, "run.resume.prepare", params, request_id)
+        owner = digest(session.id)
+        plans = self.engine.runs.control.plans
+        with plans.report_expiry(), self.workspace.transaction() as db:
+            replay = receipt.replay(db, self.workspace.check_deadline)
+            if replay is not None:
+                return plans.recover(db, owner, run_id, replay)
+        point = self.engine.runs.control.point(run_id, params["expectedControlVersion"])
+        return ResumePreparation(owner, point, receipt)
+
+    def discard_resume(self, session, params, request_id):
+        receipt = self._plan_request(session, "run.resume.discard", params, request_id)
+        return self.engine.runs.control.plans.discard(digest(session.id), params, receipt)
+
     def control(self, session, method, params, request_id, deadline, authorize):
-        if "resumePlanId" in params or "confirmationGrant" in params:
-            raise DeskWeaveError("METHOD_UNAVAILABLE", "当前执行端口不支持恢复确认计划。")
+        selection = None
+        if "resumePlanId" in params:
+            if not session.local:
+                raise _local(params["runId"])
+            grant = params.get("confirmationGrant")
+            if grant is not None and grant in request_id:
+                raise DeskWeaveError("INVALID_ARGUMENT", "请求身份不能包含继续确认能力。")
+            selection = ResumeRequest(digest(session.id), params["resumePlanId"], grant)
         access = self.engine.run_access(session)
         receipt = RunCommand(
             access,
@@ -126,10 +172,14 @@ class RunAPI:
             clock=self.engine.monotonic,
             authorize=authorize,
         )
+        # After recovery a replay can be the first request of a new process.
+        if self.engine.runs.threaded:
+            self.engine.runs.runtime.start()
         return self.engine.runs.runtime.control(
             params["runId"],
             method.split(".")[1],
             params["expectedControlVersion"],
             access=access,
             receipt=receipt,
+            resume=selection,
         )

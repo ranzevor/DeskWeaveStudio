@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from deskweave.adapters.execution import ExecutionStore
+from deskweave.adapters.execution import ExecutionStore, run_commit_matches
 from deskweave.adapters.run_effects import end_effects
 from deskweave.adapters.run_leases import finish_run_lease
+from deskweave.adapters.run_pauses import record_transition
 from deskweave.adapters.run_views import record_frame, record_run
 from deskweave.adapters.workspace import utc_time
 from deskweave.domain.execution import TERMINAL
@@ -15,6 +16,7 @@ UNFINISHED = "('queued','preparing','running','pausing','paused','stopping')"
 class RunLifecycleStore:
     def __init__(self, workspace):
         self.workspace = workspace
+        self.pause_expiry = None
 
     def read(self, run_id):
         with self.workspace.transaction() as connection:
@@ -50,6 +52,7 @@ class RunLifecycleStore:
         error=None,
         cleanup=None,
         on_commit=None,
+        pause=None,
         checkpoint=lambda: None,
     ):
         if type(expected) is not int or not 0 <= expected <= 9007199254740991:
@@ -62,25 +65,36 @@ class RunLifecycleStore:
                 receipt.check()
             checkpoint()
 
+        def confirm(db):
+            if result["controlVersion"] == expected and receipt is None:
+                return False
+            return run_commit_matches(db, result, data_version, last_seq, cleanup, receipt)
+
         # A late control deadline must not undo the in-memory publication of an
         # already committed receipt or leave the cleanup target unregistered.
-        with self.workspace.transaction(authorize=authorize) as connection:
+        with self.workspace.transaction(authorize=authorize, confirm_commit=confirm) as connection:
             if not system:
                 ExecutionStore(self.workspace).check_access(run_id, access, "run.control")
-            result = self._transition(connection, run_id, state, expected, receipt, error, cleanup)
+            result, data_version, last_seq = self._transition(
+                connection, run_id, state, expected, receipt, error, cleanup, pause
+            )
         if on_commit is not None:
             on_commit(dict(result))
         return result
 
-    def _transition(self, connection, run_id, state, expected, receipt, error, cleanup):
+    def _transition(self, connection, run_id, state, expected, receipt, error, cleanup, pause):
         row = self.read(run_id)
         if row["control_version"] != expected:
             raise DeskWeaveError("REVISION_CONFLICT", "运行控制版本已变化。")
-        if row["state"] == state and (cleanup is None or row["cleanup"] == cleanup):
+        if (
+            pause is None
+            and row["state"] == state
+            and (cleanup is None or row["cleanup"] == cleanup)
+        ):
             result = self.response(row)
             if receipt is not None:
                 receipt.write(connection, result)
-            return result
+            return result, row["data_version"], row["last_seq"]
         if row["state"] in TERMINAL:
             raise DeskWeaveError("REVISION_CONFLICT", "运行已经结束。")
         version, data_version = expected + 1, row["data_version"]
@@ -149,6 +163,7 @@ class RunLifecycleStore:
         )
         if changed.rowcount != 1:
             raise DeskWeaveError("REVISION_CONFLICT", "运行控制版本已变化。")
+        record_transition(connection, run_id, state, version, pause, expiry=self.pause_expiry)
         finish_run_lease(connection, run_id, state, cleanup)
         record_run(connection, run_id, state, created)
         result = {
@@ -159,7 +174,7 @@ class RunLifecycleStore:
         }
         if receipt is not None:
             receipt.write(connection, result)
-        return result
+        return result, data_version, last_seq
 
     def recover(self):
         count, after = 0, 0
