@@ -1,0 +1,337 @@
+"""Internal full-workspace backup and restore. No registration or engine startup."""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import os
+import re
+import sqlite3
+import uuid
+from collections.abc import Callable
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+
+from deskweave import __version__
+from deskweave.adapters.backup_files import (
+    _DATABASE,
+    bound_file,
+    copy_snapshot,
+    layout,
+    read_metadata,
+    transfer,
+    transfer_objects,
+)
+from deskweave.adapters.backup_references import check_bindings, check_plans
+from deskweave.adapters.backup_snapshot import checked_snapshot
+from deskweave.adapters.workspace import _STORAGE_VERSION, Workspace, utc_time
+from deskweave.errors import DeskWeaveError
+from deskweave.json import MAX_FRAME, dumps, loads
+
+_MANIFEST = "manifest.json"
+_DESCRIPTOR = "descriptor.json"
+_FORMAT = "1.0"
+_FIELDS = frozenset(
+    """manifestVersion backupId workspaceId formatVersion storageVersion sqliteVersion
+    engineVersion completedAt descriptorSha256 descriptorBytes databaseSha256 databaseBytes
+    objectsSha256 objectCount totalBytes""".split()
+)
+
+
+@contextmanager
+def _completion():
+    published = False
+
+    def publish(directory, name, raw, guard):
+        nonlocal published
+        directory.write(name, raw, exclusive=True, limit=MAX_FRAME, commit_guard=guard)
+        published = True
+
+    try:
+        yield publish
+    except Exception as error:
+        if published:
+            raise DeskWeaveError(
+                "STORAGE_ERROR", "完成标记已发布，收尾失败，请核对目标目录。", retry="afterQuery"
+            ) from error
+        raise
+
+
+@contextmanager
+def _storage_errors():
+    try:
+        yield
+    except MemoryError as error:
+        raise DeskWeaveError("STORAGE_ERROR", "备份或恢复所需内存不足。") from error
+    except FileExistsError as error:
+        raise DeskWeaveError("INVALID_ARGUMENT", "备份与恢复需要未占用的新目录。") from error
+    except FileNotFoundError as error:
+        raise DeskWeaveError("STORAGE_CORRUPT", "工作空间或备份缺少必要文件。") from error
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.EACCES, errno.EPERM, errno.ENOTDIR, errno.EISDIR):
+            raise DeskWeaveError("RESOURCE_DENIED", "备份与恢复目录或文件不可访问。") from error
+        if error.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)):
+            raise DeskWeaveError("STORAGE_ERROR", "备份或恢复存储空间不足。") from error
+        raise DeskWeaveError("STORAGE_ERROR", "备份或恢复文件读写失败。") from error
+    except sqlite3.Error as error:
+        code = getattr(error, "sqlite_errorcode", 0) & 0xFF
+        if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise DeskWeaveError("WORKSPACE_BUSY", "工作空间数据库被占用。") from error
+        if code in (
+            sqlite3.SQLITE_FULL,
+            sqlite3.SQLITE_IOERR,
+            sqlite3.SQLITE_CANTOPEN,
+            sqlite3.SQLITE_READONLY,
+            sqlite3.SQLITE_PERM,
+        ):
+            raise DeskWeaveError("STORAGE_ERROR", "备份或恢复数据库读写失败。") from error
+        raise DeskWeaveError("STORAGE_CORRUPT", "工作空间数据库无法通过检查。") from error
+
+
+@contextmanager
+def _stored_data():
+    try:
+        yield
+    except DeskWeaveError as error:
+        if error.code not in ("LIMIT_EXCEEDED", "INVALID_ARGUMENT"):
+            raise
+        raise DeskWeaveError("STORAGE_CORRUPT", "备份或工作空间记录无效。") from error
+
+
+def _descriptor(source, name, workspace_id):
+    with _stored_data():
+        raw = read_metadata(source.root, name)
+        value = loads(raw)
+    if type(value) is not dict or value.get("formatVersion") != _FORMAT:
+        raise DeskWeaveError("SCHEMA_UNSUPPORTED", "工作空间描述格式不受支持。")
+    if value.get("id") != workspace_id:
+        raise DeskWeaveError("WORKSPACE_MISMATCH", "工作空间描述与备份身份不一致。")
+    return raw
+
+
+def _manifest(source, expected):
+    with _stored_data():
+        raw = read_metadata(source.root, _MANIFEST)
+        if expected is not None and hashlib.sha256(raw).hexdigest() != expected:
+            raise DeskWeaveError("STORAGE_CORRUPT", "完成清单摘要不匹配。")
+        value = loads(raw)
+    if type(value) is not dict or value.keys() != _FIELDS:
+        raise DeskWeaveError("STORAGE_CORRUPT", "备份完成清单字段不完整或未知。")
+    if (
+        value["manifestVersion"] != _FORMAT
+        or value["formatVersion"] != _FORMAT
+        or type(value["storageVersion"]) is not int
+        or value["storageVersion"] != _STORAGE_VERSION
+    ):
+        raise DeskWeaveError("SCHEMA_UNSUPPORTED", "备份格式不受支持。")
+    if (
+        any(
+            type(value[key]) is not int or value[key] < (0 if key == "objectCount" else 1)
+            for key in ("descriptorBytes", "databaseBytes", "objectCount", "totalBytes")
+        )
+        or any(
+            type(value[key]) is not str or not value[key]
+            for key in _FIELDS
+            - {"descriptorBytes", "databaseBytes", "objectCount", "totalBytes", "storageVersion"}
+        )
+        or len(value["workspaceId"]) > 128
+        or not re.fullmatch("[0-9a-f]{32}", value["backupId"])
+        or any(
+            not re.fullmatch("[0-9a-f]{64}", value[key])
+            for key in ("descriptorSha256", "databaseSha256", "objectsSha256")
+        )
+    ):
+        raise DeskWeaveError("STORAGE_CORRUPT", "备份完成清单内容无效。")
+    try:
+        datetime.strptime(value["completedAt"], "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError as error:
+        raise DeskWeaveError("STORAGE_CORRUPT", "备份完成时间无效。") from error
+    return raw, value
+
+
+def _payload(source, target, workspace_id, descriptor, checkpoint, database, *, manifest=None):
+    # Bind readback to the actual bytes sent to the exclusive output stream.
+    expected, length = database
+    digest, size = transfer(target.data, _DATABASE, checkpoint, expected=expected, length=length)
+    with (
+        bound_file(target.data, _DATABASE),
+        checked_snapshot(target.data.path / _DATABASE, workspace_id, checkpoint) as db,
+    ):
+        objects, total = transfer_objects(db, source, target, checkpoint)
+
+        def read_document(key):
+            return target.document(key, checkpoint)
+
+        def byte_length(identity):
+            if identity not in target.verified:
+                raise DeskWeaveError("STORAGE_CORRUPT", "运行计划引用了未登记的内容。")
+            return target.verified[identity][-1]
+
+        with _stored_data():
+            bindings = check_bindings(db, read_document, checkpoint)
+            check_plans(db, workspace_id, read_document, checkpoint, byte_length, bindings)
+    result = {
+        "descriptorSha256": hashlib.sha256(descriptor).hexdigest(),
+        "descriptorBytes": len(descriptor),
+        "databaseSha256": digest,
+        "databaseBytes": size,
+        **objects,
+        "totalBytes": total + size + len(descriptor),
+    }
+    if manifest is not None and any(manifest[key] != value for key, value in result.items()):
+        raise DeskWeaveError("STORAGE_CORRUPT", "备份对象集合与完成清单不一致。")
+    transfer(
+        target.data, _DATABASE, checkpoint, expected=digest, length=size, verified=target.verified
+    )
+    return result
+
+
+def _check_workspace(workspace, source):
+    if workspace.closed:
+        raise DeskWeaveError("WORKSPACE_CLOSED", "工作空间已关闭。")
+    source.check()
+    # Closing a second descriptor for the live database can release POSIX record
+    # locks held by SQLite. Compare its identity without opening a raw stream.
+    database = (source.data.path / _DATABASE).stat(follow_symlinks=False)
+    with source.root.open(".engine.lock") as current:
+        if (
+            not os.path.samestat(
+                os.fstat(current.fileno()), os.fstat(workspace._lock_file.fileno())
+            )
+            or not os.path.samestat(database, workspace._database_stat)
+            or database.st_nlink != 1
+        ):
+            raise DeskWeaveError("RESOURCE_DENIED", "工作空间锁或数据库已被替换。")
+
+
+def backup_workspace(
+    workspace: Workspace, destination: Path, *, checkpoint: Callable[[], None] = lambda: None
+) -> dict:
+    """Create a complete snapshot under a previously nonexistent directory."""
+
+    def check():
+        checkpoint()
+        if workspace.closed:
+            raise DeskWeaveError("WORKSPACE_CLOSED", "工作空间已关闭。")
+
+    check()
+    with (
+        _completion() as publish,
+        _storage_errors(),
+        workspace._pin_backup(check),
+        layout(workspace.path) as source,
+    ):
+        _check_workspace(workspace, source)
+        descriptor = _descriptor(source, "workspace.json", workspace.id)
+        with layout(destination, source=source) as target:
+            target.root.write(_DESCRIPTOR, descriptor, exclusive=True, limit=MAX_FRAME)
+            check()
+            _check_workspace(workspace, source)
+            with bound_file(target.data, _DATABASE, create=True) as output:
+                database = copy_snapshot(source.data.path / _DATABASE, output, check)
+            payload = _payload(source, target, workspace.id, descriptor, check, database)
+            manifest = {
+                "manifestVersion": _FORMAT,
+                "backupId": uuid.uuid4().hex,
+                "workspaceId": workspace.id,
+                "formatVersion": workspace.format_version,
+                "storageVersion": _STORAGE_VERSION,
+                "engineVersion": __version__,
+                "sqliteVersion": sqlite3.sqlite_version,
+                "completedAt": utc_time(),
+                **payload,
+            }
+            raw = dumps(manifest)
+            check()
+            target.verify(payload["objectCount"], writing=True, checkpoint=check)
+
+            @contextmanager
+            def commit(temporary):
+                # Revalidate the bound objects after the last cancellation callback.
+                with workspace._backup_gate(check):
+                    target.verify(payload["objectCount"], writing=True, pending=temporary)
+                    _check_workspace(workspace, source)
+                    if (
+                        read_metadata(source.root, "workspace.json") != descriptor
+                        or read_metadata(target.root, _DESCRIPTOR) != descriptor
+                    ):
+                        raise DeskWeaveError("RESOURCE_DENIED", "工作空间描述已改变。")
+                    yield
+
+            publish(target.root, _MANIFEST, raw, commit)
+            return {
+                "backupId": manifest["backupId"],
+                "workspaceId": workspace.id,
+                "formatVersion": workspace.format_version,
+                "manifestResource": _MANIFEST,
+                "manifestSha256": hashlib.sha256(raw).hexdigest(),
+                "objectCount": payload["objectCount"],
+                "totalBytes": payload["totalBytes"],
+                "completedAt": manifest["completedAt"],
+            }
+
+
+def restore_workspace(
+    source: Path,
+    destination: Path,
+    *,
+    expected_manifest_sha256: str | None = None,
+    checkpoint: Callable[[], None] = lambda: None,
+) -> dict:
+    """Verify a full backup in a new directory without opening the restored workspace."""
+    checkpoint()
+    with _completion() as publish, _storage_errors(), layout(source) as backup:
+        raw, manifest = _manifest(backup, expected_manifest_sha256)
+        descriptor = _descriptor(backup, _DESCRIPTOR, manifest["workspaceId"])
+        if (
+            len(descriptor) != manifest["descriptorBytes"]
+            or hashlib.sha256(descriptor).hexdigest() != manifest["descriptorSha256"]
+        ):
+            raise DeskWeaveError("STORAGE_CORRUPT", "工作空间描述摘要或长度不匹配。")
+        backup.verify(manifest["objectCount"], checkpoint=checkpoint)
+        with layout(destination, source=backup, restore=True) as target:
+            database = transfer(
+                backup.data,
+                _DATABASE,
+                checkpoint,
+                destination=target.data,
+                expected=manifest["databaseSha256"],
+                length=manifest["databaseBytes"],
+            )
+            _payload(
+                backup,
+                target,
+                manifest["workspaceId"],
+                descriptor,
+                checkpoint,
+                database,
+                manifest=manifest,
+            )
+            checkpoint()
+            target.verify(manifest["objectCount"], writing=True, checkpoint=checkpoint)
+
+            @contextmanager
+            def commit(temporary):
+                checkpoint()
+                target.verify(manifest["objectCount"], writing=True, pending=temporary)
+                backup.check()
+                if (
+                    read_metadata(backup.root, _MANIFEST) != raw
+                    or read_metadata(backup.root, _DESCRIPTOR) != descriptor
+                ):
+                    raise DeskWeaveError("RESOURCE_DENIED", "恢复来源已改变。")
+                yield
+
+            publish(target.root, "workspace.json", descriptor, commit)
+            return {
+                "restoreId": uuid.uuid4().hex,
+                "backupId": manifest["backupId"],
+                "workspaceId": manifest["workspaceId"],
+                "formatVersion": manifest["formatVersion"],
+                "manifestResource": _MANIFEST,
+                "manifestSha256": hashlib.sha256(raw).hexdigest(),
+                "integrity": "verified",
+                "opened": False,
+                "completedAt": utc_time(),
+            }

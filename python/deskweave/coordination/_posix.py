@@ -56,15 +56,17 @@ class File(Resource):
 
 
 class Directory(Resource):
-    def __init__(self, path, *, principal=None, parent=None):
+    def __init__(self, path, *, principal=None, parent=None, mode="ensure"):
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
         if parent is None:
             self.fd = os.open(path, flags)
         else:
-            try:
-                os.mkdir(path, 0o700, dir_fd=parent.fd)
-            except FileExistsError:
-                pass
+            if mode != "existing":
+                try:
+                    os.mkdir(path, 0o700, dir_fd=parent.fd)
+                except FileExistsError:
+                    if mode == "exclusive":
+                        raise
             try:
                 self.fd = os.open(path, flags, dir_fd=parent.fd)
             except OSError as error:
@@ -128,6 +130,10 @@ class Directory(Resource):
 
 def file_identity(stream):
     return identity(os.fstat(stream.fileno()))
+
+
+def file_change_time(stream):
+    return os.fstat(stream.fileno()).st_ctime_ns
 
 
 def acquire(stream):
