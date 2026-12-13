@@ -17,10 +17,12 @@ from deskweave.coordination.client import BindingOwner
 from deskweave.coordination.server import ControlState, SharedRuntime
 from deskweave.engine.service import Engine
 from deskweave.errors import DeskWeaveError
+from deskweave.json import MAX_FRAME, loads
 from deskweave.process import _wire as wire
 from deskweave.transport.authority import ConnectionAuthority
 from deskweave.transport.native import Installation, InstalledFile
 from deskweave.transport.native._common import Budget
+from deskweave.transport.native.channel import NativeChannel
 from deskweave.transport.protocol import ConnectionPolicy, PeerIdentity
 
 
@@ -143,6 +145,7 @@ class SharedStateCase(unittest.TestCase):
         return self.dispatch(state, "host.register.begin" if host else "register.begin", params)
 
     def test_workspace_receipt_requires_the_registered_local_management_channel(self):
+        self.stack.enter_context(patch("time.monotonic", side_effect=lambda: self.clock[0]))
         state = self.state()
         host = state.host
         params = {
@@ -264,6 +267,115 @@ class SharedStateCase(unittest.TestCase):
             self.assertEqual(
                 connection.execute("SELECT COUNT(*) FROM command_receipt").fetchone()[0], 0
             )
+
+    def test_receipt_idle_frame_deadline_does_not_shorten_operation_or_success_reply(self):
+        state, params = self.workspace_channel()
+        channel = state.channel
+        requests, replies = [], []
+
+        def receive(*, budget):
+            self.assertEqual(budget.deadline, self.clock[0] + 30)
+            self.clock[0] += 4
+            number = len(requests)
+            deadline = self.clock[0] + (-1, 60, 120, 27)[number]
+            requests.append(deadline)
+            return {
+                "id": number + 1,
+                "method": "host.workspace.receipt",
+                "params": {
+                    **params,
+                    "requestId": f"open-{number}",
+                    "deadline": deadline,
+                },
+            }
+
+        def delay(_workspace):
+            if len(requests) in {2, 4} and channel.marker != len(requests):
+                channel.marker = len(requests)
+                self.clock[0] += 27
+
+        def send(response, *, budget):
+            budget.check()
+            replies.append(response)
+            if response["ok"]:
+                self.assertEqual(budget.deadline, min(requests[-1], state.host.binding.expires_at))
+            if len(replies) == 4:
+                state.stop = True
+
+        channel.marker = 0
+        channel.receive.side_effect = receive
+        channel.send.side_effect = send
+        self.runtime.identity.check.side_effect = delay
+        with patch("time.monotonic", side_effect=lambda: self.clock[0]):
+            self.runtime.control_messages(
+                channel,
+                state,
+                lambda method, arguments, budget: self.runtime.dispatch_control(
+                    state, method, arguments, budget
+                ),
+            )
+        self.assertEqual([reply["ok"] for reply in replies], [False, True, True, False])
+        for reply in (replies[0], replies[-1]):
+            self.assertEqual(reply["error"]["code"], "DEADLINE_EXCEEDED")
+        self.assertEqual(replies[1]["result"]["workspaceId"], self.engine.workspace.id)
+        with self.engine.workspace.transaction() as connection:
+            rows = connection.execute("SELECT request_id FROM command_receipt ORDER BY request_id")
+            self.assertEqual([row[0] for row in rows], ["open-1", "open-2"])
+
+    def test_workspace_reply_rechecks_the_grant_during_channel_validation(self):
+        state, params = self.workspace_channel()
+        channel = state.channel
+        channel._write_lock = threading.Lock()
+        channel.max_frame_bytes = MAX_FRAME
+        sent = []
+
+        def receive(*, budget):
+            return {
+                "id": len(sent) + 1,
+                "method": "host.workspace.receipt",
+                "params": {**params, "replayOnly": bool(sent)},
+            }
+
+        def validate_peer(checkpoint):
+            checkpoint()
+            if sent:
+                state.stop = True
+                self.assertEqual(
+                    self.registry.revise(
+                        state.host.default_client, ConnectionPolicy(set(), local=True), 1, 30
+                    ),
+                    2,
+                )
+            checkpoint()
+
+        def write(frame, budget):
+            budget.check()
+            sent.append(frame)
+            return len(frame)
+
+        channel.receive.side_effect = receive
+        channel.check.side_effect = validate_peer
+        channel._raw.write.side_effect = write
+        channel.send.side_effect = lambda value, budget: NativeChannel.send(
+            channel, value, budget=budget
+        )
+        with patch("time.monotonic", return_value=100), self.assertRaises(DeskWeaveError) as denied:
+            self.runtime.control_messages(
+                channel,
+                state,
+                lambda method, arguments, budget: self.runtime.dispatch_control(
+                    state, method, arguments, budget
+                ),
+            )
+        self.assertEqual(denied.exception.code, "ACCESS_DENIED")
+        self.assertTrue(state.stop)
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(loads(sent[0][4:])["ok"])
+        with self.engine.workspace.transaction() as connection:
+            rows = connection.execute(
+                "SELECT request_id,authorization_version FROM command_receipt"
+            )
+            self.assertEqual([tuple(row) for row in rows], [("open", 1)])
 
     def test_window_operation_uses_its_deadline_after_idle_receive(self):
         state = self.state()

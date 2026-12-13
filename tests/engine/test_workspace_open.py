@@ -24,11 +24,14 @@ from deskweave.coordination import (
     WorkspaceIdentity,
 )
 from deskweave.coordination.directory import backend
+from deskweave.coordination.server import ControlState, SharedRuntime
+from deskweave.engine.service import Engine
 from deskweave.errors import DeskWeaveError
 from deskweave.json import digest, dumps
 from deskweave.process import _wire as wire
 from deskweave.process.control import ControlSession
-from deskweave.transport.native import ProcessBinding
+from deskweave.transport.authority import ConnectionAuthority
+from deskweave.transport.native import NativeListener, ProcessBinding, connect
 from deskweave.transport.native._common import Budget
 from deskweave.transport.protocol import ConnectionPolicy
 
@@ -584,6 +587,182 @@ class WorkspaceOpenTests(unittest.TestCase):
             self.assertEqual(status["result"]["result"], receipt["result"])
         self.assertEqual(len(self.processes), 1)
         host.close()
+
+    def test_handoff_checks_the_delegated_host_and_current_business_grant(self):
+        master = self.coordinator.open(
+            self.selected, self.grant, plan=self.plan, create=True, timeout=90
+        )
+        delegated = master.register_host(self.local, self.policy, lifetime=120)
+        with WorkspaceBootstrap(self.coordinator, self.selected, delegated, lifetime=90) as opening:
+            reply = opening.open(request_id="delegated", deadline_ms=60000)
+            self.assertTrue(reply["ok"], reply)
+            master.revoke_host(delegated.binding.grant_id)
+            with self.assertRaises(DeskWeaveError) as caught:
+                opening.take_host()
+            self.assertIn(caught.exception.code, {"TRANSPORT_CLOSED", "ACCESS_DENIED"})
+        self.assertEqual(self.coordinator.sessions, {master})
+
+        business = self.bootstrap(attach=True)
+        reply = business.open(request_id="business")
+        self.assertTrue(reply["ok"], reply)
+        credential = wire.credential(master.control._call("host.client", {}))
+        master.revise(
+            credential, ConnectionPolicy(set(), local=True), expected_version=1, lifetime=60
+        )
+        with self.assertRaises(DeskWeaveError) as caught:
+            business.take_host()
+        self.assertEqual(caught.exception.code, "ACCESS_DENIED")
+        self.assertEqual(self.coordinator.sessions, {master})
+        self.assertEqual(master.status()["hosts"], 1)
+        master.close()
+
+    def test_closing_bootstrap_cancels_handoff_confirmation(self):
+        opening = self.bootstrap()
+        reply = opening.open(request_id="handoff", deadline_ms=90000)
+        self.assertTrue(reply["ok"], reply)
+        host = opening._host
+        control = host.control
+        exchange = control._exchange
+        received = threading.Event()
+
+        def intercept(method, params, budget):
+            if method != "host.workspace.receipt":
+                return exchange(method, params, budget)
+            self.assertTrue(params["replayOnly"])
+            self.assertLessEqual(params["deadline"], host.grant.binding.expires_at)
+            receive = control._control.receive
+
+            def pause(*, budget):
+                received.set()
+                while not budget.cancel.wait(budget.check_time()):
+                    pass
+                return receive(budget=budget)
+
+            with patch.object(control._control, "receive", pause):
+                return exchange(method, params, budget)
+
+        with patch.object(control, "_exchange", intercept), ThreadPoolExecutor() as pool:
+            pending = pool.submit(opening.take_host, timeout=60)
+            try:
+                self.assertTrue(received.wait(45))
+            finally:
+                opening.close()
+            with self.assertRaises(DeskWeaveError) as caught:
+                pending.result(timeout=5)
+            self.assertEqual(caught.exception.code, "CANCELLED")
+        self.assertTrue(control._closed)
+        self.assertEqual(self.coordinator.sessions, set())
+        with self.assertRaises(DeskWeaveError) as caught:
+            opening.take_host()
+        self.assertEqual(caught.exception.code, "TRANSPORT_CLOSED")
+
+    def receipt_channel(self):
+        workspace = self.stack.enter_context(self.create_in_selection())
+        engine = Engine(workspace, threaded=False)
+        self.stack.callback(engine.close)
+        authority = self.stack.enter_context(ConnectionAuthority(engine, self.local.identity))
+        listener = self.stack.enter_context(NativeListener(self.local))
+        runtime = SharedRuntime(
+            listener,
+            authority,
+            self.local,
+            max_states=100000,
+            max_bytes=16777216,
+            identity=self.selected,
+            runtime_directory=self.coordinator.runtime,
+            plan=self.plan,
+            config={"deadline": time.monotonic() + 60},
+        )
+        self.stack.callback(runtime.close)
+        runtime.published.set()
+        client = self.stack.enter_context(connect(listener.address, self.local, self.local))
+        channel = self.stack.enter_context(listener.accept({os.getpid(): self.local}))
+        runtime.claimed(runtime.root, channel)
+        state = ControlState(runtime.root, channel)
+
+        def serve():
+            runtime.control_messages(
+                channel,
+                state,
+                lambda method, params, budget: runtime.dispatch_control(
+                    state, method, params, budget
+                ),
+            )
+
+        return client, engine, authority, serve
+
+    @staticmethod
+    def receipt_params():
+        return {
+            "requestId": "withdrawn",
+            "payloadHash": "1" * 64,
+            "deadline": time.monotonic() + 60,
+            "replayOnly": False,
+        }
+
+    def test_cancelled_control_does_not_admit_a_queued_open(self):
+        client, engine, authority, serve = self.receipt_channel()
+        control = self.stack.enter_context(
+            ControlSession(self.local, self.local, client, "unused", engine.workspace.id)
+        )
+        waiting, cancel = threading.Event(), threading.Event()
+        check = authority.check_grant
+
+        def observe(*args):
+            check(*args)
+            waiting.set()
+
+        with (
+            patch.object(authority, "check_grant", observe),
+            ThreadPoolExecutor(max_workers=2) as pool,
+            engine.workspace._mutex,
+        ):
+            service = pool.submit(serve)
+            request = pool.submit(
+                control._call,
+                "host.workspace.receipt",
+                self.receipt_params(),
+                timeout=60,
+                cancel=cancel,
+            )
+            try:
+                self.assertTrue(waiting.wait(45))
+            finally:
+                cancel.set()
+            with self.assertRaises(DeskWeaveError) as caught:
+                request.result(timeout=5)
+            self.assertEqual(caught.exception.code, "CANCELLED")
+            self.assertTrue(control._closed)
+            # The service must notice EOF while the workspace is still locked.
+            with self.assertRaises(DeskWeaveError) as caught:
+                service.result(timeout=10)
+            self.assertEqual(caught.exception.code, "TRANSPORT_CLOSED")
+        with engine.workspace.transaction() as connection:
+            self.assertIsNone(connection.execute("SELECT 1 FROM command_receipt").fetchone())
+
+    def test_disconnect_at_last_directory_check_rolls_back_uncommitted_receipt(self):
+        client, engine, _authority, serve = self.receipt_channel()
+        check = self.selected.check
+        calls = 0
+
+        def disconnect(*args, **kwargs):
+            nonlocal calls
+            value = check(*args, **kwargs)
+            calls += 1
+            if calls == 2:
+                client.close()
+            return value
+
+        client.send({"id": 1, "method": "host.workspace.receipt", "params": self.receipt_params()})
+        with (
+            patch.object(self.selected, "check", disconnect),
+            self.assertRaises(DeskWeaveError) as caught,
+        ):
+            serve()
+        self.assertEqual(caught.exception.code, "TRANSPORT_CLOSED")
+        self.assertEqual(calls, 2)
+        with engine.workspace.transaction() as connection:
+            self.assertIsNone(connection.execute("SELECT 1 FROM command_receipt").fetchone())
 
     def test_live_client_ceiling_and_lost_response(self):
         first = self.bootstrap()

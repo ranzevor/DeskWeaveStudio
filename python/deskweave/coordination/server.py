@@ -351,8 +351,15 @@ class SharedRuntime(Runtime):
             or not math.isfinite(deadline)
         ):
             raise DeskWeaveError("INVALID_ARGUMENT", "工作空间回执参数无效。")
-        operation = Budget(30, Cancellation(budget.cancel, self.cancel))
-        operation.deadline = min(budget.deadline, deadline)
+        now = time.monotonic()
+        if deadline <= now:
+            raise DeskWeaveError("DEADLINE_EXCEEDED", "工作空间打开请求已超时。")
+        if state.host.binding.expires_at <= now:
+            raise DeskWeaveError("ACCESS_DENIED", "宿主授权已结束。")
+        operation = Budget(
+            deadline - now, Cancellation(budget.cancel, self.cancel), state.channel.check_connected
+        )
+        operation.deadline = min(deadline, state.host.binding.expires_at)
         operation.acquire(self.guard)
         try:
             host = state.host
@@ -368,29 +375,36 @@ class SharedRuntime(Runtime):
                 or binding.workspace != self.authority.engine.workspace.id
             ):
                 raise DeskWeaveError("ACCESS_DENIED", "当前宿主没有本地工作空间管理权限。")
-            operation.deadline = min(operation.deadline, binding.expires_at)
-            operation.check_time()
+            operation.check()
             if params["replayOnly"] and host.default_client is None:
                 raise DeskWeaveError("ACCESS_DENIED", "原业务客户端已失效。")
             credential = self.host_client(host, operation)
             grant = self.authority.describe(credential)
+            operation.deadline = min(operation.deadline, host_grant.expires_at, grant.expires_at)
         finally:
             self.guard.release()
 
         # Do not take the host registry lock from a workspace transaction or while
         # waiting for it. Revocation invalidates the grant before closing its channels.
         def current():
+            operation.check_time()
             if host.retired.is_set():
                 raise DeskWeaveError("ACCESS_DENIED", "宿主授权已结束。")
             self.authority.check_grant(host_grant.client_id, host_grant.version)
             self.authority.check_grant(grant.client_id, grant.version)
+
+        def check_connection():
+            current()
+            state.channel.check_connected()
 
         def check_object():
             operation.check()
             self.identity.check(binding.workspace)
             operation.check()
 
-        operation.checkpoint = current
+        # Poll the peer while queued and at admission, commit and delivery, not on
+        # every schema or JSON callback in the transaction.
+        operation.checkpoint = check_connection
         try:
             result = self.authority.engine._record_workspace_open(
                 grant,
@@ -398,11 +412,17 @@ class SharedRuntime(Runtime):
                 payload_hash,
                 replay_only=params["replayOnly"],
                 deadline=operation.deadline,
-                authorize=operation.check,
+                authorize=current,
                 acquire=operation.acquire,
                 check_object=check_object,
             )
             check_object()
+            # The read-frame timeout stops at dispatch. A successful reply must fit
+            # the same operation and authorization deadlines as its transaction.
+            budget.deadline = operation.deadline
+            budget.cancel = operation.cancel
+            # Channel validation and the send lock can outlive the original grant.
+            budget.checkpoint = current
             return result
         except (OSError, sqlite3.Error) as error:
             raise DeskWeaveError(
@@ -411,7 +431,12 @@ class SharedRuntime(Runtime):
 
     def dispatch_control(self, state, method, params, budget):
         if state.pending is None and method == "host.workspace.receipt":
-            return self.workspace_receipt(state, params, budget)
+            try:
+                return self.workspace_receipt(state, params, budget)
+            except DeskWeaveError:
+                # An expired operation can still return its refusal in one bounded frame.
+                budget.deadline = time.monotonic() + 30
+                raise
         if state.pending is None and method in {
             "host.emergency.status",
             "host.emergency.kde.context",

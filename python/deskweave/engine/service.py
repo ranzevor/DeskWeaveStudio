@@ -1215,7 +1215,11 @@ class Engine:
         """Finish a launcher admission on the authenticated host control connection."""
         result = self._opened_workspace(grant.policy)
         with self.workspace.transaction(
-            deadline=deadline, clock=self.monotonic, authorize=authorize, acquire=acquire
+            deadline=deadline,
+            clock=self.monotonic,
+            authorize=authorize,
+            acquire=acquire,
+            check_wait=check_object,
         ) as connection:
             check_object()
             row = find_receipt(connection, grant.client_id, request_id)

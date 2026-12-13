@@ -45,6 +45,7 @@ class Workspace:
         self._clock = time.monotonic
         self._authorize: Callable[[], None] | None = None
         self._progress = None
+        self._lock_deadlines = ()
         self._connection: sqlite3.Connection | None = None
         self._lock_file = None
 
@@ -418,6 +419,14 @@ class Workspace:
         if self._deadline is not None and self._clock() >= self._deadline:
             raise DeskWeaveError("DEADLINE_EXCEEDED", "请求处理超时。", retry="afterQuery")
 
+    @staticmethod
+    def _remaining_wait(deadlines):
+        return min((deadline - clock() for deadline, clock in deadlines), default=2.0)
+
+    def _set_lock_wait(self, connection):
+        remaining = min(2.0, self._remaining_wait(self._lock_deadlines))
+        connection.execute(f"PRAGMA busy_timeout={max(0, int(remaining * 1000))}")
+
     @contextmanager
     def budget(self, deadline: float | None, clock=time.monotonic, *, authorize=None):
         with self._mutex:
@@ -448,14 +457,12 @@ class Workspace:
             self._deadline, self._clock = deadline, clock
             self._authorize, self._progress = authorization, progress
             connection = self._connection
+            outer_limits = self._lock_deadlines
+            if deadline is not None:
+                self._lock_deadlines = (*outer_limits, (deadline, clock))
             try:
                 self.check_deadline()
-                wait_ms = (
-                    2000
-                    if deadline is None
-                    else max(1, min(2000, int((deadline - clock()) * 1000)))
-                )
-                connection.execute(f"PRAGMA busy_timeout={wait_ms}")
+                self._set_lock_wait(connection)
                 connection.set_progress_handler(progress, 1000)
                 yield
                 self.check_deadline()
@@ -467,13 +474,56 @@ class Workspace:
             finally:
                 connection.set_progress_handler(None, 0)
                 self._deadline, self._clock, self._authorize, self._progress = previous
-                wait_ms = (
-                    2000
-                    if outer_deadline is None
-                    else max(1, min(2000, int((outer_deadline - outer_clock()) * 1000)))
-                )
-                connection.execute(f"PRAGMA busy_timeout={wait_ms}")
+                self._lock_deadlines = outer_limits
+                self._set_lock_wait(connection)
                 connection.set_progress_handler(outer_progress, 1000 if outer_progress else 0)
+
+    def _begin_or_commit(self, connection, limits, check_wait, *, commit):
+        def execute():
+            if commit:
+                connection.commit()
+            else:
+                connection.execute("BEGIN IMMEDIATE")
+
+        if not limits:
+            execute()
+            return
+        # SQLite can oversleep a busy timeout. Bound lock retries by the
+        # caller's clocks and the workspace's two-second contention limit.
+        remaining = self._remaining_wait(limits)
+        request_limited = remaining <= 2.0
+        end = time.perf_counter() + min(2.0, remaining)
+        connection.execute("PRAGMA busy_timeout=0")
+        try:
+            while True:
+                if remaining <= 0:
+                    raise DeskWeaveError("DEADLINE_EXCEEDED", "请求处理超时。", retry="afterQuery")
+                try:
+                    execute()
+                    return
+                except sqlite3.OperationalError as error:
+                    # SQLITE_BUSY leaves a rejected BEGIN outside a transaction
+                    # or a blocked COMMIT inside it. Never replay the body.
+                    if (
+                        getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY
+                        or connection.in_transaction != commit
+                    ):
+                        raise
+                    delay = min(0.01, end - time.perf_counter(), self._remaining_wait(limits))
+                    if delay > 0:
+                        time.sleep(delay)
+                    check_wait()
+                    remaining = self._remaining_wait(limits)
+                    if remaining > 0 and time.perf_counter() >= end:
+                        # The elapsed clock can reach the request limit before
+                        # the caller's coarser clock advances to its next tick.
+                        if request_limited:
+                            raise DeskWeaveError(
+                                "DEADLINE_EXCEEDED", "请求处理超时。", retry="afterQuery"
+                            ) from error
+                        raise
+        finally:
+            self._set_lock_wait(connection)
 
     @contextmanager
     def _bounded_lock(self, acquire):
@@ -485,7 +535,13 @@ class Workspace:
 
     @contextmanager
     def transaction(
-        self, *, deadline: float | None = None, clock=time.monotonic, authorize=None, acquire=None
+        self,
+        *,
+        deadline: float | None = None,
+        clock=time.monotonic,
+        authorize=None,
+        acquire=None,
+        check_wait=None,
     ):
         with self._mutex if acquire is None else self._bounded_lock(acquire):
             if self._closed or self._connection is None:
@@ -501,7 +557,19 @@ class Workspace:
             try:
                 with budget:
                     self.check_deadline()
-                    connection.execute(f"SAVEPOINT {savepoint}" if savepoint else "BEGIN IMMEDIATE")
+                    limits = self._lock_deadlines
+                    authorization = self._authorize
+
+                    def check():
+                        if authorization is not None:
+                            authorization()
+                        if check_wait is not None:
+                            check_wait()
+
+                    if savepoint:
+                        connection.execute(f"SAVEPOINT {savepoint}")
+                    else:
+                        self._begin_or_commit(connection, limits, check, commit=False)
                     started = True
                     yield connection
                     self.check_deadline()
@@ -510,10 +578,10 @@ class Workspace:
                 if savepoint:
                     connection.execute(f"RELEASE SAVEPOINT {savepoint}")
                 else:
-                    connection.commit()
+                    self._begin_or_commit(connection, limits, check, commit=True)
             except BaseException:
                 connection.set_progress_handler(None, 0)
-                if started and connection.in_transaction:
+                if (started or savepoint is None) and connection.in_transaction:
                     if savepoint:
                         connection.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                         connection.execute(f"RELEASE SAVEPOINT {savepoint}")

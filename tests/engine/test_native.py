@@ -273,6 +273,21 @@ class NativeCase(unittest.TestCase):
         server.send(message)
         self.assertEqual(client.receive(), message)
 
+    def test_connected_check_preserves_a_buffered_frame_and_observes_close(self):
+        for reverse in (False, True):
+            client, server, _listener = self.pair()
+            if reverse:
+                client, server = server, client
+            server.check_connected()
+            message = {"kind": "next", "sample": "下一帧"}
+            client.send(message)
+            server.check_connected()
+            self.assertEqual(server.receive(), message)
+            server.check_connected()
+            client.close()
+            self.error("TRANSPORT_CLOSED", server.check_connected)
+            self.error("TRANSPORT_CLOSED", client.check_connected)
+
     def test_connection_failures_close_read_and_write_channels(self):
         for operation in ("read", "write"):
             for failure in (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
