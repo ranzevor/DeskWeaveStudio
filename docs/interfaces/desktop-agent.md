@@ -15,7 +15,7 @@ workspace 与 run 标识用于所有权核对，不替代连接授权。能力�
 | 方法 | 参数 | 结果与处理 |
 |---|---|---|
 | lease.acquire | runId、目标令牌集合、waitMs、可选 interruptPolicy | leaseId、generation、agentEpoch、expiresInMs；waitMs=0 表示遇忙立即拒绝 |
-| lease.renew | leaseId、generation | 本运行的新到期预算；不改变目标授权 |
+| lease.renew | leaseId、generation | 本运行的新到期预算，暂停期间受原目标授权约束 |
 | lease.release | leaseId、generation、reason | 撤销输入许可、清理状态与新代次 |
 | lease.pause | leaseId、generation | pausing/paused/uncertain 租约快照；完成释放后提供实时检查点 |
 | lease.status | leaseId | 当前拥有者的实时状态、检查点或失效原因 |
@@ -139,6 +139,8 @@ Agent 在解除生效前判定请求已超时时返回 `DEADLINE_EXCEEDED`，保
 原生释放进行中，lease.status 返回 pausing 和 pending。清理成功或无须清理时进入 paused 并提供有效的 pauseSnapshot，清理失败时进入 uncertain。检查点的 leaseId、generation、agentEpoch 与租约一致，nextEventIndex 不超过 eventCount；heldInputs 是暂停清理前集合，实际释放结果另计。inputTargetToken 由 Agent 独立保存最后实际输入目标，不依赖 cursor 是否存在；显式 down 节点成功后保留租约持有集合，不能因段完成而误清理，停止或运行退出仍释放。segment.status 的 paused 及 pauseId 只表达当前仍存活的暂停，不把整段标为 sent。段结束且完成清理后才按原有收据规则报告完成。
 
 Engine 把实时检查点与运行控制版本绑定。无恢复输入和指针需求时可在同一 Agent 内直接继续；需要恢复时只接受可信 Host 签发、当前计划绑定的一次性 confirmationGrant。resumePlanHash 必须等于 Engine 审阅计划摘要，Agent 核对 pauseId、epoch、generation、目标与拓扑、持有集合、restoreTargetToken 及恢复指针目的地。确认交互期间允许 Studio 处于前台，确认后的目标激活只针对 restoreTargetToken，且必须等于检查点 inputTargetToken 并属于已固定目标集合；cursor=null 的跨节点持有使用同一规则，实际前台核对成功后才恢复；物理输入冲突不能通过激活目标绕过。确认后发送的指针与按住事件独立记账，不推进源事件游标。
+
+暂停租约续期时，Agent 将返回的 `expiresInMs` 限制在全部原目标中最早到期的授权内。该目标授权剩余不足一毫秒时返回 `TARGET_LOST`。登记本地确认时再次核对原租约、暂停期限和所有目标的剩余时间。后续续租不能延长原确认的有效期。
 
 原租约拥有者会话可用相同的 `resumeAttemptId` 和参数查询原结果。同标识异参拒绝。部分恢复失败时释放本次已登记输入，实际效果无法确认时进入 uncertain。新尝试不得重发源事件。
 

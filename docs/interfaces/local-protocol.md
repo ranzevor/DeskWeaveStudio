@@ -66,8 +66,9 @@ Engine 消息结构见 [message.schema.json](../../contracts/message.schema.json
 | workflow.save | draftVersion、baseRevision、定义 | 已提交版本和确认代次 |
 | workflow.export | workflowId、revision、outputGrant | 导出作业和包清单 |
 | run.start | revision、参数、目标绑定、预算 | runId、接收状态 |
-| run.pause/resume/stop | runId、expectedControlVersion | 目标状态请求 |
-| run.snapshot | runId | 状态、调用树、游标和事件序号 |
+| run.pause/resume/stop | runId、expectedControlVersion。可信本地继续可带 resumePlanId 和 confirmationGrant | 目标状态请求及控制回执 |
+| run.resume.prepare/discard | runId、expectedControlVersion。取消时带 planId | 本地会话的[继续计划与取消结果](../development/execution-core.md#原租约暂停与继续) |
+| run.snapshot | runId | 状态、继续条件、调用树、游标和事件序号 |
 | debug.step | runId、frameId、控制版本 | 一步完成或具体失败 |
 | record.start/pause/resume/finish | 目标、配置、录制身份 | 录制状态或轨迹资产 |
 | target.select | selectionGrant 原生目标选择能力 | 受控目标令牌和有效期 |
@@ -101,6 +102,10 @@ Agent 方法由 [Agent 契约](../../contracts/agent.schema.json)完整定义，
 请求摘要覆盖 method 与经过确定性契约默认值及归一化处理的 params，采用 RFC 8785 JSON Canonicalization Scheme 的 UTF-8 结果计算 SHA-256；相同请求 ID 改变方法或规范参数均为 REQUEST_CONFLICT。环境配置在首次准入时固定，查询原请求不按当前配置重算；跨语言共用编码与摘要样例。修改命令保存请求摘要与接收结果，保留至少 24 小时；活动运行的记录保留到运行和未决效果结束。容量不足时拒绝新修改，不提前删除未决去重记录。
 
 读取可有限重试。写入响应丢失时使用 request.status。workflow.save 查询返回 notReceived 时，客户端可沿用原请求 ID 与完全相同的参数恢复一次提交，按同键幂等结果处理；恢复失败保留具体原因，响应继续丢失时保持原身份。notReceived 本身不证明原提交已取消，不得创建新 ID 自动重做输入。Agent 收据记录原生输入提交状态，目标应用的结果由配置的后置检查确定。
+
+向原租约派发 `run.pause` 或 `run.resume` 之前，Engine 先占用该客户端的请求 ID。登记后尚未核准结果时，`request.status` 返回 `uncertain`，`result` 为 `null`。同键重试只能读取结果，不能再次派发。原生明确拒绝时，已完成回执包含 `accepted=false`、错误码 `code` 和重试条件 `retry`。同键重试返回原拒绝。成功时返回已经提交的运行状态和控制版本。在途继续被再次暂停时，两个成功回执可同时指向同一新版本的 `paused`。两条原生命令均已发出后，任一调用方仍可能等候超时。另一份回包能单独核实同一尝试的新暂停点且没有矛盾信息时，超时的调用方可通过 `request.status` 读取最终结果。详见[原租约暂停与继续](../development/execution-core.md#原租约暂停与继续)。
+
+`run.resume.prepare` 和 `run.resume.discard` 也按请求去重。只有原本地会话能复用这些回执。计划有效时，查询准备回执返回原计划。计划已取消、已消耗或过期时，查询仅返回 `planId` 和当前 `state`。取消请求重试返回第一次取消的结果。
 
 ## 事件与恢复
 

@@ -106,6 +106,8 @@ class RunEffects:
             if sample is not None:
                 group.applied = max(group.applied, index)
             self.runtime.effect_version(effect.run_id, version)
+            if current.state not in {"in_flight", "uncertain"}:
+                self.monitor.finish_segment(current)
         return current
 
     def _received(self, effect, result, check_connection, sample):
@@ -208,6 +210,7 @@ class RunEffects:
         def before_submit():
             authorize()
             running()
+            self.monitor.mark_segment(run_id, params)
 
         attempt = _Submission(before_submit)
         try:

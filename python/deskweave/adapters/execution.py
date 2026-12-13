@@ -4,6 +4,7 @@ from dataclasses import dataclass, field, replace
 
 from deskweave.adapters.run_effects import end_effects
 from deskweave.adapters.run_leases import finish_run_lease
+from deskweave.adapters.run_pauses import record_transition
 from deskweave.adapters.run_views import record_frame, record_run
 from deskweave.adapters.workspace import utc_time
 from deskweave.domain.execution import TERMINAL
@@ -33,6 +34,26 @@ def initialize_execution_storage(connection):
         "child_id TEXT NOT NULL REFERENCES frame(id), PRIMARY KEY(parent_id,child_id))",
     ):
         connection.execute(sql)
+
+
+def run_commit_matches(
+    db, result, data_version, last_seq, cleanup, receipt, *, execution_version=None
+):
+    row = db.execute(
+        "SELECT r.state,r.control_version,r.data_version,r.last_seq,r.cleanup,e.version "
+        "FROM run r LEFT JOIN execution_run e ON e.run_id=r.id WHERE r.id=?",
+        (result["runId"],),
+    ).fetchone()
+    return (
+        row is not None
+        and row["state"] == result["state"]
+        and row["control_version"] == result["controlVersion"]
+        and row["data_version"] == data_version
+        and row["last_seq"] == last_seq
+        and (cleanup is None or row["cleanup"] == cleanup)
+        and (execution_version is None or row["version"] == execution_version)
+        and (receipt is None or receipt.matches(db, result))
+    )
 
 
 @dataclass
@@ -68,7 +89,17 @@ class ExecutionStore:
     def __init__(self, workspace):
         self.workspace = workspace
 
-    def commit(self, before, change, now, *, initial=False, checkpoint=lambda: None, receipt=None):
+    def commit(
+        self,
+        before,
+        change,
+        now,
+        *,
+        initial=False,
+        checkpoint=lambda: None,
+        receipt=None,
+        pause=None,
+    ):
         run = change.run
         data_version = before.data_version + bool(change.frames or change.values)
         version = before.version + 1
@@ -108,7 +139,7 @@ class ExecutionStore:
                         },
                     )
                     events.append(event)
-            if run.state != before.state:
+            if run.state != before.state or pause is not None:
                 # A stopping run may already have committed its final frames.
                 # Keep object publication outside the SQLite write transaction.
                 if run.state in TERMINAL and data_version == before.data_version:
@@ -133,7 +164,26 @@ class ExecutionStore:
                 (kind, self.workspace._put_object(payload)) for kind, payload in events
             ]
         created = utc_time()
-        with self.workspace.transaction(authorize=authorize) as connection:
+        last_seq = before.last_seq + len(event_objects)
+        result = {
+            "accepted": True,
+            "runId": run.id,
+            "state": run.state,
+            "controlVersion": run.control_version,
+        }
+
+        def confirm(db):
+            return run_commit_matches(
+                db,
+                result,
+                data_version,
+                last_seq,
+                change.cleanup,
+                receipt,
+                execution_version=version,
+            )
+
+        with self.workspace.transaction(authorize=authorize, confirm_commit=confirm) as connection:
             if initial:
                 connection.execute(
                     "INSERT INTO execution_run VALUES(?,?,?,?,?,?,?,?)",
@@ -226,7 +276,6 @@ class ExecutionStore:
             if run.state in TERMINAL and end_effects(connection, run.id, before.data_version + 1):
                 if data_version == before.data_version:
                     raise DeskWeaveError("REVISION_CONFLICT", "输入效果数据版本已变化。")
-            last_seq = before.last_seq + len(event_objects)
             changed = connection.execute(
                 "UPDATE run SET state=?,control_version=?,data_version=?,last_seq=?,updated_at=?,"
                 "cleanup=COALESCE(?,cleanup) WHERE id=? AND state=? AND control_version=? "
@@ -251,24 +300,22 @@ class ExecutionStore:
                 connection.execute(
                     "INSERT INTO run_event VALUES(?,?,?,?,?)", (run.id, seq, kind, payload, created)
                 )
+            if run.state != before.state or pause is not None:
+                record_transition(connection, run.id, run.state, run.control_version, pause)
             finish_run_lease(connection, run.id, run.state, change.cleanup)
             record_run(connection, run.id, run.state, created)
+            # Keep the full internal result, including cleanup, at this exact
+            # boundary. Returning it must not depend on a read after COMMIT.
+            snapshot = self._snapshot(connection, run.id) if receipt is not None else None
             if receipt is not None:
-                receipt.write(
-                    connection,
-                    {
-                        "accepted": True,
-                        "runId": run.id,
-                        "state": run.state,
-                        "controlVersion": run.control_version,
-                    },
-                )
+                receipt.write(connection, result)
         run.version, run.data_version, run.last_seq = version, data_version, last_seq
         for identity, frame in change.frames.items():
             if identity in change.removed:
                 run.frames.pop(identity, None)
             else:
                 run.frames[identity] = frame
+        return snapshot
 
     def check_access(self, run_id, access, permission):
         access.require(permission)
@@ -366,11 +413,15 @@ class ExecutionStore:
 
     def snapshot(self, run_id):
         with self.workspace.transaction() as connection:
-            row = connection.execute(
-                "SELECT r.*,e.shared_version,e.active_ms,e.error,e.steps FROM run r "
-                "JOIN execution_run e ON r.id=e.run_id WHERE r.id=?",
-                (run_id,),
-            ).fetchone()
+            return self._snapshot(connection, run_id)
+
+    @staticmethod
+    def _snapshot(connection, run_id):
+        row = connection.execute(
+            "SELECT r.*,e.shared_version,e.active_ms,e.error,e.steps FROM run r "
+            "JOIN execution_run e ON r.id=e.run_id WHERE r.id=?",
+            (run_id,),
+        ).fetchone()
         if row is None:
             raise DeskWeaveError("RESOURCE_NOT_FOUND", "运行执行状态不存在。")
         return {

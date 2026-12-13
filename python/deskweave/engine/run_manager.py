@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
 from dataclasses import dataclass
 
 from deskweave.adapters.run_leases import RunLeaseStore
 from deskweave.adapters.run_lifecycle import RunLifecycleStore
 from deskweave.domain.execution import TERMINAL
 from deskweave.engine.actions import LOGIC_PORTS
+from deskweave.engine.lease_control import LeaseControl
 from deskweave.engine.run_effects import RunEffects
 from deskweave.engine.run_emergency import DesktopAdmission, RunEmergency
 from deskweave.engine.run_planning import RunService
@@ -29,7 +31,14 @@ class PendingRun:
 
 class RunManager:
     def __init__(
-        self, workspace, *, clock, threaded=True, ports=LOGIC_PORTS, desktop_agent=lambda: None
+        self,
+        workspace,
+        *,
+        clock,
+        threaded=True,
+        ports=LOGIC_PORTS,
+        desktop_agent=lambda: None,
+        wall_clock=time.time,
     ):
         self.workspace, self.clock, self.threaded = workspace, clock, threaded
         self.ports = ports
@@ -61,6 +70,8 @@ class RunManager:
             draining=self._closed,
         )
         self.emergency.effects = RunEffects(self.runtime, self.emergency)
+        self.control = LeaseControl(self, wall_clock)
+        self.runtime.lease_control = self.emergency.controls = self.control
 
     def _open(self):
         if self._closed.is_set():
@@ -109,6 +120,7 @@ class RunManager:
 
     def _remove(self, run_id):
         with self._guard:
+            self.control.end_pause(run_id)
             self.emergency.remove(run_id)
             self.runtime.forget_emergency(run_id)
             self._known.pop(run_id, None)
@@ -176,6 +188,7 @@ class RunManager:
             if (
                 now < entry.retry_at
                 or self.runtime.emergency_for(run_id) is not None
+                or run_id in self.runtime._operating
                 or self.emergency.waiting(run_id)
             ):
                 continue
@@ -209,7 +222,7 @@ class RunManager:
                 entry.retry_at = self.clock() + 0.1
         return False
 
-    def _control_pending(self, run_id, command, expected, access, receipt):
+    def _control_pending(self, run_id, command, expected, access, receipt, *, desktop=None):
         row = self.lifecycle.read(run_id)
         if type(expected) is not int or row["control_version"] != expected:
             raise DeskWeaveError("REVISION_CONFLICT", "运行控制版本已变化。")
@@ -226,10 +239,14 @@ class RunManager:
 
         def retention():
             self.runtime._check_ordinary(run_id)
+            if desktop is not None:
+                desktop.check()
+            resumed = None if desktop is None else desktop.resumed_at
+            until = self.clock() if resumed is None else resumed
             if (
                 command != "stop"
                 and entry.paused_at is not None
-                and self.clock() - entry.paused_at >= 1800
+                and until - entry.paused_at >= 1800
             ):
                 raise DeskWeaveError("TIMEOUT", "运行暂停期限已届满。")
 
@@ -238,13 +255,18 @@ class RunManager:
         if command == "resume":
             entry.access.check_snapshot(self.runtime.runs.read(run_id)["snapshot"])
         state = {"pause": "paused", "resume": "queued", "stop": "cancelled"}[command]
+        if desktop is not None and desktop.pause is not None:
+            state = "paused"
 
         def publish(result):
+            if desktop is not None:
+                desktop.committed = True
             if result["state"] in TERMINAL:
                 self._remove(run_id)
             elif result["state"] == "paused":
-                if entry.paused_at is None:
-                    entry.paused_at = self.clock()
+                if entry.paused_at is None or command == "resume":
+                    frozen = None if desktop is None else desktop.frozen_at
+                    entry.paused_at = self.clock() if frozen is None else frozen
             else:
                 entry.paused_at = None
             self.runtime.wake()
@@ -260,6 +282,8 @@ class RunManager:
                     receipt=receipt,
                     cleanup=self._pending_cleanup(run_id, state, wait),
                     on_commit=publish,
+                    system=access is None,
+                    pause=None if desktop is None else desktop.pause,
                     checkpoint=retention,
                 )
         except DeskWeaveError as error:

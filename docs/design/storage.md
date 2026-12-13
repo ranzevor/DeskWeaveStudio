@@ -59,8 +59,8 @@ workspace.json 保存格式版本、工作空间身份和创建信息，不保�
 | execution_value | run_id、frame_id、scope、name、version、value_hash、labels_hash、valid_until；按版本读取值与标签 |
 | execution_unhandled | parent_id、child_id；未由显式错误路径处理的子调用 |
 | start_plan | id、snapshot_inputs_hash、target_generations_hash、expires_at |
-| pause_record | run_id、pause_id、agent_epoch、generation、checkpoint_hash、input_target_token、held_inputs_hash、target_state_hash、expires_at；原生游标由存活 Agent 持有 |
-| resume_plan | id、run_id、pause_id、control_version、restore_target_token、plan_hash、expires_at、state、consumed_by_request；状态为 prepared/consumed/cancelled/expired |
+| pause_record | run_id、control_version、pause_id、agent_epoch、lease_id、generation、checkpoint_hash、input_target_hash、held_inputs_hash、target_state_hash、expires_at、ended_by。原生游标由存活 Agent 持有 |
+| resume_plan | id、run_id、pause_id、control_version、owner_hash、restore_target_hash、plan_hash、expires_at、state、consumed_by_request、resume_attempt_id。状态为 prepared/consumed/cancelled/expired |
 | breakpoint_profile | id、workflow_id、revision、version、entries_hash、updated_at；workflow_id+revision 唯一 |
 | import_plan | id、source_manifest_hash、staged_input_hash、catalog_version、mapping_hash、expires_at、state |
 | import_mapping | import_id、source_key、source_kind、source_id、source_version、source_hash、target_id、target_version、target_hash、disposition；import_id+source_key 唯一 |
@@ -83,6 +83,8 @@ Engine 使用唯一写入队列和有限数据库等待，启用外键及唯一�
 格式 7 在既有工作空间独占锁下为运行增加输入租约表，建表与版本号在同一事务中提交。申请、授予和释放分别记录已知结果。异常退出后仍需核对的租约会阻止新输入。恢复时不复用旧连接、租约或确认授权。运行状态与原租约结果的处理见[执行内核](../development/execution-core.md#桌面急停)。
 
 格式 8 增加输入段及其状态历史。格式升级与版本更新使用同一事务。旧运行没有可追溯的输入段时保留空集合。段记录不保存输入正文、目标令牌、轨迹句柄或实时暂停凭据。输入段的状态变化与运行数据版本同时提交。运行结束时尚在途的段转为未确认，随后核对原回执只更新输入效果，不改变运行终态和控制回执。
+
+格式 9 增加暂停记录和继续计划。检查点摘要、运行状态和控制回执在同一事务提交。继续计划只存原会话、目标和计划的摘要，以及有效期、使用状态和尝试关联。原生事件游标与确认能力不写入工作空间。旧库升级在同一事务中建表并更新版本号，旧运行保留原记录。
 
 首次新建工作空间时，嵌入式和独立 Engine 都在写入新锁文件前检查目录内容。`workspace.json` 只在目标不存在时发布。并发出现的描述文件保留原件，调用方重新核对工作空间身份。已有工作空间的不可变内容发布与发现记录更新沿用各自的写入规则。
 
@@ -150,7 +152,7 @@ asset.import.prepare 与 asset.import 的 image、trajectory、workflow 模式�
 
 ## 实时暂停与配置留存
 
-pause_record 记录摘要和失效原因，原生事件游标只存在于存活 Agent。Engine 重启后将活动输入核定为 interrupted 或 uncertain，不能用持久化检查点恢复已发生的桌面事件。resume_plan 默认 60 秒过期；一次性确认能力不写入普通数据库、导出或日志。请求收据保留既有期限，计划被消耗后仍可供原请求读取结果，新请求不能重新使用。
+pause_record 记录摘要和失效原因，原生事件游标只存在于存活 Agent。Engine 重启后将活动输入核定为 interrupted 或 uncertain，不能用持久化检查点恢复已发生的桌面事件。resume_plan 最长保留 60 秒的有效期，且受暂停期限、原租约和各目标授权约束。一次性确认能力不写入普通数据库、导出或日志。准备回执只保存计划标识，原会话在有效期内从内存读取完整计划。继续请求先在消耗计划的事务中占用请求键，再将登记结果与运行状态一起更新为最终回执。请求收据保留既有期限，计划被消耗后仍可供原请求读取结果，新请求不能重新使用。
 
 断点配置按正式根版本独立保存，完整数组以 expectedVersion 比较更新；空初始配置版本为 0，首份持久更新为 1。运行准入复制精确配置档版本、有限子流程闭包和内容摘要并持有强引用；编辑配置只影响新运行。移除流程版本前检查配置与运行引用，历史运行的固定快照按运行保留周期释放。
 
