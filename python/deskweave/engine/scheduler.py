@@ -621,7 +621,7 @@ class Runtime:
         if command not in {"pause", "resume", "stop"}:
             raise DeskWeaveError("INVALID_ARGUMENT", "运行控制操作无效。")
         future = Future()
-        with self._condition:
+        with self.workspace.serialized(), self._condition:
             if self._closing or self._draining.is_set():
                 future.set_exception(DeskWeaveError("WORKSPACE_CLOSED", "执行器已关闭。"))
             elif len(self._commands) + len(self._operating) >= 64:
@@ -679,9 +679,11 @@ class Runtime:
     def _finish_control(self, item, change, problem):
         run_id = item[0]
         dispatch = None
-        with self._step_lock:
-            # Give stops already in the queue their ordinary access, replay and
-            # version checks before a late native reply can advance the version.
+        # An admitted control holds the workspace until it is queued. Take the
+        # same lock before sampling the queue and keep it through publication.
+        # Native calls themselves run outside both locks.
+        with self._step_lock, self.workspace.serialized():
+            # Check authority, replay and version before preempting a continuation.
             with self._condition:
                 stops = [cmd for cmd in self._commands if cmd[:2] == (run_id, "stop")]
                 self._commands[:] = [cmd for cmd in self._commands if cmd[:2] != (run_id, "stop")]

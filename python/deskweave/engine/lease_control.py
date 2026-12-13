@@ -402,6 +402,7 @@ class LeaseControl:
             if sequence > entry.last_renewal:
                 entry.expires = expires
                 entry.last_renewal = sequence
+                self.plans.shorten(run_id, expires)
             return min(expires, entry.expires)
 
     def status(self, entry, budget):
@@ -421,6 +422,7 @@ class LeaseControl:
     def verify_pause(self, point, budget, check, *, resuming=False):
         check()
         entry, revision = self._checked_binding(point, resuming)
+        lifetime = self.plans.watch(point)
         try:
             expires = self._renew(point.run_id, entry, budget)
             check()
@@ -448,7 +450,10 @@ class LeaseControl:
             ):
                 self.runtime.signal(point.run_id, "stop")
                 raise _lost()
-        return expires
+            # A heartbeat may shorten the grant and renew it again while
+            # lease.status is in flight. Keep the earliest observed deadline.
+            lifetime.deadline = min(lifetime.deadline, expires, entry.expires)
+            return lifetime
 
     def heartbeat(self):
         from deskweave.transport.native._common import Budget
@@ -611,13 +616,15 @@ class _Interrupt:
                 runtime.signal(run, "stop")
             return
         try:
+            # A verified refusal settles the original reservation even if the
+            # waiting caller's deadline elapsed while joining the two replies.
+            if not accepted and error is not None:
+                self.pause.record_refusal(error)
             if access is not None:
                 access.require("run.control")
             if receipt is not None:
                 receipt.check()
             if error is not None:
-                if not accepted:
-                    self.pause.record_refusal(error)
                 raise error
             if not accepted:
                 raise _changed()
@@ -648,7 +655,7 @@ class LeaseChange:
     paused_on_reply: float | None = None
     observed: dict | None = None
     refusal: str | None = None
-    not_admitted: bool = False
+    refusal_retry: str | None = None
     _write_check: object = None
     attempt: str | None = None
     join: _Interrupt | None = None
@@ -795,7 +802,16 @@ class LeaseChange:
                 segment = self.entry.segments.get(cursor["segmentId"])
             if segment is None or segment[:2] != (cursor["payloadHash"], pause["inputTargetToken"]):
                 raise DeskWeaveError("EFFECT_UNCERTAIN", "无法核对原输入段和暂停目标。")
-            pointer = pointer or (segment[2] and cursor["nextEventIndex"] < cursor["eventCount"])
+            next_event = cursor["nextEventIndex"]
+            if next_event < cursor["eventCount"]:
+                # A click positions the pointer once, before all press/release
+                # pairs. A later press would otherwise use the user's new position.
+                action = segment[2]
+                pointer = (
+                    pointer
+                    or action in {"pointer.delta", "pointer.drag", "input.trajectory"}
+                    or (action == "pointer.click" and next_event > 0)
+                )
         self.point = Checkpoint(
             self.run_id,
             self.version + 1,
@@ -848,10 +864,11 @@ class LeaseChange:
             raise _lost()
         args = {"leaseId": lease[0], "generation": lease[1]}
         if self.command == "resume":
-            expires = self.owner.verify_pause(self.point, budget, self.check, resuming=True)
-            extra, self._write_check = self.owner.plans.claim(
-                self.point, self.selection, self.receipt, expires, budget, self.check
-            )
+            lifetime = self.owner.verify_pause(self.point, budget, self.check, resuming=True)
+            with self.owner.plans.report_expiry(budget):
+                extra, self._write_check = self.owner.plans.claim(
+                    self.point, self.selection, self.receipt, lifetime, budget, self.check
+                )
             args.update(extra)
             self.attempt = args["resumeAttemptId"]
         elif self.join is not None:
@@ -910,13 +927,19 @@ class LeaseChange:
         self.check()
 
     def record_refusal(self, error):
-        if (
-            self.receipt is not None
-            and self.receipt.reservation is not None
-            and isinstance(error, DeskWeaveError)
-            and (not self.submitted or self.refusal == error.code)
-            and error.code not in {"EFFECT_UNCERTAIN", "SESSION_UNAVAILABLE"}
-        ):
+        if self.receipt is None or self.receipt.reservation is None:
+            return
+        if self.submitted:
+            # After submission only a verified negative reply can settle this
+            # request. Its result is independent of a later local timeout.
+            if self.refusal is None or self.refusal_retry is None:
+                return
+            error = DeskWeaveError(self.refusal, "原桌面控制未获准执行。", retry=self.refusal_retry)
+        if isinstance(error, DeskWeaveError) and error.code not in {
+            "EFFECT_UNCERTAIN",
+            "SESSION_UNAVAILABLE",
+            "TRANSPORT_CLOSED",
+        }:
             with self.owner.manager.workspace.transaction() as db:
                 self.receipt.refuse(db, error)
 

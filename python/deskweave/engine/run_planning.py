@@ -7,7 +7,7 @@ from deskweave.adapters.dependencies import Dependencies
 from deskweave.adapters.receipts import find_receipt, replay_receipt
 from deskweave.adapters.runs import RunStore
 from deskweave.contracts import method_schema, validate
-from deskweave.domain.runs import RunPlan
+from deskweave.domain.runs import RunPlan, run_permissions
 from deskweave.domain.values import matches_type
 from deskweave.domain.workflow import validate_workflow
 from deskweave.engine.actions import LOGIC_PORTS
@@ -154,7 +154,7 @@ class RunService:
     def _prepare(self, access, params, report=None):
         access.require("run.execute")
         root = None
-        required = {"run.execute", "workflow.read"}
+        actions = set()
 
         def visit(identity, revision, definition):
             nonlocal root
@@ -171,22 +171,14 @@ class RunService:
                         "执行器不支持此流程中的动作。",
                         details={"action": action},
                     )
-                if action.startswith(("pointer.", "keyboard.")) or action == "input.trajectory":
-                    required.add("desktop.input")
-                elif action == "screen.capture":
-                    required.add("capture.read")
-                elif action == "vision.match":
-                    required.update(("capture.read", "vision.local"))
-                elif action == "vision.observe":
-                    required.update(("capture.read", "vision.remote"))
+                actions.add(action)
 
         graph = Dependencies(
             self.workspace, access.workflow, lambda: access.require("asset.read")
         ).resolve(params["workflowId"], params["revision"], visitor=visit)
         if root.get("kind", "workflow") != "workflow":
             raise DeskWeaveError("INVALID_WORKFLOW", "循环体不能作为根流程启动。")
-        if graph.assets:
-            required.add("asset.read")
+        required = run_permissions(actions, has_assets=bool(graph.assets))
         access.require(*required)
         manifest = graph.manifest()
         if report is not None:

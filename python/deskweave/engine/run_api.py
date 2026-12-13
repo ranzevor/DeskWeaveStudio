@@ -134,16 +134,18 @@ class RunAPI:
             deadline=None,
             clock=self.engine.monotonic,
             authorize=self.workspace.check_deadline,
+            owner=digest(session.id),
         )
 
     def prepare_resume(self, session, params, request_id):
         run_id = params["runId"]
         receipt = self._plan_request(session, "run.resume.prepare", params, request_id)
         owner = digest(session.id)
-        with self.workspace.transaction() as db:
+        plans = self.engine.runs.control.plans
+        with plans.report_expiry(), self.workspace.transaction() as db:
             replay = receipt.replay(db, self.workspace.check_deadline)
             if replay is not None:
-                return self.engine.runs.control.plans.recover(db, owner, run_id, replay)
+                return plans.recover(db, owner, run_id, replay)
         point = self.engine.runs.control.point(run_id, params["expectedControlVersion"])
         return ResumePreparation(owner, point, receipt)
 

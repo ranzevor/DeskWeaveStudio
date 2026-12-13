@@ -38,6 +38,16 @@ class FileId(c.Structure):
     _fields_ = [("volume", c.c_uint64), ("identity", c.c_ubyte * 16)]
 
 
+class FileBasic(c.Structure):
+    _fields_ = [
+        ("created", c.c_int64),
+        ("read", c.c_int64),
+        ("written", c.c_int64),
+        ("changed", c.c_int64),
+        ("attributes", DWORD),
+    ]
+
+
 class FileStandard(c.Structure):
     _fields_ = [
         ("allocated", c.c_int64),
@@ -184,9 +194,13 @@ class File(Resource):
 
 
 class Directory(Resource):
-    def __init__(self, path, *, principal=None, parent=None):
+    def __init__(self, path, *, principal=None, parent=None, mode="ensure"):
         if parent is None:
             self.handle = win.CreateFile(str(path), 0x001200A1, 7, None, 3, 0x02200000, None)
+        elif mode == "exclusive":
+            self.handle = parent._relative(path, 0x001200A1, 2, 0x21, attributes=0x1040)
+        elif mode == "existing":
+            self.handle = parent._relative(path, 0x001200A1, 1, 0x200020)
         else:
             # Open the entry itself first. Only a missing leaf permits directory creation.
             try:
@@ -283,6 +297,11 @@ class Directory(Resource):
 
 def file_identity(stream):
     return identity(msvcrt.get_osfhandle(stream.fileno()))
+
+
+def file_change_time(stream):
+    # Python 3.12 st_ctime on Windows still returns the file's creation time.
+    return information(msvcrt.get_osfhandle(stream.fileno()), 0, FileBasic).changed
 
 
 def acquire(stream):

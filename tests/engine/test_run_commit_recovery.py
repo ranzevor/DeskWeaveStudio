@@ -13,9 +13,21 @@ from tests.engine.test_run_emergency_monitor import RELEASED
 class _CommitFault(sqlite3.Connection):
     target = None
     receipt_target = None
+    expiry_target = None
     after_commit = None
 
     def commit(self):
+        if self.expiry_target is not None:
+            key, stage = self.expiry_target
+            if self.execute(
+                "SELECT 1 FROM resume_plan WHERE id=? AND state='expired'", (key,)
+            ).fetchone():
+                self.expiry_target = None
+                if stage == "rollback":
+                    self.rollback()
+                else:
+                    super().commit()
+                raise sqlite3.OperationalError("synthetic expiry persistence failure")
         if (
             self.receipt_target is not None
             and self.execute(
@@ -219,6 +231,87 @@ class RunCommitRecoveryTests(unittest.TestCase):
         self.assertIsNone(self.manager._pending[run].paused_at)
         self.stop_and_release(run)
         self.assertNotIn(run, self.manager._pending)
+
+    def test_queued_transition_rolls_back_expiry_and_retries_without_losing_it(self):
+        run = self.case.start()
+        self.case.agent.lease_acquire(run, ["target"])
+        self.lose_ack(run, "pause", "paused")
+        version = self.case.history(run)["control_version"]
+        args = {"runId": run, "expectedControlVersion": version}
+        request = partial(
+            self.case.request,
+            "run.resume.prepare",
+            args,
+            session=self.session,
+            request_id="prepare",
+        )
+        now = [1_800_000_000.0]
+        self.manager.control.plans.clock = lambda: now[0]
+        wall = self.enterContext(patch("deskweave.adapters.run_pauses.time"))
+        wall.time.side_effect = self.manager.control.plans.clock
+        observed = request()["result"]["planId"]
+        key = self.case.success(
+            "run.resume.prepare", args, session=self.session, request_id="second"
+        )["planId"]
+        now[0] += 4
+        self.assertEqual(request()["error"]["code"], "RESUME_PLAN_EXPIRED")
+        self.assertEqual(
+            self.db.execute("SELECT state FROM resume_plan WHERE id=?", (observed,)).fetchone()[0],
+            "expired",
+        )
+        # A stale discard rolls its sweep back. The second plan has not been
+        # reported expired to the caller and retains its in-memory deadline.
+        denied = self.case.request(
+            "run.resume.discard",
+            {**args, "expectedControlVersion": version - 1, "planId": key},
+            session=self.session,
+        )
+        self.assertEqual(denied["error"]["code"], "REVISION_CONFLICT")
+        now[0] -= 4
+
+        def state():
+            return self.db.execute("SELECT state FROM resume_plan WHERE id=?", (key,)).fetchone()[0]
+
+        self.assertEqual(state(), "prepared")
+        self.db.target = (run, "stopping", version + 1, "rollback")
+        first = self.control(run, "stop", version, self.command(run, "stop", version))
+        with self.assertRaisesRegex(sqlite3.OperationalError, "synthetic rollback"):
+            first.result(timeout=2)
+        self.assertIsNone(self.db.target)
+        self.assertEqual(self.case.history(run)["state"], "paused")
+        self.assertEqual(state(), "prepared")
+        self.lose_ack(run, "resume", "queued")
+        self.assertEqual(state(), "expired")
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM resume_plan WHERE state='consumed'").fetchone()[
+                0
+            ],
+            1,
+        )
+        self.stop_and_release(run)
+
+    def test_expiry_is_not_reported_until_its_own_commit_is_verified(self):
+        run = self.case.borrowed()
+        self.lose_ack(run, "pause", "paused")
+        args = {"runId": run, "expectedControlVersion": self.case.history(run)["control_version"]}
+        request = partial(
+            self.case.request, "run.resume.prepare", args, session=self.session, request_id="plan"
+        )
+        now = [1_800_000_000.0]
+        self.manager.control.plans.clock = lambda: now[0]
+        key = request()["result"]["planId"]
+        now[0] += 4
+        self.addCleanup(setattr, self.db, "expiry_target", None)
+        self.db.expiry_target = key, "rollback"
+        self.assertEqual(request()["error"]["code"], "STORAGE_UNAVAILABLE")
+        self.assertIsNone(self.db.expiry_target)
+        self.assertEqual(self.db.execute("SELECT state FROM resume_plan").fetchone()[0], "prepared")
+        now[0] -= 4
+        self.db.expiry_target = key, "after"
+        self.assertEqual(request()["error"]["code"], "RESUME_PLAN_EXPIRED")
+        self.assertIsNone(self.db.expiry_target)
+        self.assertEqual(self.db.execute("SELECT state FROM resume_plan").fetchone()[0], "expired")
+        self.case.agent.resume.assert_not_called()
 
     def test_a_deadline_after_commit_cannot_prevent_publication(self):
         run = self.case.start()

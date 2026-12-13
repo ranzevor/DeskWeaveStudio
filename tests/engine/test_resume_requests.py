@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import sqlite3
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from deskweave.adapters.run_commands import RunCommand
 from deskweave.errors import DeskWeaveError
 from tests.engine import test_lease_control
 from tests.engine.test_run_emergency_monitor import pause_status
@@ -157,6 +161,157 @@ class ResumeRequestTests(unittest.TestCase):
         self.assertCountEqual(
             self.plans(), [(plan["planId"], "expired"), (replacement["planId"], "prepared")]
         )
+
+    def paused_clock(self):
+        now = [1_800_000_000.0]
+        start = time.monotonic()
+        clock = SimpleNamespace(monotonic=lambda: start)
+        self.enterContext(patch("deskweave.engine.lease_control.time", clock))
+        self.enterContext(patch("deskweave.engine.run_resume.time", clock))
+        self.lease.controls.plans.clock = lambda: now[0]
+        self.lease.hold()
+        return now
+
+    def assert_expired(self, plan):
+        self.assertEqual(
+            self.status("prepare"), ("finished", {"planId": plan["planId"], "state": "expired"})
+        )
+        self.lease.denied(
+            "run.resume.prepare", self.lease.args(), "RESUME_PLAN_EXPIRED", request_id="prepare"
+        )
+        self.assertEqual(self.plans(), [(plan["planId"], "expired")])
+        self.agent.resume.assert_not_called()
+
+    def resume_error(self, params):
+        pending = self.engine.run_api.control(
+            self.case.editor, "run.resume", params, "go", None, lambda: None
+        )
+        self.assertTrue(self.lease.runtime.tick())
+        self.assertEqual(pending.exception(timeout=2).code, "RESUME_PLAN_EXPIRED")
+
+    def test_status_expiry_survives_wall_clock_rollback_and_blocks_a_registered_grant(self):
+        now = self.paused_clock()
+        plan = self.prepare()
+        params = self.lease.confirmed(plan)
+        now[0] += 4
+        self.assertEqual(self.status("prepare")[1]["state"], "expired")
+        now[0] -= 4
+        self.assert_expired(plan)
+        self.resume_error(params)
+        self.agent.resume.assert_not_called()
+
+    def test_expiry_observed_by_the_confirmation_cannot_be_reversed(self):
+        now = self.paused_clock()
+        plan = self.prepare()
+
+        def review(_visible):
+            now[0] += 4
+            return True
+
+        with self.assertRaises(DeskWeaveError) as rejected:
+            self.engine.confirm_run_resume(self.case.editor, plan, review)
+        self.assertEqual(rejected.exception.code, "RESUME_PLAN_EXPIRED")
+        now[0] -= 4
+        with self.assertRaises(DeskWeaveError) as retry:
+            self.lease.confirmed(plan)
+        self.assertEqual(retry.exception.code, "RESUME_PLAN_EXPIRED")
+        self.agent.register_resume_confirmation.assert_not_called()
+        self.assert_expired(plan)
+
+    def test_stop_preserves_observed_expiry_without_an_intervening_status_query(self):
+        now = self.paused_clock()
+        first = self.prepare()
+        now[0] += 1
+        second = self.prepare("second")
+
+        def review(_):
+            now[0] += 1.25
+            return True
+
+        with self.assertRaises(DeskWeaveError) as rejected:
+            self.engine.confirm_run_resume(self.case.editor, first, review)
+        self.assertEqual(rejected.exception.code, "RESUME_PLAN_EXPIRED")
+        now[0] -= 1.25
+        with patch("deskweave.adapters.run_pauses.time", SimpleNamespace(time=lambda: now[0])):
+            self.assertEqual(self.lease.command("stop").result(timeout=2)["state"], "stopping")
+        self.assertCountEqual(
+            self.plans(), [(first["planId"], "expired"), (second["planId"], "cancelled")]
+        )
+        self.assertEqual(self.status("prepare")[1]["state"], "expired")
+        self.assertEqual(self.status("second")[1]["state"], "cancelled")
+        self.agent.resume.assert_not_called()
+
+    def test_rejected_prepare_replay_retains_expiry_after_transaction_rollback(self):
+        now = self.paused_clock()
+        plan = self.prepare()
+        now[0] += 4
+        self.lease.denied(
+            "run.resume.prepare", self.lease.args(), "RESUME_PLAN_EXPIRED", request_id="prepare"
+        )
+        now[0] -= 4
+        self.assert_expired(plan)
+
+    def test_rejected_discard_rolls_back_the_expiry_write_but_not_its_observation(self):
+        now = self.paused_clock()
+        plan = self.prepare()
+        now[0] += 4
+        self.lease.denied(
+            "run.resume.discard",
+            self.lease.args(self.lease.version - 1, planId=plan["planId"]),
+            "REVISION_CONFLICT",
+        )
+        self.assertEqual(self.plans(), [(plan["planId"], "prepared")])
+        now[0] -= 4
+        self.assert_expired(plan)
+
+    def test_claim_expiry_rolls_back_the_reservation_without_restoring_the_grant(self):
+        now = self.paused_clock()
+        plan = self.prepare()
+        params = self.lease.confirmed(plan)
+        reserve = RunCommand.reserve
+
+        def expire(receipt, db, attempt):
+            reserve(receipt, db, attempt)
+            now[0] += 4
+
+        with patch.object(RunCommand, "reserve", expire):
+            self.resume_error(params)
+        self.assertEqual(self.plans(), [(plan["planId"], "expired")])
+        now[0] -= 4
+        self.assertEqual(self.status("go"), ("notReceived", None))
+        self.resume_error(params)
+        self.assert_expired(plan)
+
+    def test_close_retries_persistent_cleanup_without_keeping_live_confirmations(self):
+        now = self.paused_clock()
+        first = self.prepare()
+        self.lease.confirmed(first)
+        now[0] += 1
+        second = self.prepare("second")
+        self.lease.confirmed(second)
+        session = self.case.editor.id
+        now[0] += 1.5
+        with (
+            patch(
+                "deskweave.adapters.run_pauses.invalidate",
+                side_effect=sqlite3.OperationalError("simulated storage failure"),
+            ),
+            self.assertRaises(sqlite3.OperationalError),
+        ):
+            self.engine.close_session(session)
+        self.assertIn(session, self.engine._closing_sessions)
+        self.assertFalse(self.lease.controls.plans._pending)
+        self.assertCountEqual(
+            self.plans(), [(first["planId"], "prepared"), (second["planId"], "prepared")]
+        )
+        now[0] -= 1.5
+        self.engine.close_session(session)
+        self.assertNotIn(session, self.engine._closing_sessions)
+        self.assertFalse(self.lease.controls.plans._closing)
+        self.assertCountEqual(
+            self.plans(), [(first["planId"], "expired"), (second["planId"], "cancelled")]
+        )
+        self.agent.resume.assert_not_called()
 
     def test_plan_keys_reject_another_version_method_or_discard_target(self):
         self.lease.hold()

@@ -88,6 +88,7 @@ class Change:
 class ExecutionStore:
     def __init__(self, workspace):
         self.workspace = workspace
+        self.pause_expiry = None
 
     def commit(
         self,
@@ -301,7 +302,14 @@ class ExecutionStore:
                     "INSERT INTO run_event VALUES(?,?,?,?,?)", (run.id, seq, kind, payload, created)
                 )
             if run.state != before.state or pause is not None:
-                record_transition(connection, run.id, run.state, run.control_version, pause)
+                record_transition(
+                    connection,
+                    run.id,
+                    run.state,
+                    run.control_version,
+                    pause,
+                    expiry=self.pause_expiry,
+                )
             finish_run_lease(connection, run.id, run.state, change.cleanup)
             record_run(connection, run.id, run.state, created)
             # Keep the full internal result, including cleanup, at this exact

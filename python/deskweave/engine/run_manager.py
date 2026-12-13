@@ -72,6 +72,8 @@ class RunManager:
         self.emergency.effects = RunEffects(self.runtime, self.emergency)
         self.control = LeaseControl(self, wall_clock)
         self.runtime.lease_control = self.emergency.controls = self.control
+        self.lifecycle.pause_expiry = self.control.plans.expiry_snapshot
+        self.runtime.store.pause_expiry = self.control.plans.expiry_snapshot
 
     def _open(self):
         if self._closed.is_set():

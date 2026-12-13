@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 import threading
 import unittest
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from deskweave.engine import lease_control, run_resume
+from deskweave.errors import DeskWeaveError
 from tests.engine import test_lease_control
 
 
@@ -334,6 +336,85 @@ class ResumeBoundaryTests(unittest.TestCase):
         self.agent.pause.assert_called_once()
         self.assert_advanced()
 
+    def interrupt_before_queue(self, command, *, stale=False, session=None):
+        # Keep the wire request inside its workspace budget until the native
+        # reply actually tries to reacquire that workspace. Neither side sleeps.
+        started, admitted, checking = (threading.Event() for _ in range(3))
+        control = self.runtime.control
+        lock = self.case.workspace._mutex
+        worker = None
+
+        class Probe:
+            def __getattr__(self, name):
+                return getattr(lock, name)
+
+            def __enter__(self):
+                if threading.current_thread() is worker:
+                    checking.set()
+                return lock.__enter__()
+
+            def __exit__(self, *exc):
+                return lock.__exit__(*exc)
+
+        def resume(params):
+            nonlocal worker
+            reply = self.agent._resume(params)
+            started.set()
+            self.assertTrue(admitted.wait(5))
+            worker = threading.current_thread()
+            return reply
+
+        def submit(run, action, *args, **options):
+            if action == command:
+                admitted.set()
+                self.assertTrue(checking.wait(5))
+            return control(run, action, *args, **options)
+
+        self.agent.resume.side_effect = resume
+        self.agent.pause.side_effect = self.publish_pause
+        self.runtime.start()
+        with (
+            patch.object(self.case.workspace, "_mutex", Probe()),
+            patch.object(self.runtime, "control", submit),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            continuing = pool.submit(self.case.request, "run.resume", self.args, request_id="go")
+            self.assertTrue(started.wait(5))
+            params = self.lease.args(self.lease.version - 1) if stale else self.args
+            interrupt = pool.submit(
+                self.case.request, "run." + command, params, request_id="hold", session=session
+            )
+            return {"resume": continuing.result(timeout=8), command: interrupt.result(timeout=8)}
+
+    def test_stop_in_admission_precedes_the_resume_reply(self):
+        results = self.interrupt_before_queue("stop")
+        self.assertFalse(results["resume"]["ok"])
+        self.assertTrue(results["stop"]["ok"], results["stop"])
+        self.assertEqual(results["stop"]["result"]["state"], "stopping")
+        self.assertEqual(self.lease.state()["state"], "stopping")
+        self.agent.resume.assert_called_once()
+        self.agent.pause.assert_not_called()
+
+    def test_pause_in_admission_joins_the_resume_reply(self):
+        self.assert_paired_receipts(self.interrupt_before_queue("pause"))
+
+    def test_stale_stop_in_admission_cannot_preempt_the_resume_reply(self):
+        results = self.interrupt_before_queue("stop", stale=True)
+        self.assertEqual(results["stop"]["error"]["code"], "REVISION_CONFLICT")
+        self.assertEqual(results["resume"]["result"]["state"], "running")
+        self.assertEqual(self.lease.state()["state"], "running")
+        self.agent.resume.assert_called_once()
+
+    def test_stop_outside_workflow_scope_cannot_preempt_the_resume_reply(self):
+        session = self.case.engine.open_session(
+            "limited", {"run.control"}, workflow_ids={"unrelated"}
+        )
+        results = self.interrupt_before_queue("stop", session=session)
+        self.assertEqual(results["stop"]["error"]["code"], "ACCESS_DENIED")
+        self.assertEqual(results["resume"]["result"]["state"], "running")
+        self.assertEqual(self.lease.state()["state"], "running")
+        self.agent.resume.assert_called_once()
+
     def test_queued_pause_is_admitted_before_the_resume_reply_can_commit(self):
         queued = {action: threading.Event() for action in ("pause", "resume")}
         control = self.runtime.control
@@ -550,3 +631,106 @@ class ResumeBoundaryTests(unittest.TestCase):
         self.assertNotIn(self.run_id, self.runtime._cleanup_goals)
         self.assert_active_ms(50)
         self.assert_advanced()
+
+    @staticmethod
+    def native_error(code):
+        return DeskWeaveError(
+            code,
+            "synthetic-native-message",
+            retry="afterQuery",
+            details={"targetToken": "synthetic-native-target"},
+        )
+
+    def assert_expired_control(self, action, key, args, response, *, uncertain=False):
+        self.assertFalse(response["ok"], response)
+        self.assertEqual(response["error"]["code"], "DEADLINE_EXCEEDED")
+        status = self.case.success("request.status", {"requestId": key})
+        replay = self.case.request("run." + action, args, request_id=key)
+        getattr(self.agent, action).assert_called_once()
+        self.assertFalse(replay["ok"], replay)
+        with self.case.workspace.transaction() as db:
+            row = db.execute(
+                "SELECT result FROM command_receipt WHERE client_id=? AND request_id=?",
+                ("owner", key),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        for private in ("synthetic-native-message", "synthetic-native-target"):
+            self.assertNotIn(private, repr((response, status, replay, row[0])))
+        if uncertain:
+            self.assertEqual((status["state"], status["result"]), ("uncertain", None))
+            self.assertEqual(replay["error"]["code"], "EFFECT_UNCERTAIN")
+        else:
+            refusal = {"accepted": False, "code": "TARGET_LOST", "retry": "afterQuery"}
+            self.assertEqual((status["state"], status["result"]), ("finished", refusal))
+            self.assertEqual(json.loads(row[0]), refusal)
+            self.assertEqual(
+                (replay["error"]["code"], replay["error"]["retry"]), ("TARGET_LOST", "afterQuery")
+            )
+
+    def expire_after_native_error(self, action, code):
+        args = self.args
+        if action == "pause":
+            running = self.lease.command("resume").result(timeout=3)
+            self.assertEqual(running["state"], "running")
+            args = self.lease.args(running["controlVersion"])
+        getattr(self.agent, action).side_effect = self.native_error(code)
+        original = self.agent._run_lease_control
+        observed = []
+
+        def expire(method, params, budget, attempt):
+            try:
+                return original(method, params, budget, attempt)
+            finally:
+                observed.append((method, attempt.submitted, attempt.refusal))
+                self.case.elapsed[0] += 5.1
+
+        self.runtime.start()
+        with patch.object(self.agent, "_run_lease_control", expire):
+            response = self.case.request("run." + action, args, request_id="late", deadline_ms=5000)
+        self.assertEqual(observed, [("lease." + action, True, code)])
+        self.assert_expired_control(action, "late", args, response, uncertain=code != "TARGET_LOST")
+
+    def test_expired_pause_retains_the_verified_native_refusal(self):
+        self.expire_after_native_error("pause", "TARGET_LOST")
+
+    def test_expired_resume_retains_the_verified_native_refusal(self):
+        self.expire_after_native_error("resume", "TARGET_LOST")
+
+    def test_expired_pause_with_an_unavailable_session_remains_uncertain(self):
+        self.expire_after_native_error("pause", "SESSION_UNAVAILABLE")
+
+    def test_expired_resume_with_uncertain_effect_is_not_a_refusal(self):
+        self.expire_after_native_error("resume", "EFFECT_UNCERTAIN")
+
+    def test_refused_pause_expires_while_waiting_for_the_successful_resume(self):
+        active, release = threading.Event(), threading.Event()
+        finish = self.runtime._finish_control
+        observed = []
+
+        def resume(params):
+            running = self.agent._resume(params)
+            active.set()
+            self.assertTrue(release.wait(5))
+            self.assertTrue(observed)
+            self.case.elapsed[0] += 1
+            return running
+
+        def receive(item, change, problem):
+            finish(item, change, problem)
+            if change.command == "pause":
+                observed.append((change.submitted, change.refusal, problem.code, problem.retry))
+                release.set()
+
+        self.agent.resume.side_effect = resume
+        self.agent.pause.side_effect = self.native_error("TARGET_LOST")
+        with patch.object(self.runtime, "_finish_control", receive):
+            responses = self.paired_requests(active, release, short="pause")
+        self.assertEqual(observed, [(True, "TARGET_LOST", "TARGET_LOST", "afterQuery")])
+        self.agent.resume.assert_called_once()
+        self.assertTrue(responses["resume"]["ok"], responses)
+        running = responses["resume"]["result"]
+        self.assertEqual(running["state"], "running")
+        self.assertEqual(running["controlVersion"], self.lease.version + 1)
+        status = self.case.success("request.status", {"requestId": "go"})
+        self.assertEqual((status["state"], status["result"]), ("finished", running))
+        self.assert_expired_control("pause", "hold", self.args, responses["pause"])

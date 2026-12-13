@@ -16,6 +16,7 @@ UNFINISHED = "('queued','preparing','running','pausing','paused','stopping')"
 class RunLifecycleStore:
     def __init__(self, workspace):
         self.workspace = workspace
+        self.pause_expiry = None
 
     def read(self, run_id):
         with self.workspace.transaction() as connection:
@@ -162,7 +163,7 @@ class RunLifecycleStore:
         )
         if changed.rowcount != 1:
             raise DeskWeaveError("REVISION_CONFLICT", "运行控制版本已变化。")
-        record_transition(connection, run_id, state, version, pause)
+        record_transition(connection, run_id, state, version, pause, expiry=self.pause_expiry)
         finish_run_lease(connection, run_id, state, cleanup)
         record_run(connection, run_id, state, created)
         result = {

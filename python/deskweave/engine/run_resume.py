@@ -5,9 +5,12 @@ from __future__ import annotations
 import secrets
 import threading
 import time
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import chain
+from weakref import WeakSet
 
 from deskweave.adapters import run_pauses
 from deskweave.domain.execution_control import validate_resume_plan
@@ -19,8 +22,10 @@ def _utc(at):
     return datetime.fromtimestamp(at, UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
-def _expired():
-    return DeskWeaveError("RESUME_PLAN_EXPIRED", "继续计划已过期，请重新准备。")
+class _Expired(DeskWeaveError):
+    def __init__(self, item=None):
+        super().__init__("RESUME_PLAN_EXPIRED", "继续计划已过期，请重新准备。")
+        self.binding = None if item is None else (item.value["planId"], item.owner)
 
 
 def _denied():
@@ -56,15 +61,42 @@ class Checkpoint:
         return bool(self.snapshot["heldInputs"] or self.restore_pointer)
 
 
+@dataclass(slots=True, weakref_slot=True, eq=False)
+class _Lifetime:
+    run_id: str
+    deadline: float
+    expires: float = float("inf")
+    expired: bool = False
+
+    def remaining(self, now, mono):
+        # An observed expiry survives wall-clock adjustments and SQL rollbacks.
+        remaining = min(self.expires - now, self.deadline - mono)
+        if remaining <= 0:
+            self.expired = True
+        return 0 if self.expired else remaining
+
+
 @dataclass(slots=True, eq=False)
 class _Plan:
     value: dict
     checkpoint: Checkpoint
     owner: str
-    expires: float
-    deadline: float
+    lifetime: _Lifetime
     confirming: bool = False
     grant: str | None = None
+
+    @property
+    def deadline(self):
+        return self.lifetime.deadline
+
+    def remaining(self, now, verified=None):
+        if verified is not None:
+            self.lifetime.deadline = min(self.deadline, verified.deadline)
+        left = self.lifetime.remaining(now, time.monotonic())
+        if left <= 0:
+            self.grant = None
+            raise _Expired(self)
+        return left
 
 
 class ResumePlans:
@@ -74,11 +106,29 @@ class ResumePlans:
         self.clock = clock
         self._guard = threading.Lock()
         self._pending = {}
+        self._closing = {}
+        # Follow verification through the final frame write, including the gaps
+        # before publication and after consumption. Never retain a plan here.
+        self._lifetimes = WeakSet()
 
-    def _remaining(self, item):
-        return min(item.expires - self.clock(), item.deadline - time.monotonic())
+    def watch(self, point):
+        lifetime = _Lifetime(point.run_id, point.deadline)
+        with self._guard:
+            self._lifetimes.add(lifetime)
+        return lifetime
 
-    def _make(self, point, owner, *, local, lease_deadline):
+    def shorten(self, run_id, deadline):
+        with self._guard:
+            for lifetime in self._lifetimes:
+                if lifetime.run_id == run_id:
+                    lifetime.deadline = min(lifetime.deadline, deadline)
+
+    def _remaining(self, item, *, now=None, verified=None):
+        now = self.clock() if now is None else now
+        with self._guard:
+            return item.remaining(now, verified)
+
+    def _make(self, point, owner, *, local, lifetime):
         pause = point.snapshot
         # A direct resume never changes focus. An explicit plan can ask the host
         # to reactivate the one target recorded at the input boundary.
@@ -87,11 +137,12 @@ class ResumePlans:
             raise _local(point.run_id)
         now = self.clock()
         mono = time.monotonic()
-        deadline = min(mono + 60, lease_deadline, point.deadline)
-        remaining_pause = datetime.fromisoformat(pause["expiresAt"].replace("z", "Z")).timestamp()
-        expires = min(now + (deadline - mono), remaining_pause)
+        pause_end = datetime.fromisoformat(pause["expiresAt"].replace("z", "Z")).timestamp()
+        with self._guard:
+            lifetime.deadline = min(lifetime.deadline, mono + 60, mono + (pause_end - now))
+            expires = lifetime.expires = min(now + (lifetime.deadline - mono), pause_end)
         if expires - now < 0.001:
-            raise _expired()
+            raise _Expired()
         payload = {
             "runId": point.run_id,
             "controlVersion": point.version,
@@ -123,22 +174,47 @@ class ResumePlans:
                 "planState": "prepared",
             },
         )
-        return _Plan(value, point, owner, expires, deadline)
+        return _Plan(value, point, owner, lifetime)
 
     def _ensure(self, item, *, resuming=False):
-        if self._remaining(item) <= 0:
-            raise _expired()
+        self._remaining(item)
         self.controls.check_pause(item.checkpoint, resuming=resuming)
+        self._remaining(item)
+
+    @contextmanager
+    def report_expiry(self, budget=None):
+        # Never write from a native guard or inside a transaction that will roll
+        # back. Only a locally verified expiry carries an immutable plan binding.
+        try:
+            yield
+        except _Expired as error:
+            if error.binding is not None:
+                run_pauses.commit_expiry(self.workspace, *error.binding, budget=budget)
+            raise
+
+    def expiry_snapshot(self, run_id):
+        """Sample live limits inside the transaction that closes this pause."""
+        now = self.clock()
+        with self._guard:
+            mono = time.monotonic()
+            pending = ((key, item.lifetime) for key, item in self._pending.items())
+            closing = (pair for items in self._closing.values() for pair in items.items())
+            expired = [
+                key
+                for key, lifetime in chain(pending, closing)
+                if lifetime.run_id == run_id and lifetime.remaining(now, mono) <= 0
+            ]
+        return now, expired
 
     def _sweep(self, db):
         # Keep the live entries until this transaction actually commits. A
         # rejected discard must not erase the only monotonic expiry witness.
+        now, mono = self.clock(), time.monotonic()
         with self._guard:
-            expired = {k: v for k, v in self._pending.items() if self._remaining(v) <= 0}
-        db.execute(
-            "UPDATE resume_plan SET state='expired' WHERE state='prepared' AND expires_at<=?",
-            (self.clock(),),
-        )
+            expired = {
+                k: v for k, v in self._pending.items() if v.lifetime.remaining(now, mono) <= 0
+            }
+        run_pauses.expire(db, now)
         for key, old in expired.items():
             run_pauses.invalidate(db, key, old.owner, expired=True)
         return expired
@@ -157,21 +233,26 @@ class ResumePlans:
         with self._guard:
             item = self._pending.get(key)
         if state == "prepared" and item is not None and item.owner == owner:
-            if self._remaining(item) > 0:
+            try:
                 self._ensure(item)
+            except _Expired:
+                if not status:
+                    raise
+                run_pauses.invalidate(db, key, owner, expired=True)
+                state = "expired"
+            else:
                 return deepcopy(item.value)
-            state = "expired"
         if status:
             return {"planId": key, "state": state}
         if state == "expired":
-            raise _expired()
+            raise _Expired()
         if state == "consumed":
             raise DeskWeaveError("RESUME_PLAN_CONSUMED", "继续计划已使用。")
         raise _denied()
 
     def propose(self, owner, point, budget, check):
-        lease_deadline = self.controls.verify_pause(point, budget, check)
-        return self._make(point, owner, local=True, lease_deadline=lease_deadline)
+        lifetime = self.controls.verify_pause(point, budget, check)
+        return self._make(point, owner, local=True, lifetime=lifetime)
 
     def prepare(self, item, receipt, budget, check, render):
         def authorize():
@@ -198,7 +279,7 @@ class ResumePlans:
                 if len(live) >= 128 or sum(v.owner == item.owner for v in live) >= 8:
                     raise DeskWeaveError("LIMIT_EXCEEDED", "继续计划数量已满，请关闭已有计划。")
             run_pauses.prepare(
-                db, item.value, point.snapshot["checkpointHash"], item.owner, item.expires
+                db, item.value, point.snapshot["checkpointHash"], item.owner, item.lifetime.expires
             )
             receipt.write(db, {"planId": key})
         self._purge(expired)
@@ -223,13 +304,29 @@ class ResumePlans:
     def release(self, session_id):
         owner = digest(session_id)
         with self._guard:
-            items = [(k, v) for k, v in self._pending.items() if v.owner == owner]
-            for key, _ in items:
-                del self._pending[key]
-        if items and not self.workspace.closed:
+            items = self._closing.get(owner, {})
+            for key, item in tuple(self._pending.items()):
+                if item.owner == owner:
+                    item.grant = None
+                    items[key] = item.lifetime
+                    del self._pending[key]
+            if not items:
+                return
+            # Keep only identifiers and expiry information until COMMIT succeeds.
+            self._closing[owner] = items
+        if not self.workspace.closed:
+            now = self.clock()
+            with self._guard:
+                for lifetime in items.values():
+                    lifetime.remaining(now, time.monotonic())
             with self.workspace.transaction() as db:
-                for key, item in items:
-                    run_pauses.invalidate(db, key, owner, expired=self._remaining(item) <= 0)
+                now, mono = self.clock(), time.monotonic()
+                with self._guard:
+                    expired = {k for k, v in items.items() if v.remaining(now, mono) <= 0}
+                for key in items:
+                    run_pauses.invalidate(db, key, owner, expired=key in expired)
+        with self._guard:
+            self._closing.pop(owner, None)
 
     def discard(self, owner, params, receipt):
         run_id, key = params["runId"], params["planId"]
@@ -266,29 +363,37 @@ class ResumePlans:
         if state == "consumed":
             raise DeskWeaveError("RESUME_PLAN_CONSUMED", "继续计划已使用。")
         if state == "expired":
-            raise _expired()
+            raise _Expired()
         if state != "prepared":
             raise _denied()
 
     def confirm(self, session, reviewed, confirm, authorize, *, timeout, cancel):
-        from deskweave.process.control import remaining
         from deskweave.transport.native._common import Budget, Cancellation
 
         # The business protocol has no operation to register an affirmative answer.
         budget = Budget(timeout, Cancellation(cancel, self.controls.closed))
+        with self.report_expiry(budget):
+            return self._confirm(session, reviewed, confirm, authorize, budget)
+
+    def _confirm(self, session, reviewed, confirm, authorize, budget):
+        from deskweave.process.control import remaining
+
         if type(reviewed) is not dict or type(reviewed.get("planId")) is not str:
             raise _denied()
         key = reviewed["planId"]
         authorize()
+        now = self.clock()
         with self._guard:
             item = self._pending.get(key)
             if (
                 item is None
                 or item.owner != digest(session.id)
                 or item.confirming
-                or item.grant is not None
                 or not item.value["requiresConfirmation"]
             ):
+                raise _denied()
+            item.remaining(now)
+            if item.grant is not None:
                 raise _denied()
             item.confirming = True
 
@@ -305,17 +410,20 @@ class ResumePlans:
             if dumps(reviewed, checkpoint=budget.check) != dumps(item.value):
                 raise _denied()
             point = item.checkpoint
-            self.controls.verify_pause(point, budget, check)
+            verified = self.controls.verify_pause(point, budget, check)
+            self._remaining(item, verified=verified)
             visible = deepcopy(item.value)
             if confirm(visible) is not True or dumps(visible) != dumps(item.value):
                 raise _denied()
             check()
-            self.controls.verify_pause(point, budget, check)
+            verified = self.controls.verify_pause(point, budget, check)
             agent = self.controls.check_pause(point)
             pause = point.snapshot
-            ttl_ms = int(self._remaining(item) * 1000)
+            ttl_ms = int(self._remaining(item, verified=verified) * 1000)
             if ttl_ms < 1:
-                raise _expired()
+                with self._guard:
+                    item.lifetime.expired = True
+                raise _Expired(item)
             with self.controls.agent_call(budget, check):
                 grant = agent.register_resume_confirmation(
                     lease_id=pause["leaseId"],
@@ -330,22 +438,23 @@ class ResumePlans:
                     cancel=budget.cancel,
                 )
             check()
+            now = self.clock()
             with self._guard:
                 if self._pending.get(key) is not item or not grant:
                     raise _denied()
+                item.remaining(now)
                 item.grant = grant
             return grant
         finally:
             with self._guard:
                 item.confirming = False
 
-    def claim(self, point, selection, receipt, lease_deadline, budget, check):
+    def claim(self, point, selection, receipt, lifetime, budget, check):
         if selection is None:
             # A direct continuation has no externally redeemable token.
-            item = self._make(
-                point, digest(secrets.token_hex(16)), local=False, lease_deadline=lease_deadline
-            )
+            item = self._make(point, digest(secrets.token_hex(16)), local=False, lifetime=lifetime)
         else:
+            now = self.clock()
             with self._guard:
                 item = self._pending.get(selection.plan_id)
                 if (
@@ -355,6 +464,7 @@ class ResumePlans:
                     or item.confirming
                 ):
                     raise _denied()
+                item.remaining(now, lifetime)
                 if item.value["requiresConfirmation"]:
                     if (
                         not item.grant
@@ -381,10 +491,12 @@ class ResumePlans:
         ) as db:
             if selection is None:
                 run_pauses.prepare(
-                    db, value, point.snapshot["checkpointHash"], item.owner, item.expires
+                    db, value, point.snapshot["checkpointHash"], item.owner, item.lifetime.expires
                 )
             if receipt is not None:
                 receipt.reserve(db, attempt)
+            now = self.clock()
+            self._remaining(item, now=now)
             run_pauses.consume(
                 db,
                 value,
@@ -392,7 +504,7 @@ class ResumePlans:
                 item.owner,
                 request,
                 attempt,
-                self.clock(),
+                now,
             )
         self._forget(value["planId"])
         args = {

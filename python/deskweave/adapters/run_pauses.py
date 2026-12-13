@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
 
 from deskweave.errors import DeskWeaveError
@@ -12,7 +13,7 @@ def _target_hash(token):
     return None if token is None else digest(token)
 
 
-def record_transition(db, run_id, state, version, pause=None):
+def record_transition(db, run_id, state, version, pause=None, *, expiry=None):
     """Called inside the same transaction as the state, control receipt and event."""
     if state == "paused":
         if pause is None:
@@ -40,7 +41,7 @@ def record_transition(db, run_id, state, version, pause=None):
                 raise DeskWeaveError("EFFECT_UNCERTAIN", "暂停游标无法关联原输入段。")
         # A successful continuation may reach the next pause in the original
         # segment before its reply. Close the old checkpoint in this same commit.
-        _close(db, run_id, "running")
+        _close(db, run_id, "running", expiry)
         db.execute(
             "INSERT INTO pause_record(run_id,control_version,pause_id,agent_epoch,lease_id,"
             "generation,checkpoint_hash,held_inputs_hash,target_state_hash,input_target_hash,"
@@ -58,19 +59,28 @@ def record_transition(db, run_id, state, version, pause=None):
             ),
         )
         return
-    _close(db, run_id, state)
+    _close(db, run_id, state, expiry)
 
 
-def _close(db, run_id, state):
+def _close(db, run_id, state, expiry):
     closed = db.execute(
         "UPDATE pause_record SET ended_by=? WHERE run_id=? AND ended_by IS NULL",
         (state, run_id),
     )
     if closed.rowcount:
+        # A shorter renewal or a previously observed expiry can precede the
+        # original wall-clock deadline. Restart recovery has only the stored time.
+        now, expired = (time.time(), ()) if expiry is None else expiry(run_id)
+        if expired:
+            db.executemany(
+                "UPDATE resume_plan SET state='expired' "
+                "WHERE id=? AND run_id=? AND state='prepared'",
+                ((key, run_id) for key in expired),
+            )
         db.execute(
             "UPDATE resume_plan SET state=CASE WHEN expires_at<=? THEN 'expired' "
             "ELSE 'cancelled' END WHERE run_id=? AND state='prepared'",
-            (time.time(), run_id),
+            (now, run_id),
         )
 
 
@@ -116,6 +126,13 @@ def plan_state(db, run_id, plan_id, owner_hash):
     return tuple(row)
 
 
+def expire(db, now):
+    db.execute(
+        "UPDATE resume_plan SET state='expired' WHERE state='prepared' AND expires_at<=?",
+        (now,),
+    )
+
+
 def invalidate(db, plan_id, owner_hash, *, expired=False):
     state = "expired" if expired else "cancelled"
     return (
@@ -125,6 +142,31 @@ def invalidate(db, plan_id, owner_hash, *, expired=False):
         ).rowcount
         == 1
     )
+
+
+def commit_expiry(workspace, plan_id, owner_hash, *, budget=None):
+    """Preserve an observed expiry after the failed request has rolled back."""
+
+    def confirmed(db):
+        return (
+            db.execute(
+                "SELECT 1 FROM resume_plan WHERE id=? AND owner_hash=? AND state='expired'",
+                (plan_id, owner_hash),
+            ).fetchone()
+            is not None
+        )
+
+    try:
+        with workspace.transaction(
+            deadline=None if budget is None else budget.deadline,
+            acquire=None if budget is None else budget.acquire,
+            confirm_commit=confirmed,
+        ) as db:
+            invalidate(db, plan_id, owner_hash, expired=True)
+    except sqlite3.Error as error:
+        raise DeskWeaveError(
+            "STORAGE_UNAVAILABLE", "无法保存继续计划的过期状态，请核对原请求。", retry="afterQuery"
+        ) from error
 
 
 def consume(db, plan, checkpoint_hash, owner_hash, request_id, attempt_id, now):

@@ -276,6 +276,68 @@ class RunLeaseControlTests(unittest.TestCase):
         self.assertNotIn("test-only-target", str(persisted))
         self.assertNotIn("remainingDelayUs", str(persisted))
 
+    def click_pause(self, next_event, *, needs_pointer):
+        params = effects.params()
+        params["operation"].update(
+            action="pointer.click",
+            params={
+                "target": "main",
+                "position": {"kind": "point", "space": "desktopPhysical", "x": 42, "y": -1},
+                "button": "left",
+                "clicks": 2,
+                "intervalMs": 1000,
+            },
+        )
+        params["payloadHash"] = compute_segment_payload_hash(
+            params["targetToken"], params["operation"]
+        )
+        with patch.object(effects, "params", return_value=params):
+            cursor = self.submit_running(relative=False)
+        cursor.update(
+            eventCount=5,
+            nextEventIndex=next_event,
+            activeElapsedUs={0: 0, 1: 0, 3: 100_000, 5: 1_100_000}[next_event],
+            remainingDelayUs=950_000 if next_event == 3 else 0,
+        )
+        status = pause_status(held=[], cursor=cursor, token="test-only-target")
+        self.agent.pause.side_effect = None
+        self.agent.pause.return_value = status
+        self.agent.lease_status.return_value = status
+        self.version = self.command("pause").result(timeout=2)["controlVersion"]
+        if needs_pointer:
+            self.assertEqual(self.state()["resume"]["availability"], "needsLocalConfirmation")
+            self.assertEqual(
+                self.command("resume").exception(timeout=2).code, "LOCAL_CONFIRMATION_REQUIRED"
+            )
+            self.agent.resume.assert_not_called()
+            plan = self.prepare()
+            self.assertEqual(plan["pointerToRestore"], status["pauseSnapshot"]["pointer"])
+            self.assertEqual(plan["restoreTargetToken"], params["targetToken"])
+            self.runtime.start()
+            response = self.case.success("run.resume", self.confirmed(plan))
+            self.assertEqual(response["state"], "running")
+            self.assertEqual(
+                self.agent.register_resume_confirmation.call_args.kwargs["pointer_to_restore"],
+                plan["pointerToRestore"],
+            )
+        else:
+            self.assertEqual(self.state()["resume"]["availability"], "ready")
+            self.assertEqual(self.command("resume").result(timeout=2)["state"], "running")
+            self.agent.register_resume_confirmation.assert_not_called()
+        self.agent.resume.assert_called_once()
+
+    def test_click_before_positioning_needs_no_pointer_restore(self):
+        self.click_pause(0, needs_pointer=False)
+
+    def test_click_after_positioning_restores_the_confirmed_point(self):
+        self.click_pause(1, needs_pointer=True)
+
+    def test_pause_between_clicks_restores_the_confirmed_point(self):
+        self.click_pause(3, needs_pointer=True)
+
+    def test_completed_click_has_no_pending_pointer_operation(self):
+        self.click_pause(5, needs_pointer=False)
+
     def test_text_wait_cursor_without_held_inputs_resumes_directly(self):
         cursor = self.submit_running(relative=False)
         status = pause_status(held=[], cursor=cursor, token="test-only-target")
@@ -518,6 +580,64 @@ class RunLeaseControlTests(unittest.TestCase):
         self.assertEqual(self.command("resume").result(timeout=2)["state"], "running")
         self.assertEqual(queued[0].exception(timeout=2).code, "REVISION_CONFLICT")
         self.assertEqual(self.state()["state"], "running")
+
+    def check_waiting_segment(self, *, revoke):
+        self.engine.runs._known[self.run_id].detached = False
+        blocked = threading.Event()
+        mark = self.monitor.mark_segment
+        original = self.agent._exchange_frame
+        writes = []
+
+        def observed(*args):
+            blocked.set()
+            self.assertTrue(release.wait(5))
+            mark(*args)
+
+        def exchange(key, request, **options):
+            if request["method"] != "segment.submit":
+                return original(key, request, **options)
+            guarded = options["guarded_write"]
+            guarded.before_write()
+            guarded.submitted = True
+            writes.append(request["method"])
+            return {
+                "protocolVersion": "1.0",
+                "kind": "response",
+                "replyTo": key,
+                "ok": True,
+                "result": effects.receipt("running"),
+            }
+
+        release = threading.Event()
+        with (
+            patch.object(self.monitor, "mark_segment", observed),
+            patch.object(self.agent, "_exchange_frame", exchange),
+            ThreadPoolExecutor(1) as pool,
+        ):
+            pending = pool.submit(self.agent.call, "segment.submit", effects.params())
+            try:
+                self.assertTrue(blocked.wait(5))
+                if revoke:
+                    self.engine.runs.revoke_client("runner")
+                else:
+                    self.engine.client_exited("runner")
+            finally:
+                release.set()
+            error = pending.exception(timeout=3)
+        self.assertEqual(writes, [])
+        self.assertIsInstance(error, DeskWeaveError)
+        self.assertIn(error.code, {"ACCESS_DENIED", "RESOURCE_DENIED"})
+        with self.case.workspace.transaction() as db:
+            self.assertEqual(
+                db.execute("SELECT state FROM effect_intent").fetchone()[0], "not_sent"
+            )
+        self.assertEqual(self.monitor._inputs[self.run_id].segments, {})
+
+    def test_client_exit_while_marking_a_segment_fences_the_write(self):
+        self.check_waiting_segment(revoke=False)
+
+    def test_revocation_while_marking_a_segment_fences_the_write(self):
+        self.check_waiting_segment(revoke=True)
 
     def test_client_exit_fences_delayed_writes_during_pause_validation(self):
         self.engine.runs._known[self.run_id].detached = False

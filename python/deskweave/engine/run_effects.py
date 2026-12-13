@@ -208,9 +208,11 @@ class RunEffects:
             return self._lookup(effect, epoch, exchange, check_connection)
 
         def before_submit():
+            # Acquiring the observer lock can outlast the original input permit.
+            # Recheck after the wait, immediately before writing to the Agent.
+            self.monitor.mark_segment(run_id, params)
             authorize()
             running()
-            self.monitor.mark_segment(run_id, params)
 
         attempt = _Submission(before_submit)
         try:

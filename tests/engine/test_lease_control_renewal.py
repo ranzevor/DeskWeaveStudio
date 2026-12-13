@@ -28,29 +28,43 @@ class LeaseRenewalTests(unittest.TestCase):
         lease.runtime.pump()
         return lease.state()
 
-    def inverted_renewals(self, newer_ms, busy_at):
+    def inverted_renewals(self, newer_ms, busy_at, *, block_status=False):
         lease = self.lease()
         lease.hold(held=[], target=None)
         start = time.monotonic()
         now = start
         sent, reply = threading.Event(), threading.Event()
 
+        def delay():
+            sent.set()
+            self.assertTrue(reply.wait(5))
+
         def renew(params):
             result = lease.agent._renew(params)
             if not sent.is_set():
-                sent.set()
-                self.assertTrue(reply.wait(5))
+                if not block_status:
+                    delay()
                 return result
             return {**result, "expiresInMs": newer_ms}
 
+        def status(*_args, **_kwargs):
+            if not sent.is_set():
+                delay()
+            return lease.agent.lease_status.return_value
+
         lease.agent.renew.side_effect = renew
+        if block_status:
+            lease.agent.lease_status.side_effect = status
+        lease.controls.plans.clock = lambda: 1_800_000_000.0 + (now - start)
         clock = SimpleNamespace(monotonic=lambda: now)
         with (
             patch("deskweave.engine.lease_control.time", clock),
             patch("deskweave.engine.run_resume.time", clock),
         ):
             with ThreadPoolExecutor(max_workers=1) as workers:
-                preparation = workers.submit(lease.prepare)
+                preparation = workers.submit(
+                    lease.case.success, "run.resume.prepare", lease.args(), request_id="prepare"
+                )
                 try:
                     self.assertTrue(sent.wait(3))
                     now = start + 1
@@ -71,6 +85,9 @@ class LeaseRenewalTests(unittest.TestCase):
             self.assertLessEqual(deadline, start + 1 + newer_ms / 1000)
             lease.agent.renew.side_effect = DeskWeaveError("DESKTOP_BUSY", "temporary busy")
             now = start + busy_at
+            if block_status:
+                status = lease.case.success("request.status", {"requestId": "prepare"})
+                self.assertEqual(status["result"], {"planId": plan["planId"], "state": "expired"})
             return self.heartbeat(lease)
 
     def test_older_preparation_reply_cannot_shorten_the_heartbeat_extension(self):
@@ -81,6 +98,10 @@ class LeaseRenewalTests(unittest.TestCase):
     def test_older_reply_cannot_extend_a_newer_target_limited_deadline(self):
         # The Agent can shorten a grant to the target's remaining authorization (t=1.25).
         snap = self.inverted_renewals(250, 1.4)
+        self.assertEqual(snap["state"], "stopping")
+
+    def test_heartbeat_can_shorten_a_plan_while_its_status_reply_is_pending(self):
+        snap = self.inverted_renewals(250, 1.4, block_status=True)
         self.assertEqual(snap["state"], "stopping")
 
     def resume(self, lease, params, key):
@@ -102,6 +123,150 @@ class LeaseRenewalTests(unittest.TestCase):
         )
         self.assertTrue(lease.runtime.tick())
         return pending
+
+    def confirmed_lease(self):
+        lease = self.lease()
+        lease.hold()
+        now = [time.monotonic()]
+        clock = SimpleNamespace(monotonic=lambda: now[0])
+        self.enterContext(patch("deskweave.engine.lease_control.time", clock))
+        self.enterContext(patch("deskweave.engine.run_resume.time", clock))
+        lease.controls.plans.clock = lambda: 1_800_000_000.0
+        plan = lease.case.success("run.resume.prepare", lease.args(), request_id="prepare")
+        return lease, now, plan
+
+    def shorten_then_extend(self, lease, now):
+        start = now[0]
+        now[0] = start + 1
+        lease.agent.renew.side_effect = lambda params: {
+            **lease.agent._renew(params),
+            "expiresInMs": 250,
+        }
+        lease.controls.heartbeat()
+        entry = lease.monitor._inputs[lease.run_id]
+        self.assertEqual(entry.expires, start + 1.25)
+        now[0] = start + 1.1
+        lease.agent.renew.side_effect = lease.agent._renew
+        lease.controls.heartbeat()
+        self.assertEqual(entry.expires, now[0] + 2)
+        now[0] = start + 1.4
+
+    def test_a_second_heartbeat_while_status_is_pending_cannot_hide_the_shorter_limit(self):
+        lease, now, _ = self.confirmed_lease()
+
+        def delayed_status(*_args, **_kwargs):
+            lease.agent.lease_status.side_effect = None
+            self.shorten_then_extend(lease, now)
+            return lease.agent.lease_status.return_value
+
+        lease.agent.lease_status.side_effect = delayed_status
+        lease.denied("run.resume.prepare", lease.args(), "RESUME_PLAN_EXPIRED")
+        self.assertEqual(lease.state()["state"], "paused")
+        self.assertTrue(lease.prepare()["requiresConfirmation"])
+
+    def test_late_shorter_verification_limits_the_grant_but_not_the_shared_lease(self):
+        lease, now, plan = self.confirmed_lease()
+        start = now[0]
+
+        def delayed_renewal(params):
+            lease.agent.renew.side_effect = lease.agent._renew
+            now[0] += 0.1
+            lease.controls.heartbeat()
+            return {**lease.agent._renew(params), "expiresInMs": 250}
+
+        lease.agent.renew.side_effect = delayed_renewal
+        lease.confirmed(plan)
+        grant = lease.agent.register_resume_confirmation.call_args.kwargs
+        self.assertLessEqual(grant["ttl_ms"], 150)
+        self.assertEqual(lease.monitor._inputs[lease.run_id].expires, now[0] + 2)
+        now[0] = start + 0.3
+        status = lease.case.success("request.status", {"requestId": "prepare"})
+        self.assertEqual(status["result"], {"planId": plan["planId"], "state": "expired"})
+
+    def test_stop_uses_the_shorter_limit_before_any_caller_checks_the_plan(self):
+        lease, now, plan = self.confirmed_lease()
+        self.shorten_then_extend(lease, now)
+        with patch(
+            "deskweave.adapters.run_pauses.time", SimpleNamespace(time=lease.controls.plans.clock)
+        ):
+            self.assertEqual(lease.command("stop").result(timeout=2)["state"], "stopping")
+        status = lease.case.success("request.status", {"requestId": "prepare"})
+        self.assertEqual(status["result"], {"planId": plan["planId"], "state": "expired"})
+        lease.agent.resume.assert_not_called()
+
+    def test_stop_keeps_the_shorter_limit_during_a_pending_session_cleanup(self):
+        lease, now, plan = self.confirmed_lease()
+        self.shorten_then_extend(lease, now)
+        self.enterContext(
+            patch(
+                "deskweave.adapters.run_pauses.time",
+                SimpleNamespace(time=lease.controls.plans.clock),
+            )
+        )
+        session = lease.case.editor.id
+        with (
+            patch(
+                "deskweave.adapters.run_pauses.invalidate",
+                side_effect=DeskWeaveError("STORAGE_ERROR", "模拟会话清理写入失败。"),
+            ),
+            self.assertRaises(DeskWeaveError),
+        ):
+            lease.engine.close_session(session)
+        lease.case.editor = lease.engine.open_session("other", {"run.control", "run.read"})
+        self.assertEqual(lease.command("stop").result(timeout=2)["state"], "stopping")
+        lease.engine.close_session(session)
+        with lease.case.workspace.transaction() as db:
+            row = db.execute(
+                "SELECT state FROM resume_plan WHERE id=?", (plan["planId"],)
+            ).fetchone()
+        self.assertEqual(row[0], "expired")
+        lease.agent.resume.assert_not_called()
+
+    def test_extension_cannot_restore_an_old_plan_or_its_confirmation(self):
+        lease, now, plan = self.confirmed_lease()
+        params = lease.confirmed(plan)
+        self.shorten_then_extend(lease, now)
+        status = lease.case.success("request.status", {"requestId": "prepare"})
+        self.assertEqual(status["result"], {"planId": plan["planId"], "state": "expired"})
+        error = self.resume(lease, params, "expired").exception(timeout=2)
+        self.assertEqual(error.code, "RESUME_PLAN_EXPIRED")
+        lease.agent.resume.assert_not_called()
+        fresh = lease.confirmed(lease.prepare())
+        self.assertEqual(self.resume(lease, fresh, "fresh").result(timeout=2)["state"], "running")
+        lease.agent.resume.assert_called_once()
+
+    def test_shortened_deadline_during_host_review_prevents_confirmation(self):
+        lease, now, plan = self.confirmed_lease()
+
+        def review(_visible):
+            self.shorten_then_extend(lease, now)
+            return True
+
+        with self.assertRaises(DeskWeaveError) as rejected:
+            lease.engine.confirm_run_resume(lease.case.editor, plan, review)
+        self.assertEqual(rejected.exception.code, "RESUME_PLAN_EXPIRED")
+        lease.agent.register_resume_confirmation.assert_not_called()
+
+    def test_expiry_before_frame_write_keeps_consumption_but_never_dispatches(self):
+        lease, now, plan = self.confirmed_lease()
+        params = lease.confirmed(plan)
+        exchange = lease.agent._exchange_frame
+
+        def before_write(key, outgoing, **options):
+            if outgoing["method"] == "lease.resume":
+                self.shorten_then_extend(lease, now)
+            return exchange(key, outgoing, **options)
+
+        with patch.object(lease.agent, "_exchange_frame", before_write):
+            error = self.resume(lease, params, "expired").exception(timeout=2)
+        self.assertEqual(error.code, "RESUME_PLAN_EXPIRED")
+        lease.agent.resume.assert_not_called()
+        status = lease.case.success("request.status", {"requestId": "prepare"})
+        self.assertEqual(status["result"], {"planId": plan["planId"], "state": "consumed"})
+        lease.denied(
+            "run.resume.prepare", lease.args(), "RESUME_PLAN_CONSUMED", request_id="prepare"
+        )
+        self.assertEqual(lease.state()["state"], "paused")
 
     def refuse_restore(self, lease, *, second_plan=False):
         lease.hold(held=[{"kind": "key", "key": key} for key in ("ControlLeft", "ShiftLeft")])

@@ -928,8 +928,7 @@ class RunEmergency:
             entry.segments[params["segmentId"]] = (
                 params["payloadHash"],
                 params["targetToken"],
-                params["operation"]["action"]
-                in {"pointer.delta", "pointer.drag", "input.trajectory"},
+                params["operation"]["action"],
             )
 
     def finish_segment(self, effect):

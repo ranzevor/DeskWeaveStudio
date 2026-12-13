@@ -27,6 +27,22 @@ def utc_time(timestamp: float | None = None) -> str:
     return value.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def register_workspace_sql(connection):
+    connection.create_function(
+        "fold",
+        1,
+        lambda value: unicodedata.normalize("NFC", value).casefold(),
+        deterministic=True,
+    )
+    connection.create_collation(
+        "UTF16",
+        lambda left, right: (
+            (left.encode("utf-16-be") > right.encode("utf-16-be"))
+            - (left.encode("utf-16-be") < right.encode("utf-16-be"))
+        ),
+    )
+
+
 class Workspace:
     def __init__(
         self,
@@ -41,6 +57,9 @@ class Workspace:
             raise ValueError("工作空间身份无效。")
         self.path = path.resolve()
         self._mutex = threading.RLock()
+        self._backup_lock = threading.Lock()
+        self._ownership_lock = threading.Lock()
+        self._backup_pins = 0
         self._closed = False
         self._deadline: float | None = None
         self._clock = time.monotonic
@@ -77,7 +96,7 @@ class Workspace:
             if lock_path.is_symlink() or descriptor.is_symlink():
                 raise DeskWeaveError("RESOURCE_DENIED", "工作空间元数据不能使用符号链接。")
             self._lock_file = (
-                _directory.open(".engine.lock", write=True, create=True)
+                _directory.take_file(".engine.lock", write=True, create=True)
                 if _directory is not None
                 else lock_path.open("a+b")
             )
@@ -172,6 +191,7 @@ class Workspace:
                         check_same_thread=False,
                     )
                 check_directory()
+            self._database_stat = (self.path / "data/workspace.db").stat()
             connection = self._connection
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys=ON")
@@ -179,27 +199,16 @@ class Workspace:
             if not 0 <= version <= _STORAGE_VERSION:
                 raise DeskWeaveError("SCHEMA_UNSUPPORTED", "工作空间数据库版本不受支持。")
             connection.execute("PRAGMA synchronous=FULL")
-            self._initialize_storage()
+            self._initialize_storage(self.transaction())
         except BaseException:
             self.close()
             raise
 
-    def _initialize_storage(self) -> None:
-        with self.transaction() as connection:
+    @staticmethod
+    def _initialize_storage(transaction) -> None:
+        with transaction as connection:
             check_input_schema(connection)
-            connection.create_function(
-                "fold",
-                1,
-                lambda value: unicodedata.normalize("NFC", value).casefold(),
-                deterministic=True,
-            )
-            connection.create_collation(
-                "UTF16",
-                lambda left, right: (
-                    (left.encode("utf-16-be") > right.encode("utf-16-be"))
-                    - (left.encode("utf-16-be") < right.encode("utf-16-be"))
-                ),
-            )
+            register_workspace_sql(connection)
             statements = [
                 "CREATE TABLE IF NOT EXISTS workflow (id TEXT PRIMARY KEY, name"
                 " TEXT NOT NULL, head_revision TEXT NOT NULL, updated_at TEXT "
@@ -529,6 +538,12 @@ class Workspace:
             self._set_lock_wait(connection)
 
     @contextmanager
+    def serialized(self):
+        """Order a local state transition with request admission, without a SQL transaction."""
+        with self._mutex:
+            yield
+
+    @contextmanager
     def _bounded_lock(self, acquire):
         acquire(self._mutex)
         try:
@@ -768,14 +783,56 @@ class Workspace:
             "definitionHash": row["definition_hash"],
         }
 
+    @contextmanager
+    def _backup_gate(self, checkpoint, *, register=False):
+        # Never wait for publication while holding the writer mutex. Cancellation
+        # callbacks can themselves need the workspace and run outside both locks.
+        end = time.monotonic() + 2
+        while True:
+            checkpoint()
+            if self._backup_lock.acquire(blocking=False):
+                if not register or self._mutex.acquire(blocking=False):
+                    break
+                self._backup_lock.release()
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                raise DeskWeaveError("WORKSPACE_BUSY", "工作空间正在写入或提交备份。")
+            time.sleep(min(0.01, remaining))
+        try:
+            if self._closed or self._connection is None:
+                raise DeskWeaveError("WORKSPACE_CLOSED", "工作空间已关闭。")
+            yield
+        finally:
+            if register:
+                self._mutex.release()
+            self._backup_lock.release()
+
+    @contextmanager
+    def _pin_backup(self, checkpoint):
+        # Retain engine ownership and immutable objects across the snapshot. Pin
+        # release never waits for another backup's publication or a writer.
+        with self._backup_gate(checkpoint, register=True):
+            if self._connection.in_transaction or self._progress is not None:
+                raise DeskWeaveError("RESOURCE_DENIED", "不能在工作空间事务内备份。")
+            with self._ownership_lock:
+                self._backup_pins += 1
+        try:
+            checkpoint()
+            yield
+        finally:
+            with self._ownership_lock:
+                self._backup_pins -= 1
+                if not self._backup_pins and self._closed:
+                    self._lock_file.close()
+
     def close(self) -> None:
-        with self._mutex:
+        with self._mutex, self._backup_lock, self._ownership_lock:
             if self._closed:
                 return
             self._closed = True
             if self._connection is not None:
                 self._connection.close()
-            if self._lock_file is not None:
+            if self._lock_file is not None and not self._backup_pins:
                 self._lock_file.close()
 
     def __enter__(self):

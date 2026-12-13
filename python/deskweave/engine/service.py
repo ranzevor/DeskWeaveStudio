@@ -23,7 +23,13 @@ from deskweave.adapters.content import MAX_CONTENT, Content, ContentStore
 from deskweave.adapters.dependencies import Dependencies
 from deskweave.adapters.execution import ExecutionStore
 from deskweave.adapters.receipts import find_receipt, replay_receipt, write_receipt
-from deskweave.adapters.run_commands import RunCommand
+from deskweave.adapters.run_commands import (
+    CONTROL_METHODS,
+    PLAN_METHODS,
+    RunCommand,
+    read_control_result,
+    read_plan_result,
+)
 from deskweave.adapters.workspace import Workspace, utc_time
 from deskweave.contracts import method_schema, schema_contents, validate
 from deskweave.domain.platform import current_platform_tag
@@ -632,6 +638,7 @@ class Engine:
                 with (
                     self._mutex,
                     self.workspace.budget(deadline, self.monotonic, authorize=current),
+                    plans.report_expiry(budget),
                 ):
                     response = plans.prepare(
                         proposed,
@@ -1334,16 +1341,29 @@ class Engine:
             else:
                 raise DeskWeaveError("ACCESS_DENIED", "当前客户端没有此请求的访问权限。")
         state = "finished" if row else "notReceived"
-        result = loads(row["result"], checkpoint=self.workspace.check_deadline) if row else None
-        if row and row["method"] in {"run.pause", "run.resume"} and "pendingControl" in result:
-            state, result = "uncertain", None
-        elif row and row["method"] in {"run.resume.prepare", "run.resume.discard"}:
+        if row and row["method"] in CONTROL_METHODS:
+            with self.workspace.transaction() as db:
+                result = read_control_result(db, row, self.workspace.check_deadline)
+            if "pendingControl" in result:
+                state, result = "uncertain", None
+        elif row and row["method"] in PLAN_METHODS:
             if not session.local:
                 raise DeskWeaveError("ACCESS_DENIED", "当前连接不能读取本地计划回执。")
+            owner = digest(session.id)
             with self.workspace.transaction() as db:
-                result = self.runs.control.plans.recover(
-                    db, digest(session.id), row["subject_id"], result, status=True
+                receipt = read_plan_result(
+                    db,
+                    row["method"],
+                    row["subject_id"],
+                    row["result"],
+                    self.workspace.check_deadline,
+                    owner=owner,
                 )
+                result = self.runs.control.plans.recover(
+                    db, owner, row["subject_id"], receipt, status=True
+                )
+        else:
+            result = loads(row["result"], checkpoint=self.workspace.check_deadline) if row else None
         return {
             "requestId": params["requestId"],
             "state": state,

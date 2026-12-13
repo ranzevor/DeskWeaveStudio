@@ -117,7 +117,7 @@ keyboard.down、keyboard.up 和 pointer.button 的显式按下/释放可跨同�
 
 `run.snapshot.resume` 提供公开摘要：非暂停、可直接继续、需要本地确认或不可继续。没有持有输入和指针恢复时，现有 `run.resume {runId, expectedControlVersion}` 可由已授权的本地、CLI 或 MCP 调用；Engine 仍须向同一 Agent 核对实时检查点、目标、焦点、权限、拓扑和物理输入冲突，不能绕过核对。
 
-需要恢复按键、按钮，或相对位移需要回到暂停坐标时，外部继续返回 `LOCAL_CONFIRMATION_REQUIRED` 和该运行的本地继续入口。本地调用 `run.resume.prepare` 生成计划，展示需要重新按下的输入、将恢复的指针位置、目标和过期时间。计划最多有效 60 秒，且不超过暂停、目标或租约剩余时限。可信 Host 的确认交互产生不透明的一次性 `confirmationGrant`，绑定 run、pause、epoch、generation、目标与拓扑摘要、检查点、按住集合、指针目的地和 planHash；确认能力同时绑定已认证 Host 连接；服务端按真实来源核对，不能由参数声明调用方。WebView、CLI 或 MCP 不能自行构造；即使外部请求携带同格式确认值，仍返回 LOCAL_CONFIRMATION_REQUIRED，须由本地 Host 完成该计划。
+需要恢复按键、按钮或指针位置时，外部继续返回 `LOCAL_CONFIRMATION_REQUIRED` 和该运行的本地继续入口。本地调用 `run.resume.prepare` 生成计划，展示需要重新按下的输入、将恢复的指针位置、目标和过期时间。相对移动尚未结束，或 `pointer.click` 已定位但仍有后续按下事件时，继续前须恢复暂停坐标。计划最多有效 60 秒，且不超过暂停、目标或租约剩余时限。可信 Host 的确认交互产生不透明的一次性 `confirmationGrant`，绑定 run、pause、epoch、generation、目标与拓扑摘要、检查点、按住集合、指针目的地和 planHash；确认能力同时绑定已认证 Host 连接；服务端按真实来源核对，不能由参数声明调用方。WebView、CLI 或 MCP 不能自行构造；即使外部请求携带同格式确认值，仍返回 LOCAL_CONFIRMATION_REQUIRED，须由本地 Host 完成该计划。
 
 planHash 对 runId、controlVersion、pauseId、agentEpoch、generation、checkpointHash、heldInputs、pointerToRestore、restoreTargetToken、expiresAt 的 RFC 8785 UTF-8 编码计算 SHA-256；checkpointHash 来自 Agent 的实时检查点。无需显式本地计划的直接继续由 Engine 生成同样的内部计划摘要，不生成本地确认能力。
 

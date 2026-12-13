@@ -1893,10 +1893,13 @@ class AgentProcess(Resource):
         if remote_error is not None:
             if command_attempt is not None:
                 command_attempt.refusal = remote_error.code
-                command_attempt.not_admitted = (
-                    remote_error.details is not None
-                    and remote_error.details.get("segmentAdmitted") is False
-                )
+                if method in {"lease.pause", "lease.resume"}:
+                    command_attempt.refusal_retry = remote_error.retry
+                else:
+                    command_attempt.not_admitted = (
+                        remote_error.details is not None
+                        and remote_error.details.get("segmentAdmitted") is False
+                    )
             if lease_attempt is not None:
                 lease_attempt.may_be_granted = False
             raise remote_error

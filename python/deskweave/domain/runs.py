@@ -1,11 +1,28 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from deskweave.contracts import validate
 from deskweave.errors import DeskWeaveError
 from deskweave.json import loads
+
+
+def run_permissions(actions: Iterable[str], *, has_assets: bool) -> set[str]:
+    required = {"run.execute", "workflow.read"}
+    if has_assets:
+        required.add("asset.read")
+    for action in actions:
+        if action.startswith(("pointer.", "keyboard.")) or action == "input.trajectory":
+            required.add("desktop.input")
+        elif action == "screen.capture":
+            required.add("capture.read")
+        elif action == "vision.match":
+            required.update(("capture.read", "vision.local"))
+        elif action == "vision.observe":
+            required.update(("capture.read", "vision.remote"))
+    return required
 
 
 @dataclass(frozen=True, slots=True)
