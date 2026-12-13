@@ -446,6 +446,7 @@ class RunTests(EngineCase):
         self.engine.close()
         with closing(sqlite3.connect(self.directory / "data/workspace.db")) as connection:
             for name in [
+                "run_input_lease",
                 "run_frame_version",
                 "run_catalog_version",
                 "run_metrics",
@@ -494,7 +495,7 @@ class RunTests(EngineCase):
                 ).fetchone()
             )
             self.assertEqual(after, before)
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 7)
         self.assertEqual(
             self.success("request.status", {"requestId": before[1]})["result"],
             json.loads(before[5]),
@@ -573,6 +574,7 @@ class RunTests(EngineCase):
         self.engine.close()
         with closing(sqlite3.connect(self.directory / "data/workspace.db")) as connection:
             for name in (
+                "run_input_lease",
                 "run_frame_version",
                 "run_catalog_version",
                 "run_metrics",
@@ -594,7 +596,7 @@ class RunTests(EngineCase):
         self.assertEqual(self.runs.store.read(accepted["runId"])["state"], "interrupted")
         self.assertEqual(self.runs.accept(self.access, "accepted-v4", params), accepted)
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 7)
             self.assertEqual(
                 connection.execute("SELECT COUNT(*) FROM execution_run").fetchone()[0], 0
             )

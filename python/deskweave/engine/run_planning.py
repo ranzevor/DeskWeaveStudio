@@ -301,6 +301,7 @@ class RunService:
         *,
         on_accept=None,
         plan_provider=None,
+        check_input=None,
     ):
         if type(request_id) is not str or not 1 <= len(request_id) <= 128:
             _invalid("请求身份长度应为 1～128。", "requestId")
@@ -327,10 +328,16 @@ class RunService:
                 plan = RunPlan(source.content, payload_hash)
             else:
                 plan = self._prepare(access, params)
+
+            def authorize(snapshot):
+                access.check_snapshot(snapshot)
+                if check_input is not None and "desktop.input" in snapshot["requiredPermissions"]:
+                    check_input()
+
             return self.store.create(
                 plan,
                 request_id,
-                authorize=access.check_snapshot,
+                authorize=authorize,
                 max_unfinished=self.max_unfinished,
                 on_accept=on_accept,
             )

@@ -5,6 +5,7 @@ import threading
 import time
 from collections import defaultdict, deque
 from concurrent.futures import Future
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 
 from deskweave.adapters.execution import Change, ExecutionStore
@@ -32,6 +33,11 @@ class PauseExpired(Exception):
     pass
 
 
+class EmergencyPreempted(DeskWeaveError):
+    def __init__(self):
+        super().__init__("REVISION_CONFLICT", "正在核对运行的输入租约或清理状态。")
+
+
 class Runtime:
     def __init__(
         self,
@@ -45,10 +51,17 @@ class Runtime:
         control_handler=None,
         on_publish=None,
         signal_handler=None,
+        emergency_handler=None,
+        terminal_guard=None,
+        terminal_cleanup=lambda run: None,
+        draining=None,
     ):
         self.workspace, self.clock, self.max_runs = workspace, clock, max_runs
         self.ports = ports
         self.signal_handler = signal_handler
+        self.emergency_handler = emergency_handler
+        self.terminal_guard = terminal_guard
+        self.terminal_cleanup = terminal_cleanup
         self.before_tick, self.control_handler, self.on_publish = (
             before_tick,
             control_handler,
@@ -63,7 +76,12 @@ class Runtime:
         self._waiters, self._waiting_on = defaultdict(set), {}
         self._commands, self._faults = [], {}
         self._signals = {}
+        self._emergencies = {}
+        self._emergency_queue = {}
+        self._cleanup_goals = {}
+        self._lease_holds = set()
         self._closing = False
+        self._draining = draining or threading.Event()
         self._thread = None
         self.kernel = Kernel(self.store, self._checkpoint, ports)
         self._executing = None
@@ -74,7 +92,7 @@ class Runtime:
 
     def start(self):
         with self._condition:
-            if self._closing:
+            if self._closing or self._draining.is_set():
                 raise DeskWeaveError("WORKSPACE_CLOSED", "执行器已关闭。")
             if self._thread is None:
                 thread = threading.Thread(target=self._serve, name="deskweave-runtime", daemon=True)
@@ -85,11 +103,203 @@ class Runtime:
         with self._condition:
             self._condition.notify()
 
+    def hold_for_lease(self, run_id, held):
+        with self._condition:
+            if held:
+                if self._closing or run_id in self._emergencies or run_id in self._lease_holds:
+                    return
+                if len(self._lease_holds) >= 64:
+                    raise DeskWeaveError("LIMIT_EXCEEDED", "等待租约核验的运行数量超过限制。")
+                self._lease_holds.add(run_id)
+            else:
+                self._lease_holds.discard(run_id)
+            self._condition.notify()
+
+    def held_for_lease(self, run_id):
+        with self._condition:
+            return run_id in self._lease_holds
+
+    @contextmanager
+    def terminal_transition(self, run_id, state):
+        if self.terminal_guard is None or self._closing or state not in TERMINAL:
+            yield False
+            return
+        self._check_ordinary(run_id)
+        with self.terminal_guard(run_id, state) as wait:
+            yield wait
+            if wait:
+                # 先提交 stopping 和本步产出，再允许观察者确认原终态。
+                with self._condition:
+                    if run_id not in self._emergencies:
+                        self._lease_holds.discard(run_id)
+                        self._signals.pop(run_id, None)
+                        self._cleanup_goals[run_id] = state
+                        self._emergencies[run_id] = "stopping", "pending"
+
+    def finish_cleanup(self, run_id, state, cleanup):
+        if state not in {"succeeded", "failed", "cancelled"} or cleanup not in {
+            "succeeded",
+            "notRequired",
+        }:
+            raise ValueError("正常结束的运行需要确认输入清理结果。")
+        with self._condition:
+            if (
+                self._closing
+                or self._cleanup_goals.get(run_id) != state
+                or self._emergencies.get(run_id) != ("stopping", "pending")
+            ):
+                return
+            self._emergencies[run_id] = state, cleanup
+            self._emergency_queue[run_id] = 0.0
+            self._condition.notify()
+
+    def emergency(self, run_id, state, cleanup):
+        if (state, cleanup) not in {
+            ("stopping", "pending"),
+            ("cancelled", "succeeded"),
+            ("cancelled", "notRequired"),
+            ("failed", "failed"),
+            ("interrupted", "pending"),
+        }:
+            raise ValueError("急停状态与清理结果不匹配。")
+        with self._condition:
+            if self._closing:
+                return
+            self._lease_holds.discard(run_id)
+            ordinary = self._cleanup_goals.pop(run_id, None)
+            prior = self._emergencies.get(run_id)
+            if prior == (state, cleanup) or (ordinary is None and prior and prior[0] in TERMINAL):
+                return
+            if prior is None and len(self._emergencies) >= 64:
+                raise DeskWeaveError("LIMIT_EXCEEDED", "运行急停信号数量超过限制。")
+            self._signals.pop(run_id, None)
+            self._emergencies[run_id] = state, cleanup
+            self._emergency_queue[run_id] = 0.0
+            self._condition.notify()
+
+    def emergency_for(self, run_id):
+        with self._condition:
+            return self._emergencies.get(run_id)
+
+    def forget_emergency(self, run_id):
+        with self._condition:
+            self._emergencies.pop(run_id, None)
+            self._emergency_queue.pop(run_id, None)
+            self._cleanup_goals.pop(run_id, None)
+            self._lease_holds.discard(run_id)
+
+    def _check_ordinary(self, run_id):
+        with self._condition:
+            if run_id in self._emergencies or run_id in self._lease_holds:
+                raise EmergencyPreempted()
+
+    def check_cleanup(self, run_id, state, cleanup, *, ordinary=None):
+        with self._condition:
+            if state not in TERMINAL:
+                return
+            current = self._emergencies.get(run_id)
+            if (
+                self._closing
+                and (state, cleanup) == ("interrupted", "pending")
+                and current in {None, ("stopping", "pending")}
+            ):
+                return
+            if current != (state, cleanup) or (
+                ordinary is not None and ordinary != (run_id in self._cleanup_goals)
+            ):
+                raise EmergencyPreempted()
+
+    def _commit(self, before, change, now, *, checkpoint=None, **options):
+        def check():
+            if checkpoint is not None:
+                checkpoint()
+            self._check_ordinary(before.id)
+
+        try:
+            with self.terminal_transition(before.id, change.run.state) as wait:
+                if wait:
+                    change.run.state = "stopping"
+                    change.cleanup = "pending"
+                    if change.run.paused_at is None:
+                        change.run.paused_at = now
+                elif change.run.state in TERMINAL and change.cleanup is None:
+                    change.cleanup = self.terminal_cleanup(before.id)
+                self.store.commit(before, change, now, checkpoint=check, **options)
+        except EmergencyPreempted:
+            if self._executing_frame is not None:
+                self._enqueue(before.id, self._executing_frame.id)
+            raise
+
+    def _stop_for_emergency(self, run, state, cleanup):
+        now = self.clock()
+        with self._condition:
+            ordinary = self._cleanup_goals.get(run.id) == state
+
+        def check():
+            self.check_cleanup(run.id, state, cleanup, ordinary=ordinary)
+
+        check()
+        if state == "stopping":
+            if run.state == state:
+                return
+            change = Change(
+                replace(
+                    run,
+                    state=state,
+                    paused_at=run.paused_at if run.paused_at is not None else now,
+                    control_version=run.control_version + 1,
+                )
+            )
+        else:
+            if ordinary:
+                error = run.error
+            elif state == "failed":
+                error = fault("INPUT_RELEASE_FAILED", "急停输入释放失败。")
+            elif state == "interrupted":
+                error = fault("INTERRUPTED", "急停输入清理结果未确认。")
+            else:
+                error = fault("CANCELLED", "运行已急停。")
+            if run.state == "stopping" and not run.frames:
+                # 根调用和输出已提交，清理结果只改变运行状态。
+                change = Change(
+                    replace(run, state=state, error=error, control_version=run.control_version + 1)
+                )
+            else:
+                if ordinary or state == "succeeded":
+                    raise DeskWeaveError("REVISION_CONFLICT", "运行仍有未结束的调用。")
+                # interrupted 仅用于运行，仍在执行的调用按取消收拢。
+                frame_state = "cancelled" if state == "interrupted" else state
+                change = self.kernel.terminate(run, frame_state, error)
+                change.run.state = state
+        change.system = True
+        change.cleanup = cleanup
+        self.store.commit(run, change, now, checkpoint=check)
+        self._active[run.id] = change.run
+        self._faults.pop(run.id, None)
+        self._publish(change, all_frames=True)
+
+    def _apply_emergency(self, run_id, outcome):
+        self._attempted = run_id
+        run = self._active.get(run_id)
+        if run is not None:
+            self._stop_for_emergency(run, *outcome)
+            handled = True
+        else:
+            handled = self.emergency_handler is not None and self.emergency_handler(
+                run_id, *outcome
+            )
+        with self._condition:
+            if not handled or outcome[0] in TERMINAL:
+                self.forget_emergency(run_id)
+            elif self._emergencies.get(run_id) == outcome:
+                # 保留 stopping，直到同一运行的清理终态到达。
+                self._emergency_queue.pop(run_id, None)
+
     def signal(self, run_id, command):
         if command not in {"pause", "stop"}:
             raise ValueError("运行生命周期信号无效。")
         with self._condition:
-            if self._closing:
+            if self._closing or run_id in self._emergencies:
                 return
             if run_id not in self._signals and len(self._signals) >= 64:
                 raise DeskWeaveError("LIMIT_EXCEEDED", "运行生命周期信号数量超过限制。")
@@ -115,7 +325,7 @@ class Runtime:
                 ),
                 system=True,
             )
-            self.store.commit(run, change, self.clock())
+            self._commit(run, change, self.clock())
             self._active[run_id] = change.run
             self._publish(change, all_frames=True)
         with self._condition:
@@ -141,6 +351,9 @@ class Runtime:
         with self._condition:
             if (
                 self._closing
+                or self._draining.is_set()
+                or run.id in self._emergencies
+                or run.id in self._lease_holds
                 or run.id in self._signals
                 or any(
                     item[0] == run.id and item[1] in {"pause", "stop"} for item in self._commands
@@ -150,13 +363,14 @@ class Runtime:
 
     def attach(self, run_id, access):
         with self._step_lock:
-            if self._closing:
+            if self._closing or self._draining.is_set():
                 raise DeskWeaveError("WORKSPACE_CLOSED", "执行器已关闭。")
             if run_id in self._active:
                 access.check_snapshot(self._active[run_id].plan)
                 return self.store.snapshot(run_id)
             if len(self._active) >= self.max_runs:
                 raise DeskWeaveError("LIMIT_EXCEEDED", "执行器活动运行数量超过限制。")
+            self._check_ordinary(run_id)
             stored = self.runs.read(run_id)
             plan = stored["snapshot"]
             access.check_snapshot(plan)
@@ -171,7 +385,12 @@ class Runtime:
             ):
                 raise DeskWeaveError("LIMIT_EXCEEDED", "运行定义总大小超过 64MiB。")
             programs, bindings = {}, {}
-            with self.workspace.budget(None, authorize=access.revalidate):
+
+            def authorize():
+                access.revalidate()
+                self._check_ordinary(run_id)
+
+            with self.workspace.budget(None, authorize=authorize):
                 for reference in plan["workflows"]:
                     key = reference["workflowId"], reference["revision"]
                     record = self.workspace.read(*key)
@@ -242,7 +461,7 @@ class Runtime:
                 for name, value in values.data.items():
                     change.value("" if scope == "shared" else root.id, scope, name, value)
             change.ready.add(root.id)
-            self.store.commit(before, change, now, initial=True)
+            self._commit(before, change, now, initial=True)
             self._active[run_id] = change.run
             self._publish(change)
             return self.store.snapshot(run_id)
@@ -252,7 +471,7 @@ class Runtime:
             raise DeskWeaveError("INVALID_ARGUMENT", "运行控制操作无效。")
         future = Future()
         with self._condition:
-            if self._closing:
+            if self._closing or self._draining.is_set():
                 future.set_exception(DeskWeaveError("WORKSPACE_CLOSED", "执行器已关闭。"))
             elif len(self._commands) >= 64:
                 future.set_exception(DeskWeaveError("LIMIT_EXCEEDED", "控制请求数量超过限制。"))
@@ -279,6 +498,7 @@ class Runtime:
                 if replay is not None:
                     future.set_result(replay)
                     return
+            self._check_ordinary(run_id)
             run = self._active.get(run_id)
             if run is None and self.control_handler is not None:
                 future.set_result(self.control_handler(run_id, command, expected, access, receipt))
@@ -296,9 +516,15 @@ class Runtime:
                 change = self.kernel.terminate(run, "cancelled")
             elif command == "pause":
                 if run.state == "paused":
-                    with self.workspace.transaction(
-                        authorize=receipt.check if receipt is not None else access.revalidate
-                    ) as connection:
+
+                    def authorize():
+                        if receipt is not None:
+                            receipt.check()
+                        else:
+                            access.revalidate()
+                        self._check_ordinary(run_id)
+
+                    with self.workspace.transaction(authorize=authorize) as connection:
                         state = self.store.snapshot(run_id)
                         if receipt is not None:
                             receipt.write(connection, receipt.result(state))
@@ -328,7 +554,7 @@ class Runtime:
                 if command != "stop":
                     self._check_pause_retention(run)
 
-            self.store.commit(run, change, self.clock(), checkpoint=checkpoint, receipt=receipt)
+            self._commit(run, change, self.clock(), checkpoint=checkpoint, receipt=receipt)
             self._active[run_id] = change.run
             self._publish(change, all_frames=True)
             future.set_result(self.store.snapshot(run_id))
@@ -367,7 +593,7 @@ class Runtime:
         key = run.id, frame.id
         self._timers.pop(key, None)
         self._unlink_wait(key)
-        if run.state == "paused":
+        if run.state in {"paused", "stopping"}:
             return
         if frame.state == "ready":
             self._enqueue(*key)
@@ -402,6 +628,7 @@ class Runtime:
                 self._enqueue(*waiter)
         if run.state in TERMINAL:
             self._active.pop(run.id, None)
+            self.forget_emergency(run.id)
             self._faults.pop(run.id, None)
             self._timers.pop((run.id, ""), None)
         else:
@@ -416,7 +643,7 @@ class Runtime:
             )
             for frame in frames:
                 self._schedule_frame(run, frame)
-            if run.state != "paused":
+            if run.state not in {"paused", "stopping"}:
                 for identity in change.ready:
                     if identity in run.frames:
                         self._enqueue(run.id, identity)
@@ -430,17 +657,36 @@ class Runtime:
     def _system_stop(self, run, now, state, error):
         change = self.kernel.terminate(run, state, error)
         change.system = True
-        self.store.commit(run, change, self.clock())
+        self._commit(run, change, self.clock())
         self._active[run.id] = change.run
         self._publish(change)
 
     def tick(self):
+        try:
+            return self._tick()
+        except EmergencyPreempted:
+            return True
+
+    def _tick(self):
         with self._step_lock:
             self._attempted = None
             with self._condition:
-                signal = min(
-                    self._signals.items(), key=lambda item: item[1] != "stop", default=None
+                if self._closing or self._draining.is_set():
+                    return False
+                now = time.monotonic()
+                urgent = next(
+                    (key for key, due in self._emergency_queue.items() if due <= now), None
                 )
+                if urgent is not None:
+                    outcome = self._emergencies[urgent]
+                signal = min(
+                    (item for item in self._signals.items() if item[0] not in self._lease_holds),
+                    key=lambda item: item[1] != "stop",
+                    default=None,
+                )
+            if urgent is not None:
+                self._apply_emergency(urgent, outcome)
+                return True
             if signal is not None:
                 self._signal(*signal)
                 return True
@@ -460,7 +706,11 @@ class Runtime:
             now = self.clock()
             for run in tuple(self._active.values()):
                 self._attempted = run.id
-                if run.id in self._faults:
+                if (
+                    run.id in self._faults
+                    or self.emergency_for(run.id) is not None
+                    or self.held_for_lease(run.id)
+                ):
                     continue
                 try:
                     run.access.revalidate()
@@ -488,15 +738,19 @@ class Runtime:
                 del self._timers[key]
                 if key[1]:
                     self._enqueue(*key)
-            while self._ready:
+            for _ in range(len(self._ready)):
                 key = self._ready.popleft()
+                if self.held_for_lease(key[0]):
+                    self._ready.append(key)
+                    continue
                 self._queued.discard(key)
                 run = self._active.get(key[0])
                 if (
                     run is None
                     or key[1] not in run.frames
-                    or run.state == "paused"
+                    or run.state in {"paused", "stopping"}
                     or key[0] in self._faults
+                    or self.emergency_for(run.id) is not None
                 ):
                     continue
                 self._attempted = run.id
@@ -510,7 +764,7 @@ class Runtime:
                         self._executing = run
                         self._executing_frame = run.frames[key[1]]
                         change = self.kernel.step(run, key[1], now)
-                    self.store.commit(run, change, self.clock(), checkpoint=self._checkpoint)
+                    self._commit(run, change, self.clock(), checkpoint=self._checkpoint)
                 except YieldStep:
                     self._enqueue(*key)
                     return True
@@ -524,7 +778,7 @@ class Runtime:
                         Value.freeze(None),
                         fault("LIMIT_EXCEEDED", "调用执行时间超过限制。"),
                     )
-                    self.store.commit(run, change, self.clock())
+                    self._commit(run, change, self.clock())
                     self._active[run.id] = change.run
                     self._publish(change)
                     return True
@@ -583,6 +837,11 @@ class Runtime:
                 with self._step_lock:
                     if self._attempted in self._active:
                         self._faults[self._attempted] = error
+                    with self._condition:
+                        if self._attempted in self._emergency_queue:
+                            # 重试前先调度其他运行，保留未提交的急停通知。
+                            self._emergency_queue[self._attempted] = time.monotonic() + 0.1
+                            continue
             with self._condition:
                 if not self._closing:
                     delay = (
@@ -623,28 +882,43 @@ class Runtime:
         )
         return state
 
-    def close(self):
-        with self._condition:
-            self._closing = True
-            self._condition.notify_all()
-        with self._step_lock:
-            failures = []
-            for run in tuple(self._active.values()):
+    def close(self, *, stop_observer=None):
+        self._draining.set()
+        failures = []
+        # Finish publishing the current step before the observer classifies
+        # outstanding leases. Join the scheduler only after releasing this lock.
+        with self._step_lock if stop_observer is not None else nullcontext():
+            if stop_observer is not None:
                 try:
-                    self._system_stop(
-                        run, self.clock(), "cancelled", fault("CANCELLED", "执行器已关闭。")
-                    )
+                    stop_observer()
                 except Exception as error:
                     failures.append(error)
             with self._condition:
                 self._closing = True
-                for _run_id, _command, _expected, future, _access, _receipt in self._commands:
-                    if future.cancelled():
-                        continue
-                    future.set_exception(DeskWeaveError("WORKSPACE_CLOSED", "执行器已关闭。"))
-                self._commands.clear()
+                self._condition.notify_all()
+        with self._step_lock:
+            for run in tuple(self._active.values()):
+                try:
+                    outcome = self.emergency_for(run.id)
+                    if outcome is None and (run.state == "stopping" or self.held_for_lease(run.id)):
+                        outcome = "interrupted", "pending"
+                    if outcome is None:
+                        self._system_stop(
+                            run, self.clock(), "cancelled", fault("CANCELLED", "执行器已关闭。")
+                        )
+                    else:
+                        if outcome[0] == "stopping":
+                            outcome = "interrupted", "pending"
+                        self._stop_for_emergency(run, *outcome)
+                except Exception as error:
+                    failures.append(error)
+            with self._condition:
+                commands, self._commands = self._commands, []
                 self._signals.clear()
                 self._condition.notify_all()
+        for _run_id, _command, _expected, future, _access, _receipt in commands:
+            if future.set_running_or_notify_cancel():
+                future.set_exception(DeskWeaveError("WORKSPACE_CLOSED", "执行器已关闭。"))
         if self._thread is not None:
             self._thread.join()
         if failures:

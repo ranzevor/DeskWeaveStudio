@@ -34,6 +34,7 @@ workspace.json 保存格式版本、工作空间身份和创建信息，不保�
 | recording_session | id、owner_client_id、source_hash、topology_version、state、control_version、event_count、duration_us、partial、reason；控制录制与分段收尾 |
 | object_ref | owner_kind、owner_id、content_hash；受引用对象不回收 |
 | run | id、workflow_id、revision_id、snapshot_hash、owner_client_id、authorization_ref、authorization_version、state、control_version、data_version、last_seq、root_frame_id、detached、active_ms、wall_deadline、cleanup |
+| run_input_lease | run_id、agent_epoch、lease_id、generation、cleanup。每个运行保留一项关联，未取得授予回执时租约标识与代次同时为空 |
 | frame | id、run_id、parent_id、workflow_id、revision_id、state、node_id、state_hash、outputs_hash；根调用与父调用均限定在同一运行 |
 | run_workflow_ref / run_asset_ref | run_id 与具体流程或资产版本；唯一强引用与反向索引 |
 | run_event | run_id、seq、kind、occurred_at、payload_hash；run_id+seq 唯一 |
@@ -77,6 +78,8 @@ workspace.json 保存格式版本、工作空间身份和创建信息，不保�
 中断可能留下未引用对象，由延迟回收处理。缺失已引用对象时阻止相关加载/运行并保留故障，不创建空内容替代。文件替换结果不能确认时检查目标摘要再决定是否重试。
 
 Engine 使用唯一写入队列和有限数据库等待，启用外键及唯一约束。WAL 仅在实际运行库完成版本核查后启用；构建矩阵固定含相关并发修复的 SQLite。重要版本和效果记录采用可靠持久化设置，普通进度可合批。
+
+格式 7 在既有工作空间独占锁下为运行增加输入租约表，建表与版本号在同一事务中提交。申请、授予和释放分别记录已知结果。异常退出后仍需核对的租约会阻止新输入。恢复时不复用旧连接、租约或确认授权。运行状态与原租约结果的处理见[执行内核](../development/execution-core.md#桌面急停)。
 
 ## 草稿与冲突
 

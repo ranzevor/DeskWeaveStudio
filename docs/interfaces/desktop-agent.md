@@ -84,6 +84,12 @@ Wayland Portal 后端在 KDE 上请求 `Ctrl+Shift+F9`，在其他桌面请求 `
 
 认证连接通过 `emergency.status` 查询同一桌面会话内的当前 `state`、`generation`、`cleanup` 和 `requiresManualTakeover`。任何工作空间均可查询，结果仅包含这四个字段。查询保留锁定代次及已签发的本地解除确认。清理正在执行时返回 `pending`。释放失败，或 Agent 的释放任务已退出但清理结果或原输入效果仍无法确认时，`requiresManualTakeover` 为 `true`。`pending` 和 `succeeded` 均可与[人工接管](../../examples/control/emergency-status-takeover.json)同时出现。解锁后返回 `armed`、`notRequired` 和 `false`。旧 Agent 对此方法返回 `METHOD_UNAVAILABLE`。
 
+Engine 将租约申请与当前工作空间中已登记的运行关联。申请成功后，按原连接、Agent 实例、运行和租约标识核对回执。急停代次与租约代次彼此独立，撤销可推进租约代次。桌面的汇总清理结果可能来自另一个工作空间，Engine 通过 `lease.status` 读取原租约的实际结果。确认正常释放后，临时关联结束。仍需输入的计划继续受原急停代次约束。
+
+运行进入收尾或原客户端授权撤销后，Engine 不再交付新租约。等待期间的授予晚于普通收尾时，Engine 拒绝交付并释放该租约，保留原业务结果。若授权核对和通信耗时已超过从申请发出时计算的有效期，但授予可能刚从队列返回，Engine 会在原请求期限内核对原租约，并按同一租约及代次续期一次。续期请求发出后再次耗尽有效期时不交付。
+
+请求写入前失效或 Agent 明确拒绝申请时，本次申请未授予租约。写入后丢失回包时，不能凭通信错误推定未授予。在核对旧租约时，`lease.status` 返回 `released` 与查询本身返回 `LEASE_EXPIRED` 的含义不同。前者可按原租约的 `cleanup` 核实清理结果，后者表示已无法取得该租约的状态。
+
 到期或崩溃不自动重放。新 Agent 对旧段只能返回可核实收据或 uncertain；需要人工接管时保留原效果状态。具体运行规则见[执行设计](../design/execution.md)。
 
 ## 验证入口

@@ -37,7 +37,11 @@ Rust 工作空间位于 `rust/`，包含端口与格式模型 `platform-api`、�
 
 启动竞争与共享发现按原生用户和登录会话分组，不用工作空间、显示后端或安装版本分组。Windows 运行目录使用与 ACL 一致的登录 SID；Windows（命名 Mutex）、Linux（抽象域套接字）和 macOS（登录会话 Mach bootstrap 端口）均持有生命周期内不随文件或目录替换而分裂的非文件会话级所有权对象。Linux 准入要求 Engine 与 Agent 使用受信控制面的挂载和网络命名空间，且会话后端按真实登录会话与原生套接字选择，不单凭 `DISPLAY` 环境变量判定。受信控制面在同一桌面授权周期内固定所有权文件身份，不为被替换的文件签发启动或接入登记。后续 Engine 优先读取 `agent.json` 并通过 `ProcessBinding`、原生端点核验以及 Ed25519 `deskweave/agent-attach/v1` + 每次连接随机密钥 HMAC 双向认证共享接入同一 Agent（最多 32 个并发连接，未认证握手限时 10 秒）；就绪帧由服务端签发并认证绑定每次连接的 `session`，认证完成后控制帧预算提升为 1MiB 并接收标准 `requestEnvelope`（现已接入 `desktop.capabilities`、`desktop.topology`、`target.bind`、`lease.acquire`、`lease.renew`、`lease.release`、`lease.pause`、`lease.status`、`lease.resume`、`segment.submit`、`segment.status`、`emergency.stop`、`emergency.xorg.context`、`emergency.kde.context`、`emergency.status`、`emergency.rearm` 与 `emergency.takeover.complete`，其余未实现方法返回 `METHOD_UNAVAILABLE`）。非法或未共享的第二个候选仍由会话级所有权对象以 `DESKTOP_BUSY` 阻断。父 Engine 在发布就绪后关闭继承的锁句柄，单个 Engine 退出不终止仍在为其他工作空间服务的共享 Agent；拥有活动租约的会话断开或心跳过期（2 秒单调时钟 TTL）时自动撤销该租约、释放其已登记按住输入并唤醒 FIFO 等待队列中的下一请求；最后一个已认证连接断开且经过空闲宽限（`idle_grace` 默认 2 秒，范围 0.05～300 秒）后，Agent 原子转入排空并正常退出，宽限期内的新接入取消退出。重启分配新 `epoch`，旧连接在失联、旧代次请求或所有权对象变化时关闭。
 
-M1 的四类后端提供只读会话和权限探测及能力查询。Windows 和 Linux X11 `Ctrl+Alt+Pause`、macOS `Ctrl+Alt+F12` 从独立的控制路径触发急停、租约撤销和输入清理。Wayland Portal 后端使用系统确认的实际快捷键，KDE 首选 `Ctrl+Shift+F9`，其他 Wayland 桌面首选 `Ctrl+Alt+Pause`。原生快捷键与可信本地确认交互就绪后方可开放原生输入。原生输入、采集和录制驱动属于 M3。Engine 运行服务接入后将同步 Agent 急停状态。
+M1 的四类后端提供只读会话和权限探测及能力查询。Windows 和 Linux X11 `Ctrl+Alt+Pause`、macOS `Ctrl+Alt+F12` 从独立的控制路径触发急停、租约撤销和输入清理。Wayland Portal 后端使用系统确认的实际快捷键，KDE 首选 `Ctrl+Shift+F9`，其他 Wayland 桌面首选 `Ctrl+Alt+Pause`。原生快捷键与可信本地确认交互就绪后方可开放原生输入。原生输入、采集和录制驱动属于 M3。Engine 运行服务通过已连接的 Agent 同步急停状态。
+
+具有 `desktop.stop` 权限的会话可用空参数调用 `emergency.status`。返回的 `state`、`generation`、`cleanup` 和 `requiresManualTakeover` 反映当前桌面的状态。未接入 Agent 时返回 `SESSION_UNAVAILABLE`。状态读取不发起急停、解除或接管操作。可信本地解除仍使用下方各平台的窗口入口。
+
+运行服务会跟踪输入计划和通过本 Engine 申请的运行租约。受信调用方使用 `Engine.start_desktop_agent` 返回的连接，以已接收的 `runId` 调用 `lease_acquire`。在等待授予期间也会观察急停。其他工作空间的停止请求和本机快捷键走同一条同步路径，客户端不必持续调用 `emergency.status`。每个运行的清理结果见 `run.snapshot.cleanup`，详细规则见[执行内核](execution-core.md#桌面急停)。
 
 在 macOS 上，受信窗口宿主安装 `deskweave[macos-rearm]`，从源码开发时使用 `uv sync --frozen --extra macos-rearm`。嵌入 Engine 的宿主启动桌面 Agent 时配置 `AgentAuthority.submit_local_emergency_signature`。在 AppKit 主线程使用已登记的本地会话，当前主窗口须已取得键盘焦点。Agent 通信和签名请求由本次调用的串行工作线程执行，签名入口须支持在该线程提交、轮询和关闭请求。窗口检查、宿主会话复核和系统认证均在主线程执行。确认期间主线程继续派发 AppKit 事件，切窗或关闭原窗口会使绑定失效，重复调用会被拒绝。传入用户正在查看的急停代次。
 
@@ -278,7 +282,8 @@ DESKWEAVE_MACOS_HOTKEY_TEST=manual DESKWEAVE_AGENT_TEST_REQUIRED=1 \
 | run.prepare | 校验流程与依赖解析并生成限时运行计划，返回需求与诊断查询集合 |
 | run.start | 核验计划时效、版本漂移与未完成运行配额后排队或启动运行并记录请求回执 |
 | run.pause / run.resume / run.stop | 提交控制命令收据并向活动或排队运行下发暂停、恢复与停止请求 |
-| run.snapshot | 读取运行状态、控制与数据版本、末事件序号及帧和副作用查询集合 |
+| run.snapshot | 读取运行状态、输入清理结果、控制与数据版本、末事件序号及帧和副作用查询集合 |
+| emergency.status | 按 `desktop.stop` 权限读取当前桌面 Agent 的急停状态、代次、清理结果和人工接管标志 |
 | debug.variables.read | 读取运行或帧作用域的脱敏变量快照，超限明文按协商导出为私有资源 |
 | event.subscribe / event.read / event.unsubscribe | 建立事件订阅、按实例 epoch 与序号分页读取增量事件及退订关闭 |
 | system.capabilities | 返回平台标识、组件版本、已实现动作、有界容量；会话协商 `platform-capabilities-v1` 且已连接 Agent 时透传并复验 `desktop` 能力摘要 |
@@ -311,7 +316,9 @@ DESKWEAVE_MACOS_HOTKEY_TEST=manual DESKWEAVE_AGENT_TEST_REQUIRED=1 \
 
 表达式预览的完整参数和结果各限 256KiB，目录、版本和诊断查询的完整结果也限 256KiB。预算从方法 Schema 的 `x-maxUtf8Bytes` 读取，保留 `$ref` 同层注解。分页在达到字节上限前结束本页，游标从最后返回项之后继续；单项放不入页面时返回 `QUERY_ITEM_TOO_LARGE`。实际游标位置合计最多一百万条。
 
-工作空间数据库格式为 6；打开格式 1～5 时在单次事务中补齐目录索引、资产与运行引用表、通用回执归属、执行状态表以及运行目录、帧版本、统计、状态事件与调试变量索引，已有版本、内容与保存回执保持。打开工作空间时自动将未完成运行收敛为 `interrupted`（错误码 `INTERRUPTED`）并取消未完成帧；初始化失败回滚后可重新打开；临时计划、查询、变量快照与事件订阅在 Engine 重启后失效。
+工作空间数据库使用格式 7。打开格式 1～6 时，Engine 在独占工作空间的同一事务中补齐目录索引、版本引用、回执归属、执行状态、运行视图和输入租约表。已有版本、内容与保存回执保持不变。升级失败会回滚，排除故障后可以重新打开。升级成功后，最高支持格式 6 的 Engine 会以 `SCHEMA_UNSUPPORTED` 拒绝打开该库。
+
+Engine 启动时把未完成的运行标为 `interrupted`，取消未完成帧，保留已提交的结果和原请求回执。临时计划、查询、变量快照与事件订阅失效。旧租约的释放结果尚未确认时，新输入受到限制，纯逻辑流程仍可启动。重连条件见[运行服务的桌面急停处理](execution-core.md#桌面急停)。
 
 表达式计算错误统一为 `INVALID_ARGUMENT`，具体原因与相对 Value AST 的路径段分别位于 `details.reason`、`details.expressionPath`；容量错误为 `LIMIT_EXCEEDED`，时间耗尽为 `DEADLINE_EXCEEDED`。位置字段保留含斜线、波浪线和 Unicode 的对象键；客户端不按错误消息文本识别类型。
 

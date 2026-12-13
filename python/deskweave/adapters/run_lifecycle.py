@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from deskweave.adapters.execution import ExecutionStore
+from deskweave.adapters.run_leases import finish_run_lease
 from deskweave.adapters.run_views import record_frame, record_run
 from deskweave.adapters.workspace import utc_time
 from deskweave.domain.execution import TERMINAL
@@ -44,6 +45,7 @@ class RunLifecycleStore:
         receipt=None,
         system=False,
         error=None,
+        cleanup=None,
         on_commit=None,
         checkpoint=lambda: None,
     ):
@@ -51,32 +53,33 @@ class RunLifecycleStore:
             raise DeskWeaveError("INVALID_ARGUMENT", "运行控制版本无效。")
 
         def authorize():
-            checkpoint()
             if not system:
                 access.require("run.control")
             if receipt is not None:
                 receipt.check()
+            checkpoint()
 
-        with self.workspace.budget(None, authorize=authorize):
+        # A late control deadline must not undo the in-memory publication of an
+        # already committed receipt or leave the cleanup target unregistered.
+        with self.workspace.transaction(authorize=authorize) as connection:
             if not system:
                 ExecutionStore(self.workspace).check_access(run_id, access, "run.control")
-            with self.workspace.transaction() as connection:
-                result = self._transition(
-                    connection, run_id, state, expected, access, receipt, system, error
-                )
-            if on_commit is not None:
-                on_commit(dict(result))
-            return result
+            result = self._transition(connection, run_id, state, expected, receipt, error, cleanup)
+        if on_commit is not None:
+            on_commit(dict(result))
+        return result
 
-    def _transition(self, connection, run_id, state, expected, access, receipt, system, error):
+    def _transition(self, connection, run_id, state, expected, receipt, error, cleanup):
         row = self.read(run_id)
         if row["control_version"] != expected:
             raise DeskWeaveError("REVISION_CONFLICT", "运行控制版本已变化。")
-        if row["state"] == state:
+        if row["state"] == state and (cleanup is None or row["cleanup"] == cleanup):
             result = self.response(row)
             if receipt is not None:
                 receipt.write(connection, result)
             return result
+        if row["state"] in TERMINAL:
+            raise DeskWeaveError("REVISION_CONFLICT", "运行已经结束。")
         version, data_version = expected + 1, row["data_version"]
         if state in TERMINAL:
             first = connection.execute(
@@ -137,11 +140,12 @@ class RunLifecycleStore:
         )
         changed = connection.execute(
             "UPDATE run SET state=?,control_version=?,data_version=?,last_seq=?,"
-            "updated_at=? WHERE id=? AND control_version=?",
-            (state, version, data_version, last_seq, created, run_id, expected),
+            "updated_at=?,cleanup=COALESCE(?,cleanup) WHERE id=? AND control_version=?",
+            (state, version, data_version, last_seq, created, cleanup, run_id, expected),
         )
         if changed.rowcount != 1:
             raise DeskWeaveError("REVISION_CONFLICT", "运行控制版本已变化。")
+        finish_run_lease(connection, run_id, state, cleanup)
         record_run(connection, run_id, state, created)
         result = {
             "accepted": True,
@@ -157,9 +161,14 @@ class RunLifecycleStore:
         count, after = 0, 0
         with self.workspace.budget(None), self.workspace.transaction() as connection:
             while True:
+                # A plan can be waiting for its final generation check without
+                # ever submitting an application. Any possible grant has a row.
                 rows = connection.execute(
-                    f"SELECT sequence,id,control_version FROM run WHERE state IN {UNFINISHED} "
-                    "AND sequence>? ORDER BY sequence LIMIT 64",
+                    "SELECT r.sequence,r.id,r.control_version, "
+                    "CASE WHEN l.run_id IS NULL AND r.state='stopping' AND r.cleanup='pending' "
+                    "THEN 'notRequired' ELSE l.cleanup END AS lease_cleanup "
+                    "FROM run r LEFT JOIN run_input_lease l ON l.run_id=r.id "
+                    f"WHERE r.state IN {UNFINISHED} AND r.sequence>? ORDER BY r.sequence LIMIT 64",
                     (after,),
                 ).fetchall()
                 if not rows:
@@ -170,6 +179,7 @@ class RunLifecycleStore:
                         "interrupted",
                         row["control_version"],
                         system=True,
+                        cleanup=row["lease_cleanup"],
                         error={"code": "INTERRUPTED", "message": "执行服务已重新启动。"},
                     )
                     count += 1

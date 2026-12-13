@@ -123,7 +123,12 @@ class RunStorageTests(EngineCase):
             closing(sqlite3.connect(self.directory / "data/workspace.db")) as connection,
             connection,
         ):
-            for table in ("run_catalog_version", "run_frame_version", "run_metrics"):
+            for table in (
+                "run_input_lease",
+                "run_catalog_version",
+                "run_frame_version",
+                "run_metrics",
+            ):
                 connection.execute(f"DROP TABLE {table}")
             connection.execute("DROP INDEX execution_inspection_names")
             connection.execute("DROP INDEX run_state_sequence")
@@ -140,7 +145,7 @@ class RunStorageTests(EngineCase):
         self.assertEqual(self.rows("command_receipt"), receipts)
         self.assertEqual(len(self.rows("run_frame_version")), 1)
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 7)
             self.assertEqual(
                 connection.execute(
                     "SELECT frame_count FROM run_metrics WHERE run_id=?", (run,)
@@ -166,7 +171,12 @@ class RunStorageTests(EngineCase):
             connection,
         ):
             self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 5)
-            for table in ("run_catalog_version", "run_frame_version", "run_metrics"):
+            for table in (
+                "run_input_lease",
+                "run_catalog_version",
+                "run_frame_version",
+                "run_metrics",
+            ):
                 self.assertIsNone(
                     connection.execute(
                         "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
@@ -174,6 +184,204 @@ class RunStorageTests(EngineCase):
                 )
         self.workspace = Workspace(self.directory)
         self.assertEqual(RunStore(self.workspace).read(run)["state"], "queued")
+
+    @staticmethod
+    def business_rows(connection):
+        return {
+            name: [tuple(row) for row in connection.execute(f"SELECT * FROM {name} ORDER BY rowid")]
+            for name in (
+                "workflow",
+                "revision",
+                "command_receipt",
+                "run",
+                "run_workflow_ref",
+                "frame",
+                "run_event",
+                "execution_run",
+                "execution_frame",
+                "execution_value",
+                "run_catalog_version",
+                "run_frame_version",
+                "run_metrics",
+            )
+        }
+
+    def format_six(self):
+        run = self.accepted()
+        self.runtime.attach(run, self.access)
+        self.runtime.pump()
+        self.assertEqual(self.runtime.read_state(run, access=self.access)["state"], "succeeded")
+        self.runtime.close()
+        with self.workspace.transaction() as connection:
+            connection.execute("DROP TABLE run_input_lease")
+            connection.execute("PRAGMA user_version=6")
+            original = self.business_rows(connection)
+        self.workspace.close()
+        return run, original
+
+    def assert_original_database(self, version, original):
+        with closing(sqlite3.connect(self.directory / "data/workspace.db")) as connection:
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], version)
+            self.assertIsNone(
+                connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='run_input_lease'"
+                ).fetchone()
+            )
+            self.assertEqual(self.business_rows(connection), original)
+
+    def test_format_six_upgrade_preserves_execution_history_without_inventing_leases(self):
+        run, original = self.format_six()
+        self.workspace = Workspace(self.directory)
+        with self.workspace.transaction() as connection:
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 7)
+            self.assertEqual(
+                [row[1] for row in connection.execute("PRAGMA table_info(run_input_lease)")],
+                ["run_id", "agent_epoch", "lease_id", "generation", "cleanup"],
+            )
+            self.assertIsNone(connection.execute("SELECT 1 FROM run_input_lease").fetchone())
+            self.assertIsNone(connection.execute("PRAGMA foreign_key_check").fetchone())
+            self.assertEqual(self.business_rows(connection), original)
+        self.assertEqual(RunStore(self.workspace).read(run)["state"], "succeeded")
+
+    def test_format_six_upgrade_commit_failure_rolls_back_table_and_version_then_retries(self):
+        run, original = self.format_six()
+        connect = sqlite3.connect
+
+        class FailingConnection(sqlite3.Connection):
+            def commit(self):
+                if self.execute("PRAGMA user_version").fetchone()[0] == 7:
+                    self.execute("SELECT run_id FROM run_input_lease")
+                    raise sqlite3.OperationalError("format seven commit failed")
+                super().commit()
+
+        with (
+            patch(
+                "deskweave.adapters.workspace.sqlite3.connect",
+                side_effect=lambda *args, **kwargs: connect(
+                    *args, factory=FailingConnection, **kwargs
+                ),
+            ),
+            self.assertRaisesRegex(sqlite3.OperationalError, "format seven commit failed"),
+        ):
+            Workspace(self.directory)
+        self.assert_original_database(6, original)
+        self.workspace = Workspace(self.directory)
+        with self.workspace.transaction() as connection:
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 7)
+            self.assertIsNone(connection.execute("SELECT 1 FROM run_input_lease").fetchone())
+            self.assertEqual(self.business_rows(connection), original)
+        self.assertEqual(RunStore(self.workspace).read(run)["state"], "succeeded")
+
+    def test_future_format_rejected_without_initializing_storage(self):
+        from deskweave.errors import DeskWeaveError
+
+        _, original = self.format_six()
+        with closing(sqlite3.connect(self.directory / "data/workspace.db")) as connection:
+            connection.execute("PRAGMA user_version=8")
+        with self.assertRaises(DeskWeaveError) as caught:
+            Workspace(self.directory)
+        self.assertEqual(caught.exception.code, "SCHEMA_UNSUPPORTED")
+        self.assert_original_database(8, original)
+
+    def lease_database(self):
+        run = self.accepted()
+        with self.workspace.transaction() as db:
+            sql = db.execute(
+                "SELECT sql FROM sqlite_master WHERE name='run_input_lease'"
+            ).fetchone()[0]
+        self.runtime.close()
+        self.workspace.close()
+        return self.directory / "data/workspace.db", run, sql
+
+    def assert_lease_drift_rejected(self, database):
+        from deskweave.errors import DeskWeaveError
+
+        def contents():
+            with closing(sqlite3.connect(database)) as db:
+                schema = db.execute(
+                    "SELECT type,name,sql FROM sqlite_master ORDER BY type,name"
+                ).fetchall()
+                rows = None
+                if any(
+                    item[0] == "table" and item[1].lower() == "run_input_lease" for item in schema
+                ):
+                    rows = db.execute("SELECT * FROM run_input_lease").fetchall()
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                return version, schema, rows, self.business_rows(db)
+
+        before = contents()
+        with self.assertRaises(DeskWeaveError) as caught, Workspace(self.directory):
+            pass
+        self.assertEqual(caught.exception.code, "STORAGE_CORRUPT")
+        self.assertEqual(contents(), before)
+
+    def test_older_formats_never_adopt_an_existing_empty_lease_table(self):
+        database, _, _ = self.lease_database()
+        for version in range(7):
+            with self.subTest(version=version):
+                with closing(sqlite3.connect(database)) as db:
+                    db.execute(f"PRAGMA user_version={version}")
+                self.assert_lease_drift_rejected(database)
+
+    def test_format_seven_requires_the_lease_table(self):
+        database, _, _ = self.lease_database()
+        with closing(sqlite3.connect(database)) as db:
+            db.execute("DROP TABLE run_input_lease")
+        self.assert_lease_drift_rejected(database)
+
+    def test_lease_schema_drift_preserves_existing_pending_records(self):
+        database, run, sql = self.lease_database()
+        for version, old, new in (
+            (6, " PRIMARY KEY", ""),
+            (7, " PRIMARY KEY", ""),
+            (7, " REFERENCES run(id)", ""),
+            (7, "DEFAULT 'pending'", "DEFAULT 'failed'"),
+            (7, "BETWEEN 0 AND 9007199254740991", "BETWEEN 0 AND 9007199254740992"),
+        ):
+            with self.subTest(version=version, constraint=old):
+                altered = sql.replace(old, new)
+                self.assertNotEqual(altered, sql)
+                with closing(sqlite3.connect(database)) as db, db:
+                    db.execute("DROP TABLE run_input_lease")
+                    db.execute(altered)
+                    db.execute(
+                        "INSERT INTO run_input_lease VALUES(?, 'epoch', 'lease', 11, 'pending')",
+                        (run,),
+                    )
+                    db.execute(f"PRAGMA user_version={version}")
+                self.assert_lease_drift_rejected(database)
+
+    def test_format_seven_rejects_lease_triggers_and_additional_unique_constraints(self):
+        database, run, sql = self.lease_database()
+        for statement in (
+            "CREATE UNIQUE INDEX lease_epoch ON run_input_lease(agent_epoch)",
+            "CREATE TRIGGER skip_lease BEFORE INSERT ON run_input_lease "
+            "BEGIN SELECT RAISE(IGNORE); END",
+        ):
+            with self.subTest(statement=statement):
+                with closing(sqlite3.connect(database)) as db, db:
+                    db.execute("DROP TABLE run_input_lease")
+                    db.execute(sql)
+                    db.execute(
+                        "INSERT INTO run_input_lease(run_id,agent_epoch) VALUES(?, 'epoch')", (run,)
+                    )
+                    db.execute(statement)
+                self.assert_lease_drift_rejected(database)
+
+    def test_original_format_seven_reopens_with_a_nonunique_index_and_pending_grant(self):
+        database, run, sql = self.lease_database()
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("DROP TABLE run_input_lease")
+            db.execute(sql.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1))
+            db.execute("CREATE INDEX lease_cleanup ON run_input_lease(cleanup)")
+            db.execute(
+                "INSERT INTO run_input_lease VALUES(?, 'epoch', 'lease', 11, 'pending')", (run,)
+            )
+        self.workspace = Workspace(self.directory)
+        self.assertEqual(self.rows("run_input_lease"), [(run, "epoch", "lease", 11, "pending")])
+        with self.workspace.transaction() as db:
+            indexes = {row[1] for row in db.execute("PRAGMA index_list(run_input_lease)")}
+            self.assertIn("lease_cleanup", indexes)
 
     def command(self, run, method, version, request_id="control", deadline=100):
         return RunCommand(

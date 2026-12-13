@@ -11,6 +11,7 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
@@ -31,6 +32,7 @@ from deskweave.domain.workflow import validate_workflow
 from deskweave.engine.inspection import Inspection
 from deskweave.engine.pagination import Pages
 from deskweave.engine.run_api import RunAPI
+from deskweave.engine.run_emergency import DesktopAdmission, check_summary
 from deskweave.engine.run_events import RunEvents
 from deskweave.engine.run_manager import RunManager
 from deskweave.engine.run_planning import DEFAULT_LIMITS, RunAccess
@@ -61,6 +63,25 @@ class Session:
     authorization_version: int = 1
     capabilities: frozenset[str] = frozenset()
     revalidate: Callable = field(default=lambda: None, repr=False, compare=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _StatusCancellation:
+    engine: Engine
+    session: Session
+    agent: object
+    epoch: str
+    agent_session: str
+
+    def is_set(self):
+        # The transport polls this inside its locks. Do not invoke authorization callbacks here.
+        return (
+            self.engine._desktop_stopping.is_set()
+            or self.engine._sessions.get(self.session.id) is not self.session
+            or self.engine._desktop_agent is not self.agent
+            or (self.agent.epoch, self.agent.session) != (self.epoch, self.agent_session)
+            or self.agent.workspace_id != self.engine.workspace.id
+        )
 
 
 @dataclass(frozen=True)
@@ -94,7 +115,12 @@ class Engine:
         self._draining = False
         self._frame_limit = MAX_FRAME
         self._response_overhead = 256
-        self.runs = RunManager(workspace, clock=monotonic, threaded=threaded)
+        self.runs = RunManager(
+            workspace,
+            clock=monotonic,
+            threaded=threaded,
+            desktop_agent=lambda: self._desktop_agent,
+        )
         self.runs.lifecycle.recover()
         self.run_api = RunAPI(self)
         self.run_queries = RunQueries(self)
@@ -165,6 +191,7 @@ class Engine:
         self.register("event.read", self.events.read, {"run.read"})
         self.register("event.unsubscribe", self.events.unsubscribe, set())
         self.register("system.capabilities", self._system_capabilities, set())
+        self.register("emergency.status", self._emergency_status, {"desktop.stop"})
 
     @property
     def methods(self) -> tuple[str, ...]:
@@ -461,7 +488,9 @@ class Engine:
                     raise DeskWeaveError("ACCESS_DENIED", "客户端会话已关闭。")
                 session.revalidate()
 
-            with self._mutex:
+            # This read has no workspace state. A busy SQLite transaction must not delay it.
+            desktop_status = name == "emergency.status"
+            with nullcontext() if desktop_status else self._mutex:
                 session = self._sessions.get(session_id)
                 if session is None or request["session"] != session_id:
                     raise DeskWeaveError("ACCESS_DENIED", "客户端会话无效。")
@@ -479,6 +508,16 @@ class Engine:
                     raise DeskWeaveError("ACCESS_DENIED", "当前客户端没有此操作权限。")
                 if self._draining and name in {"run.start", "run.prepare"}:
                     raise DeskWeaveError("WORKSPACE_CLOSED", "执行服务正在关闭。")
+                if desktop_status:
+                    return method.handler(
+                        session,
+                        request["params"],
+                        deadline,
+                        current,
+                        header,
+                        method,
+                        max_frame_bytes,
+                    )
                 self._frame_limit = max_frame_bytes
                 empty = rfc8785.dumps({**header, "ok": True, "result": {}})
                 self._response_overhead = len(empty) - 2
@@ -510,9 +549,44 @@ class Engine:
                         )
                     else:
                         result = method.handler(session, params, request["id"])
-                    if not isinstance(result, (Future, _PendingCapabilities)):
+                    if not isinstance(result, (Future, _PendingCapabilities, DesktopAdmission)):
                         response = self._response(header, name, method, result, max_frame_bytes)
-            if isinstance(result, _PendingCapabilities):
+            if isinstance(result, DesktopAdmission):
+
+                def admission_remaining():
+                    current()
+                    if self._sessions.get(session_id) is not session:
+                        raise DeskWeaveError("ACCESS_DENIED", "客户端会话已关闭。")
+                    if self._draining or self.workspace.closed:
+                        raise DeskWeaveError("WORKSPACE_CLOSED", "执行服务正在关闭。")
+                    left = deadline - self.monotonic()
+                    if left <= 0:
+                        raise DeskWeaveError("DEADLINE_EXCEEDED", "运行准备已超时。")
+                    return left
+
+                left = admission_remaining()
+                try:
+                    ticket = self.runs.emergency.capture(timeout=left)
+                except (DeskWeaveError, OSError, ExceptionGroup) as error:
+                    # A failed Agent call can race revocation or expiry just like a valid reply.
+                    admission_remaining()
+                    if not isinstance(error, DeskWeaveError) or error.code == "TRANSPORT_CLOSED":
+                        raise DeskWeaveError(
+                            "SESSION_UNAVAILABLE", "桌面 Agent 连接不可用。"
+                        ) from error
+                    raise
+                admission_remaining()
+                with (
+                    self._mutex,
+                    self.workspace.budget(deadline, self.monotonic, authorize=current),
+                ):
+                    if self._draining:
+                        raise DeskWeaveError("WORKSPACE_CLOSED", "执行服务正在关闭。")
+                    self._frame_limit = max_frame_bytes
+                    self._response_overhead = len(empty) - 2
+                    result = result.finish(ticket)
+                    response = self._response(header, name, method, result, max_frame_bytes)
+            elif isinstance(result, _PendingCapabilities):
                 payload = result.base
                 desktop = self._query_desktop_capabilities(deadline, current)
                 if desktop is not None:
@@ -562,19 +636,18 @@ class Engine:
             response = {**header, "ok": False, "error": error.as_dict()}
         return response
 
-    def _response(self, header, name, method, result, max_frame_bytes):
-        self.workspace.check_deadline()
+    def _response(self, header, name, method, result, max_frame_bytes, *, checkpoint=None):
+        checkpoint = checkpoint or self.workspace.check_deadline
+        checkpoint()
         try:
-            validate(
-                method_schema(name, "result"), result, checkpoint=self.workspace.check_deadline
-            )
+            validate(method_schema(name, "result"), result, checkpoint=checkpoint)
         except DeskWeaveError as error:
             if error.code != "INVALID_ARGUMENT":
                 raise
             raise DeskWeaveError("INTERNAL_ERROR", "服务结果不符合接口要求。") from error
-        dumps(result, max_bytes=method.result_bytes, checkpoint=self.workspace.check_deadline)
+        dumps(result, max_bytes=method.result_bytes, checkpoint=checkpoint)
         response = {**header, "ok": True, "result": result}
-        dumps(response, max_bytes=max_frame_bytes, checkpoint=self.workspace.check_deadline)
+        dumps(response, max_bytes=max_frame_bytes, checkpoint=checkpoint)
         return response
 
     @staticmethod
@@ -956,6 +1029,63 @@ class Engine:
         if collection is not None and collection["owner"] == session.id:
             del self._collections[identity]
         return {"closed": True}
+
+    def _emergency_status(
+        self, session, params, deadline, authorize, header, method, max_frame_bytes
+    ):
+        def remaining():
+            authorize()
+            if self._sessions.get(session.id) is not session:
+                raise DeskWeaveError("ACCESS_DENIED", "客户端会话已关闭。")
+            if self._desktop_stopping.is_set() or self.workspace.closed:
+                raise DeskWeaveError("WORKSPACE_CLOSED", "执行服务正在关闭。")
+            left = deadline - self.monotonic()
+            if left <= 0:
+                raise DeskWeaveError("DEADLINE_EXCEEDED", "急停状态查询已超时。")
+            return left
+
+        validate(method_schema("emergency.status", "params"), params, checkpoint=remaining)
+        while not self._desktop_lock.acquire(timeout=min(remaining(), 0.05)):
+            pass
+        try:
+            agent = self._desktop_agent
+            epoch = getattr(agent, "epoch", None)
+            agent_session = getattr(agent, "session", None)
+        finally:
+            self._desktop_lock.release()
+        if not epoch or not agent_session:
+            remaining()
+            raise DeskWeaveError("SESSION_UNAVAILABLE", "桌面 Agent 尚未连接。")
+        cancel = _StatusCancellation(self, session, agent, epoch, agent_session)
+
+        def check_connection():
+            # The liveness probe checks the native process and consumes the caller's budget.
+            running = agent.running
+            left = remaining()
+            if not running or cancel.is_set():
+                raise DeskWeaveError("SESSION_UNAVAILABLE", "桌面 Agent 连接已变化。")
+            return left
+
+        timeout = check_connection()
+        try:
+            status = agent.emergency_status(timeout=timeout, cancel=cancel)
+        except (DeskWeaveError, OSError, ExceptionGroup) as error:
+            # Resolve a concurrent close or revocation before reporting a transport failure.
+            check_connection()
+            if not isinstance(error, DeskWeaveError) or error.code == "TRANSPORT_CLOSED":
+                raise DeskWeaveError("SESSION_UNAVAILABLE", "桌面 Agent 连接不可用。") from error
+            raise
+        check_connection()
+        response = self._response(
+            header, "emergency.status", method, status, max_frame_bytes, checkpoint=remaining
+        )
+        check_summary(status)
+        check_connection()
+        accepted = self.runs.emergency.observe(agent, epoch, agent_session, status.copy())
+        check_connection()
+        if accepted is False:
+            raise DeskWeaveError("SESSION_UNAVAILABLE", "急停状态已变化，请重新查询。")
+        return response
 
     def _run_desktop_capabilities(self, desktop_agent, future: Future) -> None:
         result = None

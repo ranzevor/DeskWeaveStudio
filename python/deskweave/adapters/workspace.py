@@ -17,6 +17,8 @@ from deskweave.adapters.receipts import find_receipt, replay_receipt, write_rece
 from deskweave.errors import DeskWeaveError
 from deskweave.json import digest, dumps, loads
 
+_STORAGE_VERSION = 7
+
 
 def utc_time(timestamp: float | None = None) -> str:
     value = datetime.now(UTC) if timestamp is None else datetime.fromtimestamp(timestamp, UTC)
@@ -117,7 +119,8 @@ class Workspace:
             self._connection = connection
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys=ON")
-            if connection.execute("PRAGMA user_version").fetchone()[0] not in (0, 1, 2, 3, 4, 5, 6):
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if not 0 <= version <= _STORAGE_VERSION:
                 raise DeskWeaveError("SCHEMA_UNSUPPORTED", "工作空间数据库版本不受支持。")
             connection.execute("PRAGMA synchronous=FULL")
             self._initialize_storage()
@@ -249,7 +252,10 @@ class Workspace:
             from deskweave.adapters.run_views import initialize_run_views
 
             initialize_run_views(connection)
-            connection.execute("PRAGMA user_version=6")
+            from deskweave.adapters.run_leases import initialize_run_leases
+
+            initialize_run_leases(connection)
+            connection.execute(f"PRAGMA user_version={_STORAGE_VERSION}")
 
     @staticmethod
     def catalog_rows(connection, source, position, limit):

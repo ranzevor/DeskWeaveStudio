@@ -9,7 +9,7 @@
 | `Runtime(workspace, clock=..., threaded=True, max_runs=17, ports=LOGIC_PORTS)` | 创建单线程调度器；可注入单调时钟和动作端口 |
 | `attach(run_id, access)` | 核对计划归属、授权及完整依赖能力，建立执行帧并持久化初始状态；同一活动运行重复挂接返回当前状态 |
 | `control(run_id, command, expected_control_version, access=...)` | 排队处理 pause、resume 或 stop，返回 Future；按预期控制版本提交 |
-| `read_state(run_id, access=...)` | 读取已提交的运行状态、版本、步骤、主动时间和错误 |
+| `read_state(run_id, access=...)` | 读取已提交的运行状态、清理结果、版本、步骤、主动时间和错误 |
 | `read_value(run_id, scope, name, access=..., frame_id=None, version=None)` | 读取指定顶层值的脱敏投影；version 固定数据版本，省略时读取当前版本 |
 | `result(run_id, access=...)` | 按同一数据版本读取状态与根调用输出 |
 | `retry(run_id, access=...)` | 存储恢复后重新调度原来的未提交步骤 |
@@ -40,6 +40,24 @@
 
 根预算约束整个调用树；每个子调用同时受祖先与自身的主动时间、步骤、调用深度和后台并发上限约束。表达式检查点及事务提交前检查取消、授权和时间预算。预算耗尽后结束业务推进并收拢子任务；等待完成和结果收拢不重复消耗节点步骤。
 
+## 桌面急停
+
+默认动作端口仍只执行纯逻辑。装配输入端口后，准备服务根据完整依赖的 `requiredPermissions` 识别需要 `desktop.input` 的计划。运行管理器把计划绑定到当前 Agent 实例、连接和急停代次。受信宿主为已接收的运行申请租约时，管理器也会登记这项关联。仅有桌面权限或目标槽的流程不因此停止。
+
+运行服务在工作空间事务外查询 Agent。开始新输入运行前核对准备时的绑定，持久接收后再核对一次才允许调度。即使两次读取都返回 `armed`，同一连接的急停代次变化也会使旧计划失效。已提交的启动和控制请求按原客户端及请求 ID 重放，返回原回执。
+
+急停先于普通暂停、继续和节点推进。排队、暂停和分离运行同样受影响。未取得租约且无需释放时，运行以 `cancelled/notRequired` 结束。需要核实原租约时，运行进入 `stopping/pending`，冻结调用树。原租约确认释放后，运行转为 `cancelled`，保留实际清理结果。清理失败时转为 `failed/failed`。失去原连接或关闭时仍无法确认释放的运行记为 `interrupted/pending`。输入段效果继续以原回执为准。
+
+运行自然结束、收到普通停止请求或执行授权被撤销时，如仍关联输入，运行服务先提交 `stopping/pending`，保留已结束的调用和产出，再核对桌面代次与原租约。租约仍有效时按当前租约代次请求释放，已确认释放后才提交最终状态。若期间发现急停，以原租约的清理结果决定运行终态。重放停止请求返回最初的接收回执，最新状态通过 `run.snapshot` 读取。
+
+确认释放后，即使临时租约关联已经结束，运行仍保留这次清理结果。下一次申请尚未写入时继续沿用该结果。申请已写入而回执丢失时，先前的释放不能证明新租约已清理。
+
+清理状态与运行版本、历史视图和事件在同一事务提交。重复观察不会重复结束运行。解除急停只允许新输入重新申请，旧运行不自动继续。
+
+若工作空间仍有无法确认的租约，Engine 在准备或启动输入运行、申请新租约时，先核对旧关联。原工作空间的新认证连接可向同一 Agent 实例查询旧租约。只有租约标识和实例一致、代次未回退、状态为 `released` 且清理为 `succeeded` 或 `notRequired` 时，才能解除对应限制。自动释放失败时，原运行保留失败结果。原持有者重试释放成功或完成人工接管后，Engine 按同一租约的最终释放状态核对新输入的准入条件。后续核对不会改写已经结束的运行及其原始回执。
+
+若未取得租约标识、Agent 实例已更换或旧记录不可查，当前接口无法证明释放。桌面即使已重新解锁，新输入仍会收到 `EFFECT_UNCERTAIN`。启动新的 Agent 不会自动消除旧关联。
+
 ## 变量、控制依赖与结果
 
 共享表达式求值器接收已校验表达式与不可变值根。编辑预览入口另行执行完整输入校验。不可变值记录编码大小、文本大小、嵌套深度与结构上限，短路分支通过这些元数据判断路径结果的校验风险。变量更新仅复制修改路径上的容器并更新沿途元数据；本步固定读取根，运行共享赋值比较整个共享状态版本，不匹配返回 VARIABLE_CONFLICT 与当前版本。标签变化推进 dataVersion，共享业务值赋值推进 sharedVersion。
@@ -50,7 +68,7 @@
 
 同步调用或 join 的失败经过父流程 on.error 成功处理后，允许整体成功。未处理的后台失败使所属调用失败。父调用退出前等待全部子任务收拢；join 超时先取消并收拢对应调用，再进入错误路径。重复 join 读取同一持久化结果；跨运行句柄、自等待及循环等待被拒绝。
 
-## 格式 5/6 与原子提交
+## 数据库格式与原子提交
 
 格式 5 在单次事务中建立以下执行表，保持格式 4 的运行计划、依赖强引用与原请求回执，随后在格式 6 中补齐运行视图与启动恢复索引：
 
@@ -65,6 +83,8 @@
 
 完成调用从活动内存移除，历史结果按运行与帧索引读取；历史事件在存储中分页消费。格式 6 增加 `run_catalog_version`、`run_frame_version`、`run_metrics` 及 `execution_inspection_names`、`run_state_sequence`、`frame_unfinished` 索引，工作空间打开时把残留未完成运行统一标记为 `interrupted` 并取消未完成帧。调度线程遇到存储错误隔离受影响运行，其余运行继续调度。格式升级失败回滚全部结构和版本号，重新打开后可再次升级。
 
+格式 7 增加 `run_input_lease`。申请租约前先提交运行与 Agent 实例的关联，拿到授予后补齐租约标识和代次，然后才能交付给调用方。等待 Agent 回包时不占用数据库事务。运行终态、事件、历史视图和已核实关联的移除在同一事务中提交。未确认的关联在重启后仍然有效。若运行只是在停止时等待最后一次代次核对，且从未发出过租约申请，重启后标为 `interrupted/notRequired`。
+
 ## 验证入口
 
-`uv run --frozen python -m unittest tests.engine.test_runtime tests.engine.test_runs tests.engine.test_run_service -q` 覆盖动作、显式错误恢复、调用收拢、控制竞争、敏感标签、预算、版本一致性、公共运行服务与升级回滚。三平台 Engine 工作流对源码及安装后的 wheel 运行相同契约测试。
+`uv run --frozen python -m unittest tests.engine.test_runtime tests.engine.test_runs tests.engine.test_run_service tests.engine.test_emergency_status tests.engine.test_emergency_scheduler tests.engine.test_run_emergency tests.engine.test_run_emergency_monitor tests.engine.test_run_lease_recovery -q` 覆盖动作、显式错误恢复、调用收拢、控制竞争、敏感标签、预算、版本一致性、公共运行服务、急停、升级回滚与断线恢复。构建测试版 Agent 后，`tests.engine.test_run_emergency_agent` 另以合成桌面验证跨工作空间停止、重连与租约释放。三平台 Engine 工作流对源码及安装后的 wheel 运行相同契约测试。
