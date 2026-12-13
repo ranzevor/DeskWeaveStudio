@@ -993,12 +993,30 @@
             "payloadHash": {
               "type": "string",
               "pattern": "^[a-f0-9]{64}$"
+            },
+            "leaseId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "generation": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
             }
           },
           "required": [
             "segmentId",
             "payloadHash"
           ],
+          "dependentRequired": {
+            "leaseId": [
+              "generation"
+            ],
+            "generation": [
+              "leaseId"
+            ]
+          },
           "additionalProperties": false
         },
         "result": {

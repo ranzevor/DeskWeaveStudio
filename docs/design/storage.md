@@ -41,7 +41,8 @@ workspace.json 保存格式版本、工作空间身份和创建信息，不保�
 | command_receipt | client_id、request_id、method、subject_kind、subject_id、authorization_ref、authorization_version、payload_hash、result、created_at、retain_until；前两项唯一，subject_kind/subject_id 绑定工作空间、流程、运行或作业 |
 | operation | id、method、owner_client_id、authorization_ref、params_hash、state、state_version、effect_stage、checkpoint_hash、result_hash、error_hash、cancel_requested_at、created_at、finished_at |
 | object_event | scope、object_id、seq、kind、payload_hash、occurred_at；scope+object_id+seq 唯一 |
-| effect_intent | segment_id、run_id、node_id、attempt、target_version、state、agent_receipt |
+| effect_intent | sequence、segment_id、run_id、agent_epoch、lease_id、generation、payload_hash、node_id、attempt、target_version、state、agent_receipt。segment_id 在工作空间内唯一，Agent 未给出目标版本时 target_version 为空 |
+| run_effect_version | segment_id、version、state、valid_until。与调用帧共用运行数据版本，当前记录的 valid_until 为空 |
 | model_connection | id、head_version、updated_at |
 | model_connection_version | connection_id、version、endpoint、model、key_mode、options_hash、credential_ref、created_at；connection_id+version 唯一 |
 | credential_binding | ref、workspace_id、generation、state、prepared_by_request、retired_at、revoked_at；仅存引用与状态 |
@@ -81,9 +82,11 @@ Engine 使用唯一写入队列和有限数据库等待，启用外键及唯一�
 
 格式 7 在既有工作空间独占锁下为运行增加输入租约表，建表与版本号在同一事务中提交。申请、授予和释放分别记录已知结果。异常退出后仍需核对的租约会阻止新输入。恢复时不复用旧连接、租约或确认授权。运行状态与原租约结果的处理见[执行内核](../development/execution-core.md#桌面急停)。
 
+格式 8 增加输入段及其状态历史。格式升级与版本更新使用同一事务。旧运行没有可追溯的输入段时保留空集合。段记录不保存输入正文、目标令牌、轨迹句柄或实时暂停凭据。输入段的状态变化与运行数据版本同时提交。运行结束时尚在途的段转为未确认，随后核对原回执只更新输入效果，不改变运行终态和控制回执。
+
 首次新建工作空间时，嵌入式和独立 Engine 都在写入新锁文件前检查目录内容。`workspace.json` 只在目标不存在时发布。并发出现的描述文件保留原件，调用方重新核对工作空间身份。已有工作空间的不可变内容发布与发现记录更新沿用各自的写入规则。
 
-工作空间打开沿用格式 7 的 `command_receipt`。主题为 `workspace` 和实际工作空间 ID，权限引用与版本来自稳定业务客户端。目录能力只参与原请求摘要计算，回执不保存所选路径或能力原文。重查时核对同一工作空间、客户端、本地管理权限及授权版本。
+工作空间打开沿用已有的 `command_receipt`。主题为 `workspace` 和实际工作空间 ID，权限引用与版本来自稳定业务客户端。目录能力只参与原请求摘要计算，回执不保存所选路径或能力原文。重查时核对同一工作空间、客户端、本地管理权限及授权版本。
 
 ## 草稿与冲突
 

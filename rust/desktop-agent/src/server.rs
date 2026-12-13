@@ -126,6 +126,16 @@ impl Drop for ConnectionSlot {
 }
 
 fn serialize_error(reply_to: &str, code: &str, message: &str, retry: &str) -> io::Result<Vec<u8>> {
+    serialize_rpc_error(reply_to, code, message, retry, false)
+}
+
+fn serialize_rpc_error(
+    reply_to: &str,
+    code: &str,
+    message: &str,
+    retry: &str,
+    segment_not_admitted: bool,
+) -> io::Result<Vec<u8>> {
     let response = ErrorResponse {
         protocol_version: "1.0",
         kind: "response",
@@ -135,6 +145,7 @@ fn serialize_error(reply_to: &str, code: &str, message: &str, retry: &str) -> io
             code,
             message,
             retry,
+            details: segment_not_admitted.then(|| serde_json::json!({"segmentAdmitted": false})),
         },
     };
     serde_json::to_vec(&response).map_err(io::Error::other)
@@ -298,6 +309,15 @@ fn validate_request_envelope(
         .and_then(Value::as_str)
         .filter(|value| valid_envelope_id(value))
         .unwrap_or("invalid");
+    let reject = |code, message| {
+        serialize_rpc_error(
+            reply_to,
+            code,
+            message,
+            "never",
+            map.get("method").and_then(Value::as_str) == Some("segment.submit"),
+        )
+    };
 
     if map.len() != 8
         || !map.contains_key("protocolVersion")
@@ -310,14 +330,14 @@ fn validate_request_envelope(
         || !map.contains_key("params")
     {
         return Ok(EnvelopeCheck::EarlyResponse(
-            serialize_error(reply_to, "INVALID_ARGUMENT", "请求信封字段无效。", "never")?,
+            reject("INVALID_ARGUMENT", "请求信封字段无效。")?,
             WRITE_TIMEOUT,
         ));
     }
 
     let Some(version) = map.get("protocolVersion").and_then(Value::as_str) else {
         return Ok(EnvelopeCheck::EarlyResponse(
-            serialize_error(reply_to, "INVALID_ARGUMENT", "协议版本类型无效。", "never")?,
+            reject("INVALID_ARGUMENT", "协议版本类型无效。")?,
             WRITE_TIMEOUT,
         ));
     };
@@ -328,32 +348,32 @@ fn validate_request_envelope(
             "INVALID_ARGUMENT"
         };
         return Ok(EnvelopeCheck::EarlyResponse(
-            serialize_error(reply_to, code, "Agent 控制协议版本不受支持。", "never")?,
+            reject(code, "Agent 控制协议版本不受支持。")?,
             WRITE_TIMEOUT,
         ));
     }
 
     let Some(id) = map.get("id").and_then(Value::as_str) else {
         return Ok(EnvelopeCheck::EarlyResponse(
-            serialize_error(reply_to, "INVALID_ARGUMENT", "请求标识无效。", "never")?,
+            reject("INVALID_ARGUMENT", "请求标识无效。")?,
             WRITE_TIMEOUT,
         ));
     };
     let Some(session) = map.get("session").and_then(Value::as_str) else {
         return Ok(EnvelopeCheck::EarlyResponse(
-            serialize_error(reply_to, "INVALID_ARGUMENT", "会话标识无效。", "never")?,
+            reject("INVALID_ARGUMENT", "会话标识无效。")?,
             WRITE_TIMEOUT,
         ));
     };
     let Some(workspace) = map.get("workspace").and_then(Value::as_str) else {
         return Ok(EnvelopeCheck::EarlyResponse(
-            serialize_error(reply_to, "INVALID_ARGUMENT", "工作空间标识无效。", "never")?,
+            reject("INVALID_ARGUMENT", "工作空间标识无效。")?,
             WRITE_TIMEOUT,
         ));
     };
     let Some(method) = map.get("method").and_then(Value::as_str) else {
         return Ok(EnvelopeCheck::EarlyResponse(
-            serialize_error(reply_to, "INVALID_ARGUMENT", "方法名称无效。", "never")?,
+            reject("INVALID_ARGUMENT", "方法名称无效。")?,
             WRITE_TIMEOUT,
         ));
     };
@@ -363,18 +383,13 @@ fn validate_request_envelope(
         .filter(|ms| (1..=MAX_DEADLINE_MS).contains(ms))
     else {
         return Ok(EnvelopeCheck::EarlyResponse(
-            serialize_error(reply_to, "INVALID_ARGUMENT", "请求时限无效。", "never")?,
+            reject("INVALID_ARGUMENT", "请求时限无效。")?,
             WRITE_TIMEOUT,
         ));
     };
     let Some(params) = map.get("params").and_then(Value::as_object) else {
         return Ok(EnvelopeCheck::EarlyResponse(
-            serialize_error(
-                reply_to,
-                "INVALID_ARGUMENT",
-                "请求参数必须为对象。",
-                "never",
-            )?,
+            reject("INVALID_ARGUMENT", "请求参数必须为对象。")?,
             WRITE_TIMEOUT,
         ));
     };
@@ -385,7 +400,7 @@ fn validate_request_envelope(
         || !valid_method_name(method)
     {
         return Ok(EnvelopeCheck::EarlyResponse(
-            serialize_error(reply_to, "INVALID_ARGUMENT", "请求信封格式无效。", "never")?,
+            reject("INVALID_ARGUMENT", "请求信封格式无效。")?,
             WRITE_TIMEOUT,
         ));
     }
@@ -397,12 +412,7 @@ fn validate_request_envelope(
         || workspace != ctx.workspace_id
     {
         return Ok(EnvelopeCheck::EarlyResponse(
-            serialize_error(
-                id,
-                "ACCESS_DENIED",
-                "请求会话或工作空间与已认证连接不匹配。",
-                "never",
-            )?,
+            reject("ACCESS_DENIED", "请求会话或工作空间与已认证连接不匹配。")?,
             write_budget,
         ));
     }
@@ -587,16 +597,25 @@ fn execute_validated_request(
                 Some(session_stop.probe_cancel()),
             ),
         ),
-        "segment.submit" => serialize_result(
-            id,
-            leases.handle_segment_submit_with_deadline(
-                params,
-                ctx,
-                desktop,
-                req.deadline,
-                Some(session_stop.probe_cancel()),
-            ),
-        ),
+        "segment.submit" => match leases.handle_segment_submit_with_deadline(
+            params,
+            ctx,
+            desktop,
+            req.deadline,
+            Some(session_stop.probe_cancel()),
+        ) {
+            Ok(result) => serialize_success(id, result),
+            Err(failure) => {
+                let error = failure.error;
+                serialize_rpc_error(
+                    id,
+                    error.code,
+                    &error.message,
+                    error.retry,
+                    failure.not_admitted,
+                )
+            }
+        },
         "segment.status" => {
             serialize_result(id, leases.handle_segment_status(params, ctx, desktop))
         }
@@ -1076,11 +1095,12 @@ fn serve_session_with_coordinator<S: SessionStream + 'static>(
                                 &in_flight_blocking,
                                 MAX_IN_FLIGHT_PER_SESSION,
                             ) else {
-                                let payload = serialize_error(
+                                let payload = serialize_rpc_error(
                                     &req.id,
                                     "LIMIT_EXCEEDED",
                                     "并发会话操作请求数量超出上限。",
                                     "afterQuery",
+                                    req.method == "segment.submit",
                                 )?;
                                 if let Err(err) = writer.write_framed(&payload, req.write_budget) {
                                     break Err(err);
@@ -1096,6 +1116,7 @@ fn serve_session_with_coordinator<S: SessionStream + 'static>(
                         workers.retain(|h| !h.is_finished());
                         let err_id = req.id.clone();
                         let err_budget = req.write_budget;
+                        let is_submit = req.method == "segment.submit";
                         let w_ctx = ctx.clone();
                         let w_authority = authority.clone();
                         let w_desktop = Arc::clone(&desktop);
@@ -1121,11 +1142,12 @@ fn serve_session_with_coordinator<S: SessionStream + 'static>(
                         }) {
                             Ok(handle) => workers.push(handle),
                             Err(_) => {
-                                let payload = serialize_error(
+                                let payload = serialize_rpc_error(
                                     &err_id,
                                     "INTERNAL_ERROR",
                                     "无法分派会话执行工作线程。",
                                     "never",
+                                    is_submit,
                                 )?;
                                 if let Err(err) = writer.write_framed(&payload, err_budget) {
                                     break Err(err);
@@ -4165,7 +4187,137 @@ mod tests {
             Instant::now() - Duration::from_millis(1),
             None,
         );
-        assert_eq!(result.unwrap_err().code, "DEADLINE_EXCEEDED");
+        let failure = result.unwrap_err();
+        assert_eq!(failure.error.code, "DEADLINE_EXCEEDED");
+        assert!(failure.not_admitted);
+    }
+
+    #[test]
+    fn segment_submit_marks_only_failures_before_admission() {
+        use deskweave_platform_api::TrajectoryRef;
+
+        let (topology, capabilities) = macos_topology_and_caps();
+        let desktop = ScriptedDesktop::new(capabilities, Ok(topology));
+        desktop
+            .inner
+            .register_grant("grant-a", target_desc("target-a", "2099-01-01T00:00:00Z"));
+        let leases = LeaseCoordinator::new();
+        let ctx = initial_ctx();
+        let stop = StopSignal::new().unwrap();
+        let rpc = |id: &str, method: &str, params: Value| -> Value {
+            let envelope = json_obj(emergency_request(&ctx, id, method, params));
+            let bytes = match validate_request_envelope(&envelope, &ctx).unwrap() {
+                EnvelopeCheck::EarlyResponse(bytes, _) => bytes,
+                EnvelopeCheck::Valid(req) => execute_validated_request(
+                    &req,
+                    &ctx,
+                    &ConfirmationAuthority::test(),
+                    &desktop,
+                    &leases,
+                    &|| false,
+                    &AtomicBool::new(false),
+                    &stop,
+                )
+                .unwrap(),
+            };
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        let rejected = |reply: Value, code: &str, retry: &str| {
+            assert_eq!(reply["error"]["code"], code, "{reply}");
+            assert_eq!(reply["error"]["retry"], retry);
+            assert_eq!(reply["error"]["details"], json!({"segmentAdmitted": false}));
+        };
+        let unmarked = |reply: Value, code: &str| {
+            assert_eq!(reply["error"]["code"], code, "{reply}");
+            assert!(reply["error"].get("details").is_none(), "{reply}");
+        };
+        rejected(
+            rpc("bad", "segment.submit", json!([])),
+            "INVALID_ARGUMENT",
+            "never",
+        );
+        unmarked(rpc("other", "lease.acquire", json!([])), "INVALID_ARGUMENT");
+        assert_eq!(
+            rpc("bind", "target.bind", json!({"selectionGrant":"grant-a"}))["ok"],
+            true
+        );
+        let grant = rpc(
+            "lease",
+            "lease.acquire",
+            json!({"runId":"run", "targets":["target-a"], "waitMs":0}),
+        );
+        assert_eq!(grant["ok"], true);
+        let segment = |id: &str| {
+            let operation = json!({
+                "id":"type", "title":"输入", "action":"keyboard.text",
+                "params":{"target":"main", "text":"x", "intervalMs":0}, "on":{}
+            });
+            json!({
+                "segmentId":id, "targetToken":"target-a",
+                "leaseId":grant["result"]["leaseId"], "generation":grant["result"]["generation"],
+                "payloadHash":compute_segment_payload_hash("target-a", &operation, None).unwrap(),
+                "operation":operation
+            })
+        };
+        let submit = |id: &str| rpc(id, "segment.submit", segment(id));
+        let mut unsupported = segment("trajectory");
+        let reference = TrajectoryRef {
+            resource_id: "path".into(),
+            sha256: "1".repeat(64),
+        };
+        unsupported["operation"] = json!({
+            "id":"path", "title":"轨迹", "action":"input.trajectory",
+            "params":{"target":"main", "trajectory":"line"}, "on":{}
+        });
+        unsupported["payloadHash"] = json!(
+            compute_segment_payload_hash("target-a", &unsupported["operation"], Some(&reference))
+                .unwrap()
+        );
+        unsupported["trajectoryRef"] = json!(reference);
+        rejected(
+            rpc("trajectory", "segment.submit", unsupported),
+            "CAPABILITY_NOT_IMPLEMENTED",
+            "never",
+        );
+
+        // The first probe gates admission. The next runs after the running receipt exists.
+        for code in ["RESOURCE_DENIED", "DEADLINE_EXCEEDED"] {
+            let error = PlatformError::new(code, "probe").with_retry("afterQuery");
+            desktop.push_verify_outcome(Err(error.clone()));
+            rejected(submit(&format!("before-{code}")), code, "afterQuery");
+            desktop.push_verify_outcome(Ok(TargetStatus::Active));
+            desktop.push_verify_outcome(Err(error));
+            unmarked(submit(&format!("after-{code}")), code);
+        }
+        assert_eq!(*desktop.submit_count.lock().unwrap(), 0);
+        desktop.push_submit_outcome(Err(PlatformError::new("RESOURCE_DENIED", "emitter")));
+        unmarked(submit("emitter"), "RESOURCE_DENIED");
+        assert_eq!(*desktop.submit_count.lock().unwrap(), 1);
+
+        thread::scope(|scope| {
+            let (started, finish) = desktop.gate_submit_on(1);
+            let original = scope.spawn(|| submit("live"));
+            started.recv_timeout(Duration::from_secs(2)).unwrap();
+            rejected(submit("busy"), "DESKTOP_BUSY", "afterQuery");
+            assert_eq!(submit("live")["result"]["state"], "running");
+            let mut conflict = segment("live");
+            conflict["generation"] = json!(grant["result"]["generation"].as_u64().unwrap() + 1);
+            unmarked(
+                rpc("conflict", "segment.submit", conflict),
+                "REQUEST_CONFLICT",
+            );
+            finish.send(()).unwrap();
+            let sent = original.join().unwrap();
+            assert_eq!(sent["result"]["state"], "sent");
+            assert_eq!(submit("live"), sent);
+            assert_eq!(*desktop.submit_count.lock().unwrap(), 1);
+        });
+
+        desktop.on_verify_call(2, |d| {
+            d.fake_clock().advance_us(LEASE_TTL_US + 1);
+        });
+        unmarked(submit("expired-during"), "LEASE_EXPIRED");
+        rejected(submit("expired-before"), "LEASE_EXPIRED", "never");
     }
 
     #[test]
@@ -6155,6 +6307,34 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(conflict_err.code, "REQUEST_CONFLICT");
+
+        let lookup =
+            |params| leases.handle_segment_status(&json_obj(params), &ctx, scripted.as_ref());
+        let original = json!({
+            "segmentId": "seg-rejected",
+            "payloadHash": h_tap,
+            "leaseId": acq_1.lease_id,
+            "generation": acq_1.generation
+        });
+        assert_eq!(lookup(original.clone()).unwrap(), rej_res);
+        for key in ["generation", "leaseId"] {
+            let mut incomplete = original.clone();
+            incomplete.as_object_mut().unwrap().remove(key);
+            assert_eq!(lookup(incomplete).unwrap_err().code, "INVALID_ARGUMENT");
+        }
+        for (key, value) in [
+            ("leaseId", json!(acq_2.lease_id)),
+            ("generation", json!(acq_1.generation + 1)),
+            ("payloadHash", json!("0".repeat(64))),
+        ] {
+            let mut other = original.clone();
+            other[key] = value;
+            assert_eq!(lookup(other).unwrap_err().code, "REQUEST_CONFLICT");
+        }
+        assert_eq!(
+            lookup(json!({"segmentId": "seg-rejected", "payloadHash": h_tap})).unwrap(),
+            rej_res
+        );
 
         // 4. Mid-segment target loss after index 0 returns Uncertain consistently on first call and replay.
         let chord = json!({

@@ -91,6 +91,10 @@
                 },
                 "contentPath": {
                   "$ref": "#/$defs/jsonPointer"
+                },
+                "segmentAdmitted": {
+                  "const": false,
+                  "description": "Desktop Agent 已确认本次 segment.submit 在输入段准入前被拒绝。缺省时不据此推断派发结果。"
                 }
               }
             }

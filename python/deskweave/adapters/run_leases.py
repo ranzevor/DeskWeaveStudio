@@ -87,7 +87,7 @@ def finish_run_lease(connection, run_id, state, cleanup):
         )
 
 
-class RunLeaseStore:
+class InputStore:
     """Only workspace-owned runs can create records. No Agent calls inside a transaction."""
 
     def __init__(self, workspace):
@@ -101,32 +101,44 @@ class RunLeaseStore:
         try:
             db = self.workspace._connection
             if db is not None and (db.in_transaction or self.workspace._progress is not None):
-                raise DeskWeaveError("RESOURCE_DENIED", "不能在工作空间事务内申请或核对输入租约。")
+                raise DeskWeaveError(
+                    "RESOURCE_DENIED", "不能在工作空间事务内申请租约或处理输入段。"
+                )
         finally:
             self.workspace._mutex.release()
 
     @contextmanager
-    def _transaction(self, budget=None):
+    def _transaction(self, budget=None, *, recover=None):
         if budget is not None:
             budget.acquire(self.workspace._mutex)
         elif not self.workspace._mutex.acquire(timeout=2):
             raise DeskWeaveError(
-                "STORAGE_ERROR", "工作空间正在写入，尚未保存租约状态。", retry="afterQuery"
+                "STORAGE_ERROR", "工作空间正在写入，尚未保存输入状态。", retry="afterQuery"
             )
         try:
             self.require_independent()
-            with self.workspace.transaction(
-                deadline=budget.deadline if budget is not None else None,
-                authorize=budget.check_time if budget is not None else None,
-            ) as db:
-                yield db
+            db = None
+            try:
+                with self.workspace.transaction(
+                    deadline=budget.deadline if budget is not None else None,
+                    authorize=budget.check_time if budget is not None else None,
+                ) as db:
+                    yield db
+            except BaseException:
+                # An error reported after COMMIT does not prove rollback.
+                # Inspect the authoritative value while the writer is still exclusive.
+                if recover is not None and db is not None and not db.in_transaction:
+                    recover(db)
+                raise
         except sqlite3.Error as error:
             raise DeskWeaveError(
-                "STORAGE_ERROR", "无法核对工作空间的输入租约记录。", retry="afterQuery"
+                "STORAGE_ERROR", "无法核对工作空间的输入记录。", retry="afterQuery"
             ) from error
         finally:
             self.workspace._mutex.release()
 
+
+class RunLeaseStore(InputStore):
     def pending(self, budget, *, external_id=None):
         with self._transaction(budget) as db:
             if (

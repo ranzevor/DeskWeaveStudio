@@ -58,6 +58,28 @@
 
 若未取得租约标识、Agent 实例已更换或旧记录不可查，当前接口无法证明释放。桌面即使已重新解锁，新输入仍会收到 `EFFECT_UNCERTAIN`。启动新的 Agent 不会自动消除旧关联。
 
+## 输入段与回执
+
+受信宿主通过 `Engine.start_desktop_agent` 返回的连接，为已接收并正在执行的运行申请租约。调用 `segment_submit` 或通用 `call("segment.submit", ...)` 时，Engine 固定参数，核对 RFC 8785 摘要及原租约，提交输入段登记后才进入发送队列。原生写入前再次核对授权、运行主动时间、控制请求、连接及急停代次。等待回包时不持有工作空间事务。独立的底层租约未关联运行，不产生运行效果记录。
+
+用 `run.snapshot` 取得 `effectCount` 和 `effectsQuery`，再向 `query.read` 提交该集合的 `collectionId` 及 `kind=runEffects`。按接收顺序分页，支持正反序和 `filter.states`。每项只显示段标识和状态。旧集合和对应的调用帧保持快照时的版本。
+
+| 状态 | 含义 |
+|---|---|
+| `not_sent` | 已证明尚未写入。原租约与运行仍有效时，调用方可再次明确提交同一段 |
+| `in_flight` | 已登记待发送，或 Agent 确认已接收、执行中或暂停 |
+| `sent` | Agent 确认已经发送。目标应用是否完成操作仍需后置检查 |
+| `rejected` | 收到明确拒绝或拒绝回执 |
+| `uncertain` | 无法确认原段的实际效果。清理成功也不会自行将该段标为已发送 |
+
+收到 Agent 的明确准入前拒绝时，保留它给出的错误。若因 `DESKTOP_BUSY` 被拒绝且确认尚未准入，状态为 `not_sent`。调用方核对后可以再次明确提交。遇到旧版 Agent 未给出派发阶段的模糊错误，保留未确认状态。实时的执行中和暂停回包只能交给仍持有原租约的连接，租约释放后不再返回旧暂停凭据。
+
+当回包丢失或无法核实时，调用方可用 `segment_status(segment_id, payload_hash)` 查询。重复提交已登记且可能写入的段只读取已有回执或核对原段。Engine 自动附加原租约标识及代次，不会为查询重新发送输入。无法核实时保留 `uncertain`。旧 Agent 不支持绑定查询、原 Agent 已退出或收据不在历史中时，需结合目标状态判断是否另行启动。已确认的结果可通过运行快照继续查看。
+
+暂停和停止请求从排队到处理结束都会阻止尚未写出的输入。请求被拒绝后，调用方可以在运行和原租约仍有效时重新提交未发出的段。租约进入释放流程后，Engine 停止派发，也不再交付迟到的暂停凭据。只有在释放请求结束后重新查到原代次仍处于活动或暂停状态，才会解除这项限制。
+
+原租约确认释放后，调度器将该租约下尚无最终回执的在途段标为未确认。运行结束时，剩余在途段与运行终态一起写入。后续查得原输入段结果仍可更新效果视图。若段回执为 `uncertain` 且清理仍在进行或曾经失败，查询会向原 Agent 核对清理进度。并发查询按发起次序核对清理进度，已确认的清理完成结果优先。重试清理成功也不能确认输入效果。控制版本、运行终态、事件序号及已发控制回执保持不变。
+
 ## 变量、控制依赖与结果
 
 共享表达式求值器接收已校验表达式与不可变值根。编辑预览入口另行执行完整输入校验。不可变值记录编码大小、文本大小、嵌套深度与结构上限，短路分支通过这些元数据判断路径结果的校验风险。变量更新仅复制修改路径上的容器并更新沿途元数据；本步固定读取根，运行共享赋值比较整个共享状态版本，不匹配返回 VARIABLE_CONFLICT 与当前版本。标签变化推进 dataVersion，共享业务值赋值推进 sharedVersion。
@@ -85,6 +107,8 @@
 
 格式 7 增加 `run_input_lease`。申请租约前先提交运行与 Agent 实例的关联，拿到授予后补齐租约标识和代次，然后才能交付给调用方。等待 Agent 回包时不占用数据库事务。运行终态、事件、历史视图和已核实关联的移除在同一事务中提交。未确认的关联在重启后仍然有效。若运行只是在停止时等待最后一次代次核对，且从未发出过租约申请，重启后标为 `interrupted/notRequired`。
 
+格式 8 增加 `effect_intent` 和 `run_effect_version`。输入段标识在工作空间内唯一。公开效果变化与数据版本一起提交。运行进入终态时，清理结果、尚未确认的输入效果、帧和状态事件在同一事务中完成更新。
+
 ## 验证入口
 
-`uv run --frozen python -m unittest tests.engine.test_runtime tests.engine.test_runs tests.engine.test_run_service tests.engine.test_emergency_status tests.engine.test_emergency_scheduler tests.engine.test_run_emergency tests.engine.test_run_emergency_monitor tests.engine.test_run_lease_recovery -q` 覆盖动作、显式错误恢复、调用收拢、控制竞争、敏感标签、预算、版本一致性、公共运行服务、急停、升级回滚与断线恢复。构建测试版 Agent 后，`tests.engine.test_run_emergency_agent` 另以合成桌面验证跨工作空间停止、重连与租约释放。三平台 Engine 工作流对源码及安装后的 wheel 运行相同契约测试。
+`uv run --frozen python -m unittest tests.engine.test_runtime tests.engine.test_runs tests.engine.test_run_service tests.engine.test_emergency_status tests.engine.test_emergency_scheduler tests.engine.test_run_emergency tests.engine.test_run_emergency_monitor tests.engine.test_run_lease_recovery tests.engine.test_effect_migration tests.engine.test_run_effects tests.engine.test_effect_queries -q` 覆盖动作、显式错误恢复、调用收拢、控制竞争、敏感标签、预算、版本一致性、公共运行服务、急停、升级回滚与断线恢复。构建测试版 Agent 后，`tests.engine.test_run_emergency_agent` 和 `tests.engine.test_effect_agent` 另以合成桌面验证跨工作空间停止、重连、回执归属与租约释放。三平台 Engine 工作流对源码及安装后的 wheel 运行相同契约测试。

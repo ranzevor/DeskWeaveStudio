@@ -13,12 +13,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from deskweave.adapters.effect_schema import check_run_effects, initialize_run_effects
 from deskweave.adapters.receipts import find_receipt, replay_receipt, write_receipt
 from deskweave.adapters.workspace_files import only_engine_locks, publish_new
 from deskweave.errors import DeskWeaveError
 from deskweave.json import digest, dumps, loads
 
-_STORAGE_VERSION = 7
+_STORAGE_VERSION = 8
 
 
 def utc_time(timestamp: float | None = None) -> str:
@@ -185,6 +186,7 @@ class Workspace:
 
     def _initialize_storage(self) -> None:
         with self.transaction() as connection:
+            check_run_effects(connection)
             connection.create_function(
                 "fold",
                 1,
@@ -310,6 +312,7 @@ class Workspace:
             from deskweave.adapters.run_leases import initialize_run_leases
 
             initialize_run_leases(connection)
+            initialize_run_effects(connection)
             connection.execute(f"PRAGMA user_version={_STORAGE_VERSION}")
 
     @staticmethod

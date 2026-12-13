@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import ExitStack
 from dataclasses import replace
@@ -37,6 +38,7 @@ from deskweave.transport.native import (
 )
 from deskweave.transport.native._common import Budget
 from deskweave.transport.protocol import ConnectionPolicy, ConnectionTicket
+from tests.engine.native_helper import observe_frames, wait_sites
 
 
 def installed(path):
@@ -966,6 +968,7 @@ class NativeCase(unittest.TestCase):
             self.local.identity,
             peer.identity,
         )
+        self.sample_frames = observe_frames(channel, self.stack)
         return self.stack.enter_context(NativeClient(channel, ticket))
 
     def test_real_process_save_reconnect_status(self):
@@ -1006,7 +1009,7 @@ class NativeCase(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         return result["result"]
 
-    def start_waiting_run(self, client):
+    def start_waiting_run(self, client, engine):
         from tests.engine.test_runs import definition
 
         value = definition("wait")
@@ -1032,18 +1035,46 @@ class NativeCase(unittest.TestCase):
             },
             "save",
         )
-        started = self.run_call(
-            client,
-            "run.start",
-            {
-                "workflowId": value["id"],
-                "revision": saved["revision"],
-                "inputs": {},
-                "targets": {},
-                "detached": True,
-            },
-            "start",
-        )
+        abort = client._abort
+
+        def report_timeout(error):
+            # Capture before NativeClient closes the transport and joins its reader.
+            if isinstance(error, DeskWeaveError) and error.code == "DEADLINE_EXCEEDED":
+                try:
+                    failed = time.monotonic_ns()
+                    frames = self.sample_frames()
+                    queued = len(client._responses)
+                    reader = wait_sites([client._reader])
+                    self.send_control(engine[0], "start-progress")
+                    sample = engine[1].get(timeout=1)
+                    round_trip = (time.monotonic_ns() - failed) // 1_000_000
+                    error.add_note(
+                        f"run.start reader={reader}, server={sample['positions']}, "
+                        f"receipt={sample['receipt']}"
+                    )
+                    error.add_note(
+                        f"run.start frames (index, age ms) client={frames}, "
+                        f"server={sample['frames']}, "
+                        f"queued={queued}/{len(client._responses)}, events={len(client._events)}, "
+                        f"failure={client._failure is not None}, sample ms={round_trip}"
+                    )
+                except Exception:
+                    error.add_note("run.start 的测试进程未返回等待位置。")
+            abort(error)
+
+        with patch.object(client, "_abort", report_timeout):
+            started = self.run_call(
+                client,
+                "run.start",
+                {
+                    "workflowId": value["id"],
+                    "revision": saved["revision"],
+                    "inputs": {},
+                    "targets": {},
+                    "detached": True,
+                },
+                "start",
+            )
         return started["runId"]
 
     def test_native_run_control_events_and_request_reconnection(self):
@@ -1051,7 +1082,7 @@ class NativeCase(unittest.TestCase):
 
         engine = self.start_engine()
         client = self.open_engine(*engine)
-        run = self.start_waiting_run(client)
+        run = self.start_waiting_run(client, engine)
         subscription = self.run_call(client, "event.subscribe", {"runId": run}, "subscribe")
         snapshot = subscription["snapshot"]
         until = time.monotonic() + 5
@@ -1098,7 +1129,7 @@ class NativeCase(unittest.TestCase):
     def test_native_restart_publishes_interrupted_run(self):
         engine = self.start_engine()
         client = self.open_engine(*engine)
-        run = self.start_waiting_run(client)
+        run = self.start_waiting_run(client, engine)
         self.send_control(engine[0], "crash")
         engine[0].wait(timeout=5)
         client.close()
@@ -1113,6 +1144,15 @@ class NativeCase(unittest.TestCase):
             "frames",
         )
         self.assertEqual(page["items"][0]["value"]["state"], "cancelled")
+        self.assertEqual(snapshot["cleanup"], "notRequired")
+        self.assertEqual(snapshot["effectCount"], 0)
+        effects = self.run_call(
+            reader,
+            "query.read",
+            {"collectionId": snapshot["effectsQuery"]["collectionId"], "kind": "runEffects"},
+            "effects",
+        )
+        self.assertEqual(effects["items"], [])
         reader.close()
 
     def test_fake_server_pid_rejected(self):

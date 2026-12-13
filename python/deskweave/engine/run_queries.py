@@ -39,6 +39,7 @@ class RunQueries:
             "owner": session.id,
             "authorization": session.authorization_version,
             "kind": kind,
+            "count": count,
             "expires": self.engine.clock() + lifetime,
             "deadline": self.engine.monotonic() + lifetime,
             **source,
@@ -64,7 +65,11 @@ class RunQueries:
         )
         try:
             effects = self.collection(
-                session, "runEffects", 0, expires=self.engine.clock() + 60, **source
+                session,
+                "runEffects",
+                row["effect_count"],
+                expires=self.engine.clock() + 60,
+                **source,
             )
         except BaseException:
             self.collections.pop(frames["collectionId"], None)
@@ -79,7 +84,7 @@ class RunQueries:
             "lastSeq": str(row["last_seq"]),
             "cleanup": row["cleanup"],
             "frameCount": row["frame_count"],
-            "effectCount": 0,
+            "effectCount": row["effect_count"],
             "framesQuery": frames,
             "effectsQuery": effects,
         }
@@ -205,6 +210,7 @@ class RunQueries:
 
         def rows(connection, _source, position, limit):
             if item["kind"] == "runEffects":
+                yield from self._effects(connection, item, params, position)
                 return
             if item["kind"] == "runFrames":
                 yield from self._frames(connection, item, params, position, limit)
@@ -239,7 +245,10 @@ class RunQueries:
         def factory(connection):
             count = None
             if params["includeTotal"]:
-                count = sum(1 for _ in rows(connection, None, None, None))
+                if item["kind"] == "runEffects" and not filters["states"]:
+                    count = item["count"]
+                else:
+                    count = sum(1 for _ in rows(connection, None, None, None))
             return {}, {
                 "count": count,
                 "sourceVersion": str(item.get("source_version", item["version"])),
@@ -319,3 +328,33 @@ class RunQueries:
                     },
                 },
             )
+
+    @staticmethod
+    def _effects(connection, item, params, position):
+        descending = params["order"] == "desc"
+        step = -1 if descending else 1
+        states = params["filter"]["states"]
+        args = [item["run"], item["version"], item["version"]]
+        query = (
+            "SELECT e.sequence,e.segment_id,v.state FROM effect_intent e "
+            "JOIN run_effect_version v ON v.segment_id=e.segment_id "
+            "WHERE e.run_id=? AND v.version<=? AND (v.valid_until IS NULL OR v.valid_until>?)"
+        )
+        # Sequence is workspace-wide. Carry the original run-local index through filtered pages.
+        if position is None:
+            index = item["count"] - 1 if descending else 0
+        else:
+            query += " AND e.sequence" + ("<?" if descending else ">?")
+            args.append(position[0])
+            index = position[1] + step
+        query += " ORDER BY e.sequence " + ("DESC" if descending else "ASC")
+        for row in connection.execute(query, args):
+            if not states or row["state"] in states:
+                yield (
+                    [row["sequence"], index],
+                    {
+                        "index": index,
+                        "value": {"segmentId": row["segment_id"], "state": row["state"]},
+                    },
+                )
+            index += step

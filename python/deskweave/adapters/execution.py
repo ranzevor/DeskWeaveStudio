@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 
+from deskweave.adapters.run_effects import end_effects
 from deskweave.adapters.run_leases import finish_run_lease
 from deskweave.adapters.run_views import record_frame, record_run
 from deskweave.adapters.workspace import utc_time
+from deskweave.domain.execution import TERMINAL
 from deskweave.domain.frozen import Value
 from deskweave.errors import DeskWeaveError
 from deskweave.json import dumps, loads
@@ -107,6 +109,16 @@ class ExecutionStore:
                     )
                     events.append(event)
             if run.state != before.state:
+                # A stopping run may already have committed its final frames.
+                # Keep object publication outside the SQLite write transaction.
+                if run.state in TERMINAL and data_version == before.data_version:
+                    with self.workspace.transaction() as db:
+                        if db.execute(
+                            "SELECT 1 FROM effect_intent WHERE run_id=? "
+                            "AND state='in_flight' LIMIT 1",
+                            (run.id,),
+                        ).fetchone():
+                            data_version += 1
                 events.append(
                     (
                         "run.state.changed",
@@ -211,11 +223,14 @@ class ExecutionStore:
                     "DELETE FROM execution_unhandled WHERE parent_id=? AND child_id=?",
                     (parent, child),
                 )
+            if run.state in TERMINAL and end_effects(connection, run.id, before.data_version + 1):
+                if data_version == before.data_version:
+                    raise DeskWeaveError("REVISION_CONFLICT", "输入效果数据版本已变化。")
             last_seq = before.last_seq + len(event_objects)
             changed = connection.execute(
                 "UPDATE run SET state=?,control_version=?,data_version=?,last_seq=?,updated_at=?,"
                 "cleanup=COALESCE(?,cleanup) WHERE id=? AND state=? AND control_version=? "
-                "AND last_seq=?",
+                "AND last_seq=? AND data_version=?",
                 (
                     run.state,
                     run.control_version,
@@ -227,6 +242,7 @@ class ExecutionStore:
                     before.state,
                     before.control_version,
                     before.last_seq,
+                    before.data_version,
                 ),
             )
             if changed.rowcount != 1:

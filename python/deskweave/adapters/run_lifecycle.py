@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from deskweave.adapters.execution import ExecutionStore
+from deskweave.adapters.run_effects import end_effects
 from deskweave.adapters.run_leases import finish_run_lease
 from deskweave.adapters.run_views import record_frame, record_run
 from deskweave.adapters.workspace import utc_time
@@ -18,7 +19,9 @@ class RunLifecycleStore:
     def read(self, run_id):
         with self.workspace.transaction() as connection:
             row = connection.execute(
-                "SELECT r.*,m.frame_count FROM run r JOIN run_metrics m ON m.run_id=r.id "
+                "SELECT r.*,m.frame_count,"
+                "(SELECT count(*) FROM effect_intent e WHERE e.run_id=r.id) AS effect_count "
+                "FROM run r JOIN run_metrics m ON m.run_id=r.id "
                 "WHERE r.id=?",
                 (run_id,),
             ).fetchone()
@@ -87,7 +90,8 @@ class RunLifecycleStore:
                 "('succeeded','failed','cancelled') LIMIT 1",
                 (run_id,),
             ).fetchone()
-            data_version += first is not None
+            unsettled = end_effects(connection, run_id, data_version + 1)
+            data_version += first is not None or unsettled
             after = 0
             while True:
                 frames = connection.execute(

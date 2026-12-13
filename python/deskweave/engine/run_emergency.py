@@ -54,7 +54,7 @@ class DesktopAdmission:
 @dataclass(slots=True)
 class _LeaseAttempt:
     before_submit: Callable[[], None]
-    previous_unsettled: bool
+    previous: _Input | None = None
     may_be_granted: bool = False
     owner: tuple[str, str] | None = None
     receipt: tuple[tuple[str, int], float] | None = None
@@ -85,6 +85,7 @@ class _Input:
     undelivered: bool = False
     confirmed: tuple[str, bool] | None = None
     release_calls: int = 0
+    release_revision: int = 0
     refused: bool = False
     checking: bool = False
     goal: str | None = None
@@ -101,7 +102,7 @@ class _Input:
     def needs_cleanup(self):
         return self.lease is not None or (
             self.attempt is not None
-            and (self.attempt.previous_unsettled or self.attempt.may_be_granted)
+            and (self.attempt.previous is not None or self.attempt.may_be_granted)
         )
 
 
@@ -137,6 +138,7 @@ class RunEmergency:
         self._registered = {}
         self._revoked = set()
         self._leases = leases
+        self.effects = None
         self._recovery = 0
         self._saving = {}
         self._writes = {}
@@ -479,7 +481,7 @@ class RunEmergency:
                 ):
                     tracked = None
                 if tracked is not None:
-                    sample = (tracked.goal, tracked.checking)
+                    sample = (tracked.goal, tracked.checking, tracked.release_revision)
             try:
                 self._live(connection)
                 status = connection.agent.lease_status(
@@ -536,7 +538,10 @@ class RunEmergency:
                     self._inputs.get(run_id) is entry
                     and not entry.finished
                     and (
-                        entry.lease == lease or entry.acquiring and entry.attempt.previous_unsettled
+                        entry.lease == lease
+                        or entry.acquiring
+                        and entry.attempt.previous is not None
+                        and entry.attempt.previous.lease == lease
                     )
                 ):
                     if cleanup == "failed":
@@ -553,6 +558,8 @@ class RunEmergency:
                         )
             if self._leases is not None:
                 self._leases.confirm(run_id, entry.connection.epoch, lease, cleanup, budget)
+                if self.effects is not None:
+                    self._runtime.released_input(run_id)
 
     def _settled_grant(self, run_id, entry, grant, snapshot, *, previous, budget):
         """Use a verified outcome immediately, including when close precedes the next poll."""
@@ -576,7 +583,7 @@ class RunEmergency:
             if entry.attempt is None or entry.finished:
                 raise _unavailable()
             entry.confirmed = None
-            entry.attempt.previous_unsettled = False
+            entry.attempt.previous = None
             if entry.stopping or snapshot["reason"] in {
                 "EMERGENCY_LOCKED",
                 "MANUAL_TAKEOVER_CONFIRMED",
@@ -600,7 +607,7 @@ class RunEmergency:
         if self._leases is None:
             return request()
         version = self._reconcile(connection, budget, external_id=run_id)
-        result = request(_LeaseAttempt(lambda: self._check_recovery(connection, version), False))
+        result = request(_LeaseAttempt(lambda: self._check_recovery(connection, version)))
         validate_lease_acquire_result(result)
         if result["runId"] != run_id or result["agentEpoch"] != connection.epoch:
             raise DeskWeaveError("AUTHENTICATION_FAILED", "租约回执与申请或 Agent 不符。")
@@ -662,7 +669,7 @@ class RunEmergency:
                 raise _locked()
             attempt = _LeaseAttempt(
                 lambda: before_submit(writing=True),
-                previous_unsettled=previous is not None and previous.lease is not None,
+                previous=previous if previous is not None and previous.lease is not None else None,
                 owner=(run_id, connection.epoch),
             )
             entry = _Input(
@@ -839,11 +846,63 @@ class RunEmergency:
                 # it is an explicit refusal, not a grant to this run.
                 del self._inputs[run_id]
 
+    def check_agent(self, agent, epoch, session):
+        self._live(_Connection(agent, epoch, session))
+
+    def input_owner(self, agent, lease_id, generation):
+        with self._condition:
+            for identity, entry in self._inputs.items():
+                if (
+                    entry.lease is None
+                    or entry.lease[0] != lease_id
+                    or not entry.connection.matches(agent, self._workspace_id)
+                ):
+                    continue
+                run_id = identity
+                if entry.lease[1] != generation:
+                    raise DeskWeaveError("LEASE_EXPIRED", "输入租约代次已变化。")
+                break
+            else:
+                return None, None
+            version = self._recovery
+
+        def check():
+            entry.registration.revalidate()
+            with self._condition:
+                self._check_recovery(entry.connection, version)
+                self._admit(run_id)
+                if (
+                    self._inputs.get(run_id) is not entry
+                    or entry.lease != (lease_id, generation)
+                    or entry.acquiring
+                    or entry.checking
+                    or entry.finished
+                    or entry.stopping
+                    or entry.undelivered
+                    or entry.releasing
+                    or entry.release_calls
+                    or entry.confirmed is not None
+                    or entry.goal is not None
+                    or not entry.ready
+                    or self._latest is None
+                    or self._latest[1:] != (entry.generation, False)
+                ):
+                    raise DeskWeaveError("RESOURCE_DENIED", "输入段的原运行或租约不再允许派发。")
+
+        return run_id, check
+
     @contextmanager
     def releasing(self, agent, lease_id):
         pending = None
         with self._condition:
-            for entry in self._inputs.values():
+            for current in self._inputs.values():
+                # An acquisition may be checking the prior lease and restore it
+                # on refusal. Keep its in-progress releases attached to that owner.
+                entry = (
+                    current.attempt.previous
+                    if current.acquiring and current.attempt.previous is not None
+                    else current
+                )
                 if (
                     entry.lease is not None
                     and entry.lease[0] == lease_id
@@ -861,6 +920,7 @@ class RunEmergency:
             if pending is not None:
                 with self._condition:
                     pending.release_calls -= 1
+                    pending.release_revision += 1
                     self._condition.notify()
 
     def _start(self):
@@ -932,7 +992,7 @@ class RunEmergency:
             else:
                 del self._inputs[run_id]
 
-    def _finish_lease(self, run_id, entry, snapshot, goal, checking):
+    def _finish_lease(self, run_id, entry, snapshot, goal, checking, release_revision):
         with self._condition:
             if (
                 self._closed.is_set()
@@ -968,7 +1028,11 @@ class RunEmergency:
                     self._signal(run_id, entry, "cancelled", cleanup)
                 else:
                     self._ordinary(run_id, entry, cleanup)
-            elif not entry.release_calls and snapshot["state"] in {"active", "paused"}:
+            elif (
+                not entry.release_calls
+                and entry.release_revision == release_revision
+                and snapshot["state"] in {"active", "paused"}
+            ):
                 # An earlier release request may have been rejected (for example
                 # a stale generation). It cannot stand in for actual cleanup.
                 if entry.stopping or entry.undelivered or entry.goal is not None:
@@ -977,21 +1041,30 @@ class RunEmergency:
                         if entry.goal == "succeeded" and not entry.stopping
                         else "cancelled"
                     )
-                entry.releasing = False
+                # Only a sample begun after the last release completed can
+                # reauthorize a submission on the original generation.
+                if snapshot["generation"] == granted:
+                    entry.releasing = False
         return None
 
     def _check_lease(self, run_id, entry, lease, goal):
         with self._condition:
-            if self._inputs.get(run_id) is not entry or entry.finished or entry.goal != goal:
+            if (
+                self._inputs.get(run_id) is not entry
+                or entry.finished
+                or entry.goal != goal
+                or entry.lease != lease
+            ):
                 return
             checking = entry.checking
+            revision = entry.release_revision
         agent = entry.connection.agent
         try:
             snapshot = agent.lease_status(lease[0], timeout=2, cancel=self._closed)
             self._live(entry.connection)
             validate_lease_snapshot(snapshot)
             self._save_outcome(run_id, entry, lease, snapshot)
-            reason = self._finish_lease(run_id, entry, snapshot, goal, checking)
+            reason = self._finish_lease(run_id, entry, snapshot, goal, checking, revision)
             if reason is not None:
                 # The terminal intent is durable. A racing stop can revoke this
                 # grant first; the next status read decides the actual outcome.

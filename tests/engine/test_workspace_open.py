@@ -520,7 +520,7 @@ class WorkspaceOpenTests(unittest.TestCase):
         self.finish()
         database = self.selected.path / "data" / "workspace.db"
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 7)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 8)
             rows = connection.execute(
                 "SELECT request_id, payload_hash, result FROM command_receipt ORDER BY request_id"
             ).fetchall()
