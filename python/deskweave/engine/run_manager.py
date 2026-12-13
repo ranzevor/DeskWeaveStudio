@@ -8,6 +8,7 @@ from deskweave.adapters.run_leases import RunLeaseStore
 from deskweave.adapters.run_lifecycle import RunLifecycleStore
 from deskweave.domain.execution import TERMINAL
 from deskweave.engine.actions import LOGIC_PORTS
+from deskweave.engine.run_effects import RunEffects
 from deskweave.engine.run_emergency import DesktopAdmission, RunEmergency
 from deskweave.engine.run_planning import RunService
 from deskweave.engine.scheduler import EmergencyPreempted, Runtime
@@ -59,6 +60,7 @@ class RunManager:
             leases=RunLeaseStore(workspace),
             draining=self._closed,
         )
+        self.emergency.effects = RunEffects(self.runtime, self.emergency)
 
     def _open(self):
         if self._closed.is_set():

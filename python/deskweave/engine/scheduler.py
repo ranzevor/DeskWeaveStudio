@@ -9,6 +9,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 
 from deskweave.adapters.execution import Change, ExecutionStore
+from deskweave.adapters.run_effects import RunEffectStore
 from deskweave.adapters.runs import RunStore
 from deskweave.domain.execution import TERMINAL, Frame, Run, bind_effects, compile_workflow
 from deskweave.domain.frozen import Value
@@ -76,6 +77,10 @@ class Runtime:
         self._waiters, self._waiting_on = defaultdict(set), {}
         self._commands, self._faults = [], {}
         self._signals = {}
+        self._interrupts = {}
+        self._input_permits = {}
+        self._released_inputs = {}
+        self.effect_store = RunEffectStore(workspace, self.effect_version)
         self._emergencies = {}
         self._emergency_queue = {}
         self._cleanup_goals = {}
@@ -102,6 +107,89 @@ class Runtime:
     def wake(self):
         with self._condition:
             self._condition.notify()
+
+    @contextmanager
+    def effect_update(self, budget=None):
+        # Serialize data-version allocation with step publication. This lock
+        # must never be held by a caller while waiting on the desktop.
+        if budget is not None:
+            budget.acquire(self._step_lock)
+        elif not self._step_lock.acquire(timeout=2):
+            raise DeskWeaveError(
+                "STORAGE_ERROR", "运行仍在提交，输入段回执尚未写入。", retry="afterQuery"
+            )
+        try:
+            yield
+        finally:
+            self._step_lock.release()
+
+    def effect_version(self, run_id, version):
+        run = self._active.get(run_id)
+        if run is not None and version is not None:
+            run.data_version = version
+
+    def released_input(self, run_id):
+        # close() can join the observer under the step lock. The observer
+        # only queues work here and never waits for the scheduler to commit.
+        with self._condition:
+            self._released_inputs[run_id] = 0.0
+            self._condition.notify()
+
+    def _finish_released(self, now):
+        with self._condition:
+            run_id = next(
+                (
+                    key
+                    for key, due in self._released_inputs.items()
+                    if due <= now and key not in self._faults
+                ),
+                None,
+            )
+            if run_id is None:
+                return False
+            del self._released_inputs[run_id]
+        # A terminal transition already closed all in-flight effects atomically.
+        if run_id not in self._active:
+            return False
+        self._attempted = run_id
+        try:
+            version = self.effect_store.finish_released(run_id)
+        except Exception as error:
+            with self._condition:
+                self._released_inputs[run_id] = time.monotonic() + 0.1
+            if isinstance(error, DeskWeaveError) and error.code == "STORAGE_ERROR":
+                # Keep checking budgets and scheduling other work between retries.
+                return False
+            raise
+        self.effect_version(run_id, version)
+        return version is not None
+
+    def input_permit(self, run_id):
+        """Recheck a running step without waiting on it under the transport send lock."""
+        run = self._active.get(run_id)
+        if run is None or run.state != "running" or run_id in self._faults:
+            raise DeskWeaveError("RESOURCE_DENIED", "只有正在执行的运行才能派发输入段。")
+        with self._condition:
+            permit = self._input_permits.setdefault(run_id, object())
+
+        def check():
+            if run.active(self.clock()) >= run.plan["limits"]["activeMs"] / 1000:
+                raise DeskWeaveError("LIMIT_EXCEEDED", "运行主动时间已耗尽，不能派发新的输入段。")
+            with self._condition:
+                if (
+                    self._draining.is_set()
+                    or self._closing
+                    or self._input_permits.get(run_id) is not permit
+                    or run_id in self._signals
+                    or run_id in self._interrupts.values()
+                    or run_id in self._emergencies
+                    or run_id in self._lease_holds
+                    or run_id in self._faults
+                ):
+                    raise DeskWeaveError("RESOURCE_DENIED", "输入段等待派发期间运行状态已变化。")
+
+        check()
+        return check
 
     def hold_for_lease(self, run_id, held):
         with self._condition:
@@ -183,6 +271,8 @@ class Runtime:
 
     def forget_emergency(self, run_id):
         with self._condition:
+            self._input_permits.pop(run_id, None)
+            self._released_inputs.pop(run_id, None)
             self._emergencies.pop(run_id, None)
             self._emergency_queue.pop(run_id, None)
             self._cleanup_goals.pop(run_id, None)
@@ -210,6 +300,11 @@ class Runtime:
                 raise EmergencyPreempted()
 
     def _commit(self, before, change, now, *, checkpoint=None, **options):
+        if change.run.state != before.state:
+            # Invalidate queued writes also on a fast pause followed by resume.
+            with self._condition:
+                self._input_permits.pop(before.id, None)
+
         def check():
             if checkpoint is not None:
                 checkpoint()
@@ -355,9 +450,7 @@ class Runtime:
                 or run.id in self._emergencies
                 or run.id in self._lease_holds
                 or run.id in self._signals
-                or any(
-                    item[0] == run.id and item[1] in {"pause", "stop"} for item in self._commands
-                )
+                or run.id in self._interrupts.values()
             ):
                 raise YieldStep()
 
@@ -479,6 +572,10 @@ class Runtime:
                 self._commands.append(
                     (run_id, command, expected_control_version, future, access, receipt)
                 )
+                if command in {"pause", "stop"}:
+                    # Dequeueing starts validation. Keep blocking queued input
+                    # until the control has either committed or been refused.
+                    self._interrupts[future] = run_id
                 self._condition.notify()
         return future
 
@@ -699,7 +796,13 @@ class Runtime:
                     )
                     command = self._commands.pop(index)
             if command is not None:
-                self._command(command)
+                try:
+                    self._command(command)
+                finally:
+                    with self._condition:
+                        self._interrupts.pop(command[3], None)
+                return True
+            if self._finish_released(now):
                 return True
             if self.before_tick is not None and self.before_tick():
                 return True
@@ -914,6 +1017,8 @@ class Runtime:
                     failures.append(error)
             with self._condition:
                 commands, self._commands = self._commands, []
+                self._interrupts.clear()
+                self._released_inputs.clear()
                 self._signals.clear()
                 self._condition.notify_all()
         for _run_id, _command, _expected, future, _access, _receipt in commands:

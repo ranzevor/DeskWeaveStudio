@@ -1782,6 +1782,21 @@ class AgentProcess(Resource):
             raise closed()
         budget = Budget(timeout, Cancellation(cancel, self._stopping))
         monitor = getattr(self, "_run_emergency", None)
+        if (
+            method in {"segment.submit", "segment.status"}
+            and monitor is not None
+            and monitor.effects is not None
+        ):
+
+            def exchange(name, args, attempt=None):
+                return self._call_with_budget(
+                    name, args, budget, validate_segment_result, segment_attempt=attempt
+                )
+
+            result = monitor.effects.call(self, method, payload, budget, exchange)
+            if validator is not None and validator is not validate_segment_result:
+                return validator(result, checkpoint=budget.check_time)
+            return result
         if method == "lease.acquire" and monitor is not None:
             return monitor.acquire(
                 self,
@@ -1806,6 +1821,7 @@ class AgentProcess(Resource):
         request_id=None,
         before_submit=None,
         lease_attempt=None,
+        segment_attempt=None,
     ):
         if self._stopping.is_set() or self.session is None:
             raise closed()
@@ -1831,6 +1847,10 @@ class AgentProcess(Resource):
             guarded = GuardedFrameWrite(
                 budget, self._stopping, before_submit=lease_attempt.before_submit
             )
+        elif segment_attempt is not None:
+            guarded = GuardedFrameWrite(
+                budget, self._stopping, before_submit=segment_attempt.before_submit
+            )
         elif method in {"emergency.rearm", "emergency.takeover.complete"}:
             guarded = GuardedFrameWrite(budget, self._stopping, before_submit=before_submit)
         try:
@@ -1841,7 +1861,12 @@ class AgentProcess(Resource):
                 response, request_id, validator, budget, lease_attempt=lease_attempt
             )
         except Exception as error:
-            if lease_attempt is None and guarded is not None and guarded.submitted:
+            if (
+                lease_attempt is None
+                and segment_attempt is None
+                and guarded is not None
+                and guarded.submitted
+            ):
                 raise DeskWeaveError(
                     "EFFECT_UNCERTAIN",
                     "急停解除结果尚未核实。请通过原 Agent 的 emergency.status 查询状态和代次。",
@@ -1853,7 +1878,15 @@ class AgentProcess(Resource):
                 # A local decode or transport failure may follow a successful
                 # grant. Only a verified refusal rules it out after submission.
                 lease_attempt.may_be_granted = guarded.submitted
+            if segment_attempt is not None:
+                segment_attempt.submitted = guarded.submitted
         if remote_error is not None:
+            if segment_attempt is not None:
+                segment_attempt.refusal = remote_error.code
+                segment_attempt.not_admitted = (
+                    remote_error.details is not None
+                    and remote_error.details.get("segmentAdmitted") is False
+                )
             if lease_attempt is not None:
                 lease_attempt.may_be_granted = False
             raise remote_error

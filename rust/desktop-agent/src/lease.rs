@@ -334,6 +334,12 @@ struct ResumeReceipt {
     outcome: Result<LeaseSnapshot, PlatformError>,
 }
 
+#[derive(Debug)]
+pub(crate) struct SegmentSubmitError {
+    pub(crate) error: PlatformError,
+    pub(crate) not_admitted: bool,
+}
+
 #[derive(Clone)]
 struct SegmentReceipt {
     lease_id: String,
@@ -4379,6 +4385,7 @@ impl LeaseCoordinator {
             Duration::from_millis(deadline_ms),
             None,
             cancel,
+            &mut false,
         )
     }
 
@@ -4389,7 +4396,8 @@ impl LeaseCoordinator {
         desktop: &dyn DesktopSession,
         deadline: Instant,
         cancel: Option<ProbeCancel>,
-    ) -> Result<SegmentResult, PlatformError> {
+    ) -> Result<SegmentResult, SegmentSubmitError> {
+        let mut receipt_seen = false;
         let submit_wall_start = Instant::now();
         let submit_deadline_budget = deadline.saturating_duration_since(submit_wall_start);
         self.handle_segment_submit_with_budget(
@@ -4400,7 +4408,12 @@ impl LeaseCoordinator {
             submit_deadline_budget,
             Some(deadline),
             cancel,
+            &mut receipt_seen,
         )
+        .map_err(|error| SegmentSubmitError {
+            error,
+            not_admitted: !receipt_seen,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4413,6 +4426,7 @@ impl LeaseCoordinator {
         submit_deadline_budget: Duration,
         absolute_deadline: Option<Instant>,
         cancel: Option<ProbeCancel>,
+        receipt_seen: &mut bool,
     ) -> Result<SegmentResult, PlatformError> {
         if submit_deadline_budget.is_zero() {
             return Err(
@@ -4468,6 +4482,7 @@ impl LeaseCoordinator {
 
         let receipt_key = (ctx.workspace_id.clone(), segment_id.clone());
         if let Some(receipt) = state.segment_receipts.get(&receipt_key) {
+            *receipt_seen = true;
             if receipt.lease_id == lease_id
                 && receipt.generation == generation
                 && receipt.payload_hash == payload_hash
@@ -4612,6 +4627,7 @@ impl LeaseCoordinator {
         clear_call_probe_cancel(&mut state, &lease_id, generation, submit_probe_id);
 
         if let Some(receipt) = state.segment_receipts.get(&receipt_key) {
+            *receipt_seen = true;
             if receipt.lease_id == lease_id
                 && receipt.generation == generation
                 && receipt.payload_hash == payload_hash
@@ -4844,6 +4860,8 @@ impl LeaseCoordinator {
                 result: running_result,
             },
         )?;
+        // From here on even a failure that removes the running receipt is post-admission.
+        *receipt_seen = true;
 
         {
             let lease = require_active_owner_lease_mut(&mut state, &lease_id, generation, ctx)?;
@@ -6861,16 +6879,22 @@ impl LeaseCoordinator {
         ctx: &SessionContext,
         desktop: &dyn DesktopSession,
     ) -> Result<SegmentResult, PlatformError> {
-        if params.len() != 2
-            || !params.contains_key("segmentId")
-            || !params.contains_key("payloadHash")
-        {
-            return Err(PlatformError::invalid_argument(
-                "segment.status 参数必须仅包含 segmentId 与 payloadHash。",
-            ));
-        }
         let segment_id = require_non_empty_string(params, "segmentId")?;
         let payload_hash = require_sha256_hex(params, "payloadHash")?;
+        // Legacy readers know only the workspace key. Recovery also pins the
+        // original grant so a previous owner's receipt cannot settle this run.
+        let binding = match params.len() {
+            2 => None,
+            4 => Some((
+                require_non_empty_string(params, "leaseId")?,
+                require_u64_in_range(params, "generation", 0, MAX_SAFE_INT)?,
+            )),
+            _ => {
+                return Err(PlatformError::invalid_argument(
+                    "segment.status 需要段标识和摘要，原租约标识和代次须成对提供。",
+                ));
+            }
+        };
 
         let mut state = self.state.lock().unwrap();
         self.enforce_emergency_lock_locked(&mut state, desktop);
@@ -6881,10 +6905,14 @@ impl LeaseCoordinator {
                 "未找到对应输入段的提交收据。",
             ));
         };
-        if receipt.payload_hash != payload_hash {
+        if receipt.payload_hash != payload_hash
+            || binding.is_some_and(|(lease_id, generation)| {
+                receipt.lease_id != lease_id || receipt.generation != generation
+            })
+        {
             return Err(PlatformError::new(
                 "REQUEST_CONFLICT",
-                "segment.status 的 payloadHash 与已有收据冲突。",
+                "segment.status 的租约身份或参数摘要与已有收据冲突。",
             ));
         }
         Ok(receipt.result.clone())

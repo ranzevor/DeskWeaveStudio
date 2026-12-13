@@ -404,6 +404,8 @@ pub(crate) struct ErrorBody<'a> {
     pub(crate) code: &'a str,
     pub(crate) message: &'a str,
     pub(crate) retry: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) details: Option<Value>,
 }
 
 #[derive(Serialize)]

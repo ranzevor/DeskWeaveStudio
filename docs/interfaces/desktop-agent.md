@@ -29,7 +29,7 @@ workspace 与 run 标识用于所有权核对，不替代连接授权。能力�
 | record.pause/resume | 录制身份、预期控制版本 | 实际状态与新控制版本 |
 | record.finish | 录制身份、预期控制版本 | 轨迹资源和 partial 标志 |
 | segment.submit | 租约、代次、段身份、摘要、目标、已求值操作 | accepted/running/paused/sent/rejected/uncertain 与清理结果 |
-| segment.status | 段身份、原参数摘要 | 本调用者的既有收据 |
+| segment.status | 段身份、原参数摘要，可同时指定原租约标识及代次 | 本工作空间中符合请求条件的既有收据 |
 | resource.prepare | 类型、长度、摘要、purpose | uploadId 和允许块大小 |
 | resource.seal | uploadId | 已验证、不可变的资源句柄 |
 | resource.open | resourceId、offset、length | 限定范围的只读资源连接 |
@@ -52,7 +52,13 @@ Engine 完成表达式求值、类型与预算校验后，提交单个输入操�
 
 payloadHash 覆盖含 targetToken、operation 以及可选 trajectorySha256 的对象，采用 RFC 8785 的 UTF-8 确定编码后计算 SHA-256。资源句柄只用于传输，同一轨迹换用新句柄不改变内容身份；摘要与实际资源不符则拒绝。收据另外绑定经认证拥有者、运行、租约和代次。
 
-同段同摘要返回已知收据，同段不同摘要返回冲突。Agent 对整段登记准入与结果；轨迹逐事件台账只服务实时调度和释放，不能用持久日志推测崩溃发生时的精确播放位置。
+提交相同段标识时，租约标识、代次和参数摘要都相同才返回已知收据。查询 `segment.status` 时，原有调用可只提供 `segmentId` 和 `payloadHash`。也可[同时传入原 `leaseId` 和 `generation`](../../examples/messages/agent-segment-status.json)。二者必须成对出现。指定的原租约、代次或摘要与已有收据不符时返回 `REQUEST_CONFLICT`。
+
+当 Agent 能确认本次 `segment.submit` 在接纳输入段前被拒绝时，错误可携带 [`details.segmentAdmitted=false`](../../examples/messages/agent-segment-refused.json)。它只描述本次提交。接纳后才出现的错误不会带上该标记。原有错误码与重试指示仍然有效。未提供此字段时，租约失效、急停或超时都不能单独证明输入未发生。
+
+Engine 为已登记的运行核对收据时始终指定原租约和代次。更换连接后仍须为同一工作空间和原 Agent 实例。旧 Agent 拒绝新增参数或原收据已不可查时，不能据此推定原段未派发。
+
+Agent 对整段登记准入与结果；轨迹逐事件台账只服务实时调度和释放，不能用持久日志推测崩溃发生时的精确播放位置。
 
 正时长的 `pointer.move` 以本次准入探测到的实时指针位置为起点。探测失败时，Agent 在派发本段输入前返回原始探测错误。同一租约的另一输入段先通过准入时，尚在探测的请求返回 `DESKTOP_BUSY`，可重新查询后重试。
 

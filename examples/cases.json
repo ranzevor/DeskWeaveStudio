@@ -151,6 +151,18 @@
     "expected": "pass"
   },
   {
+    "file": "messages/agent-segment-status.json",
+    "schema": "agent.schema.json",
+    "semantic": "none",
+    "expected": "pass"
+  },
+  {
+    "file": "messages/agent-segment-refused.json",
+    "schema": "message.schema.json",
+    "semantic": "none",
+    "expected": "pass"
+  },
+  {
     "file": "invalid/agent-expression.json",
     "schema": "agent.schema.json",
     "semantic": "none",
