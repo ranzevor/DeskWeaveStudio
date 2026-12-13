@@ -54,11 +54,19 @@ class LeaseRenewalTests(unittest.TestCase):
                 try:
                     self.assertTrue(sent.wait(3))
                     now = start + 1
-                    self.assertEqual(self.heartbeat(lease)["state"], "paused")
+                    # Only the newer renewal must precede the delayed reply.
+                    # Scheduling and reading a snapshot are independent of this ordering.
+                    lease.controls.heartbeat()
+                    entry = lease.monitor._inputs[lease.run_id]
+                    self.assertEqual(entry.expires, start + 1 + newer_ms / 1000)
+                    self.assertFalse(preparation.done())
                     now = start + 1.1
                 finally:
                     reply.set()
                 plan = preparation.result(timeout=3)
+            lease.runtime.pump()
+            self.assertEqual(lease.state()["state"], "paused")
+            self.assertEqual(entry.expires, start + 1 + newer_ms / 1000)
             deadline = lease.controls.plans._pending[plan["planId"]].deadline
             self.assertLessEqual(deadline, start + 1 + newer_ms / 1000)
             lease.agent.renew.side_effect = DeskWeaveError("DESKTOP_BUSY", "temporary busy")
