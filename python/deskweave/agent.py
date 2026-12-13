@@ -1781,10 +1781,31 @@ class AgentProcess(Resource):
         if self._stopping.is_set() or self.session is None:
             raise closed()
         budget = Budget(timeout, Cancellation(cancel, self._stopping))
+        monitor = getattr(self, "_run_emergency", None)
+        if method == "lease.acquire" and monitor is not None:
+            return monitor.acquire(
+                self,
+                payload.get("runId"),
+                budget,
+                lambda attempt=None: self._call_with_budget(
+                    method, payload, budget, validator, lease_attempt=attempt
+                ),
+            )
+        if method == "lease.release" and monitor is not None:
+            with monitor.releasing(self, payload.get("leaseId")):
+                return self._call_with_budget(method, payload, budget, validator)
         return self._call_with_budget(method, payload, budget, validator)
 
     def _call_with_budget(
-        self, method, payload, budget, validator, *, request_id=None, before_submit=None
+        self,
+        method,
+        payload,
+        budget,
+        validator,
+        *,
+        request_id=None,
+        before_submit=None,
+        lease_attempt=None,
     ):
         if self._stopping.is_set() or self.session is None:
             raise closed()
@@ -1805,29 +1826,40 @@ class AgentProcess(Resource):
         except (TypeError, ValueError) as error:
             raise DeskWeaveError("INVALID_ARGUMENT", "Agent 请求参数无法编码。") from error
 
-        guarded = (
-            GuardedFrameWrite(budget, self._stopping, before_submit=before_submit)
-            if method in {"emergency.rearm", "emergency.takeover.complete"}
-            else None
-        )
+        guarded = None
+        if lease_attempt is not None:
+            guarded = GuardedFrameWrite(
+                budget, self._stopping, before_submit=lease_attempt.before_submit
+            )
+        elif method in {"emergency.rearm", "emergency.takeover.complete"}:
+            guarded = GuardedFrameWrite(budget, self._stopping, before_submit=before_submit)
         try:
             response = self._exchange_frame(
                 request_id, request, budget=budget, refresh_deadline=True, guarded_write=guarded
             )
-            result, remote_error = self._read_rpc_reply(response, request_id, validator, budget)
+            result, remote_error = self._read_rpc_reply(
+                response, request_id, validator, budget, lease_attempt=lease_attempt
+            )
         except Exception as error:
-            if guarded is not None and guarded.submitted:
+            if lease_attempt is None and guarded is not None and guarded.submitted:
                 raise DeskWeaveError(
                     "EFFECT_UNCERTAIN",
                     "急停解除结果尚未核实。请通过原 Agent 的 emergency.status 查询状态和代次。",
                     retry="afterQuery",
                 ) from error
             raise
+        finally:
+            if lease_attempt is not None:
+                # A local decode or transport failure may follow a successful
+                # grant. Only a verified refusal rules it out after submission.
+                lease_attempt.may_be_granted = guarded.submitted
         if remote_error is not None:
+            if lease_attempt is not None:
+                lease_attempt.may_be_granted = False
             raise remote_error
         return result
 
-    def _read_rpc_reply(self, response, request_id, validator, budget):
+    def _read_rpc_reply(self, response, request_id, validator, budget, *, lease_attempt=None):
         try:
             if (
                 type(response) is not dict
@@ -1854,6 +1886,10 @@ class AgentProcess(Resource):
                         raise DeskWeaveError(
                             "INTERNAL_ERROR", "Desktop Agent 返回的平台数据不符合契约。"
                         ) from error
+                if lease_attempt is not None and lease_attempt.owner is not None:
+                    if validator is not validate_lease_acquire_result:
+                        result = validate_lease_acquire_result(result, checkpoint=budget.check_time)
+                    lease_attempt.accept(result)
                 return result, None
             if response.keys() != {"protocolVersion", "kind", "replyTo", "ok", "error"}:
                 raise rejected()
@@ -2180,6 +2216,7 @@ def start_agent(
             if type(error.resource) is AgentProcess:
                 engine._desktop_agent = error.resource
             raise
+        engine._desktop_agent._run_emergency = engine.runs.emergency
         return engine._desktop_agent
     finally:
         engine._desktop_lock.release()

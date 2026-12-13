@@ -4,6 +4,7 @@ import uuid
 
 from deskweave.adapters.run_commands import RunCommand
 from deskweave.adapters.workspace import utc_time
+from deskweave.engine.run_emergency import DesktopAdmission
 from deskweave.errors import DeskWeaveError
 from deskweave.json import digest
 
@@ -20,6 +21,17 @@ class RunAPI:
         access = self.engine.run_access(session)
         plan, report = self.engine.runs.planner.inspect(access, params)
         snapshot = None if plan is None else plan.value(checkpoint=self.workspace.check_deadline)
+        if snapshot and "desktop.input" in snapshot["requiredPermissions"]:
+
+            def finish(ticket):
+                access.check_snapshot(snapshot)
+                self.engine.runs.emergency.check(ticket)
+                return self._remember(session, params, plan, report, snapshot, ticket)
+
+            return DesktopAdmission(finish)
+        return self._remember(session, params, plan, report, snapshot, None)
+
+    def _remember(self, session, params, plan, report, snapshot, ticket):
         self.plans = {
             k: v
             for k, v in self.plans.items()
@@ -59,6 +71,7 @@ class RunAPI:
         self.plans[identity] = {
             "owner": session.id,
             "plan": plan,
+            "desktop": ticket,
             "expires": expires,
             "deadline": self.engine.monotonic() + 60,
             "binding": digest(self.engine.runs.planner._parameters(params)),
@@ -88,10 +101,16 @@ class RunAPI:
                 raise DeskWeaveError("RUN_PLAN_STALE", "启动参数已变化，请重新准备。")
             if item["plan"] is None:
                 raise DeskWeaveError("INVALID_WORKFLOW", "运行准备存在未满足的前置要求。")
+            if item["desktop"] is not None:
+                self.engine.runs.emergency.check(item["desktop"])
             return item["plan"]
 
         return self.engine.runs.start(
-            self.engine.run_access(session), request_id, params, plan_provider=resolve
+            self.engine.run_access(session),
+            request_id,
+            params,
+            plan_provider=resolve,
+            defer_input=True,
         )
 
     def control(self, session, method, params, request_id, deadline, authorize):

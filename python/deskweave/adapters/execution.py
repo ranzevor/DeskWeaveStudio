@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 
+from deskweave.adapters.run_leases import finish_run_lease
 from deskweave.adapters.run_views import record_frame, record_run
 from deskweave.adapters.workspace import utc_time
 from deskweave.domain.frozen import Value
@@ -44,6 +45,7 @@ class Change:
     events: list = field(default_factory=list)
     ready: set = field(default_factory=set)
     system: bool = False
+    cleanup: str | None = None
 
     def get(self, identity):
         return self.frames.get(identity) or self.run.frames[identity]
@@ -73,9 +75,9 @@ class ExecutionStore:
         def authorize():
             if not change.system:
                 run.access.revalidate()
-            checkpoint()
             if receipt is not None:
                 receipt.check()
+            checkpoint()
 
         with self.workspace.budget(None, authorize=authorize):
             for key, value in change.values.items():
@@ -209,16 +211,31 @@ class ExecutionStore:
                     "DELETE FROM execution_unhandled WHERE parent_id=? AND child_id=?",
                     (parent, child),
                 )
+            last_seq = before.last_seq + len(event_objects)
+            changed = connection.execute(
+                "UPDATE run SET state=?,control_version=?,data_version=?,last_seq=?,updated_at=?,"
+                "cleanup=COALESCE(?,cleanup) WHERE id=? AND state=? AND control_version=? "
+                "AND last_seq=?",
+                (
+                    run.state,
+                    run.control_version,
+                    data_version,
+                    last_seq,
+                    created,
+                    change.cleanup,
+                    run.id,
+                    before.state,
+                    before.control_version,
+                    before.last_seq,
+                ),
+            )
+            if changed.rowcount != 1:
+                raise DeskWeaveError("REVISION_CONFLICT", "运行控制版本已变化。")
             for seq, (kind, payload) in enumerate(event_objects, before.last_seq + 1):
                 connection.execute(
                     "INSERT INTO run_event VALUES(?,?,?,?,?)", (run.id, seq, kind, payload, created)
                 )
-            last_seq = before.last_seq + len(event_objects)
-            connection.execute(
-                "UPDATE run SET "
-                "state=?,control_version=?,data_version=?,last_seq=?,updated_at=? WHERE id=?",
-                (run.state, run.control_version, data_version, last_seq, created, run.id),
-            )
+            finish_run_lease(connection, run.id, run.state, change.cleanup)
             record_run(connection, run.id, run.state, created)
             if receipt is not None:
                 receipt.write(
@@ -343,6 +360,7 @@ class ExecutionStore:
         return {
             "runId": run_id,
             "state": row["state"],
+            "cleanup": row["cleanup"],
             "controlVersion": row["control_version"],
             "dataVersion": row["data_version"],
             "lastSeq": str(row["last_seq"]),

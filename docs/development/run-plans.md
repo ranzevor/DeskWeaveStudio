@@ -36,7 +36,7 @@
 
 数据库格式 4 将 command_receipt 的对象归属改为 subject_kind/subject_id，增加授权引用与代次；已有 workflow.save 行保持原请求摘要、结果、时间及 workflow 归属。升级与运行表建立在同一事务完成，失败恢复原结构与版本号。
 
-新增 run、frame、run_event、run_workflow_ref、run_asset_ref，索引覆盖运行拥有者与状态、调用创建次序、事件序号及反向版本引用。格式 1～5 沿既有升级入口升级到当前格式 6，旧版本引擎拒绝写入较新格式。已有流程、资产与保存回执保持原内容。执行位置、变量版本、运行视图及恢复索引的增量扩展见[纯逻辑执行内核](execution-core.md)。
+新增 run、frame、run_event、run_workflow_ref、run_asset_ref，索引覆盖运行拥有者与状态、调用创建次序、事件序号及反向版本引用。格式 1～6 沿既有升级入口升级到格式 7。最高支持格式 6 的引擎拒绝打开升级后的库。已有流程、资产与保存回执保持原内容。执行位置、变量版本、运行视图及恢复索引的增量扩展见[纯逻辑执行内核](execution-core.md)。
 
 ## 验证入口
 

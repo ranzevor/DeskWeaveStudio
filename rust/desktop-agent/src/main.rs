@@ -201,13 +201,26 @@ fn run() -> io::Result<()> {
         .nth(1)
         .is_some_and(|arg| arg == "--test-emergency-desktop")
     {
-        use deskweave_platform_api::{FakeDesktopSession, PlatformError};
-        std::sync::Arc::new(FakeDesktopSession::new(
+        use deskweave_platform_api::{
+            FakeDesktopSession, PlatformError, TargetDescriptor, TargetKind, TargetToken,
+        };
+        let fixture = FakeDesktopSession::new(
             desktop.capabilities(),
             Err(PlatformError::capability_not_implemented(
                 "合成急停桌面不提供显示拓扑。",
             )),
-        ))
+        );
+        fixture.register_grant(
+            "test-grant-win-a",
+            TargetDescriptor {
+                token: TargetToken("target-win-a".to_owned()),
+                display_name: "Test window".to_owned(),
+                kind: TargetKind::Window,
+                target_version: "1".to_owned(),
+                expires_at: "2099-01-01T00:00:00Z".to_owned(),
+            },
+        );
+        std::sync::Arc::new(fixture)
     } else {
         desktop
     };
