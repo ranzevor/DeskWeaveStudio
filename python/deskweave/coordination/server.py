@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import heapq
+import math
+import re
 import secrets
+import sqlite3
 import sys
 import threading
 import time
@@ -11,7 +14,7 @@ from deskweave.errors import DeskWeaveError
 from deskweave.process import _wire as wire
 from deskweave.process._worker import Admission, Runtime
 from deskweave.transport.native import NativeListener
-from deskweave.transport.native._common import Budget, InitializationError, cleanup
+from deskweave.transport.native._common import Budget, Cancellation, InitializationError, cleanup
 
 from . import handshake
 from .authority import MAX_HOSTS, HostBinding, HostGrant, policy_from, within
@@ -31,6 +34,7 @@ class HostRecord:
     channels: set = field(default_factory=set)
     children: set = field(default_factory=set)
     clients: set = field(default_factory=set)
+    retired: threading.Event = field(default_factory=threading.Event, repr=False)
 
 
 @dataclass
@@ -166,7 +170,7 @@ class SharedRuntime(Runtime):
             or record.binding.expires_at <= self.authority.now()
         ):
             raise DeskWeaveError("ACCESS_DENIED", "宿主授权已结束。")
-        self.authority.describe(record.credential)
+        return self.authority.describe(record.credential)
 
     def claimed(self, record, channel):
         self.checked_host(record)
@@ -222,6 +226,7 @@ class SharedRuntime(Runtime):
     def retire_hosts(self, records, *, defer=None, revoke=True):
         actions, clients = [], set()
         for record in records:
+            record.retired.set()
             record.departed = True
             if record.pending:
                 record.pending = False
@@ -332,7 +337,106 @@ class SharedRuntime(Runtime):
             self.owners[credential.client_id] = record.binding.grant_id
         return record.default_client
 
+    def workspace_receipt(self, state, params, budget):
+        wire.fields(params, ("requestId", "payloadHash", "deadline", "replayOnly"))
+        request_id, payload_hash = params["requestId"], params["payloadHash"]
+        deadline = params["deadline"]
+        if (
+            type(request_id) is not str
+            or not 1 <= len(request_id) <= 128
+            or type(payload_hash) is not str
+            or not re.fullmatch("[a-f0-9]{64}", payload_hash)
+            or type(params["replayOnly"]) is not bool
+            or type(deadline) not in (int, float)
+            or not math.isfinite(deadline)
+        ):
+            raise DeskWeaveError("INVALID_ARGUMENT", "工作空间回执参数无效。")
+        now = time.monotonic()
+        if deadline <= now:
+            raise DeskWeaveError("DEADLINE_EXCEEDED", "工作空间打开请求已超时。")
+        if state.host.binding.expires_at <= now:
+            raise DeskWeaveError("ACCESS_DENIED", "宿主授权已结束。")
+        operation = Budget(
+            deadline - now, Cancellation(budget.cancel, self.cancel), state.channel.check_connected
+        )
+        operation.deadline = min(deadline, state.host.binding.expires_at)
+        operation.acquire(self.guard)
+        try:
+            host = state.host
+            host_grant = self.checked_host(host)
+            binding = host.binding
+            if (
+                not self.published.is_set()
+                or state.channel not in host.channels
+                or state.channel.peer != binding.peer
+                or not binding.policy.local
+                or "workspace.manage" not in binding.policy.permissions
+                or binding.directory != self.identity.object
+                or binding.workspace != self.authority.engine.workspace.id
+            ):
+                raise DeskWeaveError("ACCESS_DENIED", "当前宿主没有本地工作空间管理权限。")
+            operation.check()
+            if params["replayOnly"] and host.default_client is None:
+                raise DeskWeaveError("ACCESS_DENIED", "原业务客户端已失效。")
+            credential = self.host_client(host, operation)
+            grant = self.authority.describe(credential)
+            operation.deadline = min(operation.deadline, host_grant.expires_at, grant.expires_at)
+        finally:
+            self.guard.release()
+
+        # Do not take the host registry lock from a workspace transaction or while
+        # waiting for it. Revocation invalidates the grant before closing its channels.
+        def current():
+            operation.check_time()
+            if host.retired.is_set():
+                raise DeskWeaveError("ACCESS_DENIED", "宿主授权已结束。")
+            self.authority.check_grant(host_grant.client_id, host_grant.version)
+            self.authority.check_grant(grant.client_id, grant.version)
+
+        def check_connection():
+            current()
+            state.channel.check_connected()
+
+        def check_object():
+            operation.check()
+            self.identity.check(binding.workspace)
+            operation.check()
+
+        # Poll the peer while queued and at admission, commit and delivery, not on
+        # every schema or JSON callback in the transaction.
+        operation.checkpoint = check_connection
+        try:
+            result = self.authority.engine._record_workspace_open(
+                grant,
+                request_id,
+                payload_hash,
+                replay_only=params["replayOnly"],
+                deadline=operation.deadline,
+                authorize=current,
+                acquire=operation.acquire,
+                check_object=check_object,
+            )
+            check_object()
+            # The read-frame timeout stops at dispatch. A successful reply must fit
+            # the same operation and authorization deadlines as its transaction.
+            budget.deadline = operation.deadline
+            budget.cancel = operation.cancel
+            # Channel validation and the send lock can outlive the original grant.
+            budget.checkpoint = current
+            return result
+        except (OSError, sqlite3.Error) as error:
+            raise DeskWeaveError(
+                "STORAGE_UNAVAILABLE", "工作空间回执不可用。", retry="afterQuery"
+            ) from error
+
     def dispatch_control(self, state, method, params, budget):
+        if state.pending is None and method == "host.workspace.receipt":
+            try:
+                return self.workspace_receipt(state, params, budget)
+            except DeskWeaveError:
+                # An expired operation can still return its refusal in one bounded frame.
+                budget.deadline = time.monotonic() + 30
+                raise
         if state.pending is None and method in {
             "host.emergency.status",
             "host.emergency.kde.context",

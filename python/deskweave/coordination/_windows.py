@@ -184,8 +184,18 @@ class File(Resource):
 
 
 class Directory(Resource):
-    def __init__(self, path, *, principal=None):
-        self.handle = win.CreateFile(str(path), 0x001200A1, 7, None, 3, 0x02200000, None)
+    def __init__(self, path, *, principal=None, parent=None):
+        if parent is None:
+            self.handle = win.CreateFile(str(path), 0x001200A1, 7, None, 3, 0x02200000, None)
+        else:
+            # Open the entry itself first. Only a missing leaf permits directory creation.
+            try:
+                self.handle = parent._relative(path, 0x001200A1, 1, 0x200020)
+            except FileNotFoundError:
+                try:
+                    self.handle = parent._relative(path, 0x001200A1, 2, 0x21, attributes=0x1040)
+                except FileExistsError:
+                    self.handle = parent._relative(path, 0x001200A1, 1, 0x200020)
         if self.handle == win.INVALID:
             raise c.WinError(c.get_last_error())
         try:
@@ -199,16 +209,14 @@ class Directory(Resource):
             self._abort_initialization(error)
             raise
 
-    def open(self, name, *, write=False, create=False, exclusive=False, delete=False):
+    def _relative(self, name, access, disposition, options, *, attributes=0x40):
         buffer = c.create_unicode_buffer(name)
         size = len(name.encode("utf-16-le"))
         text = UnicodeString(size, size + 2, c.cast(buffer, w.LPWSTR))
         attributes = ObjectAttributes(
-            c.sizeof(ObjectAttributes), self.handle, c.addressof(text), 0x40, None, None
+            c.sizeof(ObjectAttributes), self.handle, c.addressof(text), attributes, None, None
         )
         handle, status = HANDLE(), IoStatus()
-        access = (0x40000000 if write else 0) | (0x10000 if delete else 0) | 0x80000000 | 0x100000
-        disposition = 2 if exclusive else 3 if create else 1
         result = NtCreateFile(
             c.byref(handle),
             access,
@@ -218,12 +226,18 @@ class Directory(Resource):
             0x80,
             7,
             disposition,
-            0x200060,
+            options,
             None,
             0,
         )
         if result < 0:
             raise c.WinError(NtStatusError(result))
+        return handle
+
+    def open(self, name, *, write=False, create=False, exclusive=False, delete=False):
+        access = (0x40000000 if write else 0) | (0x10000 if delete else 0) | 0x80000000 | 0x100000
+        disposition = 2 if exclusive else 3 if create else 1
+        handle = self._relative(name, access, disposition, 0x200060)
         owned = File(handle)
         try:
             tags = information(handle, 9, FileTag).attributes
@@ -239,12 +253,12 @@ class Directory(Resource):
             owned._abort_initialization(error)
             raise
 
-    def replace(self, stream, _source, target):
+    def replace(self, stream, _source, target, *, exclusive=False):
         encoded = target.encode("utf-16-le")
         data = c.create_string_buffer(max(c.sizeof(Rename), Rename.name.offset + len(encoded)))
         value = Rename.from_buffer(data)
         # REPLACE_IF_EXISTS | POSIX_SEMANTICS preserves readers of the previous file.
-        value.flags, value.root, value.length = 3, self.handle, len(encoded)
+        value.flags, value.root, value.length = 0 if exclusive else 3, self.handle, len(encoded)
         c.memmove(c.addressof(data) + Rename.name.offset, encoded, len(encoded))
         status = IoStatus()
         result = NtSetInformationFile(

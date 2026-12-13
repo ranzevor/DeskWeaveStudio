@@ -79,6 +79,17 @@ class Stream(Resource):
                     raise closed() from error
             raise
 
+    def check_connected(self):
+        with self._lock:
+            if self._closed:
+                raise closed()
+            try:
+                if not self.sock.recv(1, socket.MSG_PEEK):
+                    raise closed()
+            except BlockingIOError:
+                # The nonblocking stream is open and has no buffered bytes.
+                pass
+
     def peer(self):
         with self._lock:
             if self._closed:

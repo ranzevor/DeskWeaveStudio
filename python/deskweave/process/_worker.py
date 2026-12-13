@@ -793,7 +793,11 @@ def main(config, engine_files, parent_files, load_desktop_provider=None):
                 from deskweave.coordination.startup import read_plan
 
                 selected_identity = stack.enter_context(
-                    WorkspaceIdentity(Path(config["workspace"]), create=config["create"])
+                    WorkspaceIdentity(
+                        Path(config["workspace"]),
+                        create=config["create"],
+                        _expected_object=tuple(coordination["directory"]),
+                    )
                 )
                 if list(selected_identity.object) != coordination[
                     "directory"
@@ -814,13 +818,22 @@ def main(config, engine_files, parent_files, load_desktop_provider=None):
                 )
                 if plan.engine_installation != local.identity.installation_digest:
                     raise DeskWeaveError("AUTHENTICATION_FAILED", "启动计划与执行服务安装不匹配。")
-                selected_identity.check()
+                selected_identity.check(plan.workspace, allow_missing=config["create"])
+                if not any(
+                    item.binding.manager
+                    and item.binding.peer == parent.identity
+                    and item.binding.expires_at > time.monotonic()
+                    for item in plan.hosts
+                ):
+                    raise DeskWeaveError("ACCESS_DENIED", "启动宿主没有有效的管理授权。")
+                budget.check_time()
             desktop_resources = stack.enter_context(ExitStack())
             engine = Engine(
                 Workspace(
                     Path(config["workspace"]),
                     create=config["create"],
                     _identity=coordination["workspace"] if coordination is not None else None,
+                    _directory=selected_identity.directory if coordination is not None else None,
                 )
             )
             stack.callback(engine.close)

@@ -31,7 +31,7 @@ uv sync --frozen
 uv run --frozen python examples/engine/workspace.py
 ```
 
-示例在临时工作空间执行保存、读取、校验和表达式预览。大流程的分块上传、资源读取和释放见[内容传输示例](examples/engine/content_transfer.py)，运行 `uv run --frozen python examples/engine/content_transfer.py`。独立进程示例运行 `uv run --frozen python examples/engine/process.py`，完成受控启动、保存和重连查询。运行 `uv run --frozen python examples/engine/coordination.py`，体验多个宿主会话共用 Engine、关闭发起会话后继续访问及空闲退出。方法范围和开发命令见[Engine 开发](docs/development/engine.md)。
+示例在临时工作空间执行保存、读取、校验和表达式预览。大流程的分块上传、资源读取和释放见[内容传输示例](examples/engine/content_transfer.py)，运行 `uv run --frozen python examples/engine/content_transfer.py`。独立进程示例运行 `uv run --frozen python examples/engine/process.py`，完成受控启动、保存和重连查询。运行 `uv run --frozen python examples/engine/coordination.py`，体验[启动器兑换临时目录授权](docs/development/workspace-coordination.md#本地目录授权与工作空间打开)、多个宿主会话共用 Engine、关闭发起会话后继续访问及空闲退出。方法范围和开发命令见[Engine 开发](docs/development/engine.md)。
 
 ## 界面原型
 

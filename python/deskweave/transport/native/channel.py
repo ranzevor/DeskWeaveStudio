@@ -67,6 +67,15 @@ class NativeChannel(Resource):
         else:
             peer.check(checkpoint)
 
+    def check_connected(self):
+        """Check for a disconnected peer without reading a frame or running identity checks."""
+        if self._closed:
+            raise closed()
+        try:
+            self._raw.check_connected()
+        except OSError as error:
+            raise closed() from error
+
     def _check_identity(self, checkpoint=lambda: None):
         if self._closed:
             raise closed()

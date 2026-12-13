@@ -107,6 +107,7 @@ class EngineProcess(ControlSession):
         startup_threads = []
         ready = queue.Queue(maxsize=1)
         try:
+            budget.check_time()
             self._process = subprocess.Popen(
                 launch.command(),
                 cwd=ENTRY.parent,

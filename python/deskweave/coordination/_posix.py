@@ -8,6 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from deskweave.adapters.workspace_files import publish_new
 from deskweave.errors import DeskWeaveError
 from deskweave.transport.native._common import Resource
 
@@ -55,8 +56,21 @@ class File(Resource):
 
 
 class Directory(Resource):
-    def __init__(self, path, *, principal=None):
-        self.fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    def __init__(self, path, *, principal=None, parent=None):
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        if parent is None:
+            self.fd = os.open(path, flags)
+        else:
+            try:
+                os.mkdir(path, 0o700, dir_fd=parent.fd)
+            except FileExistsError:
+                pass
+            try:
+                self.fd = os.open(path, flags, dir_fd=parent.fd)
+            except OSError as error:
+                if error.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise denied() from error
+                raise
         try:
             info = os.fstat(self.fd)
             if not stat.S_ISDIR(info.st_mode):
@@ -90,12 +104,15 @@ class Directory(Resource):
             raise
         return stream
 
-    def replace(self, stream, source, target):
+    def replace(self, stream, source, target, *, exclusive=False):
         if identity(os.stat(source, dir_fd=self.fd, follow_symlinks=False)) != file_identity(
             stream
         ):
             raise denied()
-        os.replace(source, target, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+        if exclusive:
+            publish_new(source, target, directory_fd=self.fd)
+        else:
+            os.replace(source, target, src_dir_fd=self.fd, dst_dir_fd=self.fd)
         os.fsync(self.fd)
 
     def unlink(self, stream, name):
