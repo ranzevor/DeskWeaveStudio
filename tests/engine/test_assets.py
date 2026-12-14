@@ -89,7 +89,7 @@ class AssetsTests(EngineCase):
             self.assertEqual(json.loads(data), trajectory(x))
             self.assertEqual(row["content_hash"], hashlib.sha256(data).hexdigest())
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 10)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 11)
             self.assertEqual(
                 connection.execute("SELECT COUNT(*) FROM asset_version").fetchone()[0], 2
             )
@@ -417,6 +417,7 @@ class AssetsTests(EngineCase):
         original = self.save()
         with self.workspace.transaction() as connection:
             for table in [
+                "asset_tombstone",
                 "object_event",
                 "operation",
                 "resume_plan",
@@ -442,7 +443,7 @@ class AssetsTests(EngineCase):
         )
         self.asset()
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 10)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 11)
 
     def test_asset_commit_deadline_rolls_back_registration(self):
         checkpoint = self.workspace.check_deadline

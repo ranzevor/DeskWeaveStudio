@@ -50,6 +50,13 @@ class Assets:
                     raise DeskWeaveError("STORAGE_CORRUPT", "资产暂存内容发生变化。")
             with self.workspace.transaction() as connection:
                 old = connection.execute("SELECT * FROM asset WHERE id=?", (asset_id,)).fetchone()
+                if (
+                    old is None
+                    and connection.execute(
+                        "SELECT 1 FROM asset_tombstone WHERE asset_id=?", (asset_id,)
+                    ).fetchone()
+                ):
+                    raise DeskWeaveError("ASSET_NOT_FOUND", "资产已被删除，请使用新的资产标识。")
                 if (old["current_version"] if old else None) != expected_version:
                     raise DeskWeaveError("REVISION_CONFLICT", "资产已更新，请读取当前版本后保存。")
                 if old is not None and old["kind"] != kind:

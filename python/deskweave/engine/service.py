@@ -35,6 +35,7 @@ from deskweave.contracts import method_schema, schema_contents, validate
 from deskweave.domain.platform import current_platform_tag
 from deskweave.domain.values import evaluate
 from deskweave.domain.workflow import validate_workflow
+from deskweave.engine import asset_deletion, asset_references
 from deskweave.engine.actions import ActionPorts, LogicActions
 from deskweave.engine.inspection import Inspection
 from deskweave.engine.pagination import Pages
@@ -194,6 +195,13 @@ class Engine:
         self.register("content.discard", self._content_discard, set())
         self.register("resource.read", self._resource_read, set())
         self.register("asset.read", self._asset_read, {"asset.read"})
+        self.register(
+            "asset.references",
+            self._asset_references,
+            {"asset.read"},
+            {"cursor": None, "pageSize": 50},
+        )
+        self.register("asset.delete", self._asset_delete, {"asset.read", "asset.write"})
         self.register("target.select", self.targets.select, set(), local=True)
         self.register("run.prepare", self.run_api.prepare, {"run.execute"})
         self.register("run.start", self.run_api.start, {"run.execute"})
@@ -586,6 +594,7 @@ class Engine:
                 "query.read",
                 "workspace.catalog",
                 "workflow.revisions",
+                "asset.references",
                 "run.snapshot",
                 "event.subscribe",
                 "event.read",
@@ -604,9 +613,9 @@ class Engine:
 
             # This read has no workspace state. A busy SQLite transaction must not delay it.
             desktop_status = name == "emergency.status"
-            if name == "target.select":
-                # Redemption and publication must not outlive a rolled-back
-                # receipt or wait for the Agent while holding a caller's writer.
+            if name in {"target.select", "asset.delete"}:
+                # Both methods publish durable results that must survive the caller.
+                # Target selection also waits for the Agent without holding a writer.
                 self.workspace.require_independent()
             with nullcontext() if desktop_status else self._mutex:
                 session = self._sessions.get(session_id)
@@ -901,8 +910,37 @@ class Engine:
         if "asset.read" not in session.permissions:
             raise DeskWeaveError("ACCESS_DENIED", "当前客户端没有资产读取权限。")
 
+    def _asset_references(self, session, params, _request_id):
+        return asset_references.read(self, session, params)
+
+    def _asset_live_uses(self, db, session, asset_id, asset_version):
+        for reader in tuple(self.workspace.asset_readers):
+            for item in reader.asset_handles():
+                self.workspace.check_deadline()
+                if asset_version is not None and asset_version != item.asset_version:
+                    continue
+                if db.execute(
+                    "SELECT 1 FROM asset_version WHERE asset_id=? AND id=?",
+                    (asset_id, item.asset_version),
+                ).fetchone():
+                    # Reference metadata must not contain a usable resource ID.
+                    visible = item.owner == session.id and reader is self.contents
+                    yield (
+                        "resourceHandle",
+                        digest(["resourceHandle", item.resource_id]),
+                        item.asset_version,
+                        "资产读取" if visible else None,
+                    )
+
+    def _asset_usage_ranges(self, db, session, asset_id, asset_version):
+        return self.backups.asset_usage_ranges(db, session, asset_id, asset_version)
+
+    def _asset_delete(self, session, params, request_id):
+        return asset_deletion.delete(self, session, params, request_id)
+
     def _asset_read(self, session, params, _request_id):
         self._require_content(session)
+        self.workspace.asset_readers.add(self.contents)
         row, data = Assets(self.workspace).read_range(
             params["assetVersion"], int(params["offset"]), int(params["length"])
         )
@@ -1431,6 +1469,15 @@ class Engine:
         self.backups.settle_admission(session, params["requestId"])
         with self.workspace.transaction() as connection:
             row = find_receipt(connection, session.client_id, params["requestId"])
+            if row is not None and row["method"] == "asset.delete":
+                return {
+                    "requestId": params["requestId"],
+                    "state": "finished",
+                    "operationId": None,
+                    "result": asset_deletion.receipt(
+                        connection, row, session, self.workspace.check_deadline
+                    ),
+                }
         if row is not None and row["method"] == "target.select":
             return self.targets.recover(session, row, status=True)
         if row is not None:
