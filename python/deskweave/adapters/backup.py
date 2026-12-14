@@ -28,6 +28,7 @@ from deskweave.adapters.backup_references import check_bindings, check_plans
 from deskweave.adapters.backup_snapshot import RESTORABLE_VERSIONS, checked_snapshot
 from deskweave.adapters.operation_records import check_history as check_operations
 from deskweave.adapters.workspace import _STORAGE_VERSION, Workspace, utc_time
+from deskweave.contracts import validate
 from deskweave.errors import DeskWeaveError
 from deskweave.json import MAX_FRAME, dumps, loads
 from deskweave.json import digest as json_digest
@@ -153,7 +154,17 @@ def _manifest(source, expected):
     return raw, value
 
 
-def _payload(source, target, workspace_id, descriptor, checkpoint, database, *, manifest=None):
+def _payload(
+    source,
+    target,
+    workspace_id,
+    descriptor,
+    checkpoint,
+    database,
+    *,
+    manifest=None,
+    copy_objects=False,
+):
     # Bind readback to the actual bytes sent to the exclusive output stream.
     expected, length = database
     digest, size = transfer(target.data, _DATABASE, checkpoint, expected=expected, length=length)
@@ -166,7 +177,7 @@ def _payload(source, target, workspace_id, descriptor, checkpoint, database, *, 
             manifest_version=manifest["storageVersion"] if manifest is not None else None,
         ) as db,
     ):
-        objects, total = transfer_objects(db, source, target, checkpoint)
+        objects, total = transfer_objects(db, source, target, checkpoint, copy=copy_objects)
 
         def read_document(key):
             return target.document(key, checkpoint)
@@ -258,7 +269,9 @@ def backup_workspace(
             _check_workspace(workspace, source)
             with bound_file(target.data, _DATABASE, create=True) as output:
                 database = copy_snapshot(source.data.path / _DATABASE, output, check)
-            payload = _payload(source, target, workspace.id, descriptor, check, database)
+            payload = _payload(
+                source, target, workspace.id, descriptor, check, database, copy_objects=True
+            )
             manifest = {
                 "manifestVersion": _FORMAT,
                 "backupId": uuid.uuid4().hex if _job is None else _job.backup_id,
@@ -349,66 +362,158 @@ def checked_publication(path, parent, saved, *, checkpoint):
         yield recheck
 
 
+def _restore_source(backup, expected, checkpoint):
+    raw, manifest = _manifest(backup, expected)
+    descriptor = _descriptor(backup, _DESCRIPTOR, manifest["workspaceId"])
+    if (
+        len(descriptor) != manifest["descriptorBytes"]
+        or hashlib.sha256(descriptor).hexdigest() != manifest["descriptorSha256"]
+    ):
+        raise DeskWeaveError("STORAGE_CORRUPT", "工作空间描述摘要或长度不匹配。")
+    backup.verify(manifest["objectCount"], checkpoint=checkpoint)
+    # An empty object inventory has no per-member cancellation check.
+    checkpoint()
+    return raw, manifest, descriptor
+
+
+def _restore_files(backup, target, manifest, descriptor, checkpoint, *, copy):
+    # A settlement reads the same database and object inventory on both sides.
+    # Only the initial restore owns an exclusive destination.
+    database = transfer(
+        backup.data,
+        _DATABASE,
+        checkpoint,
+        destination=target.data if copy else None,
+        expected=manifest["databaseSha256"],
+        length=manifest["databaseBytes"],
+        verified=backup.verified,
+    )
+    _payload(
+        backup,
+        target,
+        manifest["workspaceId"],
+        descriptor,
+        checkpoint,
+        database,
+        manifest=manifest,
+        copy_objects=copy,
+    )
+
+
+def _recheck_restore(backup, target, raw, descriptor, count, *, pending=None, checkpoint=None):
+    backup.verify(count, recheck=True, checkpoint=checkpoint)
+    target.verify(
+        count, writing=pending is not None, pending=pending, recheck=True, checkpoint=checkpoint
+    )
+    if (
+        read_metadata(backup.root, _MANIFEST) != raw
+        or read_metadata(backup.root, _DESCRIPTOR) != descriptor
+        or (pending is None and read_metadata(target.root, "workspace.json") != descriptor)
+    ):
+        raise DeskWeaveError("RESOURCE_DENIED", "恢复来源或目标描述已改变。")
+    backup.check()
+    target.check()
+
+
+def _restore_result(manifest, raw, restore_id, completed):
+    return {
+        "restoreId": restore_id,
+        "backupId": manifest["backupId"],
+        "workspaceId": manifest["workspaceId"],
+        "formatVersion": manifest["formatVersion"],
+        "manifestResource": _MANIFEST,
+        "manifestSha256": hashlib.sha256(raw).hexdigest(),
+        "integrity": "verified",
+        "opened": False,
+        "completedAt": completed,
+    }
+
+
 def restore_workspace(
     source: Path,
     destination: Path,
     *,
     expected_manifest_sha256: str | None = None,
     checkpoint: Callable[[], None] = lambda: None,
+    _job=None,
 ) -> dict:
     """Verify a full backup in a new directory without opening the restored workspace."""
     checkpoint()
-    with _completion() as publish, _storage_errors(), layout(source) as backup:
-        raw, manifest = _manifest(backup, expected_manifest_sha256)
-        descriptor = _descriptor(backup, _DESCRIPTOR, manifest["workspaceId"])
-        if (
-            len(descriptor) != manifest["descriptorBytes"]
-            or hashlib.sha256(descriptor).hexdigest() != manifest["descriptorSha256"]
-        ):
-            raise DeskWeaveError("STORAGE_CORRUPT", "工作空间描述摘要或长度不匹配。")
-        backup.verify(manifest["objectCount"], checkpoint=checkpoint)
-        with layout(destination, source=backup, restore=True) as target:
-            database = transfer(
-                backup.data,
-                _DATABASE,
-                checkpoint,
-                destination=target.data,
-                expected=manifest["databaseSha256"],
-                length=manifest["databaseBytes"],
-            )
-            _payload(
-                backup,
-                target,
-                manifest["workspaceId"],
-                descriptor,
-                checkpoint,
-                database,
-                manifest=manifest,
-            )
+    source_root = None if _job is None else _job.source_root
+    parent = None if _job is None else _job.parent
+    if _job is not None and (
+        source_root is None or parent is None or expected_manifest_sha256 is None
+    ):
+        raise DeskWeaveError("RESOURCE_DENIED", "恢复作业需要原备份与目标目录授权。")
+    with (
+        _completion() as publish,
+        _storage_errors(),
+        layout(source, selected_root=source_root) as backup,
+    ):
+        raw, manifest, descriptor = _restore_source(backup, expected_manifest_sha256, checkpoint)
+        with layout(destination, source=backup, restore=True, selected_parent=parent) as target:
+            _restore_files(backup, target, manifest, descriptor, checkpoint, copy=True)
             checkpoint()
-            target.verify(manifest["objectCount"], writing=True, checkpoint=checkpoint)
+            count = manifest["objectCount"]
+            target.verify(count, writing=True, checkpoint=checkpoint)
+            result = _restore_result(
+                manifest, raw, uuid.uuid4().hex if _job is None else _job.restore_id, utc_time()
+            )
+            if _job is not None:
+                _job.prepared(result, json_digest(list(target.root.identity)))
 
             @contextmanager
             def commit(temporary):
                 checkpoint()
-                target.verify(manifest["objectCount"], writing=True, pending=temporary)
-                backup.check()
-                if (
-                    read_metadata(backup.root, _MANIFEST) != raw
-                    or read_metadata(backup.root, _DESCRIPTOR) != descriptor
-                ):
-                    raise DeskWeaveError("RESOURCE_DENIED", "恢复来源已改变。")
-                yield
+                gate = nullcontext() if _job is None else _job.publication()
+                with gate as admit:
+                    # Revalidate after acquiring the cancellation fence. No
+                    # callback may run between this scan and publication.
+                    _recheck_restore(backup, target, raw, descriptor, count, pending=temporary)
+                    if _job is not None:
+                        if not callable(admit):
+                            raise DeskWeaveError("RESOURCE_DENIED", "恢复作业缺少发布授权。")
+                        admit()
+                    yield
 
             publish(target.root, "workspace.json", descriptor, commit)
-            return {
-                "restoreId": uuid.uuid4().hex,
-                "backupId": manifest["backupId"],
-                "workspaceId": manifest["workspaceId"],
-                "formatVersion": manifest["formatVersion"],
-                "manifestResource": _MANIFEST,
-                "manifestSha256": hashlib.sha256(raw).hexdigest(),
-                "integrity": "verified",
-                "opened": False,
-                "completedAt": utc_time(),
-            }
+            return result
+
+
+@contextmanager
+def checked_restoration(source, destination, source_root, parent, saved, *, checkpoint):
+    """Check an interrupted restore in place. Never create, open or upgrade a workspace."""
+    checkpoint()
+    if source_root is None or parent is None:
+        raise DeskWeaveError("RESOURCE_DENIED", "核对恢复结果需要原备份与目标目录授权。")
+    expected = saved["publication"]
+    with _stored_data():
+        validate(
+            "urn:deskweave:operation-results:1#/$defs/workspace.restore",
+            expected,
+            checkpoint=checkpoint,
+        )
+    with _storage_errors(), layout(source, selected_root=source_root) as backup:
+        raw, manifest, descriptor = _restore_source(backup, expected["manifestSha256"], checkpoint)
+        if expected != _restore_result(
+            manifest, raw, expected["restoreId"], expected["completedAt"]
+        ):
+            raise DeskWeaveError("STORAGE_CORRUPT", "备份清单与原恢复结果不一致。")
+        with layout(destination, restore=True, selected_parent=parent) as target:
+            if json_digest(list(target.root.identity)) != saved["directory"]:
+                raise DeskWeaveError("RESOURCE_DENIED", "恢复目录已改变，请核对原作业。")
+            count = manifest["objectCount"]
+            target.verify(count, checkpoint=checkpoint)
+            if read_metadata(target.root, "workspace.json") != descriptor:
+                raise DeskWeaveError("STORAGE_CORRUPT", "恢复后的工作空间描述与备份不一致。")
+            _restore_files(backup, target, manifest, descriptor, checkpoint, copy=False)
+
+            def recheck(*, final=False):
+                _recheck_restore(
+                    backup, target, raw, descriptor, count, checkpoint=None if final else checkpoint
+                )
+                if not final:
+                    checkpoint()
+
+            recheck()
+            yield recheck
