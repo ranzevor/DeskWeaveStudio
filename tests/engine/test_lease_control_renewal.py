@@ -308,6 +308,7 @@ class LeaseRenewalTests(unittest.TestCase):
 
     def test_cleanup_blocks_an_already_confirmed_resume_until_original_checkpoint_returns(self):
         lease = self.lease()
+        lease.use_lease_clock()
         original, _, second = self.refuse_restore(lease, second_plan=True)
         self.assert_unavailable(lease)
         renewals = lease.agent.renew.call_count

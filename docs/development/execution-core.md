@@ -83,9 +83,22 @@ Agent 从原游标继续时，剩余输入段的执行时间计入主动预算�
 
 恢复持有输入失败后，Agent 可能仍在异步释放已按下的部分。处于 `RESUME_CLEANUP_PENDING` 时，原计划已消耗，继续条件为 `unavailable`。只有原租约续期成功且原检查点再次核对一致，才可按该检查点重新准备。
 
-## 窗口文本输入
+## 窗口输入动作
 
-`keyboard.text` 使用[已绑定的窗口](../interfaces/local-protocol.md#本地目标选择)。节点开始时，执行器根据调用帧的槽名、类型和目标摘要核对原选择，按当前变量快照求出 `text` 和 `intervalMs`。间隔为 0～1,000 毫秒的整数。文本最多 262,144 个 Unicode 标量，不能含空字符 U+0000，表达式仍受求值器的字节预算约束。
+每个键盘或指针节点产生一个输入段。执行器按调用帧的槽名、类型和目标摘要核对[原窗口](../interfaces/local-protocol.md#本地目标选择)，使用当前变量快照对参数求值。指针接受桌面物理像素坐标 `desktopPhysical` 和指定显示器上的像素坐标 `displayPixels`。定位令牌尚未接入。坐标或时长不合法时，该段不会进入派发队列。
+
+合成桌面没有跨屏拓扑。正时长的移动或拖拽要求起点和终点同属桌面物理坐标，或同属一个显示器的像素坐标。合成指针初始使用桌面物理坐标。要在指定显示器的像素空间内连续移动，可先用 `durationMs=0` 在该显示器上定位，再指定正时长的终点。
+
+| 动作 | 事件预算 |
+|---|---|
+| `keyboard.chord` | 每个键按下和松开各一次 |
+| `pointer.click` | 定位一次，每次点击再计按下和松开两次事件 |
+| `pointer.move` | 零时长计一次，正时长计生成的移动步数 |
+| `pointer.drag` | 移动步数加三次事件，分别为起点定位、按下和松开 |
+
+正时长运动采用[连续指针与笔画](../design/pointer-motion.md)中的分步规则。拖拽两端同为桌面物理坐标或在同一显示器的像素空间内时，执行器按距离和时长计算步数。移动的实时起点及跨屏映射由 Agent 确定，执行器事先按该时长的步数上限计入预算。首次从暂停继续时核实游标中的实际事件总数在允许范围内，此后的继续必须与该总数一致。
+
+`keyboard.text` 对 `text` 和 `intervalMs` 求值。间隔为 0～1,000 毫秒的整数。文本最多 262,144 个 Unicode 标量，不能含空字符 U+0000，表达式仍受求值器的字节预算约束。
 
 每个标量占一个 `inputEvents` 名额。执行器一次检查整段和各级祖先的剩余预算，超出时返回 `LIMIT_EXCEEDED`，该段不会进入派发队列。例如 JSON 字符串 `"织🧵e\u0301"` 解码后占四个名额，末尾的字母和组合附加符分别计数。空串占零个名额，也产生一份段回执。暂停后沿原游标继续，已登记的段不会重复扣减预算。
 
@@ -95,11 +108,11 @@ Agent 从原游标继续时，剩余输入段的执行时间计入主动预算�
 
 租约申请、首次派发和暂停后的继续都受当前输入段剩余主动时间及原窗口授权期限约束。原窗口按墙上时钟和单调时钟中较早的到期点计算，等待租约也不能延长此期限。执行器取根运行、当前调用帧、祖先调用和超时会取消该调用的循环或等待中的最早截止时间。暂停等待不扣减主动时间。其他并行分支上的无关等待不缩短本段期限。通道完成安装核验后，Engine 在编码前更新相对期限。写出首字节前再核对原授权，将帧内的 `deadlineMs` 与此刻剩余的窗口和输入段时间比较。若等待调度锁或租约核对后，帧内期限已超出剩余时间，则阻止该帧写出。只有已核实尚未发送的输入段才可使用原段标识重算期限。
 
-成功时节点产出 `segmentId`、`state`、`cleanup`，由 Engine 按节点的 `store` 和出口继续执行。文本、间隔或执行路径带有敏感标记时，结果沿用标记。段仍在执行或提交回包丢失时只查询原段。原目标授权到期会阻止新的输入，已写出的段仍可凭原租约标识和代次向原 Agent 只读核验。若仍无法核实输入效果，执行器停止运行并清理输入，跳过节点的错误出口。已取得回执后，调用帧提交失败只重试存储。
+成功时节点产出 `segmentId`、`state`、`cleanup`，由 Engine 按节点的 `store` 和出口继续执行。输入参数或执行路径带有敏感标记时，结果沿用标记。段仍在执行或提交回包丢失时只查询原段。原目标授权到期会阻止新的输入，已写出的段仍可凭原租约标识和代次向原 Agent 只读核验。若仍无法核实输入效果，执行器停止运行并清理输入，跳过节点的错误出口。已取得回执后，调用帧提交失败只重试存储。
 
 ## 输入段与回执
 
-文本输入端口使用 `Engine.start_desktop_agent` 返回的连接。受信宿主也可为正在执行的逻辑运行临时申请租约。调用 `segment_submit` 或通用 `call("segment.submit", ...)` 时，Engine 固定参数，核对 RFC 8785 摘要及原租约，提交输入段登记后才进入发送队列。原生写入前再次核对授权、运行主动时间、控制请求、连接及急停代次。等待回包时不持有工作空间事务。独立的底层租约未关联运行，不产生运行效果记录。
+窗口输入端口使用 `Engine.start_desktop_agent` 返回的连接。受信宿主也可为正在执行的逻辑运行临时申请租约。调用 `segment_submit` 或通用 `call("segment.submit", ...)` 时，Engine 固定参数，核对 RFC 8785 摘要及原租约，提交输入段登记后才进入发送队列。原生写入前再次核对授权、运行主动时间、控制请求、连接及急停代次。等待回包时不持有工作空间事务。独立的底层租约未关联运行，不产生运行效果记录。
 
 用 `run.snapshot` 取得 `effectCount` 和 `effectsQuery`，再向 `query.read` 提交该集合的 `collectionId` 及 `kind=runEffects`。按接收顺序分页，支持正反序和 `filter.states`。每项只显示段标识和状态。旧集合和对应的调用帧保持快照时的版本。
 
@@ -154,4 +167,4 @@ Agent 从原游标继续时，剩余输入段的执行时间计入主动预算�
 
 `uv run --frozen python -m unittest tests.engine.test_runtime tests.engine.test_runs tests.engine.test_run_service tests.engine.test_emergency_status tests.engine.test_emergency_scheduler tests.engine.test_run_emergency tests.engine.test_run_emergency_monitor tests.engine.test_run_lease_recovery tests.engine.test_effect_migration tests.engine.test_run_effects tests.engine.test_effect_queries -q` 覆盖动作、显式错误恢复、调用收拢、控制竞争、敏感标签、预算、版本一致性、公共运行服务、急停、升级回滚与断线恢复。构建测试版 Agent 后，`tests.engine.test_run_emergency_agent` 和 `tests.engine.test_effect_agent` 另以合成桌面验证跨工作空间停止、重连、回执归属与租约释放。三平台 Engine 工作流对源码及安装后的 wheel 运行相同契约测试。
 
-[窗口选择与启动测试](../../tests/engine/test_run_text.py)覆盖权限、目标有效期、调用树预算与回包丢失。[动作端口测试](../../tests/engine/test_text_actions.py)核对等待帧提交、暂停和写入前的目标复核。构建[测试版 Agent](engine.md#desktop-agent-连接基础)后，设置 `DESKWEAVE_AGENT_TEST_REQUIRED=1` 并运行 `uv run --frozen python -m unittest tests.engine.test_run_text_agent -q`，在合成窗口核对输入段、继续游标、停止、急停和断线后的原请求。
+[窗口选择与启动测试](../../tests/engine/test_run_text.py)覆盖权限、目标有效期、调用树预算与回包丢失。[动作端口测试](../../tests/engine/test_text_actions.py)核对等待帧提交、暂停和写入前的目标复核。[键鼠动作测试](../../tests/engine/test_window_actions.py)覆盖同一租约内的连续动作、事件预算和坐标求值。构建[测试版 Agent](engine.md#desktop-agent-连接基础)后，设置 `DESKWEAVE_AGENT_TEST_REQUIRED=1` 并运行 `uv run --frozen python -m unittest tests.engine.test_run_text_agent -q`，在合成窗口核对输入段、继续游标、停止、急停和断线后的原请求。

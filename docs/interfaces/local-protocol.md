@@ -98,7 +98,7 @@ Agent 方法由 [Agent 契约](../../contracts/agent.schema.json)完整定义，
 
 ## 本地目标选择
 
-在已打开的工作空间中，可信本地会话用一次性 `selectionGrant` 调用 `target.select`。Engine 在请求的剩余期限内调用 Agent 的 `target.bind`。Agent 连接不可用时返回 `SESSION_UNAVAILABLE`。兑换成功后，Engine 返回 `targetToken`、`displayName`、`kind` 和 UTC 时间 `expiresAt`。当前 Engine 接受 `kind=window`，见[窗口文本流程](../development/engine.md#窗口文本流程)。选择时无需 `desktop.input`，执行文本输入时单独核对该权限。非本地会话调用选择方法返回 `ACCESS_DENIED`。窗口标题和原生句柄不能替代选择能力。
+在已打开的工作空间中，可信本地会话用一次性 `selectionGrant` 调用 `target.select`。Engine 在请求的剩余期限内调用 Agent 的 `target.bind`。Agent 连接不可用时返回 `SESSION_UNAVAILABLE`。兑换成功后，Engine 返回 `targetToken`、`displayName`、`kind` 和 UTC 时间 `expiresAt`。当前 Engine 接受 `kind=window`，见[窗口输入流程](../development/engine.md#窗口输入流程)。选择时无需 `desktop.input`，执行窗口输入时单独核对该权限。非本地会话调用选择方法返回 `ACCESS_DENIED`。窗口标题和原生句柄不能替代选择能力。
 
 Engine 将目标绑定到工作空间、稳定客户端身份、授权代次和本地权限范围，并记录 Agent 实例与认证连接。同一客户端重新建立本地业务连接后可继续使用尚有效的绑定。调用方在 `run.prepare` 和 `run.start` 的 `targets` 中按槽名提供令牌。令牌未知、归属或类型不符返回 `RESOURCE_DENIED`。已登记的绑定失效返回 `TARGET_LOST`，应重新选择。准备计划和租约续期都不会延长[目标授权的有效期](../architecture/lifecycle.md#本地能力的签发与消费)。
 

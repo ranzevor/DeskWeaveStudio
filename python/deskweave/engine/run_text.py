@@ -1,13 +1,15 @@
-"""Dispatch evaluated text nodes through the run's original desktop connection."""
+"""Dispatch evaluated window inputs through the run's original desktop connection."""
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+from deskweave.contracts import schema_issues
 from deskweave.domain.execution import TERMINAL
 from deskweave.domain.execution_control import compute_segment_payload_hash
 from deskweave.domain.frozen import Value
@@ -40,6 +42,85 @@ def _uncertain():
     return DeskWeaveError("EFFECT_UNCERTAIN", "无法核实原输入段的效果。", retry="afterQuery")
 
 
+def _motion_bounds(params):
+    # Match platform-api's smooth_step_count. Only the Agent knows the live
+    # pointer origin for a move, or the mapping between different displays.
+    duration = params["durationMs"]
+    extra = 3 if "from" in params else 0  # Drag start, button down and button up.
+    if duration == 0:
+        return extra + 1, extra + 1
+    cap = min(2_000, max(2, duration // 4))
+    minimum = min(cap, max(2, duration // 8))
+    maximum = min(cap, max(minimum, 250))
+    if "from" in params:
+        start, end = params["from"], params["to"]
+        if start.get("displayId") == end.get("displayId"):
+            distance = math.hypot(end["x"] - start["x"], end["y"] - start["y"])
+            minimum = maximum = min(maximum, max(minimum, math.ceil(distance / 8)))
+    return minimum + extra, maximum + extra
+
+
+def _resolve_input(kernel, change, frame, node):
+    action, source = node["action"], node["params"]
+    params = {"target": "main"}
+
+    def integer(key, minimum, maximum):
+        params[key], _ = kernel._integer(change, frame, source[key], minimum, maximum)
+
+    def position(key):
+        value = kernel._value(change, frame, source[key], "object")
+        kernel._guard(change, frame, value.sensitive)
+        point = value.raw()
+        # Validate the resolved branch only. A value read from a variable
+        # cannot supply another expression or a second literal wrapper.
+        schema = (
+            f"urn:deskweave:actions:1#/$defs/{action}/properties/params/properties/{key}/oneOf/0"
+        )
+        if next(schema_issues(schema, point, kernel.checkpoint), None) is not None:
+            raise DeskWeaveError("INVALID_ARGUMENT", "指针位置不符合坐标要求。")
+        if point["kind"] == "location":
+            raise DeskWeaveError("METHOD_UNAVAILABLE", "窗口输入暂不支持定位令牌。")
+        if point["space"] == "desktopPhysical":
+            point["x"], point["y"] = int(point["x"]), int(point["y"])
+        params[key] = point
+
+    if action == "keyboard.text":
+        text = kernel._value(change, frame, source["text"], "string")
+        integer("intervalMs", 0, 1_000)
+        kernel._guard(change, frame, text.sensitive)
+        if len(text.data) > 262_144 or "\x00" in text.data:
+            raise DeskWeaveError("INVALID_ARGUMENT", "文本超过长度上限或含空字符。")
+        params["text"] = text.data
+        count = len(text.data)
+    elif action == "keyboard.chord":
+        keys = source["keys"]
+        if any("\x00" in key for key in keys):
+            raise DeskWeaveError("INVALID_ARGUMENT", "组合键名称不能含空字符。")
+        params["keys"] = list(keys)
+        integer("pressDurationMs", 0, 10_000)
+        count = 2 * len(keys)
+    elif action == "pointer.click":
+        position("position")
+        params["button"] = source["button"]
+        integer("clicks", 1, 10)
+        integer("intervalMs", 0, 86_400_000)
+        if "pressDurationMs" in source:
+            integer("pressDurationMs", 0, 10_000)
+        count = 1 + 2 * params["clicks"]
+    elif action in {"pointer.move", "pointer.drag"}:
+        if action == "pointer.drag":
+            position("from")
+            position("to")
+            params["button"] = source["button"]
+        else:
+            position("position")
+        integer("durationMs", 0, 86_400_000)
+        return params, _motion_bounds(params)
+    else:
+        raise DeskWeaveError("METHOD_UNAVAILABLE", "执行器不支持此输入动作。")
+    return params, (count, count)
+
+
 @dataclass(slots=True, eq=False)
 class _Input:
     run_id: str
@@ -48,6 +129,7 @@ class _Input:
     reference: str = field(repr=False)
     token: str = field(repr=False)
     operation: dict = field(repr=False)
+    event_bounds: tuple[int, int] = field(repr=False)
     segment: str = field(default_factory=lambda: uuid.uuid4().hex)
     cancel: threading.Event = field(default_factory=threading.Event)
     payload_hash: str = ""
@@ -76,13 +158,15 @@ class _Reservation:
 class TextInputs:
     """One input segment at a time, across all calls of an Engine's active root."""
 
-    actions = frozenset({"keyboard.text"})
+    actions = frozenset(
+        {"keyboard.text", "keyboard.chord", "pointer.click", "pointer.move", "pointer.drag"}
+    )
 
     def __init__(self):
         self._pending = {}
         self._reservations = {}
         self._active = None
-        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="deskweave-text")
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="deskweave-input")
         self._closed = threading.Event()
 
     @staticmethod
@@ -114,31 +198,26 @@ class TextInputs:
             return
 
         run.access.require("desktop.input")
-        params = node["params"]
-        slot = params["target"]
+        slot = node["params"]["target"]
         if slot not in frame.targets:
             raise _denied()
         reference, kind = frame.targets[slot]
         token = run.access.target(slot, reference, kind)
         if kind != "window":
-            raise DeskWeaveError("METHOD_UNAVAILABLE", "文本动作仅支持已绑定的窗口。")
-        text = kernel._value(change, frame, params["text"], "string")
-        interval, marked = kernel._integer(change, frame, params["intervalMs"], 0, 1000)
-        sensitive = text.sensitive or marked or frame.sensitive
-        kernel._guard(change, frame, sensitive)
-        if len(text.data) > 262_144 or "\x00" in text.data:
-            raise DeskWeaveError("INVALID_ARGUMENT", "文本超过长度上限或含空字符。")
-        self._charge(kernel, change, frame, len(text.data))
+            raise DeskWeaveError("METHOD_UNAVAILABLE", "输入动作仅支持已绑定的窗口。")
+        params, bounds = _resolve_input(kernel, change, frame, node)
+        kernel._guard(change, frame, frame.sensitive)
+        self._charge(kernel, change, frame, bounds[1])
         operation = {
             "id": node["id"],
             "action": node["action"],
             "title": node["title"],
-            "params": {"target": "main", "text": text.data, "intervalMs": interval},
+            "params": params,
             "on": {},
         }
-        task = _Input(run.id, frame.id, slot, reference, token, operation)
+        task = _Input(run.id, frame.id, slot, reference, token, operation, bounds)
         frame.state = "waiting"
-        frame.phase = {"kind": "input", "segmentId": task.segment, "sensitive": sensitive}
+        frame.phase = {"kind": "input", "segmentId": task.segment, "sensitive": frame.sensitive}
         change.pending_input = task
 
     def publish(self, runtime, change):
@@ -216,8 +295,11 @@ class TextInputs:
                     and slot.lease == (pause["leaseId"], pause["generation"])
                     and task.payload_hash == cursor["payloadHash"]
                     and task.token == pause["inputTargetToken"]
-                    and len(task.operation["params"]["text"]) == cursor["eventCount"]
+                    and task.event_bounds[0] <= cursor["eventCount"] <= task.event_bounds[1]
                 ):
+                    # An Agent-resolved movement keeps its original event
+                    # list across all subsequent pauses, even after cleanup.
+                    task.event_bounds = cursor["eventCount"], cursor["eventCount"]
                     return self._deadline(run, task)
                 break
         raise _uncertain()
@@ -253,7 +335,7 @@ class TextInputs:
         now = runtime.clock()
         active_left = deadline - run.active(now)
         if active_left <= 0:
-            raise DeskWeaveError("LIMIT_EXCEEDED", "文本动作的执行时间已耗尽。")
+            raise DeskWeaveError("LIMIT_EXCEEDED", "输入动作的执行时间已耗尽。")
         left = min(active_left, target_left)
         if deadline_ms is not None:
             # The Agent starts a relative timer on receipt. An unchanged
@@ -432,9 +514,9 @@ class TextInputs:
             try:
                 reply = self._exchange(runtime, task)
             except Exception as error:
-                # Native text and diagnostics do not belong to the run outcome.
+                # Native inputs and diagnostics do not belong to the run outcome.
                 code = error.code if isinstance(error, DeskWeaveError) else "EFFECT_UNCERTAIN"
-                future.set_exception(DeskWeaveError(code, "桌面文本输入未完成。"))
+                future.set_exception(DeskWeaveError(code, "桌面输入未完成。"))
             else:
                 future.set_result(reply)
             finally:

@@ -280,7 +280,9 @@ class ResumePlans:
             if replay is not None:
                 return render(self.recover(db, item.owner, point.run_id, replay))
             # Validate the exact envelope and negotiated size before consuming a slot.
+            authorize()
             response = render(deepcopy(item.value))
+            authorize()
             expired = self._sweep(db)
             with self._guard:
                 live = [v for k, v in self._pending.items() if k not in expired]

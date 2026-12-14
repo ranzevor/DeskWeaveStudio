@@ -340,8 +340,12 @@ class RunManager:
         for run_id in selected:
             self.runtime.signal(run_id, "stop")
 
-    def close(self):
+    def begin_close(self):
+        """Stop scheduler and lease admission before any blocking cleanup."""
         self._closed.set()
+
+    def close(self):
+        self.begin_close()
         errors = []
         try:
             self.runtime.close(stop_observer=self.emergency.close)

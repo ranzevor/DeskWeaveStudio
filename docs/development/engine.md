@@ -336,15 +336,21 @@ restored = restore_workspace(
 
 `workflow.save` 固定图像、轨迹和子流程的正式版本，核对依赖内容与完整授权范围；存储接口、复制规则和容量见[资产版本与流程依赖](assets.md)。`trajectoryEdit` 封存完整轨迹 JSON，由资产编辑应用服务进行时长与正式版本提交。方法与参数见[本机协议](../interfaces/local-protocol.md)。
 
-## 窗口文本流程
+## 窗口输入流程
 
-当前实现通过带 `test-authority` 的测试 Agent 和 `--test-emergency-desktop` 合成桌面运行窗口文本流程。[端到端测试](../../tests/engine/test_run_text_agent.py)使用预登记的合成窗口。生产桌面的原生窗口选择器和文本输入后端尚未接入这条路径。
+当前实现通过带 `test-authority` 的测试 Agent 和 `--test-emergency-desktop` 合成桌面运行窗口输入流程。[端到端测试](../../tests/engine/test_run_text_agent.py)使用预登记的合成窗口。生产桌面的原生窗口选择器和键鼠输入后端尚未接入这条路径。
 
 1. 受信宿主连接 Agent，以已认证的本地会话调用 `target.select`。用返回的 `targetToken` 填入 `targets` 中与流程定义同名的窗口槽，例如 `editor`。
 2. 调用 `run.prepare` 查看前置要求和诊断，确认 `valid=true` 后，向 `run.start` 传入原参数和 `planId`。也可省略准备，直接从流程入口启动。两种方式都检查流程范围、`workflow.read`、`run.execute`、`desktop.input` 及依赖所需权限。
 3. 按接收结果中的 `runId` 查询 `run.snapshot`。使用 `effectsQuery.collectionId` 调用 `query.read`，查询种类为 `runEffects`。段状态 `sent` 表示 Agent 已完成发送，目标应用的结果需另行核实。
 
-具备 `desktop.input` 的本地会话持有有效窗口绑定且 Agent 连接可用时，`system.capabilities.actions` 才列出 `keyboard.text`。实际启动还要通过[桌面急停检查](execution-core.md#桌面急停)。单次 `input.submit`、其他桌面动作和指定节点启动尚未接入运行服务。
+具备 `desktop.input` 的本地会话持有有效窗口绑定且 Agent 连接可用时，`system.capabilities.actions` 才列出 `keyboard.text`、`keyboard.chord`、`pointer.click`、`pointer.move` 和 `pointer.drag`。实际启动还要通过[桌面急停检查](execution-core.md#桌面急停)。单次 `input.submit`、其他桌面动作和指定节点启动尚未接入运行服务。
+
+关闭 Engine 时，调度器和桌面租约同时停止接收输入，备份作业收到取消通知。Engine 先关闭 Agent 连接并结束运行，再等待备份线程退出。即使文件复制仍在等待，已排队的窗口动作也不会开始。运行与备份收尾期间工作空间保持打开。
+
+[合成窗口示例](../../tests/engine/test_window_actions.py)按顺序执行四个节点。组合键按下 Shift 和 A 后逆序松开，指针移至 (120, 75)，在该点双击，再用 32 毫秒向右拖拽 48 个物理像素。四个节点共用一个窗口槽和一份桌面租约，分别产生可查询的输入段回执。流程共有 19 个输入事件。若上限为 18，前三个节点仍会完成，拖拽在按下按钮之前被拒绝。
+
+双击间隔中暂停时，首次点击已经完成。继续计划列出需要恢复的指针位置。用户在本地确认后，Agent 恢复原窗口和坐标，只执行余下的一次点击。
 
 ## 服务调用
 
@@ -382,4 +388,4 @@ Engine 启动时把未完成的运行标为 `interrupted`，取消未完成帧�
 
 运行计划准备、原子接收和内部持久化接口见[运行计划与持久化基础](run-plans.md)。
 
-纯逻辑动作、[窗口文本输入](execution-core.md#窗口文本输入)、协作调度、变量版本和错误恢复见[执行内核](execution-core.md)。
+纯逻辑动作、[窗口输入动作](execution-core.md#窗口输入动作)、协作调度、变量版本和错误恢复见[执行内核](execution-core.md)。

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from deskweave.domain.execution_control import compute_segment_payload_hash
@@ -29,6 +31,15 @@ class RunLeaseControlTests(unittest.TestCase):
         case.editor = self.engine.open_session("owner", {"run.control", "run.read"}, local=True)
         self.version = case.history(self.run_id)["control_version"]
         self.agent.register_resume_confirmation = Mock(return_value="a" * 64)
+
+    def use_lease_clock(self):
+        # This synthetic Agent has no heartbeat worker. Advance the lease
+        # clock with the runtime so worker scheduling cannot expire it.
+        origin = time.monotonic()
+        clock = SimpleNamespace(monotonic=lambda: origin + self.case.elapsed[0])
+        self.enterContext(patch("deskweave.engine.lease_control.time", clock))
+        self.enterContext(patch("deskweave.engine.run_resume.time", clock))
+        self.controls.plans.clock = lambda: self.case.now[0]
 
     def wire(self, method, *, version=None, **params):
         return self.case.success("run." + method, self.args(version, **params))
@@ -833,6 +844,7 @@ class RunLeaseControlTests(unittest.TestCase):
         return status
 
     def test_resuming_into_a_new_pause_keeps_only_the_advanced_checkpoint(self):
+        self.use_lease_clock()
         status = self._timing_pause()
         prior = self.prepare()
 
