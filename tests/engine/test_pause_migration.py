@@ -103,6 +103,7 @@ class PauseMigrationTests(EngineCase):
 
     def format_eight(self):
         with self.workspace.transaction() as db:
+            db.execute("DROP TABLE asset_tombstone")
             db.execute("DROP TABLE object_event")
             db.execute("DROP TABLE operation")
             db.execute("DROP TABLE resume_plan")
@@ -142,6 +143,7 @@ class PauseMigrationTests(EngineCase):
                     "resume_plan",
                     "operation",
                     "object_event",
+                    "asset_tombstone",
                 )
                 if table in tables
             }
@@ -177,11 +179,17 @@ class PauseMigrationTests(EngineCase):
         for phase in ("upgrade", "reopen"):
             with self.subTest(phase=phase), Workspace(self.directory) as workspace:
                 version, _, rows = self.contents()
-                self.assertEqual(version, 10)
+                self.assertEqual(version, 11)
                 self.assertEqual(
                     rows,
                     before
-                    | {"pause_record": [], "resume_plan": [], "operation": [], "object_event": []},
+                    | {
+                        "pause_record": [],
+                        "resume_plan": [],
+                        "operation": [],
+                        "object_event": [],
+                        "asset_tombstone": [],
+                    },
                 )
                 self.assertEqual(
                     RunService(workspace).accept(self.access, "start", self.params), self.accepted
@@ -219,7 +227,7 @@ class PauseMigrationTests(EngineCase):
                 return result
 
             def commit(self):
-                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 10:
+                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 11:
                     raise sqlite3.OperationalError("migration interrupted")
                 super().commit()
 
@@ -238,11 +246,17 @@ class PauseMigrationTests(EngineCase):
                 self.assertEqual(self.contents(), original)
         with Workspace(self.directory):
             version, _, rows = self.contents()
-            self.assertEqual(version, 10)
+            self.assertEqual(version, 11)
             self.assertEqual(
                 rows,
                 original[2]
-                | {"pause_record": [], "resume_plan": [], "operation": [], "object_event": []},
+                | {
+                    "pause_record": [],
+                    "resume_plan": [],
+                    "operation": [],
+                    "object_event": [],
+                    "asset_tombstone": [],
+                },
             )
 
     def test_reserved_objects_are_rejected_before_their_query_tables_can_be_dropped(self):
@@ -262,10 +276,11 @@ class PauseMigrationTests(EngineCase):
                 self.assert_rejected()
                 db.execute(drop)
         with Workspace(self.directory):
-            self.assertEqual(self.contents()[0], 10)
+            self.assertEqual(self.contents()[0], 11)
 
     def test_format_nine_refuses_missing_objects_or_weakened_constraints(self):
         with self.workspace.transaction() as db:
+            db.execute("DROP TABLE asset_tombstone")
             db.execute("DROP TABLE object_event")
             db.execute("DROP TABLE operation")
             db.execute("PRAGMA user_version=9")

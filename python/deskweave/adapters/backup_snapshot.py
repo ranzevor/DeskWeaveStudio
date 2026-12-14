@@ -1,4 +1,4 @@
-"""SQLite snapshots and immutable content references for workspace formats 8 to 10."""
+"""SQLite snapshots and immutable content references for workspace formats 8 to 11."""
 
 from __future__ import annotations
 
@@ -8,13 +8,14 @@ from contextlib import closing, contextmanager
 from functools import lru_cache
 from pathlib import Path
 
+from deskweave.adapters.asset_tombstones import check_deletions
 from deskweave.adapters.effect_schema import check_versioned_schema
 from deskweave.adapters.run_commands import read_plan_result
 from deskweave.adapters.run_leases import initialize_run_leases
 from deskweave.adapters.workspace import _STORAGE_VERSION, Workspace, register_workspace_sql
 from deskweave.errors import DeskWeaveError
 
-RESTORABLE_VERSIONS = (8, 9, 10)
+RESTORABLE_VERSIONS = (8, 9, 10, 11)
 
 # Request, segment, pause and resume digests and chunk checksums authenticate
 # other data. Only the following columns identify immutable workspace objects.
@@ -76,9 +77,11 @@ def _current_structure():
 
 def _check_structure(db, version):
     expected, migrated_receipt = _current_structure()
-    # Formats 9 and 10 added new tables and indexes without reshaping older tables.
-    if version < 10:
-        omit = {"operation", "object_event"}
+    # Formats 9 to 11 added tables and indexes without reshaping older tables.
+    if version < 11:
+        omit = {"asset_tombstone"}
+        if version < 10:
+            omit.update(("operation", "object_event"))
         if version < 9:
             omit.update(("pause_record", "resume_plan"))
         expected = {key: item for key, item in expected.items() if item[0] not in omit}
@@ -203,7 +206,7 @@ def _database_uri(path):
     return path.as_uri()
 
 
-def snapshot_content(source, checkpoint):
+def snapshot_content(source, checkpoint, *, on_snapshot):
     # SQLite owns an unnamed private temporary database. No writable SQLite
     # connection is ever opened on a replaceable export path.
     with closing(sqlite3.connect("", timeout=0)) as writer:
@@ -215,6 +218,8 @@ def snapshot_content(source, checkpoint):
         ) as reader:
             reader.execute("BEGIN")
             _check_version(reader)
+            upper = reader.execute("SELECT COALESCE(MAX(sequence),0) FROM asset_version")
+            on_snapshot(upper.fetchone()[0])
             page_size = reader.execute("PRAGMA page_size").fetchone()[0]
             size = reader.execute("PRAGMA page_count").fetchone()[0] * page_size
             if size <= 0:
@@ -285,6 +290,7 @@ def checked_snapshot(path, workspace_id, checkpoint, *, manifest_version=None):
             ).fetchone():
                 raise DeskWeaveError("WORKSPACE_MISMATCH", "工作空间回执与备份身份不一致。")
             _check_history(db)
+            check_deletions(db, version, checkpoint)
             if version >= 9:
                 _check_pause_history(db, checkpoint)
             yield db

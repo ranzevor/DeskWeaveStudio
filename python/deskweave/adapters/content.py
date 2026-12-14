@@ -81,6 +81,15 @@ class ContentStore:
         if len(items) >= MAX_ENTRIES or sum(item.length for item in items) + length > MAX_RESERVED:
             raise DeskWeaveError("LIMIT_EXCEEDED", "临时内容容量已满，请释放已有内容。")
 
+    def asset_handles(self):
+        """Active byte-range resources. An expired handle cannot become a pin again."""
+        for item in tuple(self.resources.values()):
+            if item.asset_version is not None:
+                if self._expired(item):
+                    self._drop(item)
+                else:
+                    yield item
+
     def _expiry(self) -> tuple[float, float]:
         now = self.clock()
         expires = math.floor(now) + LIFETIME
