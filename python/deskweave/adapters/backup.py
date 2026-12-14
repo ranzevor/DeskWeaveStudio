@@ -27,6 +27,7 @@ from deskweave.adapters.backup_files import (
 )
 from deskweave.adapters.backup_references import check_bindings, check_plans
 from deskweave.adapters.backup_snapshot import RESTORABLE_VERSIONS, checked_snapshot
+from deskweave.adapters.draft_storage import check_drafts
 from deskweave.adapters.operation_records import check_history as check_operations
 from deskweave.adapters.workspace import _STORAGE_VERSION, Workspace, utc_time
 from deskweave.errors import DeskWeaveError
@@ -180,6 +181,7 @@ def _payload(source, target, workspace_id, descriptor, checkpoint, database, *, 
         with _stored_data():
             check_control_history(db, read_document, checkpoint)
             check_operations(db, workspace_id, read_document, checkpoint)
+            check_drafts(db, target.document_bytes, checkpoint)
             bindings = check_bindings(db, read_document, checkpoint)
             check_plans(db, workspace_id, read_document, checkpoint, byte_length, bindings)
     result = {

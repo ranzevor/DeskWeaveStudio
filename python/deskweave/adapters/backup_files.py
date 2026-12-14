@@ -108,12 +108,17 @@ class Layout:
             if _version(stream) != self.verified[name]:
                 raise DeskWeaveError("RESOURCE_DENIED", "已校验的目标文件被替换或改变。")
 
-    def document(self, identity, checkpoint):
+    def document_bytes(self, identity):
         with bound_file(self.content, identity) as stream:
             raw = stream.read(_DOCUMENT_LIMIT + 1)
         if len(raw) > _DOCUMENT_LIMIT or hashlib.sha256(raw).hexdigest() != identity:
             raise DeskWeaveError("STORAGE_CORRUPT", "备份文档摘要不匹配。")
-        return loads(raw, max_bytes=_DOCUMENT_LIMIT, checkpoint=checkpoint)
+        return raw
+
+    def document(self, identity, checkpoint):
+        return loads(
+            self.document_bytes(identity), max_bytes=_DOCUMENT_LIMIT, checkpoint=checkpoint
+        )
 
 
 @contextmanager

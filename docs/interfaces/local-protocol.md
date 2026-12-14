@@ -161,7 +161,7 @@ resource.read 接受授权资源身份、偏移与块长度，返回完整资源
 
 ## 编辑草稿的持久化
 
-草稿由可信 Studio 通过 draft.read/write/discard 管理，不公布为 MCP 工具或 CLI 子命令。正式 workflow.save 仍要求有效定义并创建不可变版本，不能替代非法源码的草稿保存。[草稿 Schema](../../contracts/draft.schema.json)约束独立数据格式。
+可信本地宿主通过[文档会话](../development/engine.md#本地编辑草稿)调用 `draft.read`、`draft.write` 和 `draft.discard`。通用请求入口、MCP 和 CLI 不提供这些方法。正式 workflow.save 仍要求有效定义并创建不可变版本，不能替代非法源码的草稿保存。[草稿 Schema](../../contracts/draft.schema.json)约束独立数据格式。
 
 | 方法 | 参数和结果 |
 |---|---|
@@ -199,7 +199,7 @@ source 保存本次源码原文；lastValidModel 保存其对应 source、defini
 
 asset.references 的 assetId 分支查询全部版本；assetVersion 分支保持单版本含义，不得把当前版本的零引用解释为整个资产可删除。结果包含 assetId、currentVersion、versionCount、scope（asset/version）、assetVersion（asset范围为null）、snapshotId、snapshotAt、expiresAt、references、totalReferences、hiddenReferences、nextCursor。引用按 (ownerKind, ownerId, assetVersion) 去重计数并稳定排序；不可读取引用仅计入hiddenReferences。首请求在一致事务固定成员与头版本，后续cursor必须匹配同一分支/身份；五分钟到期返回CURSOR_EXPIRED，新查不续用旧计数。删除使用本页currentVersion作为expectedCurrentVersion，并在提交时重查，不把分页快照当作删除许可。
 
-asset.delete 以逻辑 assetId 为整个删除单位，删除全部资产版本，不接收单个 assetVersion 作为目标。expectedCurrentVersion 必须等于提交时当前版本；任一版本被使用则整笔返回 ASSET_REFERENCED，不级联删除引用者。当前 Engine 覆盖流程版本、运行、调用帧、资产目录快照、有效读取资源、备份作业和在途备份。[资产接口示例](../development/assets.md#引用查询与删除)说明如何查看并释放占用。草稿、模板暂存与提交、活动观察基线、导出和恢复等引用由后续对应服务登记。判断基于逻辑版本关系，不以另一资产复用相同 blob 判定本资产仍被使用。可读取引用者分页返回名称和版本；不可读取引用只返回合计 hiddenReferences，不泄露其身份或内容。totalReferences 统计全部使用引用，空可见页不表示可删除。
+asset.delete 以逻辑 assetId 为整个删除单位，删除全部资产版本，不接收单个 assetVersion 作为目标。expectedCurrentVersion 必须等于提交时当前版本；任一版本被使用则整笔返回 ASSET_REFERENCED，不级联删除引用者。当前 Engine 覆盖流程版本、草稿、运行、调用帧、资产目录快照、有效读取资源、备份作业和在途备份。[资产接口示例](../development/assets.md#引用查询与删除)说明如何查看并释放占用。模板暂存与提交、活动观察基线、导出和恢复等引用由后续对应服务登记。判断基于逻辑版本关系，不以另一资产复用相同 blob 判定本资产仍被使用。可读取引用者分页返回名称和版本；不可读取引用只返回合计 hiddenReferences，不泄露其身份或内容。totalReferences 统计全部使用引用，空可见页不表示可删除。
 
 头版本不匹配返回 `REVISION_CONFLICT`。删除事务复查引用和访问权，移除索引、版本关系与名称占用，并保存删除墓碑与请求回执。提交前新增的引用会使删除失败。提交成功后原标识不能重新登记，已删版本不能再被绑定。名称可供新资产使用，内容延迟回收。原客户端持有原授权版本和删除所需权限时，可以通过 `request.status` 查询原回执，或用相同请求 ID 和参数取得原结果。对已删对象发起新的引用查询或删除请求返回 `ASSET_NOT_FOUND`。
 

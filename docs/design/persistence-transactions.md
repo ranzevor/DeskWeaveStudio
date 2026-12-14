@@ -35,7 +35,7 @@
 | draft.write | workflowId/editorId、expectedEditVersion、editVersion、baseRevision、source、lastValidModel、modelEditVersion；返回实际提交的 DraftSnapshot |
 | draft.discard | workflowId/editorId、expectedEditVersion；返回 discarded 和确认的 editVersion，未存在时为 false/null |
 
-字段见[草稿契约](../../contracts/draft.schema.json)。source 为原文，允许 JSON 语法或流程结构不合法。lastValidModel 的内容包含历史有效 source、definition 及 dependencies；Engine 重新解析该历史 source、拒绝重复键与非有限数，校验 definition 的流程结构，并比较两者的 JSON 值和 workflowId。不能仅凭客户端声明模型有效。这里的有效结构用于恢复编辑；图可达性、资源闭包和执行预算仍由正式保存与运行检查。
+字段见[草稿契约](../../contracts/draft.schema.json)。source 为原文，允许 JSON 语法或流程结构不合法。lastValidModel 的内容包含历史有效 source、definition 及 dependencies；Engine 重新解析该历史 source、拒绝重复键与非有限数，校验 definition 的流程结构，并比较两者的 JSON 值和 workflowId。不能仅凭客户端声明模型有效。Engine 核对模型的依赖闭包，按分支登记直接引用的资产版本和子流程版本。草稿允许保留未连通节点。正式保存和运行时仍要检查可达性、依赖和执行预算。
 
 当前 source 能形成结构有效的定义时，lastValidModel 必须等于本次解析定义，modelEditVersion 等于 editVersion；当前 source 非法时，保留独立验证过的历史模型且 modelEditVersion 小于 editVersion。此前尚无有效模型时可为 null，此时 modelEditVersion 也为 null。已有有效模型不能被一次非法源码写入静默清空。validationState 和 diagnostics 由 Engine 计算，不接收客户端传入的 valid 字段。
 
