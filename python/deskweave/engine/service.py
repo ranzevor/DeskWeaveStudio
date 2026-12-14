@@ -35,6 +35,7 @@ from deskweave.contracts import method_schema, schema_contents, validate
 from deskweave.domain.platform import current_platform_tag
 from deskweave.domain.values import evaluate
 from deskweave.domain.workflow import validate_workflow
+from deskweave.engine.actions import ActionPorts, LogicActions
 from deskweave.engine.inspection import Inspection
 from deskweave.engine.pagination import Pages
 from deskweave.engine.run_api import ResumePreparation, RunAPI
@@ -43,6 +44,8 @@ from deskweave.engine.run_events import RunEvents
 from deskweave.engine.run_manager import RunManager
 from deskweave.engine.run_planning import DEFAULT_LIMITS, RunAccess
 from deskweave.engine.run_queries import RunQueries
+from deskweave.engine.run_targets import Selection, SelectionDelivery, TargetBindings
+from deskweave.engine.run_text import TextInputs
 from deskweave.errors import DeskWeaveError
 from deskweave.json import MAX_FRAME, digest, dumps, loads
 
@@ -122,13 +125,17 @@ class Engine:
         self._draining = False
         self._frame_limit = MAX_FRAME
         self._response_overhead = 256
+        self.targets = TargetBindings(self)
+        text = TextInputs()
         self.runs = RunManager(
             workspace,
+            ports=ActionPorts(LogicActions(), text),
             clock=monotonic,
             wall_clock=clock,
             threaded=threaded,
             desktop_agent=lambda: self._desktop_agent,
         )
+        self.runs.runtime.text_inputs = text
         self.runs.lifecycle.recover()
         self.run_api = RunAPI(self)
         self.run_queries = RunQueries(self)
@@ -187,6 +194,7 @@ class Engine:
         self.register("content.discard", self._content_discard, set())
         self.register("resource.read", self._resource_read, set())
         self.register("asset.read", self._asset_read, {"asset.read"})
+        self.register("target.select", self.targets.select, set(), local=True)
         self.register("run.prepare", self.run_api.prepare, {"run.execute"})
         self.register("run.start", self.run_api.start, {"run.execute"})
         self.register(
@@ -292,6 +300,7 @@ class Engine:
             return session
 
     def run_access(self, session):
+        targets = self.targets.authorizer(session)
         return RunAccess(
             session.client_id,
             session.client_id,
@@ -299,6 +308,9 @@ class Engine:
             session.permissions,
             session.workflow_ids,
             revalidate=session.revalidate,
+            authorize_target=targets,
+            target_remaining=targets.remaining,
+            reference_target=self.targets.reference,
         )
 
     def result_limit(self, method):
@@ -472,6 +484,7 @@ class Engine:
                     failures.append(error)
             self._collections.clear()
             self.run_api.plans.clear()
+            self.targets.clear()
             self.run_queries.collections.clear()
             try:
                 self.contents.close()
@@ -492,6 +505,7 @@ class Engine:
             if revoked is not None:
                 revoked.set()
             self.backups.stop_client(client_id)
+            self.targets.revoke(client_id)
             self.runs.revoke_client(client_id)
             failures = []
             for session in tuple({**self._sessions, **self._closing_sessions}.values()):
@@ -590,6 +604,10 @@ class Engine:
 
             # This read has no workspace state. A busy SQLite transaction must not delay it.
             desktop_status = name == "emergency.status"
+            if name == "target.select":
+                # Redemption and publication must not outlive a rolled-back
+                # receipt or wait for the Agent while holding a caller's writer.
+                self.workspace.require_independent()
             with nullcontext() if desktop_status else self._mutex:
                 session = self._sessions.get(session_id)
                 if session is None or request["session"] != session_id:
@@ -650,9 +668,29 @@ class Engine:
                     else:
                         result = method.handler(session, params, request["id"])
                     if not isinstance(
-                        result, (Future, _PendingCapabilities, DesktopAdmission, ResumePreparation)
+                        result,
+                        (
+                            Future,
+                            _PendingCapabilities,
+                            DesktopAdmission,
+                            ResumePreparation,
+                            Selection,
+                        ),
                     ):
-                        response = self._response(header, name, method, result, max_frame_bytes)
+                        value = result.value if isinstance(result, SelectionDelivery) else result
+                        response = self._response(header, name, method, value, max_frame_bytes)
+                if isinstance(result, SelectionDelivery):
+                    self.targets.check_delivery(session, result.binding, deadline)
+            if isinstance(result, Selection):
+                return self.targets.exchange(
+                    result,
+                    session,
+                    deadline,
+                    current,
+                    lambda value, check: self._response(
+                        header, name, method, value, max_frame_bytes, checkpoint=check
+                    ),
+                )
             if isinstance(result, DesktopAdmission):
 
                 def admission_remaining():
@@ -714,7 +752,13 @@ class Engine:
                     )
             elif isinstance(result, _PendingCapabilities):
                 payload = result.base
-                desktop = self._query_desktop_capabilities(deadline, current)
+                desktop = None
+                if "platform-capabilities-v1" in session.capabilities:
+                    desktop = self._query_desktop_capabilities(deadline, current)
+                if "keyboard.text" in payload["actions"] and not self.targets.usable_window(
+                    session
+                ):
+                    payload["actions"].remove("keyboard.text")
                 if desktop is not None:
                     versions = dict(payload["componentVersions"])
                     if 1 <= len(desktop["backendVersion"]) <= 64:
@@ -729,6 +773,11 @@ class Engine:
                     self.workspace.budget(deadline, self.monotonic, authorize=current),
                 ):
                     response = self._response(header, name, method, payload, max_frame_bytes)
+                    if "keyboard.text" in payload["actions"] and not self.targets.usable_window(
+                        session
+                    ):
+                        payload["actions"].remove("keyboard.text")
+                        response = self._response(header, name, method, payload, max_frame_bytes)
             elif isinstance(result, Future):
                 try:
                     result = result.result(timeout=max(0, deadline - self.monotonic()))
@@ -1290,17 +1339,20 @@ class Engine:
                 raise
 
     def _system_capabilities(self, session, _params, _request_id):
+        actions = self.runs.ports.actions
+        if not self.targets.has_window(session):
+            actions = actions - {"keyboard.text"}
         base = {
             "platform": current_platform_tag(),
             "componentVersions": {"engine": _engine_version()},
-            "actions": sorted(self.runs.ports.actions),
+            "actions": sorted(actions),
             "limits": {
                 **DEFAULT_LIMITS,
                 "maxFrameBytes": self._frame_limit,
                 "maxContentBytes": MAX_CONTENT,
             },
         }
-        if "platform-capabilities-v1" in session.capabilities:
+        if "platform-capabilities-v1" in session.capabilities or "keyboard.text" in actions:
             return _PendingCapabilities(base)
         return base
 
@@ -1379,6 +1431,8 @@ class Engine:
         self.backups.settle_admission(session, params["requestId"])
         with self.workspace.transaction() as connection:
             row = find_receipt(connection, session.client_id, params["requestId"])
+        if row is not None and row["method"] == "target.select":
+            return self.targets.recover(session, row, status=True)
         if row is not None:
             if row["subject_kind"] == "run" and row["method"] in {
                 "run.start",

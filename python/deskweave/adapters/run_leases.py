@@ -94,18 +94,7 @@ class InputStore:
         self.workspace = workspace
 
     def require_independent(self):
-        # RLock permits same-thread reentry. Never expose a grant whose
-        # apparent commit would only release an outer caller's savepoint.
-        if not self.workspace._mutex.acquire(blocking=False):
-            return
-        try:
-            db = self.workspace._connection
-            if db is not None and (db.in_transaction or self.workspace._progress is not None):
-                raise DeskWeaveError(
-                    "RESOURCE_DENIED", "不能在工作空间事务内申请租约或处理输入段。"
-                )
-        finally:
-            self.workspace._mutex.release()
+        self.workspace.require_independent()
 
     @contextmanager
     def _transaction(self, budget=None, *, recover=None):

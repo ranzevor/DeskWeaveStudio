@@ -177,8 +177,16 @@ class ResumePlans:
         return _Plan(value, point, owner, lifetime)
 
     def _ensure(self, item, *, resuming=False):
-        self._remaining(item)
-        self.controls.check_pause(item.checkpoint, resuming=resuming)
+        if not resuming:
+            self._remaining(item)
+        try:
+            self.controls.check_pause(item.checkpoint, resuming=resuming)
+        except DeskWeaveError as error:
+            # The original target clock can expire before the Agent's lease.
+            # Preserve TARGET_LOST on a fenced write but retire an existing plan.
+            if not resuming and error.code == "TARGET_LOST":
+                self._remaining(item)
+            raise
         self._remaining(item)
 
     @contextmanager
