@@ -61,7 +61,7 @@ Engine 消息结构见 [message.schema.json](../../contracts/message.schema.json
 | workspace.catalog | kind、nameContains、states、order、cursor、pageSize | 固定查询中的授权对象与下一游标 |
 | query.read / query.close | 集合、类型、筛选、排序、游标、每页数量 / snapshotId 或 collectionId | 类型化分页结果 / 快照或诊断集合释放 |
 | workspace.backup | 已打开工作空间中一次有效的 outputGrant | 可取消备份作业的受理回执 |
-| workspace.restore | 备份来源及新目录能力 | 可取消恢复作业 |
+| workspace.restore | 启动器的 `sourceGrant` 和 `destinationGrant` | 可取消恢复作业的受理回执 |
 | workflow.read | workflowId、revision | 定义、依赖映射和摘要 |
 | workflow.validate | 定义对象或固定版本；格式非法的定义进入诊断流程 | 字段/图/资源诊断 |
 | workflow.save | draftVersion、baseRevision、定义 | 已提交版本和确认代次 |
@@ -87,9 +87,11 @@ Engine 消息结构见 [message.schema.json](../../contracts/message.schema.json
 | emergency.status | 空参数 | 当前急停状态、代次、清理结果与人工接管标志 |
 | emergency.rearm / emergency.takeover.complete | 预期代次、本地确认能力及宿主签名 | 就绪状态和代次 |
 
-workspace.open 与 workspace.restore 的启动器连接使用 workspace=bootstrap，实际目录能力决定打开或恢复对象；其余命令必须匹配已认证工作空间。恢复仅写入新目录，成功后再打开，不能覆写当前活动库。目录游标绑定工作空间、筛选与目录快照，过期时重新查询，不把重复条目当作新对象。
+`workspace=bootstrap` 用于两类本地启动器连接。打开连接只接受 `workspace.open`。恢复连接只接受 `workspace.restore` 以及本客户端恢复作业的 `operation.get`、`operation.cancel` 和 `request.status`。工作空间内的命令仍须匹配已认证的工作空间。目录游标绑定工作空间、筛选与目录快照，过期时重新查询，不把重复条目当作新对象。
 
 `workspace.open` 要求可信本地宿主和 `workspace.manage`。启动器把选择器签发的单次目录能力绑定到当前连接，成功后返回工作空间身份、描述文件格式和当前业务权限。相同请求的重试读取原回执。目录授权不会随响应或工作空间连接转交。调用与关闭规则见[本地目录授权与工作空间打开](../development/workspace-coordination.md#本地目录授权与工作空间打开)。
+
+`workspace.restore` 需要具有 `workspace.manage` 的受信本地启动器。通过[两个独立的本地选择](../development/workspace-coordination.md#恢复作业与目录授权)提交备份来源和新目录，不能互换用途或用路径代替授权。受理时返回 `operationId`、`accepted=true` 和 `state=queued`。用 `operation.get` 查询状态。成功时 `result` 包含 `restoreId`、`backupId`、`workspaceId`、`formatVersion`、`manifestResource`、`manifestSha256`、`completedAt`、`integrity=verified` 和 `opened=false`。恢复仅写入新目录，不会覆盖或自动打开工作空间。
 
 connection.configure 的 keyMode 为 keep、replace 或 none。replace 才接收 writeOnly 的 apiKey，keep 复用已有凭据，none 适用于无密钥的本地服务。服务端不得把密钥回写到结果、配置查询或诊断。connection.test 只返回连接及模型可用性。
 
@@ -155,7 +157,7 @@ operation.get/cancel 的结果包含原作业 method。作业成功时 result �
 
 `workspace.backup` 仅供已打开工作空间中具有 `workspace.manage` 权限的本地会话使用。由[宿主选择目录](../development/workspace-coordination.md#备份目录授权与结果核定)，普通请求仅携带 `outputGrant`。接收结果包含 `operationId`、`accepted=true` 和 `state=queued`。通过 `operation.get` 查询当前快照，`operation.cancel` 请求取消。成功时 `result.manifestResource` 是相对备份目录的 `manifest.json`。失败、取消或未核定时读取 `error`。未完成目录不可当作备份使用。
 
-提交和取消各使用自己的请求 ID。相同客户端、请求 ID、方法和参数返回原应答。同一客户端重连后仍须具备原版本授权。`request.status` 同时返回原应答和作业编号，状态为 `accepted`、`finished` 或 `uncertain`。重连后查询作业快照可取得最新结果。已知进入发布阶段但未核实的作业只在[原目录核对](../development/engine.md#工作空间备份与恢复)通过后确认成功。
+备份和恢复的提交与取消分别使用独立的请求 ID。相同客户端、请求 ID、方法和参数返回原应答。同一客户端重连后仍须具备原版本授权。`request.status` 未找到原请求时返回 `notReceived`，已登记时返回原应答和作业编号，状态为 `accepted`、`finished` 或 `uncertain`。重连后查询作业快照可取得最新结果。已知进入发布阶段但未核实的作业只在[原目录核对](../development/engine.md#工作空间备份与恢复)通过后确认成功。
 
 resource.read 接受授权资源身份、偏移与块长度，返回完整资源摘要和 Base64 块；读取完成或取消时通过 content.discard({resourceId}) 释放临时结果。content.discard 的 resourceId 与原 uploadId 分支互斥，旧上传释放请求保持有效。内容结构错误使用 INVALID_CONTENT 和 details.contentPath 定位上传 JSON，路径编码与 fieldPath 相同。bridge.* 为可信本地管理命令，不经 MCP 公开。system.capabilities 提供版本、平台、允许动作、有界容量和已协商的 desktop 平台能力摘要；各项状态、显示覆盖和原生坐标契约见[跨平台架构](../architecture/platforms.md)。
 
