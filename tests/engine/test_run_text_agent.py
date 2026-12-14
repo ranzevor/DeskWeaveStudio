@@ -14,6 +14,17 @@ from tests.engine.test_text_actions import assert_closing_blocks_input, timed_te
 from tests.engine.test_window_actions import drawing, point, window_run
 
 
+def held_steps():
+    return [
+        ("keyboard.down", {"key": "ShiftLeft"}),
+        ("pointer.button", {"button": "left", "state": "down"}),
+        ("pointer.delta", {"dx": 24, "dy": -32, "durationMs": 32}),
+        ("pointer.scroll", {"dx": 0.5, "dy": -1.25}),
+        ("pointer.button", {"button": "left", "state": "up"}),
+        ("keyboard.up", {"key": "ShiftLeft"}),
+    ]
+
+
 class TextRunAgentTests(EngineCase):
     setUpClass = emergency.RunEmergencyAgentTests.setUpClass
     make_engine = emergency.RunEmergencyAgentTests.make_engine
@@ -169,6 +180,67 @@ class TextRunAgentTests(EngineCase):
                 ["lease.acquire", "segment.submit", "lease.pause", "lease.resume", "lease.release"],
             )
             self.assert_sent(client, run, segment)
+
+    def test_held_inputs_span_relative_motion_and_scroll_on_one_lease(self):
+        with self._desktop() as (client, _), dispatches(client) as writes:
+            target = self.success("target.select", {"selectionGrant": "test-grant-win-a"})
+            steps = held_steps()
+            # Five movement events for 40 pixels, four presses/releases and one scroll.
+            params = window_run(self, target["targetToken"], steps, budget=10)
+            run = self.success("run.start", params)["runId"]
+            self._wait_for_state(run, "succeeded")
+            self.assertEqual(
+                [method for method, _ in writes],
+                ["lease.acquire", *(["segment.submit"] * len(steps)), "lease.release"],
+            )
+            segments = [p for method, p in writes if method == "segment.submit"]
+            for segment, (action, values) in zip(segments, steps, strict=True):
+                self.assertEqual(segment["leaseId"], segments[0]["leaseId"])
+                self.assertEqual(segment["targetToken"], target["targetToken"])
+                self.assertEqual(segment["operation"]["action"], action)
+                self.assertEqual(segment["operation"]["params"], {"target": "main", **values})
+            self.assert_effects(run, *((item["segmentId"], "sent") for item in segments))
+            self.assert_released(client, segments[-1], "finished")
+
+    def test_pause_between_nodes_restores_held_inputs_then_stop_releases_them(self):
+        with self._desktop() as (client, _), dispatches(client) as writes:
+            target = self.success("target.select", {"selectionGrant": "test-grant-win-a"})
+            steps = held_steps()
+            steps.insert(4, ("time.wait", {"durationMs": 60000}))
+            params = window_run(self, target["targetToken"], steps, budget=10)
+            run = self.success("run.start", params)["runId"]
+            # Wait for the committed scroll receipt, before either release node.
+            end = time.monotonic() + 8
+            while time.monotonic() < end:
+                segments = [p for method, p in tuple(writes) if method == "segment.submit"]
+                if len(segments) == 4 and self.stored(segments[-1]["segmentId"])["state"] == "sent":
+                    break
+                time.sleep(0.02)
+            else:
+                self.fail("No completed scroll while holding the key and button")
+            lease = {**client.lease_status(segments[0]["leaseId"]), "runId": run}
+            held = [{"kind": "button", "button": "left"}, {"kind": "key", "key": "ShiftLeft"}]
+            paused, checkpoint = lease_control.LeaseControlAgentTests.pause(
+                self, client, lease, held
+            )
+            self.assertEqual(checkpoint["inputTargetToken"], target["targetToken"])
+            self.assertIsNone(checkpoint["cursor"])
+            self.assertEqual(checkpoint["pointer"], {"x": 24, "y": -32})
+            self.controller = self.engine.open_session("controller", {"run.control"})
+            plan, confirmed = lease_control.LeaseControlAgentTests.confirm(self, paused, checkpoint)
+            self.assertEqual(plan["pointerToRestore"], checkpoint["pointer"])
+            resumed = self.success("run.resume", confirmed)
+            lease_control.LeaseControlAgentTests.stop(self, client, lease, resumed, "succeeded")
+            self.assertEqual(
+                [method for method, _ in writes],
+                [
+                    "lease.acquire",
+                    *(["segment.submit"] * 4),
+                    "lease.pause",
+                    "lease.resume",
+                    "lease.release",
+                ],
+            )
 
     def active(self, client, writes, text=TEXT, *, params=None):
         if params is None:

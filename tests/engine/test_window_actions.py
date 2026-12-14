@@ -19,7 +19,8 @@ def window_run(case, token, steps, *, budget, parameters=None, **inputs):
     nodes = []
     for index, (action, params) in enumerate(steps):
         after = f"step{index + 1}" if index + 1 < len(steps) else "done"
-        nodes.append(node(f"step{index}", action, {"target": "editor", **params}, next=after))
+        values = params if action == "time.wait" else {"target": "editor", **params}
+        nodes.append(node(f"step{index}", action, values, next=after))
     nodes[-1]["store"] = "delivery"
     nodes.append(node("done", "flow.return", {"values": {"receipt": path("vars", "delivery")}}))
     value = flow(
@@ -68,6 +69,8 @@ def drawing(case, token):
 
 class WindowActionTests(EngineCase):
     make_engine = text.TextRunTests.make_engine
+    save_flow = text.TextRunTests.save_flow
+    child = text.TextRunTests.child
     terminal = text.TextRunTests.terminal
     result = text.TextRunTests.result
 
@@ -115,6 +118,135 @@ class WindowActionTests(EngineCase):
             self.result(run)["output"]["value"]["receipt"],
             {"segmentId": segments[-1]["segmentId"], "state": "sent", "cleanup": "notRequired"},
         )
+
+    def test_cancelled_key_release_authorization_frees_the_next_input_run(self):
+        from asyncio import CancelledError
+
+        worker = None
+        cancelled = False
+
+        def sent(params):
+            nonlocal worker
+            worker = threading.current_thread()
+            return self.agent.sent(params)
+
+        def revalidate():
+            nonlocal cancelled
+            task = self.engine.runs.runtime.text_inputs._active
+            if (
+                not cancelled
+                and threading.current_thread() is worker
+                and task is not None
+                and task.operation["action"] == "keyboard.up"
+            ):
+                cancelled = True
+                raise CancelledError
+
+        self.agent.send.side_effect = sent
+        self.editor = self.engine.open_session(
+            "runner", text.RIGHTS, local=True, revalidate=revalidate
+        )
+        key = {"key": "ShiftLeft"}
+        params = window_run(
+            self, self.token, [("keyboard.down", key), ("keyboard.up", key)], budget=2
+        )
+        first = self.success("run.start", params)["runId"]
+        self.assertEqual(self.terminal(first, "cancelled")["effectCount"], 1)
+        self.assertTrue(cancelled)
+        self.agent.release.assert_called_once()
+        self.assertEqual(self.agent.send.call_count, 1)
+        second = self.success("run.start", params)["runId"]
+        self.assertEqual(self.terminal(second)["effectCount"], 2)
+        self.assertEqual(self.agent.send.call_count, 3)
+
+    def test_relative_motion_uses_exact_budget_and_scroll_keeps_fractions(self):
+        params = window_run(
+            self,
+            self.token,
+            [
+                (
+                    "pointer.delta",
+                    {"dx": operation("add", 50, -2), "dy": 0, "durationMs": {"$literal": 32}},
+                ),
+                ("pointer.scroll", {"dx": {"$literal": -0.5}, "dy": path("inputs", "amount")}),
+            ],
+            budget=7,
+            parameters={"amount": {"type": "number", "required": True, "sensitive": True}},
+            amount=1.25,
+        )
+        limits = {**definition()["limits"], "inputEvents": 5}
+        failed = self.success("run.start", {**params, "limits": limits})["runId"]
+        self.assertEqual(self.terminal(failed, "failed")["effectCount"], 0)
+        self.assertEqual(self.result(failed)["error"]["code"], "LIMIT_EXCEEDED")
+        self.agent.acquire.assert_not_called()
+
+        run = self.success("run.start", params)["runId"]
+        self.assertEqual(self.terminal(run)["effectCount"], 2)
+        steps = [call.args[0]["operation"]["params"] for call in self.agent.send.call_args_list]
+        self.assertEqual(steps[0], {"target": "main", "dx": 48, "dy": 0, "durationMs": 32})
+        self.assertEqual(steps[1], {"target": "main", "dx": -0.5, "dy": 1.25})
+        self.assertEqual(self.result(run)["output"]["visibility"], "redacted")
+
+    def test_out_of_range_scroll_stops_before_lease_acquisition(self):
+        params = window_run(
+            self,
+            self.token,
+            [("pointer.scroll", {"dx": path("inputs", "amount"), "dy": 0})],
+            budget=1,
+            parameters={"amount": {"type": "number", "required": True, "sensitive": False}},
+            amount=-10000.5,
+        )
+        run = self.success("run.start", params)["runId"]
+        self.assertEqual(self.terminal(run, "failed")["effectCount"], 0)
+        self.assertEqual(self.result(run)["error"]["code"], "INVALID_ARGUMENT")
+        self.agent.acquire.assert_not_called()
+
+    def held_call(self, mode):
+        targets = {"editor": {"kind": "window", "required": True}}
+        key = {"target": "editor", "key": "ShiftLeft"}
+        button = {"target": "editor", "button": "left"}
+        child = flow(
+            "wheel",
+            [node("wheel", "pointer.scroll", {"target": "editor", "dx": 0, "dy": -1})],
+            targets=targets,
+        )
+        call = {"workflow": "child", "inputs": {}, "mode": mode}
+        parent = flow(
+            "drag",
+            [
+                node("key", "keyboard.down", key, next="press"),
+                node("press", "pointer.button", {**button, "state": "down"}, next="call"),
+                node("call", "flow.call", call, next="lift"),
+                node("lift", "keyboard.up", key, next="move"),
+                node(
+                    "move",
+                    "pointer.delta",
+                    {"target": "editor", "dx": -12, "dy": 8, "durationMs": 0},
+                    next="release",
+                ),
+                node("release", "pointer.button", {**button, "state": "up"}),
+            ],
+            resources={"child": {"kind": "workflow"}},
+            targets=targets,
+        )
+        revision = self.save_flow(parent, {"child": self.child(child)})
+        params = {**text.launch(parent, revision, self.token), "inputs": {}}
+        return self.success("run.start", params)["runId"]
+
+    def test_background_input_waits_until_the_call_releases_its_last_button(self):
+        run = self.held_call("start")
+        self.assertEqual(self.terminal(run)["effectCount"], 6)
+        sent = [call.args[0]["operation"]["id"] for call in self.agent.send.call_args_list]
+        self.assertEqual(sent, ["key", "press", "lift", "move", "release", "wheel"])
+        self.agent.acquire.assert_called_once()
+        self.agent.release.assert_called_once()
+
+    def test_synchronous_child_cannot_borrow_a_held_button_or_deadlock_the_owner(self):
+        run = self.held_call("wait")
+        self.assertEqual(self.terminal(run, "failed")["effectCount"], 2)
+        self.assertEqual(self.result(run)["error"]["code"], "DESKTOP_BUSY")
+        self.assertEqual(self.agent.send.call_count, 2)
+        self.agent.release.assert_called_once()
 
     def test_shutdown_stops_queued_inputs_before_waiting_for_a_backup(self):
         owner = self.engine.open_session("backup", {"workspace.manage"}, local=True)
