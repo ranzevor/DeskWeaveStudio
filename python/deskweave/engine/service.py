@@ -69,6 +69,7 @@ class Session:
     authorization_version: int = 1
     capabilities: frozenset[str] = frozenset()
     revalidate: Callable = field(default=lambda: None, repr=False, compare=False)
+    _is_revoked: Callable = field(default=lambda: False, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,6 +286,7 @@ class Engine:
                 authorization_version=authorization_version,
                 capabilities=frozenset(capabilities or ()),
                 revalidate=current,
+                _is_revoked=revoked.is_set,
             )
             self._sessions[session.id] = session
             return session

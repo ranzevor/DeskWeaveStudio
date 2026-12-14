@@ -330,17 +330,21 @@ def checked_publication(path, parent, saved, *, checkpoint):
             manifest=manifest,
         )
 
-        def recheck():
-            # The writer may have been busy since we read the payload. Retain the
-            # directory handles and verify file versions inside the settlement.
-            selected.verify(manifest["objectCount"], checkpoint=checkpoint, recheck=True)
+        def recheck(*, final=False):
+            # The interruptible scan can itself wait for the host. Check the
+            # same open directory and file versions without host callbacks
+            # immediately before each attempt to commit the settlement.
+            selected.verify(
+                manifest["objectCount"], checkpoint=None if final else checkpoint, recheck=True
+            )
             if (
                 read_metadata(selected.root, _MANIFEST) != raw
                 or read_metadata(selected.root, _DESCRIPTOR) != descriptor
             ):
                 raise DeskWeaveError("RESOURCE_DENIED", "备份在核对期间已改变。")
             selected.check()
-            checkpoint()
+            if not final:
+                checkpoint()
 
         yield recheck
 

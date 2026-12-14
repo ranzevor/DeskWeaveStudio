@@ -490,14 +490,14 @@ class Workspace:
                 self._set_lock_wait(connection)
                 connection.set_progress_handler(outer_progress, 1000 if outer_progress else 0)
 
-    def _begin_or_commit(self, connection, limits, check_wait, *, commit):
+    def _begin_or_commit(self, connection, limits, check_wait, *, commit, before_commit=None):
         def execute():
             if commit:
                 connection.commit()
             else:
                 connection.execute("BEGIN IMMEDIATE")
 
-        if not limits:
+        if not limits and before_commit is None:
             execute()
             return
         # SQLite can oversleep a busy timeout. Bound lock retries by the
@@ -510,6 +510,10 @@ class Workspace:
             while True:
                 if remaining <= 0:
                     raise DeskWeaveError("DEADLINE_EXCEEDED", "请求处理超时。", retry="afterQuery")
+                # This check must follow the last authorization callback,
+                # including the one after each rejected COMMIT.
+                if before_commit is not None:
+                    before_commit()
                 try:
                     execute()
                     return
@@ -574,6 +578,7 @@ class Workspace:
         authorize=None,
         acquire=None,
         check_wait=None,
+        before_commit: Callable[[], None] | None = None,
         confirm_commit: Callable[[sqlite3.Connection], bool] | None = None,
     ):
         with self._mutex if acquire is None else self._bounded_lock(acquire):
@@ -612,7 +617,9 @@ class Workspace:
                     connection.execute(f"RELEASE SAVEPOINT {savepoint}")
                 else:
                     try:
-                        self._begin_or_commit(connection, limits, check, commit=True)
+                        self._begin_or_commit(
+                            connection, limits, check, commit=True, before_commit=before_commit
+                        )
                     except sqlite3.Error:
                         # A failed acknowledgement can follow either COMMIT or rollback.
                         # Read back under the same writer lock, never repeat the transaction.

@@ -25,6 +25,7 @@ class BackupJobs:
         self.closing = threading.Event()
         self.busy = threading.Event()
         self._choices = {}
+        self._discarded = set()
         self._guard = threading.Lock()
         self._jobs = {}
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="deskweave-backup")
@@ -42,25 +43,61 @@ class BackupJobs:
                     outcome = "PROCESS_INTERRUPTED"
                 complete(tx, row, outcome)
 
-    def _local(self, session):
+    def _require_session(self, session):
+        # The host callback can re-enter the Engine. This last check is
+        # local, including when a caller already holds the workspace writer.
         if (
             self.closing.is_set()
-            or self.engine._sessions.get(getattr(session, "id", None)) is not session
+            or self.workspace.closed
             or session is None
+            or self.engine._sessions.get(getattr(session, "id", None)) is not session
         ):
             raise denied()
-        local(session)
+        if session._is_revoked():
+            raise DeskWeaveError("ACCESS_DENIED", "客户端授权已撤销。")
 
-    def _release(self, key):
-        choice, _ = self._choices[key]
-        choice.close()
-        del self._choices[key]
+    def _local(self, session):
+        self._require_session(session)
+        local(session)
+        self._require_session(session)
+
+    def discard(self, choice):
+        # Detached outputs have no usable grant. Active jobs retain their own
+        # handles until release and settlement, even if an attempt fails.
+        try:
+            choice.close()
+        except BaseException:
+            with self._guard:
+                self._discarded.add(choice)
+            raise
+
+    def _take_discarded(self, session_id=None):
+        with self._guard:
+            pending = [
+                choice
+                for choice in self._discarded
+                if session_id is None or choice.session.id == session_id
+            ]
+            self._discarded.difference_update(pending)
+        return pending
+
+    def _close_outputs(self, choices):
+        failures = []
+        for choice in choices:
+            try:
+                self.discard(choice)
+            except BaseException as error:
+                failures.append(error)
+        self.engine._raise_cleanup(failures)
 
     def release(self, session_id):
         # Disconnecting a view does not cancel already admitted work.
+        pending = self._take_discarded(session_id)
         for key, (choice, _) in tuple(self._choices.items()):
             if choice.session.id == session_id:
-                self._release(key)
+                del self._choices[key]
+                pending.append(choice)
+        self._close_outputs(pending)
 
     def grant(
         self,
@@ -96,20 +133,24 @@ class BackupJobs:
                 if self.engine._draining:
                     raise DeskWeaveError("WORKSPACE_CLOSED", "执行服务正在关闭。")
                 for key, (other, _) in tuple(self._choices.items()):
-                    if other.due():
-                        self._release(key)
-                if len(self._choices) >= 128:
-                    raise DeskWeaveError("LIMIT_EXCEEDED", "未使用的备份位置过多。")
+                    if other.due() and self._choices.pop(key, None) is not None:
+                        self.discard(other)
                 if revalidate is not None:
                     revalidate()
                 choice.check_new()
                 token = secrets.token_urlsafe(32)
                 budget.check()
+                choice.check_time()
+                self._require_session(session)
+                if self.engine._draining:
+                    raise DeskWeaveError("WORKSPACE_CLOSED", "执行服务正在关闭。")
+                if len(self._choices) >= 128:
+                    raise DeskWeaveError("LIMIT_EXCEEDED", "未使用的备份位置过多。")
                 self._choices[digest(token)] = (choice, revalidate)
             finally:
                 self.engine._mutex.release()
         except BaseException:
-            choice.close()
+            self.discard(choice)
             raise
         return token
 
@@ -150,6 +191,9 @@ class BackupJobs:
                 if current is not None:
                     current()
                 choice.check_new()
+                self._require_session(session)
+                if self._choices.get(key) is not selection:
+                    raise denied()
 
         try:
             with self.store.write(authorize=check) as tx:
@@ -191,9 +235,10 @@ class BackupJobs:
             if self._task(task.identity) is not task:
                 return
             if (
-                not self.closing.is_set()
+                not choice.due()
+                and not self.closing.is_set()
                 and self.engine._sessions.get(choice.session.id) is choice.session
-                and not choice.due()
+                and not choice.session._is_revoked()
                 and len(self._choices) < 128
             ):
                 self._choices[key] = selection
@@ -340,26 +385,34 @@ class BackupJobs:
             if choice.output_ref != row["output_ref"]:
                 raise denied()
 
-            def unchanged():
-                choice.check()
-                recheck()
+            def before_commit():
+                # The transaction has revalidated the host. Do not re-enter
+                # it while checking the final inventory and local lifetime.
+                choice.check_path()
+                recheck(final=True)
+                choice.check_time()
+                budget.check_time()
+                self._require_session(session)
 
             with (
                 checked_publication(
                     choice.path, choice.parent, point, checkpoint=current
                 ) as recheck,
-                self.store.write(authorize=current, budget=budget, check_wait=unchanged) as tx,
+                self.store.write(
+                    authorize=current, budget=budget, before_commit=before_commit
+                ) as tx,
             ):
                 actual = self.store.read(tx.db, operation_id, session)
                 if actual != row:
                     raise DeskWeaveError("REVISION_CONFLICT", "备份作业已核定。")
                 final = tx.move(actual, "succeeded", stage="published")
                 result = self.store.snapshot(final)
-                unchanged()
+                choice.check()
+                recheck()
             current()
             return result
         finally:
-            choice.close()
+            self.discard(choice)
 
     def stop_client(self, client_id, version=None):
         with self._guard:
@@ -379,8 +432,18 @@ class BackupJobs:
         errors = []
         for task in tasks:
             try:
-                task.flush()
+                if self.workspace.closed:
+                    # A previous shutdown already closed the database. Only
+                    # recovery on the next open may settle its durable row.
+                    task.release_output()
+                    self.forget(task)
+                else:
+                    task.flush()
             except Exception as error:
                 errors.append(error)
+        try:
+            self._close_outputs(self._take_discarded())
+        except Exception as error:
+            errors.append(error)
         if errors:
             raise ExceptionGroup("备份作业收尾失败。", errors)

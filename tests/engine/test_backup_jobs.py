@@ -8,6 +8,7 @@ from unittest.mock import patch
 from deskweave.adapters import backup, operation_records
 from deskweave.adapters.backup_files import Layout
 from deskweave.adapters.workspace import Workspace
+from deskweave.engine.backup_output import OutputSelection
 from deskweave.engine.backup_task import BackupTask
 from deskweave.engine.service import Engine
 from deskweave.errors import DeskWeaveError
@@ -374,6 +375,125 @@ class BackupJobTests(BackupCase):
         self.assertEqual(self.get(op)["state"], "succeeded")
         self.assertEqual(len(self.engine.backups._jobs), 0)
         self.assertFalse(list(self.root.glob("queued-*")))
+
+    @contextmanager
+    def fail_detached_close(self):
+        # Force the first parent handle to fail once, even when construction
+        # does not return a selection to the caller.
+        attempts = []
+        original = OutputSelection.close
+
+        def close(choice):
+            attempts.append(choice.parent)
+            if len(attempts) == 1:
+                with patch.object(choice.parent._raw, "close", side_effect=OSError("busy")):
+                    original(choice)
+            else:
+                original(choice)
+
+        try:
+            with patch.object(OutputSelection, "close", close):
+                yield attempts
+        finally:
+            for parent in set(attempts):
+                parent.close()
+
+    def cleanup_unused(self, finish):
+        self.selection()
+        self.selection(self.root / "another")
+        with self.fail_detached_close() as attempts:
+            with self.assertRaises(DeskWeaveError) as failure:
+                finish()
+            self.assertEqual(failure.exception.code, "STORAGE_UNAVAILABLE")
+            self.assertFalse(self.engine.backups._choices)
+            self.assertEqual(len(attempts), 2)
+            self.assertIsNot(attempts[0], attempts[1])
+            self.assertTrue(attempts[1].stopped.is_set())
+            self.engine.close()
+            self.engine.close()
+            self.assertEqual(attempts, [attempts[0], attempts[1], attempts[0]])
+            self.assertFalse(self.engine.backups._discarded)
+        self.assertFalse(self.target.exists())
+
+    def test_closed_session_does_not_strand_an_unused_directory(self):
+        self.cleanup_unused(lambda: self.engine.close_session(self.editor.id))
+
+    def test_revoked_client_does_not_strand_an_unused_directory(self):
+        self.cleanup_unused(lambda: self.engine.revoke_client(self.editor.client_id))
+
+    def test_shutdown_closes_other_directories_before_retrying_the_first(self):
+        self.cleanup_unused(self.engine.close)
+
+    def test_host_cannot_register_output_after_its_callback_closes_session(self):
+        with self.assertRaises(DeskWeaveError) as failure:
+            self.selection(revalidate=lambda: self.engine.close_session(self.editor.id))
+        self.assertEqual(failure.exception.code, "RESOURCE_DENIED")
+        self.assertFalse(self.engine.backups._choices)
+        self.assertFalse(self.target.exists())
+
+    def test_failed_selection_cleanup_survives_construction_and_registration_errors(self):
+        def reject():
+            raise DeskWeaveError("RESOURCE_DENIED", "synthetic rejection")
+
+        for existing in (False, True):
+            with self.subTest(existing=existing), self.fail_detached_close() as attempts:
+                self.editor = self.connect()
+                with self.assertRaises(DeskWeaveError) as error:
+                    if existing:
+                        self.selection(self.directory)
+                    else:
+                        self.selection(revalidate=reject)
+                self.assertEqual(error.exception.code, "STORAGE_UNAVAILABLE")
+                self.assertFalse(self.engine.backups._choices)
+                self.engine.close_session(self.editor.id)
+                self.assertEqual(attempts, [attempts[0]] * 2)
+                self.assertFalse(self.engine.backups._discarded)
+
+    def test_shutdown_retry_releases_output_without_reopening_the_closed_database(self):
+        finished = threading.Event()
+        run = BackupTask.run
+
+        def observed(task):
+            try:
+                run(task)
+            finally:
+                finished.set()
+
+        with patch.object(BackupTask, "run", observed), ExitStack() as faults:
+            with self.blocked_copy() as copying:
+                params = self.selection()
+                accepted = self.start(params)
+                op = accepted["operationId"]
+                self.assertTrue(copying.wait(10))
+                task = self.engine.backups._task(op)
+                faults.enter_context(
+                    patch.object(task.parent._raw, "close", side_effect=OSError("busy"))
+                )
+            self.assertTrue(finished.wait(10))
+            self.assertTrue(task.published)
+            with self.assertRaises(ExceptionGroup):
+                self.engine.close()
+            self.assertTrue(self.workspace.closed)
+            self.assertTrue(self.engine.has_work)
+
+        self.engine.close()
+        self.engine.close()
+        self.assertFalse(self.engine.has_work)
+        self.assertTrue(task._released)
+        self.workspace = Workspace(self.directory)
+        self.engine = self.make_engine()
+        self.editor = self.connect()
+        with patch.object(backup, "copy_snapshot") as copy:
+            self.assertEqual(self.start(params), accepted)
+            self.assertEqual(self.get(op)["state"], "uncertain")
+            with self.fail_detached_close() as attempts:
+                with self.assertRaises(DeskWeaveError) as failure:
+                    self.engine.verify_backup_output(self.editor, op, self.target)
+                self.assertEqual(failure.exception.code, "STORAGE_UNAVAILABLE")
+                self.assertEqual(self.get(op)["state"], "succeeded")
+                self.engine.close()
+                self.assertEqual(attempts, [attempts[0]] * 2)
+            copy.assert_not_called()
 
     def test_cancelling_is_not_terminal_until_output_handles_are_closed(self):
         finished = threading.Event()

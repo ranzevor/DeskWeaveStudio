@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from deskweave.adapters import backup
+from deskweave.adapters.backup_files import Layout
 from deskweave.adapters.workspace import Workspace
 from deskweave.engine.backup_task import BackupTask
 from deskweave.engine.service import Engine
@@ -375,6 +376,123 @@ class BackupRecoveryTests(BackupCase):
         self.assertEqual(marker.read_bytes(), content + b"!")
         self.assertEqual(self.get(op)["state"], "uncertain")
         self.assertEqual(self.history(op), ["queued", "running", "running", "uncertain"])
+
+    def test_authorization_cannot_change_files_already_rechecked(self):
+        self.save()
+        op = self.uncertain()
+        history = self.history(op)
+        database = self.target / "data/workspace.db"
+        marker = self.target / "manifest.json"
+        descriptor = self.target / "descriptor.json"
+        obj = next((self.target / "objects/sha256").iterdir())
+        metadata = backup.read_metadata
+        recheck = Layout._recheck
+
+        def after_database(layout, directory, name):
+            nonlocal ready
+            recheck(layout, directory, name)
+            if stage == "database" and name == "workspace.db":
+                ready = True
+
+        def after_metadata(directory, name):
+            nonlocal ready
+            raw = metadata(directory, name)
+            if stage == "metadata" and name == "descriptor.json" and self.db.in_transaction:
+                ready = True
+            return raw
+
+        def authorize():
+            nonlocal changed
+            if ready and not changed and self.db.in_transaction:
+                changed = True
+                path.write_bytes(original + b"!")
+
+        for stage, path in (
+            ("database", database),
+            ("metadata", database),
+            ("metadata", obj),
+            ("metadata", marker),
+            ("metadata", descriptor),
+        ):
+            ready = changed = False
+            original = path.read_bytes()
+            with self.subTest(stage=stage, item=path.name):
+                with (
+                    patch.object(Layout, "_recheck", after_database),
+                    patch.object(backup, "read_metadata", after_metadata),
+                    self.assertRaises(DeskWeaveError) as error,
+                ):
+                    self.engine.verify_backup_output(
+                        self.editor, op, self.target, authorize=authorize
+                    )
+                self.assertTrue(changed)
+                self.assertEqual(error.exception.code, "RESOURCE_DENIED")
+                self.assertEqual(path.read_bytes(), original + b"!")
+                self.assertEqual(self.get(op)["state"], "uncertain")
+                self.assertEqual(self.history(op), history)
+                path.write_bytes(original)
+        result = self.engine.verify_backup_output(self.editor, op, self.target)
+        self.assertEqual(result["state"], "succeeded")
+        self.assertEqual(self.history(op), [*history, "succeeded"])
+
+    def test_last_authorization_after_write_body_cannot_confirm_a_changed_manifest(self):
+        op = self.uncertain()
+        store = self.engine.backups.store
+        write = store.write
+        marker = self.target / "manifest.json"
+        original = marker.read_bytes()
+        exiting = False
+
+        @contextmanager
+        def finish(**options):
+            nonlocal exiting
+            with write(**options) as tx:
+                yield tx
+                exiting = True
+
+        def authorize():
+            if exiting and self.db.in_transaction:
+                marker.write_bytes(original + b"!")
+
+        with patch.object(store, "write", finish), self.assertRaises(DeskWeaveError) as error:
+            self.engine.verify_backup_output(self.editor, op, self.target, authorize=authorize)
+        self.assertEqual(error.exception.code, "RESOURCE_DENIED")
+        self.assertEqual(marker.read_bytes(), original + b"!")
+        self.assertEqual(self.get(op)["state"], "uncertain")
+        self.assertEqual(self.history(op), ["queued", "running", "running", "uncertain"])
+
+    def test_local_authority_and_time_limits_still_apply_during_final_inventory(self):
+        op = self.uncertain()
+        verify = Layout.verify
+        cancel = threading.Event()
+
+        def interrupt(layout, *args, **options):
+            verify(layout, *args, **options)
+            if options.get("recheck") and options.get("checkpoint") is None:
+                if cause == "expired":
+                    self.elapsed[0] += 31
+                elif cause == "cancel":
+                    cancel.set()
+                else:
+                    self.engine.revoke_client(session.client_id)
+
+        for cause, code in (
+            ("expired", "RESOURCE_DENIED"),
+            ("cancel", "CANCELLED"),
+            ("revoked", "RESOURCE_DENIED"),
+        ):
+            cancel.clear()
+            session = self.connect()
+            with self.subTest(cause=cause):
+                with (
+                    patch.object(Layout, "verify", interrupt),
+                    self.assertRaises(DeskWeaveError) as error,
+                ):
+                    self.engine.verify_backup_output(session, op, self.target, cancel=cancel)
+                self.assertEqual(error.exception.code, code)
+                self.editor = self.connect()
+                self.assertEqual(self.get(op)["state"], "uncertain")
+                self.assertEqual(self.history(op), ["queued", "running", "running", "uncertain"])
 
     def verify_after_busy_commit(self, *, changed):
         op = self.uncertain()

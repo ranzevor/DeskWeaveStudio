@@ -45,13 +45,13 @@ class OperationStore:
         self.workspace = workspace
 
     @contextmanager
-    def write(self, *, authorize=None, budget=None, check_wait=None):
+    def write(self, *, authorize=None, budget=None, before_commit=None):
         self.workspace.require_independent(allow_budget=True)
         tx = _Change(self)
         with self.workspace.transaction(
             authorize=authorize,
             confirm_commit=tx.confirm_commit,
-            check_wait=check_wait,
+            before_commit=before_commit,
             deadline=None if budget is None else budget.deadline,
             acquire=None if budget is None else budget.acquire,
         ) as db:

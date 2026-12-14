@@ -261,7 +261,7 @@ DESKWEAVE_MACOS_HOTKEY_TEST=manual DESKWEAVE_AGENT_TEST_REQUIRED=1 \
 
 ### 启动和查询备份作业
 
-对已打开的工作空间，本地宿主先选择一个不存在的目标目录。父目录必须存在，目标不能位于源工作空间内。嵌入宿主在具有 `workspace.manage` 权限的本地会话上调用 `engine.grant_backup_output(session, destination, lifetime=300)`，`destination` 为绝对路径。独立进程使用[备份目录授权与结果核定](workspace-coordination.md#备份目录授权与结果核定)。目录授权只在原会话可用，期限以秒计，作业复制期间仍须有效。
+对已打开的工作空间，本地宿主先选择一个不存在的目标目录。父目录必须存在，目标不能位于源工作空间内。嵌入宿主在具有 `workspace.manage` 权限的本地会话上调用 `engine.grant_backup_output(session, destination, lifetime=300)`，`destination` 为绝对路径。独立进程使用[备份目录授权与结果核定](workspace-coordination.md#备份目录授权与结果核定)。目录授权只在原会话可用，期限以秒计，作业复制期间仍须有效。登记前会再次确认原会话没有结束。关闭会话会逐个释放未使用的位置，某个目录关闭失败不会阻止其他目录收尾。关闭失败的目录不再接受兑换，宿主可再次关闭会话或 Engine 来重试释放。
 
 作业准入、取消和结果核定都需要独立提交。嵌入宿主应在工作空间事务外调用这些接口。
 
@@ -271,7 +271,7 @@ DESKWEAVE_MACOS_HOTKEY_TEST=manual DESKWEAVE_AGENT_TEST_REQUIRED=1 \
 
 重连后先以原身份查询 `request.status`。已受理的备份和取消各自保留第一次应答。作业成功后在 `operation.get` 的 `result` 中取得清单摘要、备份编号、对象数和总字节数。收到 `cancelling` 后继续查询至收尾完成。发布已经完成时，取消返回原成功结果。
 
-异常退出时，尚未进入清单发布阶段的作业按 `PROCESS_INTERRUPTED` 结束。已接受的取消完成收尾。无法判断清单是否发布时，作业保持 `uncertain`。原授权仍有效时，嵌入宿主可通过 `engine.verify_backup_output(session, operation_id, destination)` 在原位置只读核对备份。核对成功返回更新后的作业快照，位置或内容不符时保留未核定状态。授权、还原和回执的关系见[工作空间备份作业](../design/persistence-transactions.md#工作空间备份作业)。
+异常退出时，尚未进入清单发布阶段的作业按 `PROCESS_INTERRUPTED` 结束。已接受的取消完成收尾。无法判断清单是否发布时，作业保持 `uncertain`。原授权仍有效时，嵌入宿主可通过 `engine.verify_backup_output(session, operation_id, destination)` 在原位置只读核对备份。核对成功返回更新后的作业快照，位置或内容不符时保留未核定状态。若已受理的作业因目录句柄关闭失败而未能结算，工作空间关闭后重试清理只释放原句柄，作业记录由下次打开工作空间时的恢复流程处理。授权、还原和回执的关系见[工作空间备份作业](../design/persistence-transactions.md#工作空间备份作业)。
 
 ### 使用存储接口恢复到新目录
 

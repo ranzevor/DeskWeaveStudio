@@ -67,7 +67,7 @@ class OutputSelection:
                 self.check_new()
             self.check()
         except BaseException:
-            self.close()
+            engine.backups.discard(self)
             raise
 
     def due(self):
