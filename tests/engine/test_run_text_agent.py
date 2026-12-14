@@ -5,11 +5,13 @@ from deskweave.domain.execution_control import compute_segment_payload_hash
 from deskweave.errors import DeskWeaveError
 from deskweave.json import loads
 from tests.engine import test_effect_agent as effects
+from tests.engine import test_lease_control_agent as lease_control
 from tests.engine import test_run_emergency_agent as emergency
 from tests.engine.test_lease_control_agent import control, dispatches
 from tests.engine.test_run_text import RIGHTS, TEXT, launch, text_flow
 from tests.engine.test_service import EngineCase
 from tests.engine.test_text_actions import assert_closing_blocks_input, timed_text
+from tests.engine.test_window_actions import drawing, point, window_run
 
 
 class TextRunAgentTests(EngineCase):
@@ -110,7 +112,65 @@ class TextRunAgentTests(EngineCase):
             self.assertEqual(segment["operation"]["params"]["text"], "")
             self.assert_sent(client, run, segment)
 
-    def active(self, client, writes, text, *, params=None):
+    def test_window_actions_share_one_signed_lease_and_persist_each_receipt(self):
+        with self._desktop() as (client, _), dispatches(client) as writes:
+            target = self.success("target.select", {"selectionGrant": "test-grant-win-a"})
+            params = drawing(self, target["targetToken"])
+            run = self.success("run.start", params)["runId"]
+            self._wait_for_state(run, "succeeded")
+            self.assertEqual(
+                [method for method, _ in writes],
+                ["lease.acquire", *(["segment.submit"] * 4), "lease.release"],
+            )
+            segments = [p for method, p in writes if method == "segment.submit"]
+            self.assertEqual(
+                [segment["operation"]["action"] for segment in segments],
+                ["keyboard.chord", "pointer.move", "pointer.click", "pointer.drag"],
+            )
+            for segment in segments:
+                self.assertEqual(segment["leaseId"], segments[0]["leaseId"])
+                self.assertEqual(segment["targetToken"], target["targetToken"])
+                key = segment["segmentId"]
+                receipt = loads(self.stored(key)["agent_receipt"])
+                self.assertEqual(client.segment_status(key, segment["payloadHash"]), receipt)
+                self.assertEqual(receipt["state"], "sent")
+            self.assert_effects(run, *((item["segmentId"], "sent") for item in segments))
+            self.assert_released(client, segments[-1], "finished")
+
+    def test_pause_between_clicks_restores_the_original_point_only_after_local_confirmation(self):
+        with self._desktop() as (client, _), dispatches(client) as writes:
+            target = self.success("target.select", {"selectionGrant": "test-grant-win-a"})
+            click = {
+                "position": point(120, 75),
+                "button": "left",
+                "clicks": 2,
+                "pressDurationMs": 0,
+                "intervalMs": 2000,
+            }
+            params = window_run(self, target["targetToken"], [("pointer.click", click)], budget=5)
+            current, segment, _ = self.active(client, writes, params=params)
+            run = current["runId"]
+            self.success("run.pause", control(current))
+            paused = self._wait_for_state(run, "paused")
+            self.assertEqual(paused["resume"]["availability"], "needsLocalConfirmation")
+            checkpoint = client.lease_status(segment["leaseId"])["pauseSnapshot"]
+            self.assertEqual(checkpoint["heldInputs"], [])
+            self.assertEqual(checkpoint["inputTargetToken"], target["targetToken"])
+            cursor = checkpoint["cursor"]
+            self.assertEqual(cursor["segmentId"], segment["segmentId"])
+            self.assertEqual((cursor["nextEventIndex"], cursor["eventCount"]), (3, 5))
+            self.controller = self.engine.open_session("controller", {"run.control"})
+            plan, confirmed = lease_control.LeaseControlAgentTests.confirm(self, paused, checkpoint)
+            self.assertEqual(plan["pointerToRestore"], {"x": 120, "y": 75})
+            self.success("run.resume", confirmed)
+            self._wait_for_state(run, "succeeded")
+            self.assertEqual(
+                [method for method, _ in writes],
+                ["lease.acquire", "segment.submit", "lease.pause", "lease.resume", "lease.release"],
+            )
+            self.assert_sent(client, run, segment)
+
+    def active(self, client, writes, text=TEXT, *, params=None):
         if params is None:
             params = self.select(text=text, interval=1000)
         accepted = self.success("run.start", params, request_id="write")
@@ -130,7 +190,7 @@ class TextRunAgentTests(EngineCase):
                     if status["state"] == "running":
                         return self.success("run.snapshot", {"runId": run}), segment, params
             time.sleep(0.01)
-        self.fail("No running text segment")
+        self.fail("No running window input segment")
 
     def test_pause_resume_keeps_the_same_segment_and_unicode_cursor(self):
         with self._desktop() as (client, _), dispatches(client) as writes:

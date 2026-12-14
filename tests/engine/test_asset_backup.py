@@ -112,6 +112,28 @@ class AssetBackupTests(BackupCase):
         self.assertEqual(self.workspace.backup_ranges(), {})
         self.success("asset.delete", self.deletion(head))
 
+    def test_cancelled_authorization_releases_queued_asset_references(self):
+        from asyncio import CancelledError
+
+        caller = threading.current_thread()
+
+        def check():
+            if threading.current_thread() is not caller:
+                raise CancelledError
+
+        head = self.put()
+        self.editor = self.engine.open_session(
+            "owner", self.permissions, local=True, revalidate=check
+        )
+        operation = self.start()["operationId"]
+        self.engine.backups._pool.shutdown(wait=True)
+        self.assertEqual(self.get(operation)["state"], "cancelled")
+        self.assertFalse(self.engine.has_work)
+        self.assertFalse(self.target.exists())
+        refs = self.success("asset.references", {"assetId": "track"})
+        self.assertEqual(refs["totalReferences"], 0)
+        self.success("asset.delete", self.deletion(head))
+
     def test_storage_only_backup_is_hidden_and_releases_after_copy(self):
         head = self.put()
         with ThreadPoolExecutor(max_workers=1) as pool:
