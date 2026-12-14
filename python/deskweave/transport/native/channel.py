@@ -18,6 +18,8 @@ if sys.platform == "win32":
 else:
     from . import _unix as backend
 
+MAX_RESOURCE_CHUNK_BYTES = 4 * 1024 * 1024
+
 
 def local_binding(binding, checkpoint=lambda: None):
     if type(binding) is not ProcessBinding or binding.identity.process_id != os.getpid():
@@ -123,16 +125,27 @@ class NativeChannel(Resource):
                 self._read_lock.release()
 
     def send(self, value, *, timeout=30.0, cancel=None, budget=None):
-        budget = budget or Budget(timeout, cancel)
+        self._send(value, budget or Budget(timeout, cancel), framed=True)
+
+    def _send_resource_chunk(self, data: bytes, *, budget: Budget):
+        """Only for a dedicated stream whose signed registration declared this byte count."""
+        if type(data) is not bytes or not 1 <= len(data) <= MAX_RESOURCE_CHUNK_BYTES:
+            raise DeskWeaveError("INVALID_ARGUMENT", "资源分块的字节数无效。")
+        self._send(data, budget, framed=False)
+
+    def _send(self, value, budget, *, framed):
         acquired = False
         try:
             budget.acquire(self._write_lock)
             acquired = True
             self.check(budget.check_time)
-            if isinstance(budget, GuardedFrameWrite):
-                budget.before_encode()
-            payload = dumps(value, max_bytes=self.max_frame_bytes, checkpoint=budget.check)
-            data = struct.pack("<I", len(payload)) + payload
+            if framed:
+                if isinstance(budget, GuardedFrameWrite):
+                    budget.before_encode()
+                payload = dumps(value, max_bytes=self.max_frame_bytes, checkpoint=budget.check)
+                data = struct.pack("<I", len(payload)) + payload
+            else:
+                data = value
             offset = 0
             while offset < len(data):
                 count = self._raw.write(data[offset:], budget)

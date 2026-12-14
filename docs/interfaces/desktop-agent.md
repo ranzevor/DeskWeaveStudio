@@ -68,9 +68,14 @@ record.start 的 includePointerMotion=false 只省略未按住时的普通运动
 
 ## 资源连接
 
-大轨迹先 prepare，经独立二进制连接按 uploadId、偏移和长度上传，全部块在允许范围内接收后 seal。每块最多 4MiB，每个对象最多 32MiB；密封前不可输入，摘要、Schema 或配对失败则销毁该上传暂存。
+1. Engine 在已认证控制连接上调用 `resource.prepare`。指定 `purpose=trajectory`、`mediaType=application/json`、完整 UTF-8 字节数和这些字节的 SHA-256 小写十六进制摘要。单个对象为 1 字节至 32 MiB。Agent 返回 `uploadId` 与 `maxChunkBytes=4194304`。
+2. 每块通过独立的本机连接传输。沿用共享接入挑战、对端核验和就绪证明，在签名的 `deskweave/agent-attach/v1` 登记中增加 `resourceChunk` 对象。字段为原控制会话 `session`、`uploadId`、从零开始的字节偏移 `offset` 和块字节数 `length`。该连接只写一块，不接收控制请求。就绪后写入指定数量的原始字节，无 JSON 包装或额外长度前缀。每块至少 1 字节，最多 4 MiB。
+3. Agent 收齐整块后按原会话、工作空间、Engine 进程和上传标识核对。按序追加成功时返回小帧 `agent.resource.written`，带 `uploadId` 和下一字节偏移 `offset`。错误帧 `agent.resource.error` 带 `code`、`message` 和 `retry`。偏移不连续或超出声明长度返回 `CONTENT_OFFSET_CONFLICT`，该块不计入进度。短连接随后关闭。
+4. 在原控制连接调用 `resource.seal`，只传 `uploadId`。内容不足返回 `CONTENT_INCOMPLETE`，可继续上传。Agent 核对摘要、严格 JSON、轨迹结构、时间、事件数量与按下释放配对。校验失败销毁暂存。成功返回不可变资源的 `resourceId`、`mediaType`、`length`、`sha256` 和 `expiresAt`。有效期内再次封存返回相同描述，不延长期限。
 
-上传会话只允许写入 Agent 自有暂存，不接受目录参数；闲置上传默认 60 秒过期。已封存资源按调用者和用途授权，运行使用期间固定引用，退出或撤权后释放；不能把写入句柄转成采集或输入权限。读取同样使用受限范围连接，退出时关闭句柄。
+上传只使用 Agent 内存，不接受文件路径。每个控制会话最多 8 项，整个 Agent 最多 32 项，按声明长度合计最多 128 MiB，包含校验中和已封存的资源。最多同时校验两项，校验和收块独立于心跳与急停。上传闲置 60 秒过期，未使用的资源封存后保留 60 秒。期限按单调时钟判定。原控制连接断开或授权撤销后，停止其分块接收并释放对应资源。更换控制会话或 Agent 实例后须重新上传。
+
+资源只供原调用者按用途使用。运行使用期间应固定引用，上传和封存本身不授予采集或输入权限。资源读取使用受限范围连接，退出时关闭句柄。
 
 采集和录制产生的资源由 Engine 验证并转存工作空间对象。原始录制片段、规范化轨迹和编辑调整分别保留必要关联；未配对事件不伪造为原始捕获结果。
 
