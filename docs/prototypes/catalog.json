@@ -13597,7 +13597,8 @@
           ]
         },
         "result": {
-          "$ref": "urn:deskweave:asset-management:1#/$defs/referencesResult"
+          "$ref": "urn:deskweave:asset-management:1#/$defs/referencesResult",
+          "x-maxUtf8Bytes": 262144
         }
       },
       {

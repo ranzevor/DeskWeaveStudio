@@ -24,15 +24,18 @@ def _event(db, identity, version):
     ).fetchone()
 
 
+def can_read(row, session):
+    return (
+        session.local
+        and "workspace.manage" in session.permissions
+        and session.client_id == row["owner_client_id"] == row["authorization_ref"]
+        and session.authorization_version == row["authorization_version"]
+    )
+
+
 def _require(row, session):
     session.revalidate()
-    if (
-        not session.local
-        or "workspace.manage" not in session.permissions
-        or session.client_id != row["owner_client_id"]
-        or session.client_id != row["authorization_ref"]
-        or session.authorization_version != row["authorization_version"]
-    ):
+    if not can_read(row, session):
         raise DeskWeaveError("ACCESS_DENIED", "当前授权不能读取此备份作业。")
 
 

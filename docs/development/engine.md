@@ -290,7 +290,7 @@ restored = restore_workspace(
 
 备份需要 Python 的 [SQLite 序列化接口](https://docs.python.org/3.12/library/sqlite3.html#sqlite3.Connection.serialize)。页数乘以页大小超过 [SQLite 单次分配上限](https://www.sqlite.org/compile.html#max_allocation_size) 2,147,483,391 字节时返回 `LIMIT_EXCEEDED`。峰值内存随数据库快照大小线性增长，序列化时 SQLite 的连续缓冲区和 Python 字节串可能同时占用内存。临时库也可能使用磁盘空间。运行库不支持序列化或分配内存失败时返回 `STORAGE_ERROR`。独立存放的资产和文档按摘要分块复制，不计入数据库序列化上限。
 
-`restore_workspace` 支持格式 8、9、10 的完整备份。恢复到新目录时保留原数据库版本，成功时 `opened` 为 `false`，注册位置和现有连接不变。首次显式打开格式 8、9 的恢复副本时，Engine 将它升级到格式 10。两个结果中的 `manifestResource` 都相对于所选备份目录，指向同一份 `manifest.json`。提供 `expected_manifest_sha256` 可将恢复绑定到指定清单。省略时仍逐项核对[完整备份格式](../design/storage.md#完整备份格式)及内容一致性。
+`restore_workspace` 支持格式 8、9、10、11 的完整备份。恢复到新目录时保留原数据库版本，成功时 `opened` 为 `false`，注册位置和现有连接不变。首次显式打开格式 8、9、10 的恢复副本时，Engine 将它升级到格式 11。两个结果中的 `manifestResource` 都相对于所选备份目录，指向同一份 `manifest.json`。提供 `expected_manifest_sha256` 可将恢复绑定到指定清单。省略时仍逐项核对[完整备份格式](../design/storage.md#完整备份格式)及内容一致性。
 
 两个入口都可传入无参 `checkpoint`，在等待工作空间、复制、校验和目录同步期间检查取消或期限。SQLite 单次序列化在调用前后检查取消。回调抛出 `DeskWeaveError("CANCELLED", ...)` 时中止。完成标记暂存并刷新后再检查一次取消，随后重新核对目录和已校验文件，独占发布备份清单或恢复目录的 `workspace.json`。
 
@@ -318,10 +318,12 @@ restored = restore_workspace(
 | query.read / query.close | 诊断、运行准备需求、运行帧与副作用集合筛选、稳定序号、总数、快照和释放 |
 | workspace.backup | 用原会话的一次性目录授权登记备份作业，返回作业编号 |
 | operation.get / operation.cancel | 以原客户端及授权版本查询备份作业或请求取消 |
-| request.status | 按当前权限查询本客户端的工作空间打开、备份、取消、保存、目标选择或运行请求 |
+| request.status | 按当前权限查询本客户端的工作空间打开、备份、取消、保存、资产删除、目标选择或运行请求 |
 | content.begin / content.write / content.seal | 预留容量、顺序分块上传、校验编码与摘要、按用途封存 JSON |
 | content.discard | 按 uploadId 或 resourceId 释放当前会话的临时内容；参数互斥、重复释放幂等 |
 | asset.read | 固定资产版本的范围读取，返回带摘要和期限的私有资源 |
+| asset.references | 按资产或版本分页[查询引用](assets.md#引用查询与删除)，返回头版本、全部使用关系数与不可见关系数 |
+| asset.delete | 核对当前版本和全部使用关系，删除整个资产、释放名称并返回已删除的版本数 |
 | resource.read | 按偏移读取最多 192KiB；返回整段资源摘要与实际块长度 |
 | target.select | Engine 代表可信本地会话向 Agent 兑换[窗口选择能力](../interfaces/local-protocol.md#本地目标选择)，返回受控令牌和期限 |
 | run.prepare | 校验流程与依赖解析并生成限时运行计划，返回需求与诊断查询集合 |
@@ -380,7 +382,7 @@ restored = restore_workspace(
 
 表达式预览的完整参数和结果各限 256KiB，目录、版本和诊断查询的完整结果也限 256KiB。预算从方法 Schema 的 `x-maxUtf8Bytes` 读取，保留 `$ref` 同层注解。分页在达到字节上限前结束本页，游标从最后返回项之后继续；单项放不入页面时返回 `QUERY_ITEM_TOO_LARGE`。实际游标位置合计最多一百万条。
 
-工作空间数据库使用格式 10。打开格式 1～9 时，Engine 在独占工作空间的同一事务中补齐目录索引、版本引用、回执归属、执行状态、运行视图、输入租约、输入段、效果历史、暂停记录、继续计划、作业及其状态事件。已有版本、内容与保存回执保持不变。升级失败会回滚，排除故障后可以重新打开。升级成功后，最高支持格式 9 的 Engine 会以 `SCHEMA_UNSUPPORTED` 拒绝打开该库。
+工作空间数据库使用格式 11。打开格式 1～10 时，Engine 在独占工作空间的同一事务中补齐目录索引、版本引用、回执归属、执行状态、运行视图、输入租约、输入段、效果历史、暂停记录、继续计划、备份作业及其状态事件和资产删除表。已有版本、内容与回执保持不变。升级失败会回滚，排除故障后可以重新打开。升级成功后，最高支持格式 10 的 Engine 会以 `SCHEMA_UNSUPPORTED` 拒绝打开该库。
 
 Engine 启动时把未完成的运行标为 `interrupted`，取消未完成帧，保留已提交的结果和原请求回执。目标绑定、临时计划、查询、变量快照与事件订阅失效。旧租约的释放结果尚未确认时，新输入受到限制，纯逻辑流程仍可启动。重连条件见[运行服务的桌面急停处理](execution-core.md#桌面急停)。
 

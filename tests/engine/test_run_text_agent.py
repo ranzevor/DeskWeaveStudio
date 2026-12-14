@@ -1,4 +1,5 @@
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from deskweave.domain.execution_control import compute_segment_payload_hash
@@ -227,10 +228,22 @@ class TextRunAgentTests(EngineCase):
             self.assertIsNone(checkpoint["cursor"])
             self.assertEqual(checkpoint["pointer"], {"x": 24, "y": -32})
             self.controller = self.engine.open_session("controller", {"run.control"})
-            plan, confirmed = lease_control.LeaseControlAgentTests.confirm(self, paused, checkpoint)
-            self.assertEqual(plan["pointerToRestore"], checkpoint["pointer"])
-            resumed = self.success("run.resume", confirmed)
-            lease_control.LeaseControlAgentTests.stop(self, client, lease, resumed, "succeeded")
+            # Match the synthetic Agent's stationary lease clock during local review.
+            # The signed transport and its request deadlines still use real time.
+            plans = self.engine.runs.control.plans
+            wall, mono = plans.clock(), time.monotonic()
+            clock = SimpleNamespace(monotonic=lambda: mono)
+            with (
+                patch("deskweave.engine.lease_control.time", clock),
+                patch("deskweave.engine.run_resume.time", clock),
+                patch.object(plans, "clock", lambda: wall),
+            ):
+                plan, confirmed = lease_control.LeaseControlAgentTests.confirm(
+                    self, paused, checkpoint
+                )
+                self.assertEqual(plan["pointerToRestore"], checkpoint["pointer"])
+                resumed = self.success("run.resume", confirmed)
+                lease_control.LeaseControlAgentTests.stop(self, client, lease, resumed, "succeeded")
             self.assertEqual(
                 [method for method, _ in writes],
                 [

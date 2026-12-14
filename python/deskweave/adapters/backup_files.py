@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -187,8 +188,14 @@ def _write(stream, data, checkpoint):
         view = view[written:]
 
 
-def copy_snapshot(source, destination, checkpoint):
-    raw = memoryview(snapshot_content(source, checkpoint))
+@dataclass(frozen=True)
+class SnapshotSource:
+    path: Path
+    on_snapshot: Callable[[int], None]
+
+
+def copy_snapshot(source: SnapshotSource, destination, checkpoint):
+    raw = memoryview(snapshot_content(source.path, checkpoint, on_snapshot=source.on_snapshot))
     digest = hashlib.sha256()
     for offset in range(0, len(raw), BLOCK):
         block = raw[offset : offset + BLOCK]

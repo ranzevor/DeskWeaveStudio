@@ -9,7 +9,7 @@ from contextlib import contextmanager
 
 from deskweave.adapters import operation_records as records
 from deskweave.adapters.backup import checked_publication
-from deskweave.adapters.backup_operations import OperationStore, request_hash
+from deskweave.adapters.backup_operations import OperationStore, can_read, request_hash
 from deskweave.engine.backup_output import OutputSelection, denied, local
 from deskweave.engine.backup_task import BackupTask, complete
 from deskweave.errors import DeskWeaveError
@@ -159,7 +159,50 @@ class BackupJobs:
         with self._guard:
             return self._jobs.get(identity)
 
+    def asset_usage_ranges(self, db, session, asset_id, asset_version):
+        # Snapshot registration and operation admission both require the
+        # workspace writer. A captured upper bound can only narrow the set.
+        ranges = self.workspace.backup_ranges()
+
+        def last_version(upper):
+            if asset_version is not None:
+                row = db.execute(
+                    "SELECT sequence FROM asset_version WHERE id=? AND asset_id=?",
+                    (asset_version, asset_id),
+                ).fetchone()
+                return row[0] if row and (upper is None or row[0] <= upper) else None
+            if upper is None:
+                return db.execute(
+                    "SELECT MAX(sequence) FROM asset_version WHERE asset_id=?", (asset_id,)
+                ).fetchone()[0]
+            return db.execute(
+                "SELECT MAX(sequence) FROM asset_version WHERE asset_id=? AND sequence<=?",
+                (asset_id, upper),
+            ).fetchone()[0]
+
+        for identity, (job, upper) in ranges.items():
+            if not job:
+                # Storage-only backups do not belong to a business client.
+                last = last_version(upper)
+                if last is not None:
+                    yield "backup", identity, last, None
+        for row in db.execute(
+            "SELECT * FROM operation WHERE state IN ('queued','running','cancelling')"
+        ):
+            # An admitted job owns all prospective inputs until SQLite has
+            # fixed its snapshot. Each job contributes exactly one range.
+            _, upper = ranges.get(row["backup_id"], (True, None))
+            last = last_version(upper)
+            if last is None:
+                continue
+            visible = can_read(row, session)
+            if upper is None:
+                yield "operation", row["id"], last, "工作空间备份作业" if visible else None
+            else:
+                yield "backup", row["backup_id"], last, "工作空间备份" if visible else None
+
     def forget(self, job):
+        self.workspace.forget_backup(job.backup_id)
         with self._guard:
             if self._jobs.get(job.identity) is job:
                 del self._jobs[job.identity]
