@@ -537,6 +537,20 @@ class Workspace:
         finally:
             self._set_lock_wait(connection)
 
+    def require_independent(self, *, allow_budget=False):
+        # A reentrant write would only release a savepoint. External work
+        # must wait for an independent commit, not an outer caller's decision.
+        if not self._mutex.acquire(blocking=False):
+            return
+        try:
+            db = self._connection
+            if db is not None and (
+                db.in_transaction or (not allow_budget and self._progress is not None)
+            ):
+                raise DeskWeaveError("RESOURCE_DENIED", "此操作需要在工作空间事务以外独立执行。")
+        finally:
+            self._mutex.release()
+
     @contextmanager
     def serialized(self):
         """Order a local state transition with request admission, without a SQL transaction."""

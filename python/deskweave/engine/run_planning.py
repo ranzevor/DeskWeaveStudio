@@ -31,8 +31,14 @@ class RunAccess:
     permissions: frozenset[str]
     workflow_ids: frozenset[str] | None = None
     revalidate: Callable[[], None] = field(default=lambda: None, repr=False, compare=False)
-    authorize_target: Callable[[str, str, str], None] | None = field(
+    authorize_target: Callable[[str, str, str], str | None] | None = field(
         default=None, repr=False, compare=False
+    )
+    reference_target: Callable[[str], str] = field(
+        default=lambda token: token, repr=False, compare=False
+    )
+    target_remaining: Callable[[], float] = field(
+        default=lambda: float("inf"), repr=False, compare=False
     )
 
     def __post_init__(self):
@@ -44,6 +50,8 @@ class RunAccess:
             or type(self.authorization_version) is not int
             or not 1 <= self.authorization_version <= 9007199254740991
             or not callable(self.revalidate)
+            or not callable(self.reference_target)
+            or not callable(self.target_remaining)
             or self.authorize_target is not None
             and not callable(self.authorize_target)
         ):
@@ -69,9 +77,9 @@ class RunAccess:
         self.revalidate()
         if self.authorize_target is None:
             raise DeskWeaveError("METHOD_UNAVAILABLE", "目标授权服务未接入。")
-        self.authorize_target(slot, token, kind)
+        return self.authorize_target(slot, token, kind)
 
-    def check_snapshot(self, snapshot):
+    def check_permissions(self, snapshot):
         self.revalidate()
         if snapshot["authorization"] != {
             "clientId": self.client_id,
@@ -82,6 +90,9 @@ class RunAccess:
         self.require(*snapshot["requiredPermissions"])
         for item in snapshot["workflows"]:
             self.workflow(item["workflowId"])
+
+    def check_snapshot(self, snapshot):
+        self.check_permissions(snapshot)
         for slot, token in snapshot["targets"].items():
             self.target(slot, token, snapshot["targetKinds"][slot])
 
@@ -190,7 +201,11 @@ class RunService:
                 == (params["workflowId"], params["revision"])
             )
         inputs, sensitive = self._inputs(root, params["inputs"], report)
-        targets = params["targets"]
+        # The engine can resolve a stored reference only against a live
+        # selection. Never persist its native target token in plans or frames.
+        targets = {
+            slot: access.reference_target(token) for slot, token in params["targets"].items()
+        }
         if not targets.keys() <= root["targets"].keys():
             if report is None:
                 _invalid("目标槽未在流程中声明。", "targets")
@@ -310,7 +325,9 @@ class RunService:
                 )
             if replay is not None:
                 snapshot = self.store.read(row["subject_id"])["snapshot"]
-                access.check_snapshot(snapshot)
+                # The admission receipt survives expiry and restart. Reading it
+                # does not attach, schedule or authorize a new desktop effect.
+                access.check_permissions(snapshot)
                 return replay
             if "planId" in params:
                 if plan_provider is None:
@@ -322,6 +339,8 @@ class RunService:
                 plan = self._prepare(access, params)
 
             def authorize(snapshot):
+                if "planId" in params and plan_provider(params["planId"], params) is not source:
+                    raise DeskWeaveError("RUN_PLAN_STALE", "运行准备计划已变化，请重新准备。")
                 access.check_snapshot(snapshot)
                 if check_input is not None and "desktop.input" in snapshot["requiredPermissions"]:
                     check_input()

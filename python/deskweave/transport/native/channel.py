@@ -129,6 +129,8 @@ class NativeChannel(Resource):
             budget.acquire(self._write_lock)
             acquired = True
             self.check(budget.check_time)
+            if isinstance(budget, GuardedFrameWrite):
+                budget.before_encode()
             payload = dumps(value, max_bytes=self.max_frame_bytes, checkpoint=budget.check)
             data = struct.pack("<I", len(payload)) + payload
             offset = 0

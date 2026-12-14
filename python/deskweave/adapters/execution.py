@@ -69,6 +69,7 @@ class Change:
     ready: set = field(default_factory=set)
     system: bool = False
     cleanup: str | None = None
+    pending_input: object | None = field(default=None, repr=False)
 
     def get(self, identity):
         return self.frames.get(identity) or self.run.frames[identity]

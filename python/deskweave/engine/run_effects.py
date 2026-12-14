@@ -24,7 +24,7 @@ def _unconfirmed():
 
 @dataclass(slots=True)
 class _Submission:
-    before_submit: Callable[[], None]
+    before_submit: Callable[[int], None]
     submitted: bool = False
     refusal: str | None = None
     not_admitted: bool = False
@@ -207,12 +207,16 @@ class RunEffects:
         if version is None:
             return self._lookup(effect, epoch, exchange, check_connection)
 
-        def before_submit():
-            # Acquiring the observer lock can outlast the original input permit.
-            # Recheck after the wait, immediately before writing to the Agent.
-            self.monitor.mark_segment(run_id, params)
+        def check_write(deadline_ms):
+            budget.check_time()
             authorize()
-            running()
+            if self.runtime.text_inputs is not None:
+                self.runtime.text_inputs.check_submission(self.runtime, effect, deadline_ms)
+            budget.check_time()
+
+        def before_submit(deadline_ms):
+            self.monitor.mark_segment(run_id, params)
+            running(lambda: check_write(deadline_ms))
 
         attempt = _Submission(before_submit)
         try:

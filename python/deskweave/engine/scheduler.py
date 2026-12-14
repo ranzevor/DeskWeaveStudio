@@ -81,6 +81,7 @@ class Runtime:
         self._operating = {}
         self._unsettled_resumes = {}
         self.lease_control = None
+        self.text_inputs = None
         self._input_permits = {}
         self._released_inputs = {}
         self.effect_store = RunEffectStore(workspace, self.effect_version)
@@ -167,6 +168,22 @@ class Runtime:
         self.effect_version(run_id, version)
         return version is not None
 
+    @contextmanager
+    def checked_input(self, checkpoint, *, condition=None):
+        # A host callback can re-enter the runtime. Sample it outside the
+        # condition and repeat after every wait, never while holding the lock.
+        gate = self._condition if condition is None else condition
+        while True:
+            checkpoint()
+            if gate.acquire(blocking=False):
+                break
+            if gate.acquire(timeout=0.01):
+                gate.release()
+        try:
+            yield
+        finally:
+            gate.release()
+
     def input_permit(self, run_id):
         """Recheck a running step without waiting on it under the transport send lock."""
         run = self._active.get(run_id)
@@ -175,10 +192,12 @@ class Runtime:
         with self._condition:
             permit = self._input_permits.setdefault(run_id, object())
 
-        def check():
-            if run.active(self.clock()) >= run.plan["limits"]["activeMs"] / 1000:
-                raise DeskWeaveError("LIMIT_EXCEEDED", "运行主动时间已耗尽，不能派发新的输入段。")
-            with self._condition:
+        def check(checkpoint=None):
+            with self._condition if checkpoint is None else self.checked_input(checkpoint):
+                if run.active(self.clock()) >= run.plan["limits"]["activeMs"] / 1000:
+                    raise DeskWeaveError(
+                        "LIMIT_EXCEEDED", "运行主动时间已耗尽，不能派发新的输入段。"
+                    )
                 if (
                     self._draining.is_set()
                     or self._closing
@@ -637,7 +656,19 @@ class Runtime:
                 self._condition.notify()
         return future
 
-    def _check_pause_retention(self, run, resumed_at=None, frozen=None):
+    def _active_deadline(self, run):
+        limit = run.plan["limits"]["activeMs"] / 1000
+        operation = self._operating.get(run.id)
+        if (
+            run.state == "paused"
+            and operation is not None
+            and operation.command == "resume"
+            and operation.version == run.control_version
+        ):
+            return min(limit, operation.input_deadline)
+        return limit
+
+    def _check_pause_retention(self, run, resumed_at=None, frozen=None, *, deadline=float("inf")):
         now = self.clock()
         active = run.active(now)
         if run.state == "paused":
@@ -645,7 +676,7 @@ class Runtime:
             if until - run.paused_at >= 1800:
                 raise PauseExpired()
             active += max(0, (now if frozen is None else frozen) - until)
-        left = run.plan["limits"]["activeMs"] / 1000 - active
+        left = min(self._active_deadline(run), deadline) - active
         if left <= 0:
             raise BudgetExpired()
         return left
@@ -990,6 +1021,8 @@ class Runtime:
         if len(self._heap) > 2 * len(self._timers) + 32:
             self._heap = [(due, seq, key) for key, (due, seq) in self._timers.items()]
             heapq.heapify(self._heap)
+        if self.text_inputs is not None:
+            self.text_inputs.publish(self, change)
         if self.on_publish is not None:
             self.on_publish(change)
         self.wake()
@@ -1079,12 +1112,16 @@ class Runtime:
                 end = now if frozen is None else frozen
                 active = run.active(now) + (max(0, end - resumed) if resumed is not None else 0)
                 if (run.state != "paused" or resumed is not None) and (
-                    active >= run.plan["limits"]["activeMs"] / 1000
+                    active >= self._active_deadline(run)
                 ):
                     self._system_stop(
                         run, now, "failed", fault("LIMIT_EXCEEDED", "运行执行预算已耗尽。")
                     )
                     return True
+            if self.text_inputs is not None:
+                work = self.text_inputs.advance(self)
+                if work:
+                    return work
             while self._heap and self._heap[0][0] <= now:
                 due, seq, key = heapq.heappop(self._heap)
                 if self._timers.get(key) != (due, seq):
@@ -1238,6 +1275,8 @@ class Runtime:
 
     def close(self, *, stop_observer=None):
         self._draining.set()
+        if self.text_inputs is not None:
+            self.text_inputs.close()
         if self.lease_control is not None:
             self.lease_control.close()
         failures = []

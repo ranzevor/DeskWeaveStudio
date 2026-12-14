@@ -770,6 +770,10 @@ def _watch_process(process):
         pass
 
 
+class UnconfirmedTargetBinding(DeskWeaveError):
+    """The target exchange stopped before a complete reply could be validated."""
+
+
 class AgentProcess(Resource):
     def __init__(
         self,
@@ -1499,6 +1503,7 @@ class AgentProcess(Resource):
             or not 1 <= len(frame["code"]) <= 80
             or type(frame["message"]) is not str
             or not 1 <= len(frame["message"]) <= 1000
+            or type(frame["retry"]) is not str
             or frame["retry"] not in {"never", "sameRequest", "afterQuery"}
         ):
             return None
@@ -1853,13 +1858,18 @@ class AgentProcess(Resource):
             raise DeskWeaveError("INVALID_ARGUMENT", "Agent 请求参数无法编码。") from error
 
         guarded = None
-        if lease_attempt is not None:
+        attempt = lease_attempt if lease_attempt is not None else command_attempt
+        if attempt is not None:
+            # Verifying both installations under the channel lock may take
+            # longer than encoding itself. Only shorten this unsent frame.
+            def refresh():
+                request["deadlineMs"] = min(request["deadlineMs"], self._deadline_ms(budget))
+
             guarded = GuardedFrameWrite(
-                budget, self._stopping, before_submit=lease_attempt.before_submit
-            )
-        elif command_attempt is not None:
-            guarded = GuardedFrameWrite(
-                budget, self._stopping, before_submit=command_attempt.before_submit
+                budget,
+                self._stopping,
+                before_encode=refresh,
+                before_submit=lambda: attempt.before_submit(request["deadlineMs"]),
             )
         elif method in {"emergency.rearm", "emergency.takeover.complete"}:
             guarded = GuardedFrameWrite(budget, self._stopping, before_submit=before_submit)
@@ -1871,6 +1881,12 @@ class AgentProcess(Resource):
                 response, request_id, validator, budget, lease_attempt=lease_attempt
             )
         except Exception as error:
+            if method == "target.bind" and isinstance(error, DeskWeaveError):
+                # Only a validated error reply below establishes a refusal.
+                # A decoder can produce the same code as the remote endpoint.
+                raise UnconfirmedTargetBinding(
+                    error.code, error.message, retry=error.retry, details=error.details
+                ) from error
             if (
                 lease_attempt is None
                 and command_attempt is None
@@ -1949,6 +1965,7 @@ class AgentProcess(Resource):
                 or not 1 <= len(body["code"]) <= 80
                 or type(body["message"]) is not str
                 or not 1 <= len(body["message"]) <= 1000
+                or type(body["retry"]) is not str
                 or body["retry"] not in {"never", "sameRequest", "afterQuery"}
             ):
                 raise rejected()
