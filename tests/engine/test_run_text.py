@@ -26,6 +26,13 @@ RIGHTS = {
     "run.control",
     "desktop.input",
 }
+WINDOW_ACTIONS = {
+    "keyboard.text",
+    "keyboard.chord",
+    "pointer.click",
+    "pointer.move",
+    "pointer.drag",
+}
 # Four Unicode scalars, including an astral character and a combining mark.
 TEXT = "织🧵e\u0301"
 
@@ -184,11 +191,11 @@ class TextRunTests(EngineCase):
         self.denied("target.select", self.grant, "ACCESS_DENIED", session=remote)
         self.denied("target.select", {"windowTitle": "测试编辑器"}, "INVALID_ARGUMENT")
         self.agent.bind.assert_not_called()
-        self.assertNotIn("keyboard.text", self.actions())
+        self.assertFalse(WINDOW_ACTIONS.intersection(self.actions()))
         self.assertEqual(self.success("target.select", self.grant), self.agent.issued)
         self.agent.bind.assert_called_once_with(self.grant)
-        self.assertIn("keyboard.text", self.actions())
-        self.assertNotIn("keyboard.text", self.actions(remote))
+        self.assertEqual(WINDOW_ACTIONS.intersection(self.actions()), WINDOW_ACTIONS)
+        self.assertFalse(WINDOW_ACTIONS.intersection(self.actions(remote)))
         self.no_run()
 
     def test_outer_rollback_cannot_leave_a_usable_selection_or_redeem_a_grant(self):
@@ -495,7 +502,10 @@ class TextRunTests(EngineCase):
 
         with patch.object(self.engine, "_response", change):
             if method == "system.capabilities":
-                self.assertEqual("keyboard.text" in self.actions(), stage == "live")
+                self.assertEqual(
+                    WINDOW_ACTIONS.intersection(self.actions()),
+                    WINDOW_ACTIONS if stage == "live" else set(),
+                )
             else:
                 params = self.grant if method == "target.select" else {"requestId": key}
                 if stage == "live":
@@ -790,7 +800,7 @@ class TextRunTests(EngineCase):
                 for method in ("run.prepare", "run.start"):
                     self.denied(method, params, "ACCESS_DENIED", session=session)
                 if permission == "desktop.input":
-                    self.assertNotIn("keyboard.text", self.actions(session))
+                    self.assertFalse(WINDOW_ACTIONS.intersection(self.actions(session)))
 
         restricted = self.engine.open_session("runner", RIGHTS, local=True, workflow_ids={"other"})
         for method in ("run.prepare", "run.start"):
@@ -835,6 +845,60 @@ class TextRunTests(EngineCase):
         params = self.params(value)
         for method in ("run.prepare", "run.start"):
             self.denied(method, params, "RESOURCE_DENIED")
+        self.no_run()
+
+    def pointer_child(self, token, identity, action, params):
+        targets = {"editor": {"kind": "window", "required": True}}
+        child = flow(
+            identity,
+            [node("input", action, {"target": "editor", **params})],
+            targets=targets,
+            variables={"point": {"kind": "point", "space": "desktopPhysical", "x": -1, "y": 0}},
+        )
+        call = {"workflow": "child", "inputs": {}, "mode": "wait"}
+        parent = flow(
+            "parent-" + identity,
+            [node("call", "flow.call", call)],
+            resources={"child": {"kind": "workflow"}},
+            targets=targets,
+        )
+        revision = self.save_flow(parent, {"child": self.child(child)})
+        return {**launch(parent, revision, token), "inputs": {}}
+
+    def test_prepare_and_start_reject_literal_locations_in_child_workflows(self):
+        token = self.select()
+        location = {"kind": "location", "token": "synthetic-location"}
+        point = path("vars", "point")
+        drag = {"button": "left", "durationMs": 0}
+        click = {"button": "left", "clicks": 1, "intervalMs": 0}
+        for name, action, params in (
+            ("move", "pointer.move", {"position": location, "durationMs": 0}),
+            ("click", "pointer.click", {**click, "position": {"$literal": location}}),
+            ("start", "pointer.drag", {**drag, "from": location, "to": point}),
+            ("end", "pointer.drag", {**drag, "from": point, "to": {"$literal": location}}),
+        ):
+            with self.subTest(name=name):
+                request = self.pointer_child(token, name, action, params)
+                for method in ("run.prepare", "run.start"):
+                    error = self.denied(method, request, "METHOD_UNAVAILABLE")
+                    self.assertEqual(error["details"], {"action": action})
+        self.no_run()
+
+    def test_child_pointer_expression_needs_input_permission_and_a_live_window(self):
+        params = self.pointer_child(
+            self.select(),
+            "move",
+            "pointer.move",
+            {"position": path("vars", "point"), "durationMs": 0},
+        )
+        limited = self.engine.open_session("runner", RIGHTS - {"desktop.input"}, local=True)
+        for method in ("run.prepare", "run.start"):
+            self.denied(method, params, "ACCESS_DENIED", session=limited)
+        plan = self.success("run.prepare", params)
+        self.assertTrue(plan["valid"])
+        self.now[0] += 20
+        self.denied("run.start", params, "TARGET_LOST")
+        self.denied("run.start", {**params, "planId": plan["planId"]}, "RUN_PLAN_STALE")
         self.no_run()
 
     def test_unicode_budget_counts_scalars_before_acquiring_the_lease(self):

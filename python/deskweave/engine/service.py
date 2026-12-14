@@ -667,6 +667,7 @@ class Engine:
                 budget = Budget(max(1e-9, deadline - self.monotonic()), self._desktop_stopping)
 
                 def live():
+                    budget.check_time()
                     current()
                     if self.monotonic() >= deadline:
                         raise DeskWeaveError("DEADLINE_EXCEEDED", "继续计划准备已超时。")
@@ -683,17 +684,18 @@ class Engine:
                         result.receipt,
                         budget,
                         live,
-                        lambda value: self._response(header, name, method, value, max_frame_bytes),
+                        # Validate the caller and deadline during encoding.
+                        # The plan checks the live Agent at both boundaries.
+                        lambda value: self._response(
+                            header, name, method, value, max_frame_bytes, checkpoint=live
+                        ),
                     )
             elif isinstance(result, _PendingCapabilities):
                 payload = result.base
                 desktop = None
                 if "platform-capabilities-v1" in session.capabilities:
                     desktop = self._query_desktop_capabilities(deadline, current)
-                if "keyboard.text" in payload["actions"] and not self.targets.usable_window(
-                    session
-                ):
-                    payload["actions"].remove("keyboard.text")
+                self._drop_unavailable_inputs(session, payload)
                 if desktop is not None:
                     versions = dict(payload["componentVersions"])
                     if 1 <= len(desktop["backendVersion"]) <= 64:
@@ -708,10 +710,7 @@ class Engine:
                     self.workspace.budget(deadline, self.monotonic, authorize=current),
                 ):
                     response = self._response(header, name, method, payload, max_frame_bytes)
-                    if "keyboard.text" in payload["actions"] and not self.targets.usable_window(
-                        session
-                    ):
-                        payload["actions"].remove("keyboard.text")
+                    if self._drop_unavailable_inputs(session, payload):
                         response = self._response(header, name, method, payload, max_frame_bytes)
             elif isinstance(result, Future):
                 try:
@@ -1273,10 +1272,17 @@ class Engine:
                     raise DeskWeaveError("WORKSPACE_CLOSED", "执行服务正在关闭。") from None
                 raise
 
+    def _drop_unavailable_inputs(self, session, payload):
+        actions = payload["actions"]
+        if TextInputs.actions.isdisjoint(actions) or self.targets.usable_window(session):
+            return False
+        payload["actions"] = [action for action in actions if action not in TextInputs.actions]
+        return True
+
     def _system_capabilities(self, session, _params, _request_id):
         actions = self.runs.ports.actions
         if not self.targets.has_window(session):
-            actions = actions - {"keyboard.text"}
+            actions = actions - TextInputs.actions
         base = {
             "platform": current_platform_tag(),
             "componentVersions": {"engine": _engine_version()},
@@ -1287,7 +1293,7 @@ class Engine:
                 "maxContentBytes": MAX_CONTENT,
             },
         }
-        if "platform-capabilities-v1" in session.capabilities or "keyboard.text" in actions:
+        if "platform-capabilities-v1" in session.capabilities or actions & TextInputs.actions:
             return _PendingCapabilities(base)
         return base
 

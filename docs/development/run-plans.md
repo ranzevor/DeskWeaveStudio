@@ -8,7 +8,7 @@
 - `accept(access, request_id, params)` 先查询原请求，再为新请求准备计划并原子登记运行，返回既有 run.start 格式的 queued 接收结果。
 - `RunStore.create(plan, request_id, authorize=...)` 是应用服务使用的持久化接口，消费内存中的准备结果；`RunStore.read(run_id)` 读取内部完整快照和当前状态。
 
-可信应用服务通过 `RunAPI`、`RunManager` 与 `RunQueries` 接入 `run.prepare`、`run.start` 和运行查询。独立构造的 `RunService` 默认只检查逻辑动作。`Engine` 另外装配[窗口文本输入端口](execution-core.md#窗口文本输入)。流程或其固定依赖使用未注册的动作，或启动参数含 `startNode`、`initialVariables`、`debug` 时，当前服务返回 `METHOD_UNAVAILABLE`。内部快照供执行器使用，查询和检查服务生成脱敏投影。
+可信应用服务通过 `RunAPI`、`RunManager` 与 `RunQueries` 接入 `run.prepare`、`run.start` 和运行查询。独立构造的 `RunService` 默认只检查逻辑动作。`Engine` 另外装配[窗口输入动作端口](execution-core.md#窗口输入动作)。流程或其固定依赖使用未注册的动作，或启动参数含 `startNode`、`initialVariables`、`debug` 时，当前服务返回 `METHOD_UNAVAILABLE`。对点击、移动和拖拽，准备和直接启动都会检查完整依赖图中的静态坐标。当前不能使用 `kind=location` 的定位令牌，包括用 `$literal` 包裹的令牌。表达式产生的坐标在节点执行时检查。内部快照供执行器使用，查询和检查服务生成脱敏投影。
 
 `RunAccess` 由认证上下文构造，包含稳定客户端身份、授权引用、授权代次、权限和流程范围。`revalidate` 检查授权是否仍然有效。`check_permissions` 核对原归属、权限和流程范围，`check_snapshot` 在此基础上复核实际目标。准备、内容读取、引用核对和最终提交共用 `Workspace.budget` 传入的请求预算和授权检查。
 

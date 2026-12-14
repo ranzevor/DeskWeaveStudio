@@ -1,0 +1,174 @@
+"""Evaluate window actions with the Engine's normal scheduler and a synthetic Agent."""
+
+from deskweave.domain.execution_control import compute_segment_payload_hash
+from tests.engine import test_run_text as text
+from tests.engine.test_runs import definition
+from tests.engine.test_runtime import flow, node, operation, path
+from tests.engine.test_service import EngineCase
+
+
+def point(x, y):
+    return {"kind": "point", "space": "desktopPhysical", "x": x, "y": y}
+
+
+def window_run(case, token, steps, *, budget, parameters=None, **inputs):
+    nodes = []
+    for index, (action, params) in enumerate(steps):
+        after = f"step{index + 1}" if index + 1 < len(steps) else "done"
+        nodes.append(node(f"step{index}", action, {"target": "editor", **params}, next=after))
+    nodes[-1]["store"] = "delivery"
+    nodes.append(node("done", "flow.return", {"values": {"receipt": path("vars", "delivery")}}))
+    value = flow(
+        "canvas",
+        nodes,
+        parameters=parameters or {},
+        targets={"editor": {"kind": "window", "required": True}},
+    )
+    value["limits"]["inputEvents"] = budget
+    return {**text.launch(value, case.save(value)["revision"], token), "inputs": inputs}
+
+
+def drawing(case, token):
+    start = path("inputs", "start")
+    return window_run(
+        case,
+        token,
+        [
+            ("keyboard.chord", {"keys": ["ShiftLeft", "KeyA"], "pressDurationMs": 0}),
+            ("pointer.move", {"position": start, "durationMs": 0}),
+            (
+                "pointer.click",
+                {
+                    "position": start,
+                    "button": "left",
+                    "clicks": operation("add", 1, 1),
+                    "intervalMs": 0,
+                },
+            ),
+            (
+                "pointer.drag",
+                {
+                    "from": start,
+                    "to": {"$literal": point(168, 75)},
+                    "button": "left",
+                    "durationMs": {"$literal": 32},
+                },
+            ),
+        ],
+        # Two keys, one move, double click, then six movement steps plus position/down/up.
+        budget=4 + 1 + 5 + 9,
+        parameters={"start": {"type": "object", "required": True, "sensitive": False}},
+        start=point(120, 75),
+    )
+
+
+class WindowActionTests(EngineCase):
+    make_engine = text.TextRunTests.make_engine
+    terminal = text.TextRunTests.terminal
+    result = text.TextRunTests.result
+
+    def setUp(self):
+        super().setUp()
+        self.editor = self.engine.open_session("runner", text.RIGHTS, local=True)
+        self.agent = self.engine._desktop_agent = text.SyntheticAgent(
+            self.engine, self.engine.clock
+        )
+        selected = self.success("target.select", {"selectionGrant": "synthetic-selection"})
+        self.token = selected["targetToken"]
+
+    def tearDown(self):
+        try:
+            self.engine.close()
+        finally:
+            super().tearDown()
+
+    def test_one_lease_carries_evaluated_steps_and_returns_the_last_receipt(self):
+        params = drawing(self, self.token)
+        plan = self.success("run.prepare", params)
+        self.assertTrue(plan["valid"])
+        self.agent.acquire.assert_not_called()
+        run = self.success("run.start", {**params, "planId": plan["planId"]})["runId"]
+        self.assertEqual(self.terminal(run)["effectCount"], 4)
+        self.agent.acquire.assert_called_once()
+        self.agent.release.assert_called_once()
+        segments = [call.args[0] for call in self.agent.send.call_args_list]
+        self.assertEqual(len({segment["segmentId"] for segment in segments}), 4)
+        for segment in segments:
+            op = segment["operation"]
+            self.assertEqual(segment["targetToken"], self.token)
+            self.assertEqual(segment["payloadHash"], compute_segment_payload_hash(self.token, op))
+            self.assertEqual(op["params"]["target"], "main")
+            self.assertEqual(op["on"], {})
+            self.assertNotIn("store", op)
+        chord, move, click, drag = (segment["operation"]["params"] for segment in segments)
+        self.assertEqual(chord["keys"], ["ShiftLeft", "KeyA"])
+        self.assertEqual(move["position"], point(120, 75))
+        self.assertEqual((click["clicks"], click["position"]), (2, move["position"]))
+        self.assertEqual(
+            (drag["from"], drag["to"], drag["durationMs"]), (move["position"], point(168, 75), 32)
+        )
+        self.assertEqual(
+            self.result(run)["output"]["value"]["receipt"],
+            {"segmentId": segments[-1]["segmentId"], "state": "sent", "cleanup": "notRequired"},
+        )
+
+    def test_one_event_short_refuses_the_entire_drag_before_dispatch(self):
+        params = drawing(self, self.token)
+        params["limits"] = {**definition()["limits"], "inputEvents": 18}
+        run = self.success("run.start", params)["runId"]
+        self.assertEqual(self.terminal(run, "failed")["effectCount"], 3)
+        self.assertEqual(self.result(run)["error"]["code"], "LIMIT_EXCEEDED")
+        self.assertEqual(
+            [call.args[0]["operation"]["action"] for call in self.agent.send.call_args_list],
+            ["keyboard.chord", "pointer.move", "pointer.click"],
+        )
+        self.agent.release.assert_called_once()
+
+    def test_timed_move_reserves_for_an_unknown_start_and_marks_a_sensitive_position(self):
+        params = window_run(
+            self,
+            self.token,
+            [("pointer.move", {"position": path("inputs", "end"), "durationMs": 32})],
+            budget=8,
+            parameters={"end": {"type": "object", "required": True, "sensitive": True}},
+            end={"kind": "point", "space": "displayPixels", "displayId": "panel", "x": 1.5, "y": 3},
+        )
+        limits = {**definition()["limits"], "inputEvents": 7}
+        failed = self.success("run.start", {**params, "limits": limits})["runId"]
+        self.assertEqual(self.terminal(failed, "failed")["effectCount"], 0)
+        self.assertEqual(self.result(failed)["error"]["code"], "LIMIT_EXCEEDED")
+        self.agent.acquire.assert_not_called()
+        run = self.success("run.start", params)["runId"]
+        self.assertEqual(self.terminal(run)["effectCount"], 1)
+        self.agent.send.assert_called_once()
+        self.assertEqual(
+            self.agent.send.call_args.args[0]["operation"]["params"]["position"],
+            params["inputs"]["end"],
+        )
+        self.assertEqual(self.result(run)["output"]["visibility"], "redacted")
+
+    def test_invalid_evaluated_click_does_not_acquire_a_lease(self):
+        click = {
+            "position": path("inputs", "position"),
+            "button": "left",
+            "clicks": path("inputs", "count"),
+            "intervalMs": 0,
+        }
+        params = window_run(
+            self,
+            self.token,
+            [("pointer.click", click)],
+            budget=21,
+            parameters={
+                "position": {"type": "object", "required": True, "sensitive": False},
+                "count": {"type": "integer", "required": True, "sensitive": False},
+            },
+        )
+        for position, count in ((point(True, 1), 1), (point(1, 1), 11)):
+            with self.subTest(position=position, count=count):
+                inputs = {"position": position, "count": count}
+                run = self.success("run.start", {**params, "inputs": inputs})["runId"]
+                self.assertEqual(self.terminal(run, "failed")["effectCount"], 0)
+                self.assertEqual(self.result(run)["error"]["code"], "INVALID_ARGUMENT")
+        self.agent.acquire.assert_not_called()
+        self.agent.send.assert_not_called()
