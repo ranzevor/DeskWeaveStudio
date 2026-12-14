@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import secrets
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +18,7 @@ from deskweave.domain.execution_control import (
 from deskweave.errors import DeskWeaveError
 
 from .run_resume import Checkpoint, ResumePlans
+from .run_text import _WINDOW_TICK, _wire_milliseconds
 
 
 def _changed():
@@ -170,10 +172,54 @@ class LeaseControl:
                 )
             return entry
 
+    def _target_window(self, run_id):
+        """Return the native plan deadline and the remaining Engine seconds."""
+        # Use the original admission's pinned slots, never the controlling
+        # client's current selection. Checks may call into the host, so keep
+        # them outside the observer lock and the native write free of SQL.
+        run = self.runtime._active.get(run_id)
+        if run is None:
+            with self.manager._guard:
+                waiting = self.manager._pending.get(run_id)
+            if waiting is None:
+                raise _changed()
+            access = waiting.access
+            access.revalidate()
+        else:
+            access = run.access
+            if run.plan["targets"]:
+                try:
+                    access.check_snapshot(run.plan)
+                except DeskWeaveError as error:
+                    if error.code == "TARGET_LOST" and access.target_remaining() <= 0:
+                        self.plans.shorten(run_id, float("-inf"))
+                    raise
+        # The Engine may use a different monotonic origin than the Agent.
+        # Convert only a remaining duration to the clock used by resume plans.
+        sampled = time.monotonic()
+        left = access.target_remaining()
+        deadline = sampled + left
+        if left != float("inf"):
+            self.plans.shorten(run_id, deadline)
+            # Publishing the limit may have waited for a concurrent plan
+            # update. Sample the original grant after releasing that lock.
+            access.revalidate()
+            sampled = time.monotonic()
+            left = min(left, access.target_remaining())
+            deadline = min(deadline, sampled + left)
+        if left <= 0:
+            self.plans.shorten(run_id, float("-inf"))
+            raise DeskWeaveError("TARGET_LOST", "运行所需的原目标已失效。")
+        return deadline, left
+
     def _checked_binding(self, point, resuming):
         entry = self._binding(point)
-        entry.registration.revalidate()
-        with self.monitor._condition:
+
+        def check():
+            entry.registration.revalidate()
+            self._target_window(point.run_id)
+
+        with self.runtime.checked_input(check, condition=self.monitor._condition):
             if self._binding(point) is not entry or entry.registration.changing != resuming:
                 raise _changed()
             return entry, entry.registration.control_revision
@@ -203,31 +249,38 @@ class LeaseControl:
         }
         if state != "paused":
             return base
-        with self.monitor._condition:
-            reg = self.monitor._registered.get(run_id)
-            if (
-                reg is not None
-                and reg.paused
-                and not reg.changing
-                and run_id not in self._points
-                and run_id not in self.monitor._revoked
-            ):
-                return {**base, "availability": "ready"}
-            try:
+
+        def check():
+            self.runtime._check_ordinary(run_id)
+            self._target_window(run_id)
+
+        try:
+            with self.runtime.checked_input(check, condition=self.monitor._condition):
+                reg = self.monitor._registered.get(run_id)
+                if (
+                    reg is not None
+                    and reg.paused
+                    and not reg.changing
+                    and run_id not in self._points
+                    and run_id not in self.monitor._revoked
+                ):
+                    return {**base, "availability": "ready"}
                 point = self.point(run_id, version)
                 if self._binding(point).expires <= time.monotonic():
                     raise _lost()
-                self.runtime._check_ordinary(run_id)
-            except DeskWeaveError:
-                return {**base, "availability": "unavailable", "reason": "原暂停状态待核验。"}
-            return {
-                **base,
-                "availability": "needsLocalConfirmation" if point.needs_confirmation else "ready",
-                "pauseId": point.snapshot["pauseId"],
-                "agentEpoch": point.snapshot["agentEpoch"],
-                "heldInputs": deepcopy(point.snapshot["heldInputs"]),
-                "reason": point.reason,
-            }
+        except DeskWeaveError as error:
+            reason = "原暂停状态待核验。"
+            if error.code in {"TARGET_LOST", "ACCESS_DENIED"}:
+                reason = "原运行的目标或授权已失效。"
+            return {**base, "availability": "unavailable", "reason": reason}
+        return {
+            **base,
+            "availability": "needsLocalConfirmation" if point.needs_confirmation else "ready",
+            "pauseId": point.snapshot["pauseId"],
+            "agentEpoch": point.snapshot["agentEpoch"],
+            "heldInputs": deepcopy(point.snapshot["heldInputs"]),
+            "reason": point.reason,
+        }
 
     def begin(self, run_id, command, version, receipt, selection):
         if selection is not None:
@@ -285,11 +338,18 @@ class LeaseControl:
             if entry is not None:
                 self._check_entry(run_id, entry)
             point = None
+            input_deadline = float("inf")
             if command == "resume":
                 if run_id in self._points or entry is not None:
                     point = self.point(run_id, version)
                     if self._binding(point) is not entry:
                         raise _lost()
+                    if active is not None and self.runtime.text_inputs is not None:
+                        # The paused call tree stays frozen until this operation commits.
+                        input_deadline = self.runtime.text_inputs.resume_deadline(
+                            active, point, entry
+                        )
+                        self.runtime._check_pause_retention(active, deadline=input_deadline)
                 elif selection is not None:
                     raise _lost()
             reg.changing = True
@@ -305,6 +365,7 @@ class LeaseControl:
                 receipt,
                 selection,
                 pending_deadline=pending_deadline,
+                input_deadline=input_deadline,
             )
 
     @staticmethod
@@ -432,6 +493,7 @@ class LeaseControl:
             raise
         check()
         entry.registration.revalidate()
+        target_deadline, _ = self._target_window(point.run_id)
         with self.monitor._condition:
             # A concurrent, valid resume can change the Agent state while a
             # plan is being prepared. Only a current observation can signal stop.
@@ -452,7 +514,7 @@ class LeaseControl:
                 raise _lost()
             # A heartbeat may shorten the grant and renew it again while
             # lease.status is in flight. Keep the earliest observed deadline.
-            lifetime.deadline = min(lifetime.deadline, expires, entry.expires)
+            lifetime.deadline = min(lifetime.deadline, expires, entry.expires, target_deadline)
             return lifetime
 
     def heartbeat(self):
@@ -651,12 +713,15 @@ class LeaseChange:
     committed: bool = False
     resumed_at: float | None = None
     pending_deadline: float | None = None
+    input_deadline: float = float("inf")
     paused_again: bool = False
     paused_on_reply: float | None = None
     observed: dict | None = None
     refusal: str | None = None
     refusal_retry: str | None = None
     _write_check: object = None
+    _awaiting_write_ms: int | None = None
+    _window_bound: bool = False
     attempt: str | None = None
     join: _Interrupt | None = None
 
@@ -680,17 +745,24 @@ class LeaseChange:
             and self.join is None
         )
 
-    def is_set(self):
+    def _ending(self):
+        return self.owner.closed.is_set() or self.entry.stopping or self.entry.releasing
+
+    def _cancelled_locked(self):
         runtime = self.owner.runtime
-        if self.owner.closed.is_set() or self.entry.stopping or self.entry.releasing:
+        signal = runtime._signals.get(self.run_id)
+        return (
+            self._ending()
+            or self.run_id in runtime._emergencies
+            or signal == "stop"
+            or (signal == "pause" and self.command == "resume" and self.resumed_at is None)
+        )
+
+    def is_set(self):
+        if self._ending():
             return True
-        with runtime._condition:
-            signal = runtime._signals.get(self.run_id)
-            return (
-                self.run_id in runtime._emergencies
-                or signal == "stop"
-                or (signal == "pause" and self.command == "resume" and self.resumed_at is None)
-            )
+        with self.owner.runtime._condition:
+            return self._cancelled_locked()
 
     def wait(self, timeout):
         if not self.is_set():
@@ -731,7 +803,9 @@ class LeaseChange:
         if run is not None:
             if run.control_version != self.version:
                 raise _changed()
-            return runtime._check_pause_retention(run, resumed_at, self.frozen_at)
+            return runtime._check_pause_retention(
+                run, resumed_at, self.frozen_at, deadline=self.input_deadline
+            )
         if (
             self.pending_deadline is not None
             and (runtime.clock() if resumed_at is None else resumed_at) >= self.pending_deadline
@@ -739,23 +813,90 @@ class LeaseChange:
             raise DeskWeaveError("TIMEOUT", "运行暂停期限已届满。")
         return float("inf")
 
-    def before_submit(self):
+    def before_submit(self, deadline_ms):
         self.check()
+        if self.command == "resume":
+            # GuardedFrameWrite still checks its caller's cancellation after
+            # this hook. Mark active time only once that last wait has ended.
+            self._awaiting_write_ms = deadline_ms
+        else:
+            self._remaining_active()
+
+    def _limit_resume(self, budget):
+        # The wire rounds up to one millisecond. Keep the encoded request
+        # entirely inside the selected window, even across clock quantization.
+        deadline, _ = self.owner._target_window(self.run_id)
+        if deadline == float("inf"):
+            return
+        now = time.monotonic()
+        milliseconds = min(
+            _wire_milliseconds(deadline - now, _WINDOW_TICK),
+            math.floor((budget.deadline - now) * 1000),
+        )
+        if milliseconds < 1:
+            raise DeskWeaveError("DEADLINE_EXCEEDED", "窗口剩余授权时间不足以发出请求。")
+        duration = milliseconds / 1000
+        self._window_bound = True
+        budget.deadline = min(budget.deadline, math.nextafter(now + duration, -math.inf))
+
+    def _start_resume(self, deadline, transport_clock, deadline_ms):
         runtime = self.owner.runtime
-        with runtime._condition:
-            if self.command == "resume" and self.run_id in runtime._interrupts.values():
-                raise _changed()
-        if self._write_check is not None:
+
+        def check():
             self._write_check()
-        self._remaining_active()
-        if self.command == "resume" and self.resumed_at is None:
-            with runtime._condition:
-                if self.is_set() or self.run_id in runtime._interrupts.values():
-                    raise _changed()
+            # The observer wait can outlive the controlling client's own
+            # authorization or deadline, independently of the target clocks.
+            if self.receipt is not None:
+                self.receipt.check()
+            if self._window_bound:
+                # This duration will run from receipt, even if the window
+                # aged while the encoded frame was waiting to be written.
+                _, left = self.owner._target_window(self.run_id)
+                if deadline_ms / 1000 > left:
+                    raise DeskWeaveError("TARGET_LOST", "原窗口的剩余有效期已不足以继续。")
+            active = self._remaining_active()
+            if self._window_bound and deadline_ms / 1000 > active:
+                raise DeskWeaveError("LIMIT_EXCEEDED", "继续请求超过输入段剩余主动时间。")
+
+        with runtime.checked_input(check):
+            if self._cancelled_locked() or self.run_id in runtime._interrupts.values():
+                raise _changed()
+            # The transport deadline and the pause are on separate clocks.
+            if transport_clock() >= deadline or (
+                self.receipt is not None
+                and self.receipt.deadline is not None
+                and self.receipt.clock() >= self.receipt.deadline
+            ):
+                raise DeskWeaveError(
+                    "DEADLINE_EXCEEDED", "运行控制请求已超时。", retry="afterQuery"
+                )
+            if self.resumed_at is None:
                 start = runtime.clock()
                 self._remaining_active(start=start)
                 self.resumed_at = start
                 runtime._condition.notify_all()
+
+    def _wire_budget(self, budget):
+        if self.command != "resume":
+            return budget
+        from deskweave.transport.native import _common as native
+
+        class ResumeBudget(native.Budget):
+            def __init__(self, original):
+                self.deadline = original.deadline
+                self.cancel = original.cancel
+                self.checkpoint = original.checkpoint
+
+            def check_time(self):
+                deadline_ms = self.cancel._awaiting_write_ms
+                self.cancel._awaiting_write_ms = None
+                delay = super().check_time()
+                if deadline_ms is not None:
+                    self.cancel._start_resume(self.deadline, native.time.monotonic, deadline_ms)
+                return delay
+
+        # _write_check uses the original budget, never this one-shot guard.
+        return ResumeBudget(budget)
 
     @property
     def pause(self):
@@ -883,11 +1024,13 @@ class LeaseChange:
                 self.receipt.reserve(db, secrets.token_hex(16))
         self.check()
         budget.deadline = min(budget.deadline, time.monotonic() + self._remaining_active())
+        if self.command == "resume":
+            self._limit_resume(budget)
         self.owner.monitor._live(connection)
         try:
             with self.owner.agent_call(budget, self.check):
                 status = connection.agent._run_lease_control(
-                    "lease." + self.command, args, budget, self
+                    "lease." + self.command, args, self._wire_budget(budget), self
                 )
         except DeskWeaveError:
             self._remaining_active()

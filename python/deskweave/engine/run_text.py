@@ -1,0 +1,504 @@
+"""Dispatch evaluated text nodes through the run's original desktop connection."""
+
+from __future__ import annotations
+
+import threading
+import time
+import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+
+from deskweave.domain.execution import TERMINAL
+from deskweave.domain.execution_control import compute_segment_payload_hash
+from deskweave.domain.frozen import Value
+from deskweave.engine.execution import fault
+from deskweave.errors import DeskWeaveError
+
+# Leave one transport polling interval or clock tick for encoding and the
+# first write. The final check still uses the actual remaining time.
+_WINDOW_TICK = max(
+    0.025, time.get_clock_info("monotonic").resolution, time.get_clock_info("time").resolution
+)
+
+
+def _wire_milliseconds(left, tick):
+    # A short but valid budget can have less than one polling interval
+    # left. Preserve at least half the whole milliseconds in that case.
+    whole = int(left * 1000)
+    return max((whole + 1) // 2, int((left - tick) * 1000))
+
+
+def _denied():
+    return DeskWeaveError("RESOURCE_DENIED", "当前调用不再允许发送输入。")
+
+
+def _lost():
+    return DeskWeaveError("SESSION_UNAVAILABLE", "原桌面输入连接已失效。")
+
+
+def _uncertain():
+    return DeskWeaveError("EFFECT_UNCERTAIN", "无法核实原输入段的效果。", retry="afterQuery")
+
+
+@dataclass(slots=True, eq=False)
+class _Input:
+    run_id: str
+    frame_id: str
+    slot: str
+    reference: str = field(repr=False)
+    token: str = field(repr=False)
+    operation: dict = field(repr=False)
+    segment: str = field(default_factory=lambda: uuid.uuid4().hex)
+    cancel: threading.Event = field(default_factory=threading.Event)
+    payload_hash: str = ""
+    checking: bool = False
+    version: int = 0
+    deadline: float = 0
+    shorter_deadline: bool = False
+    due: float = 0
+    outcome: dict | DeskWeaveError | None = None
+    future: Future | None = None
+
+    @property
+    def key(self):
+        return self.run_id, self.frame_id
+
+
+@dataclass(slots=True)
+class _Reservation:
+    agent: object
+    epoch: str
+    session: str
+    targets: tuple[str, ...] = field(repr=False)
+    lease: tuple[str, int] | None = None
+
+
+class TextInputs:
+    """One input segment at a time, across all calls of an Engine's active root."""
+
+    actions = frozenset({"keyboard.text"})
+
+    def __init__(self):
+        self._pending = {}
+        self._reservations = {}
+        self._active = None
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="deskweave-text")
+        self._closed = threading.Event()
+
+    @staticmethod
+    def _charge(kernel, change, frame, count):
+        # Parent frames include all descendants. Reserve the complete segment
+        # once, even if its native execution crosses several pauses.
+        current = frame
+        while True:
+            maximum = kernel._program(change, current).definition["limits"]["inputEvents"]
+            if current.parent is None:
+                maximum = min(maximum, change.run.plan["limits"]["inputEvents"])
+            if current.input_events + count > maximum:
+                raise DeskWeaveError("LIMIT_EXCEEDED", "输入事件数量超过运行或调用上限。")
+            current.input_events += count
+            if current.parent is None:
+                break
+            current = change.edit(current.parent)
+
+    def execute(self, kernel, change, frame, node, now):
+        run = change.run
+        if frame.phase.get("kind") == "input":
+            task = self._pending[(run.id, frame.id)]
+            if task.segment != frame.phase["segmentId"] or task.outcome is None:
+                raise DeskWeaveError("INTERNAL_ERROR", "等待中的输入段与回执不匹配。")
+            if isinstance(task.outcome, DeskWeaveError):
+                raise task.outcome
+            value = Value.freeze(task.outcome).marked(frame.phase["sensitive"])
+            kernel._complete(change, frame, node, value)
+            return
+
+        run.access.require("desktop.input")
+        params = node["params"]
+        slot = params["target"]
+        if slot not in frame.targets:
+            raise _denied()
+        reference, kind = frame.targets[slot]
+        token = run.access.target(slot, reference, kind)
+        if kind != "window":
+            raise DeskWeaveError("METHOD_UNAVAILABLE", "文本动作仅支持已绑定的窗口。")
+        text = kernel._value(change, frame, params["text"], "string")
+        interval, marked = kernel._integer(change, frame, params["intervalMs"], 0, 1000)
+        sensitive = text.sensitive or marked or frame.sensitive
+        kernel._guard(change, frame, sensitive)
+        if len(text.data) > 262_144 or "\x00" in text.data:
+            raise DeskWeaveError("INVALID_ARGUMENT", "文本超过长度上限或含空字符。")
+        self._charge(kernel, change, frame, len(text.data))
+        operation = {
+            "id": node["id"],
+            "action": node["action"],
+            "title": node["title"],
+            "params": {"target": "main", "text": text.data, "intervalMs": interval},
+            "on": {},
+        }
+        task = _Input(run.id, frame.id, slot, reference, token, operation)
+        frame.state = "waiting"
+        frame.phase = {"kind": "input", "segmentId": task.segment, "sensitive": sensitive}
+        change.pending_input = task
+
+    def publish(self, runtime, change):
+        """Called under the step lock only after the corresponding commit."""
+        run = change.run
+        if change.pending_input is not None:
+            task = change.pending_input
+            self._pending[task.key] = task
+        ending = run.state in TERMINAL or run.state == "stopping"
+        for key, task in tuple(self._pending.items()):
+            if task.run_id != run.id:
+                continue
+            frame = run.frames.get(task.frame_id)
+            if not ending and frame is not None and frame.phase.get("segmentId") == task.segment:
+                continue
+            task.cancel.set()
+            del self._pending[key]
+            if not ending and task.outcome is None and (task.future is not None or task.checking):
+                # An abandoned child may still have events at the Agent.
+                # Releasing the original lease takes priority over sibling input.
+                runtime.signal(run.id, "stop")
+        if ending:
+            self._reservations.pop(run.id, None)
+
+    @staticmethod
+    def _deadline(run, task):
+        frames = run.frames.copy()
+        frame = frames.get(task.frame_id)
+        if (
+            frame is None
+            or frame.state != "waiting"
+            or frame.phase.get("kind") != "input"
+            or frame.phase.get("segmentId") != task.segment
+        ):
+            raise _denied()
+        cancellations = {}
+
+        def limit(current):
+            deadline = current.deadline
+            while current is not None:
+                deadline = min(deadline, current.deadline, cancellations.get(current.id, deadline))
+                current = frames.get(current.parent)
+            return deadline
+
+        # A join may target another branch. Apply cancellations in order,
+        # skipping a waiter which itself ends before it can cancel a child.
+        waiters = []
+        for waiter in frames.values():
+            phase = waiter.phase
+            if phase.get("child") not in frames:
+                continue
+            if phase["kind"] == "loop":
+                waiters.append((phase["deadline"], waiter.id, phase["child"]))
+            elif phase["kind"] == "join":
+                waiters.append((phase["until"], waiter.id, phase["child"]))
+        for due, waiter_id, child in sorted(waiters):
+            waiter = frames[waiter_id]
+            if due < waiter.deadline and due <= limit(waiter):
+                cancellations.setdefault(child, due)
+        return min(limit(frame), run.plan["limits"]["activeMs"] / 1000)
+
+    def resume_deadline(self, run, point, entry):
+        slot = self._reservations.get(run.id)
+        pause = point.snapshot
+        cursor = pause["cursor"]
+        if slot is None or cursor is None:
+            return float("inf")
+        for task in self._pending.values():
+            if task.run_id == run.id and task.segment == cursor["segmentId"]:
+                if (
+                    task.outcome is None
+                    and slot.agent is entry.connection.agent
+                    and slot.session == entry.connection.session
+                    and slot.epoch == pause["agentEpoch"]
+                    and slot.lease == (pause["leaseId"], pause["generation"])
+                    and task.payload_hash == cursor["payloadHash"]
+                    and task.token == pause["inputTargetToken"]
+                    and len(task.operation["params"]["text"]) == cursor["eventCount"]
+                ):
+                    return self._deadline(run, task)
+                break
+        raise _uncertain()
+
+    def _current(self, runtime, task):
+        run = runtime._active.get(task.run_id)
+        if (
+            run is None
+            or run.state != "running"
+            or run.control_version != task.version
+            or self._closed.is_set()
+            or task.cancel.is_set()
+        ):
+            raise _denied()
+        return run
+
+    def _check(self, runtime, task, *, deadline_ms=None):
+        access = self._current(runtime, task).access
+        access.require("desktop.input")
+        # An expired target forbids a new write, but the original segment
+        # still has to be resolved through its Agent, lease and payload hash.
+        if not task.checking and access.target(task.slot, task.reference, "window") != task.token:
+            raise _denied()
+        # Both the host and the Agent can block. A sibling may publish a
+        # new join without changing the control version during either wait.
+        target_left = float("inf") if task.checking else access.target_remaining()
+        if target_left <= 0:
+            raise DeskWeaveError("TARGET_LOST", "运行所需的原目标已到期。")
+        run = self._current(runtime, task)
+        if run.access is not access:
+            raise _denied()
+        deadline = self._deadline(run, task)
+        now = runtime.clock()
+        active_left = deadline - run.active(now)
+        if active_left <= 0:
+            raise DeskWeaveError("LIMIT_EXCEEDED", "文本动作的执行时间已耗尽。")
+        left = min(active_left, target_left)
+        if deadline_ms is not None:
+            # The Agent starts a relative timer on receipt. An unchanged
+            # absolute expiry does not cover time spent waiting after encoding.
+            if deadline < task.deadline or deadline_ms / 1000 > left:
+                task.shorter_deadline = True
+                raise _denied()
+            return run, left
+
+        task.deadline = deadline
+        if not task.checking:
+            left = _wire_milliseconds(left, _WINDOW_TICK) / 1000
+            if left <= 0:
+                raise DeskWeaveError("DEADLINE_EXCEEDED", "输入剩余时间不足以发出请求。")
+        return run, left
+
+    def check_submission(self, runtime, effect, deadline_ms):
+        # The host can still borrow leases for ordinary logic runs. On a
+        # workflow input lease only the committed waiting frame can write.
+        slot = self._reservations.get(effect.run_id)
+        if slot is None:
+            return
+        task = self._active
+        if (
+            task is None
+            or task.run_id != effect.run_id
+            or task.segment != effect.segment_id
+            or task.checking
+            or task.payload_hash != effect.payload_hash
+            or slot.lease != (effect.lease_id, effect.generation)
+        ):
+            raise _denied()
+        self._check(runtime, task, deadline_ms=deadline_ms)
+
+    def _reservation(self, runtime, task):
+        monitor = runtime.lease_control.monitor
+        run, _ = self._check(runtime, task)
+        permit = runtime.input_permit(run.id)
+        with monitor._condition:
+            entry = monitor._inputs.get(run.id)
+            if entry is None or not entry.planned or not monitor._current(entry.connection):
+                raise _lost()
+            conn = entry.connection
+            current = entry.lease
+        agent = conn.agent
+        if not agent.running or getattr(agent, "_run_emergency", None) is not monitor:
+            raise _lost()
+        run.access.check_snapshot(run.plan)
+        targets = tuple(
+            dict.fromkeys(
+                run.access.target(slot, ref, run.plan["targetKinds"][slot])
+                for slot, ref in run.plan["targets"].items()
+            )
+        )
+        if not 1 <= len(targets) <= 32:
+            raise DeskWeaveError("LIMIT_EXCEEDED", "桌面租约要求 1 至 32 个有效目标。")
+        with runtime.effect_update():
+            permit()
+            slot = self._reservations.setdefault(
+                run.id, _Reservation(agent, conn.epoch, conn.session, targets)
+            )
+        if (
+            slot.agent is not agent
+            or slot.epoch != conn.epoch
+            or slot.session != conn.session
+            or slot.lease != current
+            or slot.targets != targets
+        ):
+            raise _lost()
+        if slot.lease is None:
+
+            def authorize_request(deadline_ms):
+                if (
+                    self._reservations.get(run.id) is not slot
+                    or self._active is not task
+                    or slot.lease is not None
+                    or task.checking
+                ):
+                    raise _denied()
+                monitor.check_agent(agent, slot.epoch, slot.session)
+                self._check(runtime, task, deadline_ms=deadline_ms)
+
+            def check_request(deadline_ms):
+                permit(lambda: authorize_request(deadline_ms))
+
+            with monitor.text_request(run.id, agent, check_request):
+                permit()
+                _, left = self._check(runtime, task)
+                result = agent.lease_acquire(
+                    run.id,
+                    list(targets),
+                    wait_ms=min(60_000, max(0, int(left * 1000) - 2000)),
+                    interrupt_policy=run.plan["interruptPolicy"],
+                    timeout=left,
+                    cancel=task.cancel,
+                )
+            slot.lease = result["leaseId"], result["generation"]
+        permit()
+        monitor.check_agent(agent, slot.epoch, slot.session)
+        return slot
+
+    def _exchange(self, runtime, task):
+        while not task.checking:
+            task.shorter_deadline = False
+            slot = self._reservation(runtime, task)
+            task.payload_hash = compute_segment_payload_hash(task.token, task.operation)
+            _, left = self._check(runtime, task)
+            try:
+                return slot.agent.segment_submit(
+                    *slot.lease,
+                    task.segment,
+                    task.token,
+                    task.operation,
+                    payload_hash=task.payload_hash,
+                    timeout=left,
+                    cancel=task.cancel,
+                )
+            except DeskWeaveError:
+                # Even a local storage failure can follow delivery. Only a
+                # missing intent, a fenced write or an explicit rejection
+                # rules out a pending effect. Never submit a second time.
+                task.checking = True
+                effect = runtime.effect_store.lookup(task.segment, None)
+                if effect is None or effect.state in {"not_sent", "rejected"}:
+                    task.checking = False
+                    if task.shorter_deadline and effect is not None and effect.state == "not_sent":
+                        # Rebuild the same unsubmitted segment with its new budget.
+                        continue
+                    raise
+        slot = self._reservations.get(task.run_id)
+        if slot is None or slot.lease is None:
+            raise _lost()
+        runtime.lease_control.monitor.check_agent(slot.agent, slot.epoch, slot.session)
+        _, left = self._check(runtime, task)
+        return slot.agent.segment_status(
+            task.segment, task.payload_hash, timeout=min(left, 5), cancel=task.cancel
+        )
+
+    def _exchange_done(self, runtime, task, run):
+        try:
+            reply = task.future.result()
+        except DeskWeaveError as error:
+            # A pause that won before delivery may be followed by an explicit
+            # resume. A query always remains a query, never a new submission.
+            if run.control_version != task.version and error.code == "RESOURCE_DENIED":
+                if task.checking:
+                    return
+                effect = runtime.effect_store.lookup(task.segment, None)
+                if effect is None or effect.state == "not_sent":
+                    return
+            # A failed status check, including loss of authorization before
+            # the query, cannot be handled as a rejected write by on.error.
+            task.outcome = _uncertain() if task.checking else error
+            return
+        if reply["state"] in {"running", "accepted", "paused"}:
+            task.checking = True
+            task.due = time.monotonic() + 0.05
+            if (
+                reply["state"] == "paused"
+                and run.state == "running"
+                and run.control_version == task.version
+            ):
+                runtime.signal(run.id, "pause")
+        elif reply["state"] == "sent" and reply["cleanup"] in {"notRequired", "succeeded"}:
+            task.outcome = {key: reply[key] for key in ("segmentId", "state", "cleanup")}
+        elif reply["state"] == "rejected":
+            task.outcome = DeskWeaveError("RESOURCE_DENIED", "桌面 Agent 拒绝了输入段。")
+        else:
+            task.outcome = _uncertain()
+
+    def _launch(self, runtime, task):
+        future = task.future = Future()
+        self._active = task
+
+        def work():
+            try:
+                reply = self._exchange(runtime, task)
+            except Exception as error:
+                # Native text and diagnostics do not belong to the run outcome.
+                code = error.code if isinstance(error, DeskWeaveError) else "EFFECT_UNCERTAIN"
+                future.set_exception(DeskWeaveError(code, "桌面文本输入未完成。"))
+            else:
+                future.set_result(reply)
+            finally:
+                runtime.wake()
+
+        def dispatch():
+            if runtime._thread is None:
+                work()
+            else:
+                try:
+                    self._worker.submit(work)
+                except RuntimeError:
+                    future.set_exception(_lost())
+                    runtime.wake()
+
+        return dispatch
+
+    def advance(self, runtime):
+        """Sample completions under the step lock. Run IPC after releasing it."""
+        if self._active is not None:
+            task = self._active
+            if not task.future.done() or task.run_id in runtime._operating:
+                return
+            run = runtime._active.get(task.run_id)
+            if run is not None and self._pending.get(task.key) is task:
+                self._exchange_done(runtime, task, run)
+            task.future = None
+            self._active = None
+
+        if not self._pending:
+            return
+        task = next(iter(self._pending.values()))
+        run = runtime._active.get(task.run_id)
+        if (
+            run is None
+            or run.state != "running"
+            or run.id in runtime._faults
+            or run.id in runtime._operating
+            or runtime.held_for_lease(run.id)
+            or runtime.emergency_for(run.id) is not None
+            or task.due > time.monotonic()
+        ):
+            return
+        if task.outcome is not None:
+            if isinstance(task.outcome, DeskWeaveError) and task.outcome.code in {
+                "EFFECT_UNCERTAIN",
+                "SESSION_UNAVAILABLE",
+                "TRANSPORT_CLOSED",
+            }:
+                runtime._system_stop(
+                    run,
+                    runtime.clock(),
+                    "failed",
+                    fault(task.outcome.code, "无法核实原桌面输入，运行已停止。"),
+                )
+                return True
+            runtime._enqueue(*task.key)
+            return
+        task.version = run.control_version
+        return self._launch(runtime, task)
+
+    def close(self):
+        self._closed.set()
+        active = self._active
+        if active is not None:
+            active.cancel.set()
+        self._worker.shutdown(wait=True)

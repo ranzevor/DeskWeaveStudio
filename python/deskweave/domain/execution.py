@@ -199,6 +199,7 @@ class Frame:
     background: bool = False
     parallel: int = 0
     steps: int = 0
+    input_events: int = 0
     deadline: float = 0
     error: dict | None = None
     signal: str | None = None

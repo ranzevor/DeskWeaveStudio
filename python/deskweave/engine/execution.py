@@ -605,6 +605,11 @@ class Kernel:
                 )
                 return change
             kind = frame.phase.get("kind")
+            if kind == "input":
+                # Completing an already charged input does not execute the
+                # node (or its expressions) a second time.
+                self.ports.execute(self, change, frame, node, now)
+                return change
             if kind == "wait":
                 if now >= frame.phase["until"]:
                     self._complete(

@@ -161,7 +161,7 @@ class RunStore:
                             self.workspace._put_object(value.labels()),
                         )
                     )
-            with self.workspace.transaction() as connection:
+            with self.workspace.transaction(check_wait=lambda: authorize(snapshot)) as connection:
                 authorize(snapshot)
                 self._verify_versions(connection, snapshot)
                 connection.execute(

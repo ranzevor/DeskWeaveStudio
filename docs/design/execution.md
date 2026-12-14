@@ -93,6 +93,8 @@ Engine 失联时 Agent 撤销其租约并释放；UI 失联时交互运行默认
 
 ## 输入细节与接管选择
 
+`keyboard.text` 将已求值的文本作为一个输入段。每个 Unicode 标量计一个输入事件，`intervalMs` 指相邻事件之间的间隔。整段使用同一窗口绑定。暂停时保留下一事件的位置和剩余间隔，继续时只发送剩余部分。空串也有段回执。节点可用 `store` 保存含 `segmentId`、`state` 和 `cleanup` 的回执，其中 `sent` 只确认发送。执行细节见[窗口文本输入](../development/execution-core.md#窗口文本输入)。
+
 pointer.click 的 pressDurationMs 控制每次按下到释放的主动等待，默认 50ms，范围 0～10,000ms；intervalMs 表示本次释放到下一次按下的间隔。定位、按下、等待与释放处于同一输入段，取消与异常始终进入释放。
 
 keyboard.chord 支持 1～8 个互不重复的已登记按键，按数组顺序按下、等待 pressDurationMs，再逆序释放。单键也使用同一规则。多个调用不能在其中插入输入；部分按下失败时只释放实际登记的按键。
@@ -143,6 +145,6 @@ planHash 对 runId、controlVersion、pauseId、agentEpoch、generation、checkp
 
 暂停位置和恢复位置保留原来的全局物理或 displayId 屏内表达；恢复时使用当前已核对的逐屏变换。不同后端、相对量单位或权限状态不能通过继续计划自动替换。跨平台资源可以打开和编辑，原生执行仍使用当前目标、实际能力和明确的显示映射。
 
-## 纯逻辑执行
+## 执行内核
 
-固定计划、显式调用帧、协作调度、敏感标签与格式 5 增量存储见[纯逻辑执行内核](../development/execution-core.md)。
+固定计划、调用帧、协作调度、敏感标签和增量存储见[执行内核](../development/execution-core.md)。

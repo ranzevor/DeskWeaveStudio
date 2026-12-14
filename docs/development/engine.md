@@ -300,11 +300,12 @@ restored = restore_workspace(
 | workspace.open | [启动器连接](workspace-coordination.md#本地目录授权与工作空间打开)兑换一次性目录授权，返回工作空间身份、描述文件格式与业务权限 |
 | workspace.catalog | 流程、资产与运行目录的名称、状态筛选，以及排序和分页 |
 | query.read / query.close | 诊断、运行准备需求、运行帧与副作用集合筛选、稳定序号、总数、快照和释放 |
-| request.status | 按当前权限查询本客户端的工作空间打开、保存或运行请求 |
+| request.status | 按当前权限查询本客户端的工作空间打开、保存、目标选择或运行请求 |
 | content.begin / content.write / content.seal | 预留容量、顺序分块上传、校验编码与摘要、按用途封存 JSON |
 | content.discard | 按 uploadId 或 resourceId 释放当前会话的临时内容；参数互斥、重复释放幂等 |
 | asset.read | 固定资产版本的范围读取，返回带摘要和期限的私有资源 |
 | resource.read | 按偏移读取最多 192KiB；返回整段资源摘要与实际块长度 |
+| target.select | Engine 代表可信本地会话向 Agent 兑换[窗口选择能力](../interfaces/local-protocol.md#本地目标选择)，返回受控令牌和期限 |
 | run.prepare | 校验流程与依赖解析并生成限时运行计划，返回需求与诊断查询集合 |
 | run.start | 核验计划时效、版本漂移与未完成运行配额后排队或启动运行并记录请求回执 |
 | run.pause / run.resume / run.stop | 使用控制版本和请求回执暂停、继续或停止运行，有桌面租约时核对原 Agent |
@@ -317,13 +318,23 @@ restored = restore_workspace(
 
 `workflow.save` 固定图像、轨迹和子流程的正式版本，核对依赖内容与完整授权范围；存储接口、复制规则和容量见[资产版本与流程依赖](assets.md)。`trajectoryEdit` 封存完整轨迹 JSON，由资产编辑应用服务进行时长与正式版本提交。方法与参数见[本机协议](../interfaces/local-protocol.md)。
 
+## 窗口文本流程
+
+当前实现通过带 `test-authority` 的测试 Agent 和 `--test-emergency-desktop` 合成桌面运行窗口文本流程。[端到端测试](../../tests/engine/test_run_text_agent.py)使用预登记的合成窗口。生产桌面的原生窗口选择器和文本输入后端尚未接入这条路径。
+
+1. 受信宿主连接 Agent，以已认证的本地会话调用 `target.select`。用返回的 `targetToken` 填入 `targets` 中与流程定义同名的窗口槽，例如 `editor`。
+2. 调用 `run.prepare` 查看前置要求和诊断，确认 `valid=true` 后，向 `run.start` 传入原参数和 `planId`。也可省略准备，直接从流程入口启动。两种方式都检查流程范围、`workflow.read`、`run.execute`、`desktop.input` 及依赖所需权限。
+3. 按接收结果中的 `runId` 查询 `run.snapshot`。使用 `effectsQuery.collectionId` 调用 `query.read`，查询种类为 `runEffects`。段状态 `sent` 表示 Agent 已完成发送，目标应用的结果需另行核实。
+
+具备 `desktop.input` 的本地会话持有有效窗口绑定且 Agent 连接可用时，`system.capabilities.actions` 才列出 `keyboard.text`。实际启动还要通过[桌面急停检查](execution-core.md#桌面急停)。单次 `input.submit`、其他桌面动作和指定节点启动尚未接入运行服务。
+
 ## 服务调用
 
 `Workspace(path, create=True)` 只在空目录创建工作空间；已有工作空间使用 `Workspace(path)`。实例持有操作系统文件锁，关闭且在途备份退出后释放；同一目录的别名解析到相同位置。数据库事务与内容发布分开，文件写入失败或提交前超时不会更新流程头版本。
 
 `Engine.open_session` 由受信启动器或适配器调用，传入已认证的稳定客户端身份、权限、流程范围和已协商的 `capabilities`。使用内容传输时传入 `capabilities={"contentRefsV1"}`；能力选择独立于用途权限。`ConnectionAuthority` 与 `ClientConnection` 实现[连接认证](../interfaces/connection.md)，验证票据和双向应答后调用此入口，并传入 `authorization_version`；原生适配器提供已核验对端身份。网络消息不能创建会话或覆盖这些字段。`dispatch` 使用会话身份和公共消息信封；连接的 `authorize` 回调覆盖解析、处理、提交检查和响应编码。返回值符合公共响应契约。
 
-`local=True` 仅用于已经完成本地窗口身份核验的调用方。表达式预览、继续计划准备与取消保持本地准入限制；其他入口对相同业务参数调用相同方法处理器。`revoke_client` 关闭该客户端全部会话、查询与临时内容，`close` 释放 Engine 与工作空间。单个临时文件关闭失败时仍清理其余资源及会话，随后向调用方报告存储异常。
+`local=True` 仅用于已经完成本地窗口身份核验的调用方。表达式预览、目标选择、继续计划准备与取消保持本地准入限制；其他入口对相同业务参数调用相同方法处理器。`revoke_client` 关闭该客户端全部会话、查询与临时内容并撤销目标绑定，`close` 释放 Engine 与工作空间。单个临时文件关闭失败时仍清理其余资源及会话，随后向调用方报告存储异常。
 
 内容上传与读取结果分别使用每工作空间 16 项、64MiB 的容量池，单项原始字节和规范编码各不超过 32MiB；流程保存按完整模型计数，命令字段单独计入 1MiB 控制帧。暂存与封存各有最多 60 秒的期限。同一会话重复读取相同流程内容复用原资源和期限，读取完成或取消后调用 `content.discard({resourceId})`。会话关闭与撤权释放全部临时内容；过期内容不可访问，在后续资源准入或访问时回收。完整的权限、重传、期限和摘要规则见[内容传输](../interfaces/content-transfer.md)。
 
@@ -345,12 +356,12 @@ restored = restore_workspace(
 
 工作空间数据库使用格式 9。打开格式 1～8 时，Engine 在独占工作空间的同一事务中补齐目录索引、版本引用、回执归属、执行状态、运行视图、输入租约、输入段、效果历史、暂停记录和继续计划。已有版本、内容与保存回执保持不变。升级失败会回滚，排除故障后可以重新打开。升级成功后，最高支持格式 8 的 Engine 会以 `SCHEMA_UNSUPPORTED` 拒绝打开该库。
 
-Engine 启动时把未完成的运行标为 `interrupted`，取消未完成帧，保留已提交的结果和原请求回执。临时计划、查询、变量快照与事件订阅失效。旧租约的释放结果尚未确认时，新输入受到限制，纯逻辑流程仍可启动。重连条件见[运行服务的桌面急停处理](execution-core.md#桌面急停)。
+Engine 启动时把未完成的运行标为 `interrupted`，取消未完成帧，保留已提交的结果和原请求回执。目标绑定、临时计划、查询、变量快照与事件订阅失效。旧租约的释放结果尚未确认时，新输入受到限制，纯逻辑流程仍可启动。重连条件见[运行服务的桌面急停处理](execution-core.md#桌面急停)。
 
 表达式计算错误统一为 `INVALID_ARGUMENT`，具体原因与相对 Value AST 的路径段分别位于 `details.reason`、`details.expressionPath`；容量错误为 `LIMIT_EXCEEDED`，时间耗尽为 `DEADLINE_EXCEEDED`。位置字段保留含斜线、波浪线和 Unicode 的对象键；客户端不按错误消息文本识别类型。
 
-表达式相等按 JSON 类型和值比较，对象键顺序不影响结果；数值 `1` 与 `1.0` 相等，布尔值与数值分别比较。文本长度使用 UTF-16 代码单元，数组长度使用成员数量。路径读取与 `$literal` 返回的数据不会再次作为表达式执行。
+表达式相等按 JSON 类型和值比较，对象键顺序不影响结果；数值 `1` 与 `1.0` 相等，布尔值与数值分别比较。表达式按 UTF-16 代码单元计算文本长度，按成员数计算数组长度。`keyboard.text` 的输入事件预算单独按 Unicode 标量计算。路径读取与 `$literal` 返回的数据不会再次作为表达式执行。
 
 运行计划准备、原子接收和内部持久化接口见[运行计划与持久化基础](run-plans.md)。
 
-内部纯逻辑动作、协作调度、变量版本和错误恢复见[执行内核](execution-core.md)。
+纯逻辑动作、[窗口文本输入](execution-core.md#窗口文本输入)、协作调度、变量版本和错误恢复见[执行内核](execution-core.md)。

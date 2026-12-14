@@ -71,7 +71,7 @@ Engine 消息结构见 [message.schema.json](../../contracts/message.schema.json
 | run.snapshot | runId | 状态、继续条件、调用树、游标和事件序号 |
 | debug.step | runId、frameId、控制版本 | 一步完成或具体失败 |
 | record.start/pause/resume/finish | 目标、配置、录制身份 | 录制状态或轨迹资产 |
-| target.select | selectionGrant 原生目标选择能力 | 受控目标令牌和有效期 |
+| target.select | 可信本地会话提供 `selectionGrant` | [目标令牌、类型、显示名称和有效期](#本地目标选择) |
 | capture.create | 目标令牌、区域 | 帧资源 |
 | vision.match/observe | 资产/连接、帧/目标、参数 | 可取消作业 |
 | asset.read/import/references/delete | 对象身份、范围或导入能力 | 资源或作业 |
@@ -95,6 +95,12 @@ input.submit 的 operation 是无出口、无 store 的单个输入节点，targ
 
 Agent 方法由 [Agent 契约](../../contracts/agent.schema.json)完整定义，覆盖平台能力、显示拓扑、租约、输入段、目标、截图、录制状态、资源与急停。公开客户端不直接调用 segment.submit；紧急停止入口只能撤销，不能扩大输入能力。Agent 参数与资源交接见[原生协议](desktop-agent.md)。
 
+## 本地目标选择
+
+在已打开的工作空间中，可信本地会话用一次性 `selectionGrant` 调用 `target.select`。Engine 在请求的剩余期限内调用 Agent 的 `target.bind`。Agent 连接不可用时返回 `SESSION_UNAVAILABLE`。兑换成功后，Engine 返回 `targetToken`、`displayName`、`kind` 和 UTC 时间 `expiresAt`。当前 Engine 接受 `kind=window`，见[窗口文本流程](../development/engine.md#窗口文本流程)。选择时无需 `desktop.input`，执行文本输入时单独核对该权限。非本地会话调用选择方法返回 `ACCESS_DENIED`。窗口标题和原生句柄不能替代选择能力。
+
+Engine 将目标绑定到工作空间、稳定客户端身份、授权代次和本地权限范围，并记录 Agent 实例与认证连接。同一客户端重新建立本地业务连接后可继续使用尚有效的绑定。调用方在 `run.prepare` 和 `run.start` 的 `targets` 中按槽名提供令牌。令牌未知、归属或类型不符返回 `RESOURCE_DENIED`。已登记的绑定失效返回 `TARGET_LOST`，应重新选择。准备计划和租约续期都不会延长[目标授权的有效期](../architecture/lifecycle.md#本地能力的签发与消费)。
+
 ## 幂等与外部效果
 
 去重键为工作空间、经认证的稳定客户端身份和请求 ID。消息 session 只绑定本次连接。客户端重连可查询原请求；同键异参返回 REQUEST_CONFLICT。
@@ -102,6 +108,10 @@ Agent 方法由 [Agent 契约](../../contracts/agent.schema.json)完整定义，
 请求摘要覆盖 method 与经过确定性契约默认值及归一化处理的 params，采用 RFC 8785 JSON Canonicalization Scheme 的 UTF-8 结果计算 SHA-256；相同请求 ID 改变方法或规范参数均为 REQUEST_CONFLICT。环境配置在首次准入时固定，查询原请求不按当前配置重算；跨语言共用编码与摘要样例。修改命令保存请求摘要与接收结果，保留至少 24 小时；活动运行的记录保留到运行和未决效果结束。容量不足时拒绝新修改，不提前删除未决去重记录。
 
 读取可有限重试。写入响应丢失时使用 request.status。workflow.save 查询返回 notReceived 时，客户端可沿用原请求 ID 与完全相同的参数恢复一次提交，按同键幂等结果处理；恢复失败保留具体原因，响应继续丢失时保持原身份。notReceived 本身不证明原提交已取消，不得创建新 ID 自动重做输入。Agent 收据记录原生输入提交状态，目标应用的结果由配置的后置检查确定。
+
+`target.select` 在兑换前独立提交请求登记。嵌入式宿主须在工作空间事务和请求预算外调用，避免外层回滚后仍保留已兑换的绑定。原授权的本地客户端可用 `request.status` 查询。结果未核实时（包括目标绑定回包丢失、截断或未通过校验），`state=uncertain`，`result=null`，同键重试返回 `EFFECT_UNCERTAIN`。Agent 明确拒绝，或 Engine 已确定无法发放目标并登记结果后，查询可读到 `accepted=false`、`code` 和 `retry`。同键重读原拒绝。写入选择结果遇到数据库占用时，Engine 沿用原请求期限，等待期间复核原 Agent、连接和窗口有效期。结果已经提交而应答超时时，可通过原请求查询。兑换成功后仅在原绑定有效时返回原结果。同键重读和 `request.status` 都在交付窗口令牌前再次核对原连接和有效期。绑定失效或 Engine 重启后查询已成功的选择返回 `TARGET_LOST`。重试不会再次兑换。
+
+已接收的 `run.start` 在原授权与流程权限仍有效时，同键同参重试返回原 `runId` 和接收状态，即使原目标或 `planId` 已失效。新请求重新检查目标与计划。原接收回执不表示输入已送达，当前运行及其效果通过 `run.snapshot` 和 `runEffects` 查询。断线后的核对只查询原输入段，见[输入段与回执](../development/execution-core.md#输入段与回执)。
 
 向原租约派发 `run.pause` 或 `run.resume` 之前，Engine 先占用该客户端的请求 ID。登记后尚未核准结果时，`request.status` 返回 `uncertain`，`result` 为 `null`。同键重试只能读取结果，不能再次派发。原生明确拒绝时，已完成回执包含 `accepted=false`、错误码 `code` 和重试条件 `retry`。即使调用方在核实拒绝后超时，同键重试仍返回原拒绝。成功时返回已经提交的运行状态和控制版本。在途继续被再次暂停时，两个成功回执可同时指向同一新版本的 `paused`。两条原生命令均已发出后，任一调用方仍可能等候超时。另一份回包能单独核实同一尝试的新暂停点且没有矛盾信息时，超时的调用方可通过 `request.status` 读取最终结果。详见[原租约暂停与继续](../development/execution-core.md#原租约暂停与继续)。
 
@@ -133,7 +143,7 @@ NAME_CONFLICT 指明当前名称占用；CURSOR_EXPIRED 要求以原筛选重新
 
 模板方法为 template.extract/candidates/names/commit/export/discard；观察方法为 observation.start/stop/session/query/read/export，参数与结果引用视觉对象 Schema。connection.read 返回无凭据的配置版本，可带 version 读取已保存历史。connection.configure 使用 expectedVersion 和 options；revokePreviousCredential 默认 false，keep 模式只允许 false。replace/none 显式撤销旧凭据时停止引用它的会话，历史记录继续关联原版本。
 
-run.prepare 返回指定节点的前置检查计划；run.start 的 startNode、initialVariables、runVariables、planId 和 interruptPolicy 按[流程设计](../design/workflow.md)共同校验。旧运行身份不能作为初始调用上下文。
+指定节点启动的设计中，`run.prepare` 返回该节点的前置检查计划。`run.start` 的 `startNode`、`initialVariables`、`runVariables`、`planId` 和 `interruptPolicy` 按[流程设计](../design/workflow.md#指定节点启动)共同校验。旧运行身份不能作为初始调用上下文。[当前运行服务](../development/run-plans.md#内部接口)从流程入口启动。
 
 observation.start 的 detached 默认 false，是否脱离客户端与记录状态分开；会话快照保留该选择。记录的 checkedAt 标识本次周期，capturedAt 可空；busy 跳过没有采集帧，unchanged 跳过记录实际差异值，不复用模型文本。
 
