@@ -61,7 +61,7 @@ class Layout:
         ):
             directory.check()
 
-    def verify(self, count, *, writing=False, checkpoint=None, pending=None):
+    def verify(self, count, *, writing=False, checkpoint=None, pending=None, recheck=False):
         self.check()
         if writing and pending is None:
             for directory in (
@@ -74,7 +74,7 @@ class Layout:
             ):
                 directory.sync()
                 checkpoint()
-        if writing:
+        if writing or recheck:
             self._recheck(self.data, _DATABASE)
         names = {"data", "objects"}
         if pending is not None:
@@ -94,7 +94,7 @@ class Layout:
         for name in self.content.entries():
             if checkpoint is not None:
                 checkpoint()
-            if writing:
+            if writing or recheck:
                 self._recheck(self.content, name)
             actual += 1
         if actual != count:
@@ -116,13 +116,19 @@ class Layout:
 
 
 @contextmanager
-def layout(path: Path, *, source=None, restore=False):
+def layout(path: Path, *, source=None, restore=False, selected_parent=None):
     path = Path(path).absolute()
     if not path.name or path.name == "..":
         raise DeskWeaveError("INVALID_ARGUMENT", "需要独立的工作空间或备份目录。")
     mode = "existing" if source is None else "exclusive"
     with ExitStack() as stack:
-        parent = stack.enter_context(Directory(path.parent))
+        if selected_parent is None:
+            parent = stack.enter_context(Directory(path.parent))
+        else:
+            parent = selected_parent
+            parent.check()
+            if parent.path != path.parent:
+                raise DeskWeaveError("RESOURCE_DENIED", "备份位置与原授权不符。")
         if source is not None:
             # A short Windows name or an extended path can denote the very same
             # directory despite having no common lexical prefix with the source.
@@ -254,7 +260,7 @@ def transfer_objects(db, source, target, checkpoint):
             source.content,
             identity,
             checkpoint,
-            destination=target.content,
+            destination=None if source is target else target.content,
             expected=identity,
             length=length,
             maximum=_DOCUMENT_LIMIT if document else MAX_BLOB,

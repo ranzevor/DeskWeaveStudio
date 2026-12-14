@@ -430,6 +430,14 @@ class SharedRuntime(Runtime):
             ) from error
 
     def dispatch_control(self, state, method, params, budget):
+        if state.pending is None and method in {"host.backup.grant", "host.backup.verify"}:
+            from .backup import dispatch_backup
+
+            try:
+                return dispatch_backup(self, state, method, params, budget)
+            except DeskWeaveError:
+                budget.deadline = time.monotonic() + 30
+                raise
         if state.pending is None and method == "host.workspace.receipt":
             try:
                 return self.workspace_receipt(state, params, budget)
