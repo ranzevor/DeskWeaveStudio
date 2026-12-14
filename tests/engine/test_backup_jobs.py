@@ -424,6 +424,70 @@ class BackupJobTests(BackupCase):
     def test_shutdown_closes_other_directories_before_retrying_the_first(self):
         self.cleanup_unused(self.engine.close)
 
+    def test_reentrant_close_before_scheduling_cannot_close_the_admission_transaction(self):
+        self.check_reentrant_close(scheduled=False)
+
+    def test_reentrant_close_during_backup_admission_never_waits_for_its_worker(self):
+        self.check_reentrant_close(scheduled=True)
+
+    def check_reentrant_close(self, *, scheduled):
+        attempted = threading.Event()
+        registered = False
+
+        def close_during_commit():
+            if (
+                registered
+                and self.engine.backups.busy.is_set() == scheduled
+                and not attempted.is_set()
+            ):
+                attempted.set()
+                self.engine.close()
+
+        params = self.selection(revalidate=close_during_commit)
+        registered = True
+        # Fail promptly if the admission thread ever attempts to wait for
+        # the worker that is waiting for admission to finish.
+        with patch.object(
+            self.engine.backups._pool, "shutdown", side_effect=AssertionError("worker not ready")
+        ) as shutdown:
+            self.expect_code("RESOURCE_DENIED", "workspace.backup", params, request_id="create")
+            shutdown.assert_not_called()
+        self.assertTrue(attempted.is_set())
+        self.assertFalse(self.workspace.closed)
+        self.assertFalse(self.engine.has_work)
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.status()["state"], "notReceived")
+        op = self.start(params)["operationId"]
+        self.idle()
+        self.assertEqual(self.get(op)["state"], "succeeded")
+
+    def test_worker_callback_cannot_close_its_own_engine(self):
+        caller = threading.current_thread()
+        attempted = threading.Event()
+        outcome = []
+
+        def revalidate():
+            if threading.current_thread() is caller or attempted.is_set():
+                return
+            try:
+                self.engine.close()
+            except Exception as error:
+                outcome.append(error)
+            finally:
+                attempted.set()
+
+        self.editor = self.connect(revalidate=revalidate)
+        op = self.start()["operationId"]
+        self.assertTrue(attempted.wait(10))
+        self.assertEqual(len(outcome), 1)
+        self.assertIsInstance(outcome[0], DeskWeaveError)
+        self.assertEqual(outcome[0].code, "RESOURCE_DENIED")
+        self.assertFalse(self.workspace.closed)
+        self.idle()
+        self.assertEqual(self.get(op)["state"], "succeeded")
+        self.engine.close()
+        self.assertTrue(self.workspace.closed)
+
     def test_host_cannot_register_output_after_its_callback_closes_session(self):
         with self.assertRaises(DeskWeaveError) as failure:
             self.selection(revalidate=lambda: self.engine.close_session(self.editor.id))

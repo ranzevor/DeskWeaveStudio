@@ -263,7 +263,7 @@ DESKWEAVE_MACOS_HOTKEY_TEST=manual DESKWEAVE_AGENT_TEST_REQUIRED=1 \
 
 对已打开的工作空间，本地宿主先选择一个不存在的目标目录。父目录必须存在，目标不能位于源工作空间内。嵌入宿主在具有 `workspace.manage` 权限的本地会话上调用 `engine.grant_backup_output(session, destination, lifetime=300)`，`destination` 为绝对路径。独立进程使用[备份目录授权与结果核定](workspace-coordination.md#备份目录授权与结果核定)。目录授权只在原会话可用，期限以秒计，作业复制期间仍须有效。登记前会再次确认原会话没有结束。关闭会话会逐个释放未使用的位置，某个目录关闭失败不会阻止其他目录收尾。关闭失败的目录不再接受兑换，宿主可再次关闭会话或 Engine 来重试释放。
 
-作业准入、取消和结果核定都需要独立提交。嵌入宿主应在工作空间事务外调用这些接口。
+作业准入、取消和结果核定都需要独立提交。嵌入宿主应在工作空间事务外调用这些接口。备份准入事务和备份工作线程中的授权回调不能同步关闭自身依赖的 Engine。此时 `Engine.close()` 返回 `RESOURCE_DENIED`，宿主可在回调结束后从外部关闭。
 
 嵌入宿主通过 `engine.revoke_client(client_id)` 通知 Engine 撤权。`Engine.open_session` 的 `revalidate` 回调在复制期间、等待发布锁时和进入最终提交前检查授权。持锁核对文件期间不会回调宿主，此时仅改变回调的内部条件无法通知 Engine。发布清单前仍检查目录授权期限、显式撤权和关闭信号。
 

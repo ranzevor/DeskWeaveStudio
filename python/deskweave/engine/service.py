@@ -441,6 +441,7 @@ class Engine:
         return bind_kde_emergency_window(self, session, timeout=timeout, cancel=cancel)
 
     def close(self) -> None:
+        self.backups.check_shutdown()
         with self._mutex:
             self._draining = True
             self._desktop_stopping.set()

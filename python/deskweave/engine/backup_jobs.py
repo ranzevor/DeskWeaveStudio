@@ -28,6 +28,7 @@ class BackupJobs:
         self._discarded = set()
         self._guard = threading.Lock()
         self._jobs = {}
+        self._caller = threading.local()
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="deskweave-backup")
 
     def recover(self):
@@ -165,6 +166,27 @@ class BackupJobs:
             if not self._jobs:
                 self.busy.clear()
 
+    @contextmanager
+    def _active_call(self):
+        previous = getattr(self._caller, "active", False)
+        self._caller.active = True
+        try:
+            yield
+        finally:
+            self._caller.active = previous
+
+    def check_shutdown(self):
+        # No worker may wait for itself. The admission transaction also
+        # needs its caller until the worker is released, even before submit.
+        if getattr(self._caller, "active", False):
+            raise DeskWeaveError("RESOURCE_DENIED", "请在备份回调返回后关闭执行服务。")
+        if self.busy.is_set() and not self.workspace.closed:
+            self.workspace.require_independent()
+
+    def _run(self, job):
+        with self._active_call():
+            job.run()
+
     def _schedule(self, job):
         with self._guard:
             if len(self._jobs) >= 16:
@@ -172,7 +194,7 @@ class BackupJobs:
             self._jobs[job.identity] = job
             self.busy.set()
         try:
-            self._pool.submit(job.run)
+            self._pool.submit(self._run, job)
         except RuntimeError as error:
             raise DeskWeaveError("STORAGE_UNAVAILABLE", "无法启动备份作业。") from error
 
@@ -196,7 +218,7 @@ class BackupJobs:
                     raise denied()
 
         try:
-            with self.store.write(authorize=check) as tx:
+            with self._active_call(), self.store.write(authorize=check) as tx:
                 replay = self.store.replay(tx.db, session, request_id, records.BACKUP, payload)
                 if replay is not None:
                     return replay
