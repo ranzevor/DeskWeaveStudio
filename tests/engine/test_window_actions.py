@@ -1,7 +1,11 @@
 """Evaluate window actions with the Engine's normal scheduler and a synthetic Agent."""
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 from deskweave.domain.execution_control import compute_segment_payload_hash
 from tests.engine import test_run_text as text
+from tests.engine.test_backup_jobs import BackupCase
 from tests.engine.test_runs import definition
 from tests.engine.test_runtime import flow, node, operation, path
 from tests.engine.test_service import EngineCase
@@ -111,6 +115,30 @@ class WindowActionTests(EngineCase):
             self.result(run)["output"]["value"]["receipt"],
             {"segmentId": segments[-1]["segmentId"], "state": "sent", "cleanup": "notRequired"},
         )
+
+    def test_shutdown_stops_queued_inputs_before_waiting_for_a_backup(self):
+        owner = self.engine.open_session("backup", {"workspace.manage"}, local=True)
+        output = self.directory.parent / "copy"
+        grant = self.engine.grant_backup_output(owner, output)
+        params = drawing(self, self.token)
+        agent_closed = threading.Event()
+        self.agent.close.side_effect = agent_closed.set
+
+        with ThreadPoolExecutor(max_workers=1) as host:
+            with BackupCase.blocked_copy(self) as copying:
+                self.success("workspace.backup", {"outputGrant": grant}, session=owner)
+                self.assertTrue(copying.wait(5))
+                # Hold the scheduler between accepting the run and its first step.
+                with self.engine.runs.runtime._step_lock:
+                    self.success("run.start", params)
+                    closing = host.submit(self.engine.close)
+                    self.assertTrue(self.engine.backups.closing.wait(5))
+                self.assertTrue(agent_closed.wait(5))
+                self.assertFalse(closing.done())
+                self.agent.acquire.assert_not_called()
+            closing.result(timeout=10)
+        self.agent.send.assert_not_called()
+        self.assertFalse((output / "manifest.json").exists())
 
     def test_one_event_short_refuses_the_entire_drag_before_dispatch(self):
         params = drawing(self, self.token)

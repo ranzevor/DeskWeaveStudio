@@ -13,13 +13,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from deskweave.adapters.effect_schema import check_input_schema, initialize_input_schema
+from deskweave.adapters.effect_schema import check_versioned_schema, initialize_versioned_schema
 from deskweave.adapters.receipts import find_receipt, replay_receipt, write_receipt
 from deskweave.adapters.workspace_files import only_engine_locks, publish_new
 from deskweave.errors import DeskWeaveError
 from deskweave.json import digest, dumps, loads
 
-_STORAGE_VERSION = 9
+_STORAGE_VERSION = 10
 
 
 def utc_time(timestamp: float | None = None) -> str:
@@ -207,7 +207,7 @@ class Workspace:
     @staticmethod
     def _initialize_storage(transaction) -> None:
         with transaction as connection:
-            check_input_schema(connection)
+            check_versioned_schema(connection)
             register_workspace_sql(connection)
             statements = [
                 "CREATE TABLE IF NOT EXISTS workflow (id TEXT PRIMARY KEY, name"
@@ -321,7 +321,7 @@ class Workspace:
             from deskweave.adapters.run_leases import initialize_run_leases
 
             initialize_run_leases(connection)
-            initialize_input_schema(connection)
+            initialize_versioned_schema(connection)
             connection.execute(f"PRAGMA user_version={_STORAGE_VERSION}")
 
     @staticmethod
@@ -490,14 +490,14 @@ class Workspace:
                 self._set_lock_wait(connection)
                 connection.set_progress_handler(outer_progress, 1000 if outer_progress else 0)
 
-    def _begin_or_commit(self, connection, limits, check_wait, *, commit):
+    def _begin_or_commit(self, connection, limits, check_wait, *, commit, before_commit=None):
         def execute():
             if commit:
                 connection.commit()
             else:
                 connection.execute("BEGIN IMMEDIATE")
 
-        if not limits:
+        if not limits and before_commit is None:
             execute()
             return
         # SQLite can oversleep a busy timeout. Bound lock retries by the
@@ -510,6 +510,10 @@ class Workspace:
             while True:
                 if remaining <= 0:
                     raise DeskWeaveError("DEADLINE_EXCEEDED", "请求处理超时。", retry="afterQuery")
+                # This check must follow the last authorization callback,
+                # including the one after each rejected COMMIT.
+                if before_commit is not None:
+                    before_commit()
                 try:
                     execute()
                     return
@@ -574,6 +578,7 @@ class Workspace:
         authorize=None,
         acquire=None,
         check_wait=None,
+        before_commit: Callable[[], None] | None = None,
         confirm_commit: Callable[[sqlite3.Connection], bool] | None = None,
     ):
         with self._mutex if acquire is None else self._bounded_lock(acquire):
@@ -612,7 +617,9 @@ class Workspace:
                     connection.execute(f"RELEASE SAVEPOINT {savepoint}")
                 else:
                     try:
-                        self._begin_or_commit(connection, limits, check, commit=True)
+                        self._begin_or_commit(
+                            connection, limits, check, commit=True, before_commit=before_commit
+                        )
                     except sqlite3.Error:
                         # A failed acknowledgement can follow either COMMIT or rollback.
                         # Read back under the same writer lock, never repeat the transaction.
@@ -798,14 +805,15 @@ class Workspace:
         }
 
     @contextmanager
-    def _backup_gate(self, checkpoint, *, register=False):
+    def _backup_gate(self, checkpoint, *, register=False, publication=None):
         # Never wait for publication while holding the writer mutex. Cancellation
         # callbacks can themselves need the workspace and run outside both locks.
+        second = self._mutex if register else publication
         end = time.monotonic() + 2
         while True:
             checkpoint()
             if self._backup_lock.acquire(blocking=False):
-                if not register or self._mutex.acquire(blocking=False):
+                if second is None or second.acquire(blocking=False):
                     break
                 self._backup_lock.release()
             remaining = end - time.monotonic()
@@ -817,8 +825,8 @@ class Workspace:
                 raise DeskWeaveError("WORKSPACE_CLOSED", "工作空间已关闭。")
             yield
         finally:
-            if register:
-                self._mutex.release()
+            if second is not None:
+                second.release()
             self._backup_lock.release()
 
     @contextmanager

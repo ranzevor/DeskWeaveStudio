@@ -43,6 +43,11 @@ def _save(workspace, request, value, dependencies=None, base=None):
     )["revision"]
 
 
+def drop_operation_tables(db):
+    db.execute("DROP TABLE object_event")
+    db.execute("DROP TABLE operation")
+
+
 def drop_pause_tables(db):
     db.execute("DROP TABLE resume_plan")
     db.execute("DROP TABLE pause_record")
@@ -78,7 +83,7 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(raw).hexdigest(), result["manifestSha256"])
         manifest = loads(raw)
         self.assertEqual(manifest["backupId"], result["backupId"])
-        self.assertEqual(manifest["storageVersion"], 9)
+        self.assertEqual(manifest["storageVersion"], 10)
         self.assertEqual(
             result["totalBytes"],
             sum(
@@ -98,7 +103,7 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.assertIs(restored["opened"], False)
         for root in (self.backup, self.restored):
             with self.read_snapshot(root) as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
         self.assertFalse((self.restored / ".engine.lock").exists())
         self.assertFalse((self.backup / "workspace.json").exists())
         self.assertEqual(
@@ -682,6 +687,7 @@ class WorkspaceBackupTests(unittest.TestCase):
             self.assertEqual(
                 db.execute("SELECT min(version) FROM execution_value").fetchone()[0], 1
             )
+            drop_operation_tables(db)
             drop_pause_tables(db)
             for table in (
                 "run_effect_version",
@@ -983,6 +989,7 @@ class WorkspaceBackupTests(unittest.TestCase):
             for name in ("subject_kind", "authorization_ref", "authorization_version"):
                 db.execute(f"ALTER TABLE command_receipt DROP COLUMN {name}")
             db.execute("ALTER TABLE command_receipt RENAME COLUMN subject_id TO workflow_id")
+            drop_operation_tables(db)
             drop_pause_tables(db)
             db.execute("DROP TABLE run_effect_version")
             db.execute("DROP TABLE effect_intent")
@@ -997,26 +1004,28 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.roundtrip()
         database = self.restored / "data/workspace.db"
         before = database.read_bytes()
-        for version in (7, 8):
+        for version in (7, 8, 9):
             with (
                 self.subTest(version=version),
                 patch("deskweave.adapters.workspace._STORAGE_VERSION", version),
             ):
                 with self.assertRaises(DeskWeaveError) as error, Workspace(self.restored):
-                    self.fail("An older engine opened a format 9 database")
+                    self.fail("An older engine opened a format 10 database")
                 self.assertEqual(error.exception.code, "SCHEMA_UNSUPPORTED")
                 self.assertEqual(database.read_bytes(), before)
         with Workspace(self.restored) as copy:
             self.assertEqual(_save(copy, "one", definition()), revision)
             self.assertEqual(copy.read("root", revision)["definition"], definition())
 
-    def assert_format_eight_restore(self, revision):
+    def assert_legacy_restore(self, revision, version):
         backup_workspace(self.workspace, self.backup)
         database = self.backup / "data/workspace.db"
         with closing(sqlite3.connect(database)) as db, db:
-            drop_pause_tables(db)
-            db.execute("PRAGMA user_version=8")
-        manifest = update_database_manifest(self.backup, storage_version=8)
+            drop_operation_tables(db)
+            if version == 8:
+                drop_pause_tables(db)
+            db.execute(f"PRAGMA user_version={version}")
+        manifest = update_database_manifest(self.backup, storage_version=version)
         digest = hashlib.sha256(manifest).hexdigest()
         before = database.read_bytes()
 
@@ -1027,18 +1036,22 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.assertFalse((self.restored / ".engine.lock").exists())
         self.assertEqual((self.restored / "data/workspace.db").read_bytes(), before)
         with self.read_snapshot(self.restored) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 8)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], version)
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
             self.assertTrue({"effect_intent", "run_effect_version"} <= tables)
-            self.assertFalse({"pause_record", "resume_plan"} & tables)
+            self.assertFalse({"operation", "object_event"} & tables)
+            if version == 8:
+                self.assertFalse({"pause_record", "resume_plan"} & tables)
+            else:
+                self.assertTrue({"pause_record", "resume_plan"} <= tables)
             receipts = db.execute("SELECT * FROM command_receipt").fetchall()
 
         with Workspace(self.restored) as restored:
             self.assertEqual(restored.id, self.workspace.id)
             with restored.transaction() as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
                 self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
-                for table in ("pause_record", "resume_plan"):
+                for table in ("pause_record", "resume_plan", "operation", "object_event"):
                     self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
                 rows = db.execute("SELECT * FROM command_receipt")
                 self.assertEqual([tuple(row) for row in rows], receipts)
@@ -1052,10 +1065,16 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.assertEqual((self.backup / "manifest.json").read_bytes(), manifest)
 
     def test_format_eight_restore_defers_migration_until_explicit_open(self):
-        self.assert_format_eight_restore(_save(self.workspace, "one", definition()))
+        self.assert_legacy_restore(_save(self.workspace, "one", definition()), 8)
 
     def test_format_eight_restore_keeps_receipts_migrated_from_format_three(self):
-        self.assert_format_eight_restore(self.reopen_format_three())
+        self.assert_legacy_restore(self.reopen_format_three(), 8)
+
+    def test_format_nine_restore_defers_migration_until_explicit_open(self):
+        self.assert_legacy_restore(_save(self.workspace, "one", definition()), 9)
+
+    def test_format_nine_restore_keeps_receipts_migrated_from_format_three(self):
+        self.assert_legacy_restore(self.reopen_format_three(), 9)
 
     def test_large_asset_range_reads_and_chunk_verification(self):
         from PIL import Image

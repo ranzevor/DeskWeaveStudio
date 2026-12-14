@@ -21,7 +21,11 @@ from deskweave.engine.run_planning import RunAccess, RunService
 from deskweave.errors import DeskWeaveError
 from deskweave.json import dumps
 from tests.engine.test_service import workflow
-from tests.engine.test_workspace_backup import drop_pause_tables, update_database_manifest
+from tests.engine.test_workspace_backup import (
+    drop_operation_tables,
+    drop_pause_tables,
+    update_database_manifest,
+)
 
 
 class WorkspaceBackupFailureTests(unittest.TestCase):
@@ -86,7 +90,10 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
 
     @staticmethod
     def change_version(db, version):
-        if version < 9 and db.execute("PRAGMA user_version").fetchone()[0] >= 9:
+        current = db.execute("PRAGMA user_version").fetchone()[0]
+        if version < 10 <= current:
+            drop_operation_tables(db)
+        if version < 9 <= current:
             drop_pause_tables(db)
         if version == 7:
             db.execute("DROP TABLE run_effect_version")
@@ -94,7 +101,7 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
         db.execute(f"PRAGMA user_version={version}")
 
     def test_backup_refuses_unsupported_storage_without_migrating_it(self):
-        for version in (10, 8, 7):
+        for version in (11, 9, 8, 7):
             with self.subTest(version=version):
                 with self.workspace.transaction() as db:
                     self.change_version(db, version)
@@ -155,7 +162,7 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
         manifest = json.loads(path.read_bytes())
         for name, field, value, code in (
             ("old", "storageVersion", 7, "SCHEMA_UNSUPPORTED"),
-            ("future", "storageVersion", 10, "SCHEMA_UNSUPPORTED"),
+            ("future", "storageVersion", 11, "SCHEMA_UNSUPPORTED"),
             ("format", "formatVersion", "2.0", "SCHEMA_UNSUPPORTED"),
             ("manifest", "manifestVersion", "2.0", "SCHEMA_UNSUPPORTED"),
             ("identity", "workspaceId", "different", "WORKSPACE_MISMATCH"),
@@ -181,12 +188,12 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
         source = self.make_backup()
         path = source / "manifest.json"
         raw = path.read_bytes()
-        self.assertEqual(json.loads(raw)["storageVersion"], 9)
-        path.write_bytes(b'{"storageVersion":9,' + raw.lstrip()[1:])
+        self.assertEqual(json.loads(raw)["storageVersion"], 10)
+        path.write_bytes(b'{"storageVersion":10,' + raw.lstrip()[1:])
         self.reject_restore(source)
 
     def test_matching_digest_cannot_hide_unsupported_or_inconsistent_sqlite_data(self):
-        for case in ("7", "10", "foreign-key", "missing-head", "corrupt"):
+        for case in ("7", "11", "foreign-key", "missing-head", "corrupt"):
             with self.subTest(case=case):
                 source = self.make_backup(case)
                 database = source / "data/workspace.db"
@@ -206,7 +213,7 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
                         else:
                             self.change_version(db, int(case))
 
-                code = "SCHEMA_UNSUPPORTED" if case in ("7", "10") else "STORAGE_CORRUPT"
+                code = "SCHEMA_UNSUPPORTED" if case in ("7", "11") else "STORAGE_CORRUPT"
                 self.reject_modified_database(source, code)
 
     def reject_modified_database(self, source, code="STORAGE_CORRUPT", *, storage_version=None):
@@ -229,10 +236,10 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
         self.reject_modified_database(source, storage_version=storage_version)
 
     def test_manifest_and_database_must_agree_even_when_both_versions_are_supported(self):
-        for declared, actual in ((8, 9), (9, 8)):
+        for declared, actual in ((8, 9), (9, 8), (8, 10), (10, 8), (9, 10), (10, 9)):
             with (
                 self.subTest(declared=declared, actual=actual),
-                self.invalid_snapshot(f"db-{actual}", storage_version=declared) as db,
+                self.invalid_snapshot(f"db-{actual}-{declared}", storage_version=declared) as db,
             ):
                 self.change_version(db, actual)
                 self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], actual)
@@ -243,6 +250,7 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
                 self.subTest(version=version),
                 self.invalid_snapshot(f"v{version}", storage_version=version) as db,
             ):
+                self.change_version(db, 9)
                 if version == 8:
                     # Both headers say 8, but the two format 9 tables are still present.
                     db.execute("PRAGMA user_version=8")
@@ -257,6 +265,10 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
             (9, "bad-pause", "ALTER TABLE pause_record RENAME COLUMN checkpoint_hash TO other"),
             (9, "bad-plan", "ALTER TABLE resume_plan RENAME COLUMN owner_hash TO other"),
             (9, "no-current", "DROP INDEX pause_current"),
+            (10, "no-events", "DROP TABLE object_event"),
+            (10, "no-operations", "DROP TABLE operation"),
+            (10, "wrong-identity", "ALTER TABLE operation RENAME COLUMN backup_id TO other"),
+            (10, "no-operation-index", "DROP INDEX operation_state"),
         ):
             with (
                 self.subTest(version=version, name=name),
@@ -268,6 +280,8 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
     def test_backup_rejects_damaged_pause_storage_without_publishing_a_manifest(self):
         for name, sql in (
             ("no-plan", "DROP TABLE resume_plan"),
+            ("no-events", "DROP TABLE object_event"),
+            ("no-operations", "DROP TABLE operation"),
             ("wrong-key", "ALTER TABLE pause_record RENAME COLUMN held_inputs_hash TO other"),
         ):
             with self.subTest(name=name), Workspace(self.root / name, create=True) as workspace:

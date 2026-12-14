@@ -124,6 +124,8 @@ class RunStorageTests(EngineCase):
             connection,
         ):
             for table in (
+                "object_event",
+                "operation",
                 "resume_plan",
                 "pause_record",
                 "run_effect_version",
@@ -149,7 +151,7 @@ class RunStorageTests(EngineCase):
         self.assertEqual(self.rows("command_receipt"), receipts)
         self.assertEqual(len(self.rows("run_frame_version")), 1)
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 10)
             self.assertEqual(
                 connection.execute(
                     "SELECT frame_count FROM run_metrics WHERE run_id=?", (run,)
@@ -176,6 +178,8 @@ class RunStorageTests(EngineCase):
         ):
             self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 5)
             for table in (
+                "object_event",
+                "operation",
                 "resume_plan",
                 "pause_record",
                 "run_effect_version",
@@ -221,6 +225,8 @@ class RunStorageTests(EngineCase):
         self.assertEqual(self.runtime.read_state(run, access=self.access)["state"], "succeeded")
         self.runtime.close()
         with self.workspace.transaction() as connection:
+            connection.execute("DROP TABLE object_event")
+            connection.execute("DROP TABLE operation")
             connection.execute("DROP TABLE resume_plan")
             connection.execute("DROP TABLE pause_record")
             connection.execute("DROP TABLE run_effect_version")
@@ -237,7 +243,8 @@ class RunStorageTests(EngineCase):
             self.assertIsNone(
                 connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE name IN "
-                    "('run_input_lease','effect_intent','run_effect_version','pause_record','resume_plan')"
+                    "('run_input_lease','effect_intent','run_effect_version',"
+                    "'pause_record','resume_plan','operation','object_event')"
                 ).fetchone()
             )
             self.assertEqual(self.business_rows(connection), original)
@@ -246,7 +253,7 @@ class RunStorageTests(EngineCase):
         run, original = self.format_six()
         self.workspace = Workspace(self.directory)
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 10)
             self.assertEqual(
                 [row[1] for row in connection.execute("PRAGMA table_info(run_input_lease)")],
                 ["run_id", "agent_epoch", "lease_id", "generation", "cleanup"],
@@ -262,7 +269,7 @@ class RunStorageTests(EngineCase):
 
         class FailingConnection(sqlite3.Connection):
             def commit(self):
-                if self.execute("PRAGMA user_version").fetchone()[0] == 9:
+                if self.execute("PRAGMA user_version").fetchone()[0] == 10:
                     self.execute("SELECT run_id FROM run_input_lease")
                     raise sqlite3.OperationalError("format nine commit failed")
                 super().commit()
@@ -280,7 +287,7 @@ class RunStorageTests(EngineCase):
         self.assert_original_database(6, original)
         self.workspace = Workspace(self.directory)
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 10)
             self.assertIsNone(connection.execute("SELECT 1 FROM run_input_lease").fetchone())
             self.assertEqual(self.business_rows(connection), original)
         self.assertEqual(RunStore(self.workspace).read(run)["state"], "succeeded")
@@ -290,15 +297,17 @@ class RunStorageTests(EngineCase):
 
         _, original = self.format_six()
         with closing(sqlite3.connect(self.directory / "data/workspace.db")) as connection:
-            connection.execute("PRAGMA user_version=10")
+            connection.execute("PRAGMA user_version=11")
         with self.assertRaises(DeskWeaveError) as caught:
             Workspace(self.directory)
         self.assertEqual(caught.exception.code, "SCHEMA_UNSUPPORTED")
-        self.assert_original_database(10, original)
+        self.assert_original_database(11, original)
 
     def lease_database(self):
         run = self.accepted()
         with self.workspace.transaction() as db:
+            db.execute("DROP TABLE object_event")
+            db.execute("DROP TABLE operation")
             db.execute("DROP TABLE resume_plan")
             db.execute("DROP TABLE pause_record")
             db.execute("DROP TABLE run_effect_version")
