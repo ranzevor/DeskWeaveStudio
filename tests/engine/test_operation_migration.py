@@ -28,6 +28,7 @@ class OperationMigrationTests(unittest.TestCase):
         used = case.prepare("used", 45)
         with case.workspace.transaction() as db:
             case.consume(db, used)
+            db.execute("DROP TABLE asset_tombstone")
             drop_operation_tables(db)
             db.execute("PRAGMA user_version=9")
         case.workspace.close()
@@ -42,8 +43,10 @@ class OperationMigrationTests(unittest.TestCase):
         case = self.case
         with Workspace(case.directory) as workspace:
             version, _, rows = case.contents()
-            self.assertEqual(version, 10)
-            self.assertEqual(rows, original[2] | {"operation": [], "object_event": []})
+            self.assertEqual(version, 11)
+            self.assertEqual(
+                rows, original[2] | {"operation": [], "object_event": [], "asset_tombstone": []}
+            )
             self.assertEqual(
                 RunService(workspace).accept(case.access, "start", case.params), case.accepted
             )
@@ -73,7 +76,7 @@ class OperationMigrationTests(unittest.TestCase):
                 return cursor
 
             def commit(self):
-                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 10:
+                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 11:
                     raise sqlite3.OperationalError("migration interrupted")
                 super().commit()
 
@@ -81,7 +84,7 @@ class OperationMigrationTests(unittest.TestCase):
             "CREATE TABLE operation",
             "CREATE INDEX operation_state",
             "CREATE TABLE object_event",
-            "PRAGMA user_version=10",
+            "PRAGMA user_version=11",
             "commit",
         ):
             with self.subTest(stage=stage):
@@ -117,6 +120,9 @@ class OperationMigrationTests(unittest.TestCase):
         self.assert_upgraded(original)
 
     def test_format_ten_rejects_missing_objects_and_altered_ddl_without_repair(self):
+        with self.case.workspace.transaction() as db:
+            db.execute("DROP TABLE asset_tombstone")
+            db.execute("PRAGMA user_version=10")
         self.case.workspace.close()
         with closing(sqlite3.connect(self.database)) as db:
             schema = db.execute(

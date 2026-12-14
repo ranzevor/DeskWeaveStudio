@@ -344,6 +344,7 @@ class RunLeaseControlTests(unittest.TestCase):
         self.click_pause(1, needs_pointer=True)
 
     def test_pause_between_clicks_restores_the_confirmed_point(self):
+        self.use_lease_clock()
         self.click_pause(3, needs_pointer=True)
 
     def test_completed_click_has_no_pending_pointer_operation(self):

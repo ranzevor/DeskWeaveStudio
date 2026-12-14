@@ -17,6 +17,7 @@ from deskweave import __version__
 from deskweave.adapters.backup_control import check_control_history
 from deskweave.adapters.backup_files import (
     _DATABASE,
+    SnapshotSource,
     bound_file,
     copy_snapshot,
     layout,
@@ -254,10 +255,11 @@ def backup_workspace(
             raise DeskWeaveError("WORKSPACE_CLOSED", "工作空间已关闭。")
 
     check()
+    backup_id = uuid.uuid4().hex if _job is None else _job.backup_id
     with (
         _completion() as publish,
         _storage_errors(),
-        workspace._pin_backup(check),
+        workspace._pin_backup(check, backup_id, job=_job is not None) as captured,
         layout(workspace.path) as source,
     ):
         _check_workspace(workspace, source)
@@ -268,13 +270,15 @@ def backup_workspace(
             check()
             _check_workspace(workspace, source)
             with bound_file(target.data, _DATABASE, create=True) as output:
-                database = copy_snapshot(source.data.path / _DATABASE, output, check)
+                database = copy_snapshot(
+                    SnapshotSource(source.data.path / _DATABASE, captured), output, check
+                )
             payload = _payload(
                 source, target, workspace.id, descriptor, check, database, copy_objects=True
             )
             manifest = {
                 "manifestVersion": _FORMAT,
-                "backupId": uuid.uuid4().hex if _job is None else _job.backup_id,
+                "backupId": backup_id,
                 "workspaceId": workspace.id,
                 "formatVersion": workspace.format_version,
                 "storageVersion": _STORAGE_VERSION,

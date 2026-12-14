@@ -99,15 +99,28 @@ class BackupTask:
             return
         try:
             self._copy()
-        except Exception as error:
+        except BaseException as error:
+            from asyncio import CancelledError
+            from concurrent.futures import CancelledError as FutureCancelled
+
             if self.published:
                 self.outcome = None
             elif self.entered:
                 self.outcome = "EFFECT_UNCERTAIN"
-            elif self.cancelled.is_set() or self.manager.closing.is_set():
+            elif (
+                self.cancelled.is_set()
+                or self.manager.closing.is_set()
+                or isinstance(error, (CancelledError, FutureCancelled))
+            ):
                 self.outcome = "CANCELLED"
             else:
                 self.outcome = error.code if isinstance(error, DeskWeaveError) else "STORAGE_ERROR"
+            if not isinstance(error, (Exception, CancelledError)):
+                raise
+        finally:
+            self._settle()
+
+    def _settle(self):
         self.done.set()
         # Retry only local cleanup and settlement. Never invoke the copier twice.
         for delay in (0, 0.05, 0.25):

@@ -83,7 +83,7 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(raw).hexdigest(), result["manifestSha256"])
         manifest = loads(raw)
         self.assertEqual(manifest["backupId"], result["backupId"])
-        self.assertEqual(manifest["storageVersion"], 10)
+        self.assertEqual(manifest["storageVersion"], 11)
         self.assertEqual(
             result["totalBytes"],
             sum(
@@ -103,7 +103,7 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.assertIs(restored["opened"], False)
         for root in (self.backup, self.restored):
             with self.read_snapshot(root) as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 11)
         self.assertFalse((self.restored / ".engine.lock").exists())
         self.assertFalse((self.backup / "workspace.json").exists())
         self.assertEqual(
@@ -687,6 +687,7 @@ class WorkspaceBackupTests(unittest.TestCase):
             self.assertEqual(
                 db.execute("SELECT min(version) FROM execution_value").fetchone()[0], 1
             )
+            db.execute("DROP TABLE asset_tombstone")
             drop_operation_tables(db)
             drop_pause_tables(db)
             for table in (
@@ -989,6 +990,7 @@ class WorkspaceBackupTests(unittest.TestCase):
             for name in ("subject_kind", "authorization_ref", "authorization_version"):
                 db.execute(f"ALTER TABLE command_receipt DROP COLUMN {name}")
             db.execute("ALTER TABLE command_receipt RENAME COLUMN subject_id TO workflow_id")
+            db.execute("DROP TABLE asset_tombstone")
             drop_operation_tables(db)
             drop_pause_tables(db)
             db.execute("DROP TABLE run_effect_version")
@@ -1004,13 +1006,13 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.roundtrip()
         database = self.restored / "data/workspace.db"
         before = database.read_bytes()
-        for version in (7, 8, 9):
+        for version in (7, 8, 9, 10):
             with (
                 self.subTest(version=version),
                 patch("deskweave.adapters.workspace._STORAGE_VERSION", version),
             ):
                 with self.assertRaises(DeskWeaveError) as error, Workspace(self.restored):
-                    self.fail("An older engine opened a format 10 database")
+                    self.fail("An older engine opened a format 11 database")
                 self.assertEqual(error.exception.code, "SCHEMA_UNSUPPORTED")
                 self.assertEqual(database.read_bytes(), before)
         with Workspace(self.restored) as copy:
@@ -1021,7 +1023,9 @@ class WorkspaceBackupTests(unittest.TestCase):
         backup_workspace(self.workspace, self.backup)
         database = self.backup / "data/workspace.db"
         with closing(sqlite3.connect(database)) as db, db:
-            drop_operation_tables(db)
+            db.execute("DROP TABLE asset_tombstone")
+            if version < 10:
+                drop_operation_tables(db)
             if version == 8:
                 drop_pause_tables(db)
             db.execute(f"PRAGMA user_version={version}")
@@ -1039,7 +1043,11 @@ class WorkspaceBackupTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], version)
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
             self.assertTrue({"effect_intent", "run_effect_version"} <= tables)
-            self.assertFalse({"operation", "object_event"} & tables)
+            self.assertNotIn("asset_tombstone", tables)
+            if version < 10:
+                self.assertFalse({"operation", "object_event"} & tables)
+            else:
+                self.assertTrue({"operation", "object_event"} <= tables)
             if version == 8:
                 self.assertFalse({"pause_record", "resume_plan"} & tables)
             else:
@@ -1049,9 +1057,15 @@ class WorkspaceBackupTests(unittest.TestCase):
         with Workspace(self.restored) as restored:
             self.assertEqual(restored.id, self.workspace.id)
             with restored.transaction() as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 11)
                 self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
-                for table in ("pause_record", "resume_plan", "operation", "object_event"):
+                for table in (
+                    "pause_record",
+                    "resume_plan",
+                    "operation",
+                    "object_event",
+                    "asset_tombstone",
+                ):
                     self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
                 rows = db.execute("SELECT * FROM command_receipt")
                 self.assertEqual([tuple(row) for row in rows], receipts)
@@ -1075,6 +1089,12 @@ class WorkspaceBackupTests(unittest.TestCase):
 
     def test_format_nine_restore_keeps_receipts_migrated_from_format_three(self):
         self.assert_legacy_restore(self.reopen_format_three(), 9)
+
+    def test_format_ten_restore_defers_migration_until_explicit_open(self):
+        self.assert_legacy_restore(_save(self.workspace, "one", definition()), 10)
+
+    def test_format_ten_restore_keeps_receipts_migrated_from_format_three(self):
+        self.assert_legacy_restore(self.reopen_format_three(), 10)
 
     def test_large_asset_range_reads_and_chunk_verification(self):
         from PIL import Image

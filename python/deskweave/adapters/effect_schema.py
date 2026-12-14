@@ -1,4 +1,4 @@
-"""Versioned workspace tables for input, pause, resume and backup operations."""
+"""Versioned workspace tables for input, pause, resume, backup and asset deletion."""
 
 from deskweave.errors import DeskWeaveError
 
@@ -167,10 +167,25 @@ _OPERATION = {
     ),
 }
 
+_ASSET_DELETION = {
+    "asset_tombstone": (
+        "CREATE TABLE asset_tombstone ("
+        # Asset identifiers can contain NUL. SQLite length(text) stops at NUL,
+        # so the full character count is checked again when reading the receipt.
+        "asset_id TEXT PRIMARY KEY NOT NULL CHECK(typeof(asset_id)='text' "
+        "AND asset_id<>'' AND length(asset_id)<=256),"
+        "current_version TEXT NOT NULL CHECK(typeof(current_version)='text' "
+        "AND current_version<>'' AND length(current_version)<=256),"
+        f"removed_version_count INTEGER NOT NULL CHECK({_positive('removed_version_count')}),"
+        f"deleted_at TEXT NOT NULL CHECK({_timestamp('deleted_at')}))"
+    ),
+}
+
 _FORMATS = (
     (8, _SCHEMA, {"effect_intent": ["u"], "run_effect_version": ["c", "pk"]}, "输入段"),
     (9, _PAUSE, {"pause_record": ["c", "pk"], "resume_plan": ["pk"]}, "暂停与继续"),
     (10, _OPERATION, {"operation": ["pk", "u"], "object_event": ["pk"]}, "作业与事件"),
+    (11, _ASSET_DELETION, {"asset_tombstone": ["pk"]}, "资产删除"),
 )
 
 
