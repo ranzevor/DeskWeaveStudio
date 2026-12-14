@@ -14,6 +14,12 @@ from deskweave.engine.actions import LOGIC_PORTS
 from deskweave.errors import DeskWeaveError
 from deskweave.json import digest, dumps, json_pointer, loads
 
+_POINTER_POSITIONS = {
+    "pointer.move": ("position",),
+    "pointer.click": ("position",),
+    "pointer.drag": ("from", "to"),
+}
+
 DEFAULT_LIMITS = {
     "activeMs": 600_000,
     "steps": 10_000,
@@ -182,6 +188,15 @@ class RunService:
                         "执行器不支持此流程中的动作。",
                         details={"action": action},
                     )
+                for key in _POINTER_POSITIONS.get(action, ()):
+                    position = node["params"][key]
+                    # Expressions may still yield a point. Only inspect literal positions here.
+                    if position.get("$literal", position).get("kind") == "location":
+                        raise DeskWeaveError(
+                            "METHOD_UNAVAILABLE",
+                            "执行器尚不支持用定位令牌指定指针位置。",
+                            details={"action": action},
+                        )
                 actions.add(action)
 
         graph = Dependencies(
