@@ -146,9 +146,9 @@ def private(handle, principal):
         win.LocalFree(descriptor)
 
 
-def make_private(path, principal):
+def make_private(path, principal, *, persistent=False):
     descriptor = PTR()
-    sid = principal.process.logon_sid
+    sid = principal.identity.user_id if persistent else principal.process.logon_sid
     win.checked(
         win.ConvertSDDL(
             f"O:{principal.identity.user_id}D:P(A;OICI;FA;;;{sid})", 1, c.byref(descriptor), None

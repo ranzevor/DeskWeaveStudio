@@ -14,9 +14,10 @@ uv run --frozen python examples/engine/connection.py
 uv run --frozen python examples/engine/native_connection.py
 uv run --frozen python examples/engine/process.py
 uv run --frozen python examples/engine/coordination.py
+uv run --frozen python examples/engine/restore.py
 ```
 
-示例均使用临时工作空间。`workspace.py` 完成流程保存、读取、校验和表达式预览；`content_transfer.py` 上传超过 1MiB 的合成模型，通过引用保存，再分块读取并校验完整模型。`connection.py` 使用合成对端身份，完成字节帧握手、流程保存和重连后的原请求查询。`native_connection.py` 使用实际本机端点，完成认证、保存和重连查询。`process.py` 在独立 Engine 进程中完成相同业务链路，接口见[独立进程](engine-process.md)。`coordination.py` 通过启动器兑换临时目录授权，打开同一工作空间的两个宿主会话，关闭发起会话后继续查询，并在空闲后回收共享进程，接口见[工作空间启动协调](workspace-coordination.md)。原生接口、安装策略及登录会话要求见[原生本机通道](../interfaces/native-transport.md)。示例退出时关闭资源并删除临时数据。
+示例均使用临时工作空间。`workspace.py` 完成流程保存、读取、校验和表达式预览；`content_transfer.py` 上传超过 1MiB 的合成模型，通过引用保存，再分块读取并校验完整模型。`connection.py` 使用合成对端身份，完成字节帧握手、流程保存和重连后的原请求查询。`native_connection.py` 使用实际本机端点，完成认证、保存和重连查询。`process.py` 在独立 Engine 进程中完成相同业务链路，接口见[独立进程](engine-process.md)。`coordination.py` 通过启动器兑换临时目录授权，打开同一工作空间的两个宿主会话，关闭发起会话后继续查询，并在空闲后回收共享进程，接口见[工作空间启动协调](workspace-coordination.md)。[恢复示例](../../examples/engine/restore.py)将含问候流程的备份恢复到临时新目录，查询作业结果并核对副本身份。原生接口、安装策略及登录会话要求见[原生本机通道](../interfaces/native-transport.md)。示例退出时关闭资源并删除临时数据。
 
 ```bash
 uv run --frozen ruff check python tests examples/engine
@@ -273,9 +274,15 @@ DESKWEAVE_MACOS_HOTKEY_TEST=manual DESKWEAVE_AGENT_TEST_REQUIRED=1 \
 
 异常退出时，尚未进入清单发布阶段的作业按 `PROCESS_INTERRUPTED` 结束。已接受的取消完成收尾。无法判断清单是否发布时，作业保持 `uncertain`。原授权仍有效时，嵌入宿主可通过 `engine.verify_backup_output(session, operation_id, destination)` 在原位置只读核对备份。核对成功返回更新后的作业快照，位置或内容不符时保留未核定状态。若已受理的作业因目录句柄关闭失败而未能结算，工作空间关闭后重试清理只释放原句柄，作业记录由下次打开工作空间时的恢复流程处理。授权、还原和回执的关系见[工作空间备份作业](../design/persistence-transactions.md#工作空间备份作业)。
 
+### 从启动器恢复工作空间
+
+恢复前无需打开工作空间。受信本地启动器通过 [`RestoreBootstrap`](workspace-coordination.md#恢复作业与目录授权) 取得原备份与新目录的两项授权，向该连接提交 `workspace.restore`。用 `operation.get` 跟进到终态。中断后用原身份查询，遇到 `uncertain` 先核定原位置。
+
+成功快照中的 `result` 包含恢复编号、原备份及工作空间身份和清单摘要。`integrity=verified` 表示副本已核验，`opened=false` 表示副本尚未打开。需要使用副本时，再为它[单独申请打开授权](workspace-coordination.md#本地目录授权与工作空间打开)。
+
 ### 使用存储接口恢复到新目录
 
-存储层内部入口位于 `deskweave.adapters.backup`。调用方传入已选定的本地目录。直接调用这两个函数不创建服务作业。恢复目前通过存储接口执行。
+存储层内部入口位于 `deskweave.adapters.backup`。调用方传入已选定的本地目录。直接调用这两个函数不创建服务作业。
 
 ```python
 from deskweave.adapters.backup import backup_workspace, restore_workspace
@@ -296,7 +303,7 @@ restored = restore_workspace(
 
 提交前失败或取消时保留未完成目录，重试另选新目录。标记重命名后若目录同步、身份核验或收尾失败，可能已经存在完整结果。收到 `STORAGE_ERROR` 且 `retry=afterQuery` 时先核对原目标目录、完成标记和内容完整性，再决定是否需要重新执行。
 
-在临时合成工作空间运行 `uv run --frozen python -m unittest tests.engine.test_workspace_backup tests.engine.test_workspace_backup_failures tests.engine.test_pause_backup tests.engine.test_operation_migration tests.engine.test_backup_jobs tests.engine.test_backup_job_recovery tests.engine.test_backup_host -q`，覆盖并发保存、历史版本、恢复后编辑、引用缺失、格式升级、目录替换、取消、回执丢失和进程中断。
+在临时合成工作空间运行 `uv run --frozen python -m unittest tests.engine.test_workspace_backup tests.engine.test_workspace_backup_failures tests.engine.test_pause_backup tests.engine.test_operation_migration tests.engine.test_backup_jobs tests.engine.test_backup_job_recovery tests.engine.test_backup_host tests.engine.test_workspace_restore tests.engine.test_restore_ledger tests.engine.test_restore_restart tests.engine.test_restore_storage -q`，覆盖并发保存、历史版本、恢复后编辑、引用缺失、格式升级、目录替换、取消、回执丢失和进程中断。
 
 ## 测试时钟
 
@@ -317,8 +324,9 @@ restored = restore_workspace(
 | workspace.catalog | 流程、资产与运行目录的名称、状态筛选，以及排序和分页 |
 | query.read / query.close | 诊断、运行准备需求、运行帧与副作用集合筛选、稳定序号、总数、快照和释放 |
 | workspace.backup | 用原会话的一次性目录授权登记备份作业，返回作业编号 |
-| operation.get / operation.cancel | 以原客户端及授权版本查询备份作业或请求取消 |
-| request.status | 按当前权限查询本客户端的工作空间打开、备份、取消、保存、资产删除、目标选择或运行请求 |
+| workspace.restore | [启动器恢复连接](workspace-coordination.md#恢复作业与目录授权)消费两项独立选择，登记恢复到新目录的作业 |
+| operation.get / operation.cancel | 以原客户端及授权版本在工作空间中查询或取消备份，在启动器恢复连接中查询或取消恢复 |
+| request.status | 工作空间内查询本客户端的打开、备份、取消、保存、资产删除、目标选择或运行请求。恢复连接只查询原恢复和取消请求 |
 | content.begin / content.write / content.seal | 预留容量、顺序分块上传、校验编码与摘要、按用途封存 JSON |
 | content.discard | 按 uploadId 或 resourceId 释放当前会话的临时内容；参数互斥、重复释放幂等 |
 | asset.read | 固定资产版本的范围读取，返回带摘要和期限的私有资源 |
