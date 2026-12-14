@@ -456,6 +456,15 @@ class WorkspaceIdentity(Resource):
         self.directory.close()
 
 
+def restore_directory(local, path):
+    # Durable operation receipts must remain readable after a new logon.
+    if sys.platform == "win32":
+        backend.make_private(path, local, persistent=True)
+    else:
+        backend.make_private(path, local)
+    return Directory(path, principal=local)
+
+
 def runtime_directory(local, path=None):
     if path is None:
         key = hashlib.sha256(

@@ -81,6 +81,8 @@ class Layout:
         if pending is not None:
             names.add(pending)
         if self.empty:
+            if not writing:
+                names.add("workspace.json")
             for directory in self.empty:
                 names.add(directory.path.name)
                 _expect(directory, (), writing=writing)
@@ -122,11 +124,15 @@ class Layout:
 
 
 @contextmanager
-def layout(path: Path, *, source=None, restore=False, selected_parent=None):
+def layout(path: Path, *, source=None, restore=False, selected_parent=None, selected_root=None):
     path = Path(path).absolute()
     if not path.name or path.name == "..":
         raise DeskWeaveError("INVALID_ARGUMENT", "需要独立的工作空间或备份目录。")
     mode = "existing" if source is None else "exclusive"
+    if selected_root is not None:
+        selected_root.check()
+        if source is not None or path != selected_root.path:
+            raise DeskWeaveError("RESOURCE_DENIED", "备份来源与原授权不符。")
     with ExitStack() as stack:
         if selected_parent is None:
             parent = stack.enter_context(Directory(path.parent))
@@ -150,7 +156,7 @@ def layout(path: Path, *, source=None, restore=False, selected_parent=None):
         def child(owner, name):
             return stack.enter_context(owner.subdirectory(name, mode=mode))
 
-        root = child(parent, path.name)
+        root = child(parent, path.name) if selected_root is None else selected_root
         data = child(root, "data")
         objects = child(root, "objects")
         content = child(objects, "sha256")
@@ -263,7 +269,7 @@ def transfer(
         return digest.hexdigest(), size
 
 
-def transfer_objects(db, source, target, checkpoint):
+def transfer_objects(db, source, target, checkpoint, *, copy):
     count, total = 0, 0
     digest = hashlib.sha256()
     for identity, length, document in references(db):
@@ -272,7 +278,9 @@ def transfer_objects(db, source, target, checkpoint):
             source.content,
             identity,
             checkpoint,
-            destination=None if source is target else target.content,
+            destination=target.content if copy else None,
+            # A restore binds both ends of the transfer through publication.
+            verified=source.verified if target.empty else None,
             expected=identity,
             length=length,
             maximum=_DOCUMENT_LIMIT if document else MAX_BLOB,
