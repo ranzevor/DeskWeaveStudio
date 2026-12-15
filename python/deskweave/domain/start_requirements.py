@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from deskweave.contracts import schema_contents, schema_issues, value_roots
 from deskweave.domain.frozen import PathMissing, Value
@@ -41,6 +41,45 @@ class _Handle(Value):
 
     definite: frozenset[str]
     possible: frozenset[str]
+    output: object = _RUNTIME
+    creation: object = field(default_factory=object)
+    frames: tuple[dict, ...] = ()
+
+    def bound(self, bindings):
+        return _Handle(
+            "",
+            definite=self.definite,
+            possible=self.possible,
+            output=_Returned(self.output, bindings) if self.output is not _RUNTIME else _RUNTIME,
+            creation=self.creation,
+            frames=self.frames + bindings,
+        )
+
+    @property
+    def invocation(self):
+        # Keep the handle itself alongside this key so its frames stay alive.
+        # Equal arguments at different call sites do not identify the same task.
+        return self.creation, tuple(map(id, self.frames))
+
+    def matches(self, other):
+        return isinstance(other, _Handle) and self.invocation == other.invocation
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingWrite:
+    """Only the matching join can establish this background writer's result."""
+
+    owner: _Handle
+    value: object
+
+
+@dataclass(frozen=True, slots=True)
+class _Completion:
+    """Origins shared by all successful exits, before binding call arguments."""
+
+    output: dict
+    shared: dict
+    pending: dict[str, _PendingWrite]
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,7 +109,7 @@ class _Record:
 class _Returned:
     """An immutable return shape and its nested call-site bindings."""
 
-    shape: dict | _Record
+    shape: dict | _Record | _Returned
     bindings: tuple[dict, ...]
 
 
@@ -117,7 +156,12 @@ def _follow(result, tail, bindings, checkpoint, symbolic):
                     result = {k: v for (root, k), v in state.items() if root == path[0]}
                     continue
                 path, tail = path + tail[:1], tail[1:]
-            if path[:2] not in state and path[0] == "run" and (bindings or symbolic):
+            if (
+                path[:2] not in state
+                and path[0] == "run"
+                and ("run", None) not in state
+                and (bindings or symbolic)
+            ):
                 result = _Parameter(path)
                 continue
             result = state.get(path[:2], _RUNTIME)
@@ -132,6 +176,8 @@ def _follow(result, tail, bindings, checkpoint, symbolic):
         elif type(result) is dict and tail:
             result = result.get(tail[0], _RUNTIME)
             tail = tail[1:]
+        elif isinstance(result, _Handle) and bindings:
+            return result.bound(bindings), tail, ()
         elif isinstance(result, (dict, _Record)) and bindings:
             return _Returned(result, bindings), (), ()
         else:
@@ -180,10 +226,13 @@ def _common(left, right, memo, checkpoint, depth=0):
     if isinstance(left, _Parameter) and isinstance(right, _Parameter) and left == right:
         return left
     if isinstance(left, _Handle) and isinstance(right, _Handle):
+        if left.matches(right):
+            return left
         return _Handle(
             "",
             definite=left.definite & right.definite,
             possible=left.possible | right.possible,
+            output=_common(left.output, right.output, memo, checkpoint, depth + 1),
         )
     if isinstance(left, _Provided) and isinstance(right, _Provided):
         if left.value.kind == right.value.kind and left.value == right.value:
@@ -216,7 +265,7 @@ def merge_inherited(previous, incoming, *, checkpoint):
     merged, memo = {}, {}
     for key in incoming.keys() | (previous or {}).keys():
         checkpoint()
-        if key[0] not in ("run", "inputs"):
+        if key[0] not in ("run", "inputs", "writer"):
             continue
         value = incoming.get(key, _PARTIAL)
         if previous is not None:
@@ -440,13 +489,39 @@ class _Requirements:
                 kept[key] = value
         return kept or _RUNTIME
 
-    def after(self, available, definite, possible):
+    def after(self, available, definite, possible, shared=None, *, started=None, joined=None):
         result = available.copy()
         for name in possible:
             self.checkpoint()
-            key = ("run", name)
+            key, pending = ("run", name), ("writer", name)
             known = result.get(key, _PARTIAL) is not _PARTIAL
-            result[key] = _RUNTIME if known or name in definite else _PARTIAL
+            value = _RUNTIME if known or name in definite else _PARTIAL
+            writer = result.get(pending)
+            completed = result.pop(("completed", name), None)
+            if started is not None:
+                result[pending] = (
+                    _PendingWrite(started, shared.get(name, _RUNTIME))
+                    if writer is None
+                    else _RUNTIME
+                )
+            elif isinstance(writer, _PendingWrite) and writer.owner.matches(joined):
+                del result[pending]
+                if name in definite:
+                    value = writer.value
+            elif isinstance(writer, _PendingWrite):
+                # A later write can win even if the background call is joined next.
+                result[pending] = _PendingWrite(writer.owner, _RUNTIME)
+            elif writer is None:
+                if isinstance(completed, _PendingWrite) and completed.owner.matches(joined):
+                    if name in definite:
+                        value = completed.value
+                elif shared and isinstance(shared.get(name), _PendingWrite):
+                    # The enclosing call has collected this writer. A matching
+                    # join can prove its result until the next possible write.
+                    result["completed", name] = shared[name]
+                elif shared and name in definite:
+                    value = shared.get(name, value)
+            result[key] = value
         return result
 
     def field(self, expression, resolved=None):
@@ -466,6 +541,8 @@ class _Requirements:
         for key, value in available.items():
             if key[0] == "run":
                 result[key] = value
+            elif key[0] == "writer":
+                result[key] = _RUNTIME
         for name, expression in inputs.items():
             value = self.field(expression)
             expected = types.get(name)
@@ -492,8 +569,12 @@ class _Requirements:
         # observes the completed child's writes, even with a one-iteration limit.
         first = condition(available) if mode == "while" else True
         if first is False or (action == "flow.repeat" and count == 0):
-            return (), (), _RUNTIME
+            return (), (), _RUNTIME, {}
         resource = params["workflow"]
+        summary = self.child_returns.get(resource)
+        if summary:
+            # A matching join may prove a write that the call graph alone cannot.
+            definite = frozenset(definite) | (summary.shared.keys() & possible)
         types, required = self.child_parameters.get(resource, ({}, set()))
         if resource in self.child_parameters:
             names = params["inputs"].keys()
@@ -516,11 +597,60 @@ class _Requirements:
                 state = merge_inherited(state, later, checkpoint=self.checkpoint)
         if self.on_call is not None:
             self.on_call(resource, state)
+        output, shared = _RUNTIME, {}
+        if summary:
+            # Background arguments are captured at spawn, but shared reads can
+            # race the caller. Never bind those reads to the old run values.
+            bindings = state
+            if mode == "start":
+                bindings = {k: v for k, v in state.items() if k[0] == "inputs"}
+                # A nested lazy field must not fall through to an outer caller's run.
+                bindings["run", None] = _RUNTIME
+            if action == "flow.call" and summary.output:
+                output = _Returned(summary.output, (bindings,))
+            pending = summary.pending if mode == "wait" else {}
+            fields = summary.shared
+            if pending:
+                fields = {**fields, **{k: writer.value for k, writer in pending.items()}}
+            shape = _Returned(fields, (bindings,))
+            for name in fields.keys() & possible:
+                value, tail = _select(shape, (name,), self.checkpoint, symbolic=self.summarizing)
+                if not tail and _origin(value):
+                    if name in pending:
+                        value = _PendingWrite(pending[name].owner.bound((bindings,)), value)
+                    shared[name] = value
+        if mode == "start":
+            # Keep the creator's effects and bindings even when another frame joins.
+            output = _Handle(
+                "", definite=frozenset(definite), possible=frozenset(possible), output=output
+            )
         if mode == "start" or first is None or (action == "flow.repeat" and count is None):
             definite = ()
-        shape = self.child_returns.get(resource)
-        output = _Returned(shape, (state,)) if mode == "wait" and shape else _RUNTIME
-        return definite, possible, output
+        return definite, possible, output, shared
+
+    def collect(self, returned, success):
+        shared = {
+            name: value
+            for (scope, name), value in success.items()
+            if scope == "run" and _origin(value)
+        }
+        pending = {
+            name: write
+            for (scope, name), write in success.items()
+            if scope in ("writer", "completed")
+            and isinstance(write, _PendingWrite)
+            and _origin(write.value)
+        }
+        if self.returned is not None:
+            pending = {k: v for k, v in pending.items() if self.returned.pending.get(k) is v}
+            memo = {}
+            returned = _common(self.returned.output, returned, memo, self.checkpoint)
+            shared = _common(self.returned.shared, shared, memo, self.checkpoint)
+        self.returned = _Completion(
+            returned if type(returned) is dict else {},
+            shared if type(shared) is dict else {},
+            pending,
+        )
 
     def visit(self, node, available):
         self.node, self.produced = node["id"], available
@@ -531,7 +661,7 @@ class _Requirements:
         background = action == "flow.call" and params["mode"] == "start"
         assigned, count, output = _RUNTIME, None, _RUNTIME
         definite, possible = (), ()
-        returned = {}
+        returned, shared, joined = {}, {}, None
         for path, expression in value_roots(ref, params, self.checkpoint):
             if call and path[0] in ("inputs", "condition"):
                 continue
@@ -543,7 +673,11 @@ class _Requirements:
                 returned[path[1]] = value
             if path == ("handle",) and action == "flow.join":
                 if isinstance(value, _Handle):
-                    definite, possible = value.definite, value.possible
+                    joined, output = value, value.output
+                    # A later join reads the same outcome without repeating the
+                    # writer's effects or restoring a field since overwritten.
+                    if not value.matches(available.get(("joined", value.invocation))):
+                        definite, possible = value.definite, value.possible
                 else:
                     self.fail("等待子流程需要本次运行已启动的后台调用。", self.source())
             if path == ("value",) and action == "data.assign":
@@ -555,22 +689,17 @@ class _Requirements:
             ):
                 count = value.data
         if call:
-            definite, possible, output = self.invoke(action, params, available, count, ref)
-        if self.summarizing:
-            outlets = ("yes", "no") if action == "logic.branch" else ("next",)
-            # An implicit successful end also returns an object, but no handles.
-            if action == "flow.return" or any(node["on"].get(k) is None for k in outlets):
-                if self.returned is None:
-                    self.returned = returned
-                else:
-                    self.returned = _common(self.returned, returned, {}, self.checkpoint)
-
-        success = self.after(available, definite, possible)
-        if background:
-            # A child may have an unrelated node with the same id as the creator.
-            # Bind completion effects here, never look them up in a waiting frame.
-            written, touched = self.writes.get(self.node, ((), ()))
-            output = _Handle("", definite=frozenset(written), possible=frozenset(touched))
+            definite, possible, output, shared = self.invoke(action, params, available, count, ref)
+        success = self.after(
+            available,
+            definite,
+            possible,
+            shared,
+            started=output if background else None,
+            joined=joined,
+        )
+        if joined is not None and joined.possible:
+            success["joined", joined.invocation] = joined
         if action == "data.assign":
             key = ("run" if params.get("scope") == "run" else "vars", params["name"])
             path = params.get("path", [])
@@ -586,10 +715,23 @@ class _Requirements:
             if _origin(assigned):
                 output = {"value": assigned}
             if path:
-                assigned = _update(available.get(key), path, assigned, self.checkpoint)
+                current = available.get(key)
+                if self.summarizing and key[0] == "run" and key not in available:
+                    current = _Parameter(key)
+                assigned = _update(current, path, assigned, self.checkpoint)
             elif isinstance(assigned, Value) and assigned.kind in ("array", "object"):
                 assigned = _RUNTIME
-            success[key] = assigned
+            if key[0] == "run" and ("writer", key[1]) in available:
+                success = self.after(available, {key[1]}, {key[1]})
+            else:
+                success[key] = assigned
+            if key[0] == "run":
+                success.pop(("completed", key[1]), None)
+        if self.summarizing:
+            outlets = ("yes", "no") if action == "logic.branch" else ("next",)
+            # An implicit end still publishes the last assignment to run state.
+            if action == "flow.return" or any(node["on"].get(k) is None for k in outlets):
+                self.collect(returned, success)
         success["prev", None] = output
         if "store" in node:
             success["vars", node["store"]] = output
@@ -647,7 +789,7 @@ def return_origins(definition, *, child_returns, child_writes, checkpoint):
         summarizing=True,
     )
     _walk(check, definition, definition["entry"], {}, checkpoint)
-    return check.returned if type(check.returned) is dict else {}
+    return check.returned or _Completion({}, {}, {})
 
 
 def _walk(check, definition, entry, inherited, checkpoint):

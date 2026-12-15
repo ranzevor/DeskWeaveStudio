@@ -438,6 +438,320 @@ class StartRequirementTests(unittest.TestCase):
         )
         self.assertEqual(required, {"run.ready": True, "needed": False})
 
+    def test_helper_preserves_other_fields_in_a_shared_object(self):
+        spawn = node(
+            "spawn", "flow.call", {"mode": "start", "workflow": "worker", "inputs": {}}, next="set"
+        )
+        save = assign("bundle", {"ticket": path("calls", "spawn"), "comment": ""}, next="call")
+        save["params"]["scope"] = "run"
+        call = node(
+            "call", "flow.call", {"mode": "wait", "workflow": "helper", "inputs": {}}, next="join"
+        )
+        join = node(
+            "join", "flow.join", {"handle": path("run", "bundle", "ticket"), "timeoutMs": 10}
+        )
+        for member in ("comment", "ticket"):
+            with self.subTest(member=member):
+                edit = assign("bundle", "tag")
+                edit["params"].update(scope="run", path=[member])
+                child = return_origins(
+                    {"entry": "set", "nodes": [edit]},
+                    child_returns={},
+                    child_writes={},
+                    checkpoint=lambda: None,
+                )
+                _, problems = self.inspect(
+                    [spawn, save, call, join],
+                    writes={"call": ({"bundle"}, {"bundle"})},
+                    returns={"helper": child},
+                )
+                self.assertEqual(bool(problems), member == "ticket")
+
+    def test_shared_handles_require_successful_uncontested_writes(self):
+        spawn = node(
+            "spawn",
+            "flow.call",
+            {"mode": "start", "workflow": "worker", "inputs": {}},
+            next="set",
+        )
+        write = assign("ticket", path("calls", "spawn"))
+        write["params"]["scope"] = "run"
+        call = node(
+            "helper",
+            "flow.call",
+            {"mode": "wait", "workflow": "helper", "inputs": {}},
+            next="join",
+        )
+        join = node("join", "flow.join", {"handle": path("run", "ticket"), "timeoutMs": 100})
+        effects = {"helper": ({"ticket"}, {"ticket"})}
+
+        def accepted(nodes, *, workers=None, caller=None):
+            summary = return_origins(
+                {"entry": "spawn", "nodes": nodes},
+                child_returns={},
+                child_writes=workers or {},
+                checkpoint=lambda: None,
+            )
+            return not self.inspect(
+                caller or [call, join], writes=effects, returns={"helper": summary}
+            )[1]
+
+        self.assertTrue(accepted([spawn, write]))
+        self.assertFalse(accepted([spawn, write], workers={"spawn": (set(), {"ticket"})}))
+        call["on"]["error"] = "join"
+        self.assertFalse(accepted([spawn, write]))
+        del call["on"]["error"]
+        call["params"]["mode"] = "start"
+        self.assertFalse(accepted([spawn, write]))
+        waited = node(
+            "waited", "flow.join", {"handle": path("calls", "helper"), "timeoutMs": 10}, next="join"
+        )
+        call["on"]["next"] = "waited"
+        self.assertTrue(accepted([spawn, write], caller=[call, waited, join]))
+        again = node("again", "flow.join", dict(waited["params"]), next="join")
+        waited["on"]["next"] = "again"
+        self.assertTrue(accepted([spawn, write], caller=[call, waited, again, join]))
+        waited["on"]["next"] = "join"
+        replace = node(
+            "replace",
+            "data.assign",
+            {"scope": "run", "name": "ticket", "value": "old"},
+            next="waited",
+        )
+        call["on"]["next"] = "replace"
+        self.assertFalse(accepted([spawn, write], caller=[call, replace, waited, join]))
+
+    def test_shared_handle_summary_keeps_only_common_bound_origins(self):
+        branch = node("choose", "logic.branch", {"condition": True}, yes="set", no="other")
+        incoming = path("inputs", "ticket")
+        write = assign("shared", {"ticket": incoming})
+        write["params"]["scope"] = "run"
+        other = node("other", "data.assign", dict(write["params"]))
+        spawn = node(
+            "spawn",
+            "flow.call",
+            {"mode": "start", "workflow": "worker", "inputs": {}},
+            next="repeat",
+        )
+        repeat = node(
+            "repeat",
+            "flow.repeat",
+            {"count": 2, "workflow": "helper", "inputs": {"ticket": path("calls", "spawn")}},
+            next="join",
+        )
+        join = node(
+            "join", "flow.join", {"handle": path("run", "shared", "ticket"), "timeoutMs": 10}
+        )
+        writes = ({"shared"}, {"shared"})
+
+        def accepted():
+            inner = return_origins(
+                {"entry": "choose", "nodes": [branch, write, other]},
+                child_returns={},
+                child_writes={},
+                checkpoint=lambda: None,
+            )
+            call = node(
+                "call",
+                "flow.call",
+                {"mode": "wait", "workflow": "inner", "inputs": {"ticket": incoming}},
+            )
+            outer = return_origins(
+                {"entry": "call", "nodes": [call]},
+                child_returns={"inner": inner},
+                child_writes={"call": writes},
+                checkpoint=lambda: None,
+            )
+            return not self.inspect(
+                [spawn, repeat, join], writes={"repeat": writes}, returns={"helper": outer}
+            )[1]
+
+        self.assertTrue(accepted())
+        repeat["params"]["count"] = 0
+        self.assertFalse(accepted())
+        repeat["params"]["count"] = 2
+        repeat["params"]["inputs"]["ticket"] = "old"
+        self.assertFalse(accepted())
+        repeat["params"]["inputs"]["ticket"] = path("calls", "spawn")
+        other["params"]["value"] = {"ticket": "old"}
+        self.assertFalse(accepted())
+
+    def test_joined_writes_become_guaranteed_only_on_the_success_path(self):
+        spawn = node(
+            "spawn", "flow.call", {"workflow": "worker", "mode": "start", "inputs": {}}, next="set"
+        )
+        write = assign("ticket", path("prev"))
+        write["params"]["scope"] = "run"
+        writer = return_origins(
+            {"entry": "spawn", "nodes": [spawn, write]},
+            child_returns={},
+            child_writes={},
+            checkpoint=lambda: None,
+        )
+        start = node(
+            "source",
+            "flow.call",
+            {"workflow": "writer", "mode": "start", "inputs": {}},
+            next="collect",
+        )
+        collect = node("collect", "flow.join", {"handle": path("prev"), "timeoutMs": 10})
+        call = node(
+            "relay", "flow.call", {"workflow": "relay", "mode": "start", "inputs": {}}, next="wait"
+        )
+        wait = node("wait", "flow.join", {"handle": path("prev"), "timeoutMs": 10}, next="join")
+        join = node("join", "flow.join", {"handle": path("run", "ticket"), "timeoutMs": 10})
+
+        def accepted():
+            relay = return_origins(
+                {"entry": "source", "nodes": [start, collect, finish()]},
+                child_returns={"writer": writer},
+                child_writes={"source": ({"ticket"}, {"ticket"})},
+                checkpoint=lambda: None,
+            )
+            return not self.inspect(
+                [call, wait, join],
+                returns={"relay": relay},
+                writes={"relay": (set(), {"ticket"})},
+            )[1]
+
+        self.assertTrue(accepted())
+        collect["on"]["error"] = "finish"
+        self.assertFalse(accepted())
+        start["on"]["next"] = "finish"
+        self.assertFalse(accepted())
+
+    def test_returned_writer_is_matched_to_its_call_before_trusting_shared_handles(self):
+        spawn = node(
+            "spawn", "flow.call", {"workflow": "worker", "mode": "start", "inputs": {}}, next="set"
+        )
+        write = assign("ticket", path("prev"), next="finish")
+        write["params"]["scope"] = "run"
+        launch = node(
+            "launch",
+            "flow.call",
+            {"workflow": "writer", "mode": "start", "inputs": {}},
+            next="finish",
+        )
+        params = {"workflow": "helper", "mode": "wait", "inputs": {}}
+        first = node("first", "flow.call", params, next="wait")
+        second = node("second", "flow.call", params, next="wait")
+        wait = node(
+            "wait", "flow.join", {"handle": path("prev", "id"), "timeoutMs": 10}, next="join"
+        )
+        join = node("join", "flow.join", {"handle": path("run", "ticket"), "timeoutMs": 10})
+        possible = (set(), {"ticket"})
+
+        def accepted(*steps, race=False):
+            writer = return_origins(
+                {"entry": "spawn", "nodes": [spawn, write, finish(id=path("calls", "spawn"))]},
+                child_returns={},
+                child_writes={"spawn": possible} if race else {},
+                checkpoint=lambda: None,
+            )
+            helper = return_origins(
+                {"entry": "launch", "nodes": [launch, finish(id=path("calls", "launch"))]},
+                child_returns={"writer": writer},
+                child_writes={"launch": ({"ticket"}, {"ticket"})},
+                checkpoint=lambda: None,
+            )
+            return not self.inspect(
+                [first, *steps, join],
+                writes={"first": possible, "second": possible},
+                returns={"helper": helper},
+            )[1]
+
+        self.assertTrue(accepted(wait))
+        again = node(
+            "again",
+            "flow.join",
+            {"handle": path("calls", "first", "id"), "timeoutMs": 10},
+            next="join",
+        )
+        wait["on"]["next"] = "again"
+        self.assertTrue(accepted(wait, again))
+        overwrite = node(
+            "overwrite",
+            "data.assign",
+            {"scope": "run", "name": "ticket", "value": "old"},
+            next="again",
+        )
+        wait["on"]["next"] = "overwrite"
+        self.assertFalse(accepted(wait, overwrite, again))
+        wait["on"]["next"] = "join"
+        write["on"].clear()
+        self.assertTrue(accepted(wait))
+        self.assertFalse(accepted(wait, race=True))
+        wait["on"]["error"] = "join"
+        self.assertFalse(accepted(wait))
+        del wait["on"]["error"]
+        first["on"]["next"] = "join"
+        self.assertFalse(accepted())
+        first["on"]["next"] = "second"
+        self.assertTrue(accepted(second, wait))
+        wait["params"]["handle"] = path("calls", "first", "id")
+        self.assertFalse(accepted(second, wait))
+        replace = node(
+            "replace",
+            "data.assign",
+            {"scope": "run", "name": "ticket", "value": "old"},
+            next="wait",
+        )
+        first["on"]["next"] = "replace"
+        self.assertFalse(accepted(replace, wait))
+        first["on"]["next"] = "wait"
+        write["params"]["value"] = "old"
+        self.assertFalse(accepted(wait))
+
+    def test_join_output_keeps_the_original_background_call_arguments(self):
+        source = return_origins(
+            {"entry": "finish", "nodes": [finish(ticket=path("inputs", "id"))]},
+            child_returns={},
+            child_writes={},
+            checkpoint=lambda: None,
+        )
+        launch = node(
+            "source",
+            "flow.call",
+            {"mode": "start", "workflow": "source", "inputs": {"id": path("inputs", "id")}},
+            next="finish",
+        )
+        relay = return_origins(
+            {"entry": "source", "nodes": [launch, finish(handle=path("prev"))]},
+            child_returns={"source": source},
+            child_writes={},
+            checkpoint=lambda: None,
+        )
+
+        def invoke(name, value, after):
+            params = {"mode": "wait", "workflow": "relay", "inputs": {"id": value}}
+            return node(name, "flow.call", params, next=after)
+
+        spawn = node(
+            "spawn",
+            "flow.call",
+            {"workflow": "worker", "mode": "start", "inputs": {}},
+            next="first",
+        )
+        wait = node(
+            "wait",
+            "flow.join",
+            {"handle": path("calls", "first", "handle"), "timeoutMs": 10},
+            next="join",
+        )
+        join = node(
+            "join", "flow.join", {"handle": path("calls", "wait", "ticket"), "timeoutMs": 10}
+        )
+        steps = [
+            spawn,
+            invoke("first", path("prev"), "second"),
+            invoke("second", "old", "wait"),
+            wait,
+            join,
+        ]
+        self.assertEqual(self.inspect(steps, returns={"relay": relay}), ({}, []))
+        wait["params"]["handle"] = path("calls", "second", "handle")
+        self.assertEqual(self.inspect(steps, returns={"relay": relay})[1][0]["nodeId"], "join")
+
     def test_sync_output_is_bound_separately_for_each_call_site_and_nested_helper(self):
         def summary(nodes, children=None):
             return return_origins(

@@ -506,6 +506,157 @@ class SelectedEntryTests(EngineCase):
         old = params | {"startNode": "relay", "initialVariables": {"ticket": normal["runId"]}}
         self.assertFalse(self.success("run.prepare", old)["valid"])
 
+    def shared_writer(self, *, return_ticket):
+        worker = flow("worker", [node("done", "flow.return", {"values": {"answer": 42}})])
+        worker["name"] = "后台计算"
+        spawn = node(
+            "start",
+            "flow.call",
+            {"mode": "start", "workflow": "worker", "inputs": {}},
+            next="share",
+        )
+        spawn["store"] = "ticket"
+        writer = flow(
+            "writer",
+            [
+                spawn,
+                node(
+                    "share",
+                    "data.assign",
+                    {"name": "ticket", "scope": "run", "value": path("vars", "ticket")},
+                ),
+            ],
+            resources={"worker": {"kind": "workflow"}},
+        )
+        writer["name"] = "登记本次后台任务"
+        worker_binding = {
+            "kind": "workflow",
+            "workflowId": "worker",
+            "revision": self.saved(worker)["revision"],
+        }
+        if return_ticket:
+            writer["nodes"][-1]["on"]["next"] = "return"
+            writer["nodes"].append(
+                node("return", "flow.return", {"values": {"ticket": path("vars", "ticket")}})
+            )
+        revision = self.saved(writer, {"worker": worker_binding})["revision"]
+        return {"kind": "workflow", "workflowId": "writer", "revision": revision}
+
+    def test_waiting_helper_can_publish_a_new_worker_handle_in_shared_state(self):
+        binding = self.shared_writer(return_ticket=False)
+        launcher = flow(
+            "launcher",
+            [
+                node(
+                    "launch",
+                    "flow.call",
+                    {"mode": "wait", "workflow": "writer", "inputs": {}},
+                    next="join",
+                ),
+                node(
+                    "join",
+                    "flow.join",
+                    {"handle": path("run", "ticket"), "timeoutMs": 1000},
+                    next="done",
+                ),
+                node(
+                    "done",
+                    "flow.return",
+                    {"values": {"answer": path("prev", "answer"), "ticket": path("run", "ticket")}},
+                ),
+            ],
+            resources={"writer": {"kind": "workflow"}},
+        )
+        params = self.saved(launcher, {"writer": binding})
+        normal, _ = self.start(params, request="ordinary")
+        prior = self.finish(normal["runId"])
+        self.assertEqual(prior["answer"], 42)
+        selected, _ = self.start(
+            params | {"startNode": "launch", "initialVariables": {}}, request="selected"
+        )
+        result = self.finish(selected["runId"])
+        self.assertEqual(result["answer"], 42)
+        self.assertNotEqual(result["ticket"], prior["ticket"])
+        old = params | {"startNode": "join", "runVariables": {"ticket": prior["ticket"]}}
+        self.assertFalse(self.success("run.prepare", old)["valid"])
+        backup_workspace(self.workspace, self.directory.parent / "after-shared-handle")
+
+    def test_joined_writer_exposes_its_output_and_shared_handle_through_a_relay(self):
+        self.check_shared_writer_relay(
+            [
+                node(
+                    "collect",
+                    "flow.join",
+                    {"handle": path("calls", "start"), "timeoutMs": 1000},
+                    next="wait",
+                ),
+                node(
+                    "wait",
+                    "flow.join",
+                    {"handle": path("calls", "collect", "ticket"), "timeoutMs": 1000},
+                ),
+            ],
+            [],
+        )
+
+    def test_parent_can_wait_for_a_returned_writer_before_reading_its_shared_handle(self):
+        self.check_shared_writer_relay(
+            [node("return", "flow.return", {"values": {"id": path("calls", "start")}})],
+            [
+                node(
+                    "wait",
+                    "flow.join",
+                    {"handle": path("prev", "id"), "timeoutMs": 1000},
+                    next="join",
+                )
+            ],
+        )
+
+    def check_shared_writer_relay(self, relay_steps, caller_steps):
+        binding = self.shared_writer(return_ticket=True)
+        relay = flow(
+            "relay",
+            [
+                node(
+                    "start",
+                    "flow.call",
+                    {"mode": "start", "workflow": "writer", "inputs": {}},
+                    next=relay_steps[0]["id"],
+                ),
+                *relay_steps,
+            ],
+            resources={"writer": {"kind": "workflow"}},
+        )
+        relay["name"] = "转交后台任务"
+        revision = self.saved(relay, {"writer": binding})["revision"]
+        root = flow(
+            "root",
+            [
+                node(
+                    "relay",
+                    "flow.call",
+                    {"mode": "wait", "workflow": "relay", "inputs": {}},
+                    next=caller_steps[0]["id"] if caller_steps else "join",
+                ),
+                *caller_steps,
+                node(
+                    "join",
+                    "flow.join",
+                    {"handle": path("run", "ticket"), "timeoutMs": 1000},
+                    next="done",
+                ),
+                node("done", "flow.return", {"values": {"answer": path("prev", "answer")}}),
+            ],
+            resources={"relay": {"kind": "workflow"}},
+        )
+        params = self.saved(
+            root, {"relay": {"kind": "workflow", "workflowId": "relay", "revision": revision}}
+        )
+        ordinary, _ = self.start(params, request="ordinary")
+        self.assertEqual(self.finish(ordinary["runId"]), {"answer": 42})
+        selected, _ = self.start(params | {"startNode": "relay", "initialVariables": {}})
+        self.assertEqual(self.finish(selected["runId"]), {"answer": 42})
+
     def test_join_accepts_a_fresh_handle_in_a_local_object(self):
         child = flow("worker", [node("return", "flow.return", {"values": {"answer": 42}})])
         child["name"] = "后台计算"

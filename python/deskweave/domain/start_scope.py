@@ -158,7 +158,9 @@ def selected_requirements(variables, shared, inputs, *, scope, programs, read, c
         for revision in reversed(scope.caller_order[1:]):
             checkpoint()
             use = programs[revision]
-            if "flow.return" in use.actions:
+            # A helper may publish a handle and end without a return node.
+            # A successful join inside that helper can make a possible write definite.
+            if "flow.return" in use.actions or scope.writes[revision][1]:
                 summaries[revision] = return_origins(
                     read(revision),
                     child_returns={k: summaries.get(v) for k, v in use.links.items()},
