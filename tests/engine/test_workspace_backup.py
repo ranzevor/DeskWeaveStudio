@@ -24,6 +24,7 @@ from deskweave.engine.service import Engine
 from deskweave.errors import DeskWeaveError
 from deskweave.json import dumps, loads
 from tests.engine.test_assets import trajectory
+from tests.engine.test_draft_migration import DRAFT_TABLES, drop_draft_tables
 from tests.engine.test_runs import definition
 from tests.engine.test_runtime import node
 from tests.engine.test_runtime import path as value_path
@@ -83,7 +84,7 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(raw).hexdigest(), result["manifestSha256"])
         manifest = loads(raw)
         self.assertEqual(manifest["backupId"], result["backupId"])
-        self.assertEqual(manifest["storageVersion"], 11)
+        self.assertEqual(manifest["storageVersion"], 12)
         self.assertEqual(
             result["totalBytes"],
             sum(
@@ -103,7 +104,7 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.assertIs(restored["opened"], False)
         for root in (self.backup, self.restored):
             with self.read_snapshot(root) as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 11)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 12)
         self.assertFalse((self.restored / ".engine.lock").exists())
         self.assertFalse((self.backup / "workspace.json").exists())
         self.assertEqual(
@@ -687,6 +688,7 @@ class WorkspaceBackupTests(unittest.TestCase):
             self.assertEqual(
                 db.execute("SELECT min(version) FROM execution_value").fetchone()[0], 1
             )
+            drop_draft_tables(db)
             db.execute("DROP TABLE asset_tombstone")
             drop_operation_tables(db)
             drop_pause_tables(db)
@@ -990,6 +992,7 @@ class WorkspaceBackupTests(unittest.TestCase):
             for name in ("subject_kind", "authorization_ref", "authorization_version"):
                 db.execute(f"ALTER TABLE command_receipt DROP COLUMN {name}")
             db.execute("ALTER TABLE command_receipt RENAME COLUMN subject_id TO workflow_id")
+            drop_draft_tables(db)
             db.execute("DROP TABLE asset_tombstone")
             drop_operation_tables(db)
             drop_pause_tables(db)
@@ -1006,13 +1009,13 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.roundtrip()
         database = self.restored / "data/workspace.db"
         before = database.read_bytes()
-        for version in (7, 8, 9, 10):
+        for version in (7, 8, 9, 10, 11):
             with (
                 self.subTest(version=version),
                 patch("deskweave.adapters.workspace._STORAGE_VERSION", version),
             ):
                 with self.assertRaises(DeskWeaveError) as error, Workspace(self.restored):
-                    self.fail("An older engine opened a format 11 database")
+                    self.fail("An older engine opened a format 12 database")
                 self.assertEqual(error.exception.code, "SCHEMA_UNSUPPORTED")
                 self.assertEqual(database.read_bytes(), before)
         with Workspace(self.restored) as copy:
@@ -1023,7 +1026,9 @@ class WorkspaceBackupTests(unittest.TestCase):
         backup_workspace(self.workspace, self.backup)
         database = self.backup / "data/workspace.db"
         with closing(sqlite3.connect(database)) as db, db:
-            db.execute("DROP TABLE asset_tombstone")
+            drop_draft_tables(db)
+            if version < 11:
+                db.execute("DROP TABLE asset_tombstone")
             if version < 10:
                 drop_operation_tables(db)
             if version == 8:
@@ -1043,7 +1048,8 @@ class WorkspaceBackupTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], version)
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
             self.assertTrue({"effect_intent", "run_effect_version"} <= tables)
-            self.assertNotIn("asset_tombstone", tables)
+            self.assertFalse(set(DRAFT_TABLES) & tables)
+            self.assertEqual("asset_tombstone" in tables, version >= 11)
             if version < 10:
                 self.assertFalse({"operation", "object_event"} & tables)
             else:
@@ -1057,13 +1063,14 @@ class WorkspaceBackupTests(unittest.TestCase):
         with Workspace(self.restored) as restored:
             self.assertEqual(restored.id, self.workspace.id)
             with restored.transaction() as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 11)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 12)
                 self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
                 for table in (
                     "pause_record",
                     "resume_plan",
                     "operation",
                     "object_event",
+                    *DRAFT_TABLES,
                     "asset_tombstone",
                 ):
                     self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
@@ -1089,6 +1096,9 @@ class WorkspaceBackupTests(unittest.TestCase):
 
     def test_format_nine_restore_keeps_receipts_migrated_from_format_three(self):
         self.assert_legacy_restore(self.reopen_format_three(), 9)
+
+    def test_format_eleven_restore_preserves_old_receipts_until_open(self):
+        self.assert_legacy_restore(self.reopen_format_three(), 11)
 
     def test_format_ten_restore_defers_migration_until_explicit_open(self):
         self.assert_legacy_restore(_save(self.workspace, "one", definition()), 10)

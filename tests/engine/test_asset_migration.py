@@ -11,6 +11,7 @@ from deskweave.errors import DeskWeaveError
 from deskweave.json import dumps
 from tests.engine import test_backup_jobs
 from tests.engine.test_assets import trajectory
+from tests.engine.test_draft_migration import drop_draft_tables
 from tests.engine.test_service import EngineCase
 from tests.engine.test_workspace_backup import update_database_manifest
 
@@ -26,6 +27,7 @@ class AssetMigrationTests(test_backup_jobs.BackupCase):
         database = self.directory / "data/workspace.db"
         with closing(sqlite3.connect(database)) as db, db:
             db.execute("BEGIN")
+            drop_draft_tables(db)
             db.execute("DROP TABLE asset_tombstone")
             db.execute("PRAGMA user_version=10")
             if occupied:
@@ -51,11 +53,11 @@ class AssetMigrationTests(test_backup_jobs.BackupCase):
                 return result
 
             def commit(self):
-                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 11:
+                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 12:
                     raise sqlite3.OperationalError("migration interrupted")
                 super().commit()
 
-        for stage in ("CREATE TABLE asset_tombstone", "PRAGMA user_version=11", "commit"):
+        for stage in ("CREATE TABLE asset_tombstone", "PRAGMA user_version=12", "commit"):
             with self.subTest(stage=stage):
                 with (
                     patch(
@@ -71,7 +73,7 @@ class AssetMigrationTests(test_backup_jobs.BackupCase):
 
         self.workspace = Workspace(self.directory)
         with self.workspace.transaction() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 11)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 12)
             self.assertIsNone(db.execute("SELECT 1 FROM asset_tombstone").fetchone())
             self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
         self.engine = self.make_engine()

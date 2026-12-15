@@ -1,4 +1,4 @@
-"""SQLite snapshots and immutable content references for workspace formats 8 to 11."""
+"""SQLite snapshots and immutable content references for workspace formats 8 to 12."""
 
 from __future__ import annotations
 
@@ -9,13 +9,13 @@ from functools import lru_cache
 from pathlib import Path
 
 from deskweave.adapters.asset_tombstones import check_deletions
-from deskweave.adapters.effect_schema import check_versioned_schema
+from deskweave.adapters.effect_schema import DRAFT_TABLES, check_versioned_schema
 from deskweave.adapters.run_commands import read_plan_result
 from deskweave.adapters.run_leases import initialize_run_leases
 from deskweave.adapters.workspace import _STORAGE_VERSION, Workspace, register_workspace_sql
 from deskweave.errors import DeskWeaveError
 
-RESTORABLE_VERSIONS = (8, 9, 10, 11)
+RESTORABLE_VERSIONS = (8, 9, 10, 11, 12)
 
 # Request, segment, pause and resume digests and chunk checksums authenticate
 # other data. Only the following columns identify immutable workspace objects.
@@ -30,6 +30,7 @@ _REFERENCES = """
         UNION ALL SELECT value_hash, NULL, 1 FROM execution_value
         UNION ALL SELECT labels_hash, NULL, 1 FROM execution_value
         {operations}
+        {drafts}
     )
     SELECT hash, min(size), max(size), max(document) FROM refs
     GROUP BY hash ORDER BY hash
@@ -42,6 +43,14 @@ _OPERATION_REFERENCES = """
         UNION ALL SELECT result_hash, NULL, 1 FROM operation WHERE result_hash IS NOT NULL
         UNION ALL SELECT error_hash, NULL, 1 FROM operation WHERE error_hash IS NOT NULL
         UNION ALL SELECT payload_hash, NULL, 1 FROM object_event
+"""
+
+
+# Only the live branch pins content. Superseded receipts never pin old draft bytes.
+_DRAFT_REFERENCES = """
+        UNION ALL SELECT source_hash, NULL, 1 FROM draft
+        UNION ALL SELECT model_hash, NULL, 1 FROM draft WHERE model_hash IS NOT NULL
+        UNION ALL SELECT diagnostics_hash, NULL, 1 FROM draft
 """
 
 
@@ -77,9 +86,11 @@ def _current_structure():
 
 def _check_structure(db, version):
     expected, migrated_receipt = _current_structure()
-    # Formats 9 to 11 added tables and indexes without reshaping older tables.
-    if version < 11:
-        omit = {"asset_tombstone"}
+    # Formats 9 to 12 added tables and indexes without reshaping older tables.
+    if version < 12:
+        omit = set(DRAFT_TABLES)
+        if version < 11:
+            omit.add("asset_tombstone")
         if version < 10:
             omit.update(("operation", "object_event"))
         if version < 9:
@@ -302,7 +313,10 @@ def checked_snapshot(path, workspace_id, checkpoint, *, manifest_version=None):
 
 def references(db):
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    query = _REFERENCES.format(operations=_OPERATION_REFERENCES if version >= 10 else "")
+    query = _REFERENCES.format(
+        operations=_OPERATION_REFERENCES if version >= 10 else "",
+        drafts=_DRAFT_REFERENCES if version >= 12 else "",
+    )
     for identity, size, other_size, document in db.execute(query):
         if (
             type(identity) is not str

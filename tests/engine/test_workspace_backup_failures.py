@@ -21,6 +21,7 @@ from deskweave.coordination.directory import Directory, backend
 from deskweave.engine.run_planning import RunAccess, RunService
 from deskweave.errors import DeskWeaveError
 from deskweave.json import dumps
+from tests.engine.test_draft_migration import drop_draft_tables
 from tests.engine.test_service import workflow
 from tests.engine.test_workspace_backup import (
     drop_operation_tables,
@@ -92,6 +93,8 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
     @staticmethod
     def change_version(db, version):
         current = db.execute("PRAGMA user_version").fetchone()[0]
+        if version < 12 <= current:
+            drop_draft_tables(db)
         if version < 11 <= current:
             db.execute("DROP TABLE asset_tombstone")
         if version < 10 <= current:
@@ -104,7 +107,7 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
         db.execute(f"PRAGMA user_version={version}")
 
     def test_backup_refuses_unsupported_storage_without_migrating_it(self):
-        for version in (12, 10, 9, 8, 7):
+        for version in (13, 11, 10, 9, 8, 7):
             with self.subTest(version=version):
                 with self.workspace.transaction() as db:
                     self.change_version(db, version)
@@ -165,7 +168,7 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
         manifest = json.loads(path.read_bytes())
         for name, field, value, code in (
             ("old", "storageVersion", 7, "SCHEMA_UNSUPPORTED"),
-            ("future", "storageVersion", 12, "SCHEMA_UNSUPPORTED"),
+            ("future", "storageVersion", 13, "SCHEMA_UNSUPPORTED"),
             ("format", "formatVersion", "2.0", "SCHEMA_UNSUPPORTED"),
             ("manifest", "manifestVersion", "2.0", "SCHEMA_UNSUPPORTED"),
             ("identity", "workspaceId", "different", "WORKSPACE_MISMATCH"),
@@ -191,12 +194,12 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
         source = self.make_backup()
         path = source / "manifest.json"
         raw = path.read_bytes()
-        self.assertEqual(json.loads(raw)["storageVersion"], 11)
-        path.write_bytes(b'{"storageVersion":11,' + raw.lstrip()[1:])
+        self.assertEqual(json.loads(raw)["storageVersion"], 12)
+        path.write_bytes(b'{"storageVersion":12,' + raw.lstrip()[1:])
         self.reject_restore(source)
 
     def test_matching_digest_cannot_hide_unsupported_or_inconsistent_sqlite_data(self):
-        for case in ("7", "12", "foreign-key", "missing-head", "corrupt"):
+        for case in ("7", "13", "foreign-key", "missing-head", "corrupt"):
             with self.subTest(case=case):
                 source = self.make_backup(case)
                 database = source / "data/workspace.db"
@@ -216,7 +219,7 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
                         else:
                             self.change_version(db, int(case))
 
-                code = "SCHEMA_UNSUPPORTED" if case in ("7", "12") else "STORAGE_CORRUPT"
+                code = "SCHEMA_UNSUPPORTED" if case in ("7", "13") else "STORAGE_CORRUPT"
                 self.reject_modified_database(source, code)
 
     def reject_modified_database(self, source, code="STORAGE_CORRUPT", *, storage_version=None):
@@ -239,7 +242,7 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
         self.reject_modified_database(source, storage_version=storage_version)
 
     def test_manifest_and_database_must_agree_even_when_both_versions_are_supported(self):
-        for declared, actual in permutations((8, 9, 10, 11), 2):
+        for declared, actual in permutations((8, 9, 10, 11, 12), 2):
             with (
                 self.subTest(declared=declared, actual=actual),
                 self.invalid_snapshot(f"db-{actual}-{declared}", storage_version=declared) as db,
@@ -274,6 +277,9 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
             (10, "no-operation-index", "DROP INDEX operation_state"),
             (11, "no-tombstones", "DROP TABLE asset_tombstone"),
             (11, "no-head", "ALTER TABLE asset_tombstone RENAME COLUMN current_version TO other"),
+            (12, "no-discard", "DROP TABLE draft_tombstone"),
+            (12, "bad-draft", "ALTER TABLE draft RENAME COLUMN source_hash TO other"),
+            (12, "missing-draft-ref", "DROP TABLE draft_asset_ref"),
         ):
             with (
                 self.subTest(version=version, name=name),
@@ -286,6 +292,7 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
         for name, sql in (
             ("no-plan", "DROP TABLE resume_plan"),
             ("no-tombstones", "DROP TABLE asset_tombstone"),
+            ("no-drafts", "DROP TABLE draft"),
             ("no-events", "DROP TABLE object_event"),
             ("no-operations", "DROP TABLE operation"),
             ("wrong-key", "ALTER TABLE pause_record RENAME COLUMN held_inputs_hash TO other"),

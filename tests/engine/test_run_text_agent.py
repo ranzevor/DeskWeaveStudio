@@ -1,4 +1,5 @@
 import time
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -13,6 +14,36 @@ from tests.engine.test_run_text import RIGHTS, TEXT, launch, text_flow
 from tests.engine.test_service import EngineCase
 from tests.engine.test_text_actions import assert_closing_blocks_input, timed_text
 from tests.engine.test_window_actions import drawing, point, window_run
+
+
+@contextmanager
+def transmitted_inputs(client):
+    # A shorter deadline can reject a frame before its first byte. Count each
+    # submitted frame, including a failed write after submission, without deduplication.
+    send = client._channel.send
+    writes = []
+
+    def observe(request, **kwargs):
+        method = request.get("method")
+        track = method in {
+            "lease.acquire",
+            "lease.pause",
+            "lease.resume",
+            "lease.release",
+            "segment.submit",
+        }
+        try:
+            result = send(request, **kwargs)
+        except BaseException:
+            if track and getattr(kwargs.get("budget"), "submitted", False):
+                writes.append((method, request["params"]))
+            raise
+        if track:
+            writes.append((method, request["params"]))
+        return result
+
+    with patch.object(client._channel, "send", observe):
+        yield writes
 
 
 def held_steps():
@@ -183,7 +214,7 @@ class TextRunAgentTests(EngineCase):
             self.assert_sent(client, run, segment)
 
     def test_held_inputs_span_relative_motion_and_scroll_on_one_lease(self):
-        with self._desktop() as (client, _), dispatches(client) as writes:
+        with self._desktop() as (client, _), transmitted_inputs(client) as writes:
             target = self.success("target.select", {"selectionGrant": "test-grant-win-a"})
             steps = held_steps()
             # Five movement events for 40 pixels, four presses/releases and one scroll.
@@ -204,7 +235,7 @@ class TextRunAgentTests(EngineCase):
             self.assert_released(client, segments[-1], "finished")
 
     def test_pause_between_nodes_restores_held_inputs_then_stop_releases_them(self):
-        with self._desktop() as (client, _), dispatches(client) as writes:
+        with self._desktop() as (client, _), transmitted_inputs(client) as writes:
             target = self.success("target.select", {"selectionGrant": "test-grant-win-a"})
             steps = held_steps()
             steps.insert(4, ("time.wait", {"durationMs": 60000}))
@@ -214,7 +245,11 @@ class TextRunAgentTests(EngineCase):
             end = time.monotonic() + 8
             while time.monotonic() < end:
                 segments = [p for method, p in tuple(writes) if method == "segment.submit"]
-                if len(segments) == 4 and self.stored(segments[-1]["segmentId"])["state"] == "sent":
+                if (
+                    len(segments) == 4
+                    and segments[-1]["operation"]["action"] == "pointer.scroll"
+                    and self.stored(segments[-1]["segmentId"])["state"] == "sent"
+                ):
                     break
                 time.sleep(0.02)
             else:
