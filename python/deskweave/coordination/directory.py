@@ -304,16 +304,23 @@ class Directory(Resource):
                 stream.close()
 
     def remove(self, name, *, matches):
+        def verify(stream):
+            try:
+                data = read_bounded(stream, 16384)
+            except DeskWeaveError:
+                return False
+            return matches(data)
+
+        return self.remove_verified(name, matches=verify)
+
+    def remove_verified(self, name, *, matches):
+        """Keep the verified file open until the bound directory unlinks it."""
         try:
             stream = self.open(name, write=True, delete=True)
         except FileNotFoundError:
             return False
         with stream:
-            try:
-                data = read_bounded(stream, 16384)
-            except DeskWeaveError:
-                return False
-            if not matches(data):
+            if not matches(stream):
                 return False
             with self._lock:
                 self.check()

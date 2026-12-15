@@ -1285,12 +1285,23 @@ class RunPublicTests(EngineCase):
         return authority, credential, client, channel
 
     def test_serve_connection_subscribe_concurrent_revoke_does_not_fail(self):
+        from threading import Event, current_thread
+
         from deskweave.errors import DeskWeaveError
         from deskweave.transport.native.service import serve_connection
 
         run = self.start()
         authority, credential, client, channel = self._connection_fixture()
         queued = [client.start()]
+        receiver, revoked = current_thread(), Event()
+        sweep = authority.sweep
+
+        def sweep_after_revocation():
+            # Isolate revocation during the subscription reply. The concurrent
+            # maintenance rejection is exercised by _serve_during_revocation.
+            if current_thread() is not receiver:
+                self.assertTrue(revoked.wait(5))
+            sweep()
 
         def receive(*, budget):
             budget.check()
@@ -1312,9 +1323,13 @@ class RunPublicTests(EngineCase):
                 self.assertTrue(payload["ok"], payload)
                 self.assertIn(payload["result"]["subscriptionId"], self.engine.events.subscriptions)
                 authority.revoke(credential)
+                revoked.set()
 
         channel.receive, channel.send = receive, send
-        with self.assertRaises(DeskWeaveError) as ctx:
+        with (
+            patch.object(authority, "sweep", sweep_after_revocation),
+            self.assertRaises(DeskWeaveError) as ctx,
+        ):
             serve_connection(channel, authority)
         self.assertEqual(ctx.exception.code, "TRANSPORT_CLOSED")
         self.assertEqual(self.engine.events.subscriptions, {})
