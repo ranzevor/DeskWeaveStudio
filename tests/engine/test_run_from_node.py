@@ -657,6 +657,106 @@ class SelectedEntryTests(EngineCase):
         selected, _ = self.start(params | {"startNode": "relay", "initialVariables": {}})
         self.assertEqual(self.finish(selected["runId"]), {"answer": 42})
 
+    def loop_worker(self):
+        worker = flow("worker", [node("done", "flow.return", {"values": {"answer": 42}})])
+        worker["name"] = "计算答案"
+        return {
+            "kind": "workflow",
+            "workflowId": "worker",
+            "revision": self.saved(worker)["revision"],
+        }
+
+    def returning_body(self, name, worker, terminal, *, nested=None, fresh=True):
+        spawn = node(
+            "spawn",
+            "flow.call",
+            {"mode": "start", "workflow": "worker", "inputs": {}},
+            next="finish",
+        )
+        ticket = path("calls", "spawn") if fresh else "prior-run"
+        steps = [spawn, node("finish", terminal, {"values": {"ticket": ticket}})]
+        bindings = {"worker": worker}
+        if nested:
+            bindings["inner"] = nested
+            steps.insert(
+                0,
+                node(
+                    "pass",
+                    "flow.call",
+                    {"mode": "wait", "workflow": "inner", "inputs": {}},
+                    next="spawn",
+                ),
+            )
+        body = flow(
+            name,
+            steps,
+            resources={key: {"kind": "workflow"} for key in bindings},
+            kind="workflow" if terminal == "flow.return" and not nested else "loopBody",
+        )
+        body["name"] = "创建任务 " + name
+        revision = self.saved(body, bindings)["revision"]
+        return {"kind": "workflow", "workflowId": name, "revision": revision}
+
+    def check_last_output(self, binding, action, options, *, valid=True):
+        suffix = binding["workflowId"]
+        params = {"workflow": "body", "inputs": {}, **options}
+        if action == "flow.loop":
+            params.update(maxIterations=2, timeoutMs=1000)
+        root = flow(
+            "root-" + suffix,
+            [
+                node("iterate", action, params, next="wait"),
+                node(
+                    "wait",
+                    "flow.join",
+                    {
+                        "handle": path("calls", "iterate", "lastOutput", "ticket"),
+                        "timeoutMs": 1000,
+                    },
+                    next="done",
+                ),
+                node("done", "flow.return", {"values": {"answer": path("prev", "answer")}}),
+            ],
+            resources={"body": {"kind": "workflow"}},
+        )
+        root["name"] = "等待最后一次输出 " + suffix
+        request = self.saved(root, {"body": binding})
+        entry = request | {"startNode": "iterate", "initialVariables": {}}
+        if not valid:
+            plan = self.success("run.prepare", entry)
+            self.assertFalse(plan["valid"])
+            self.assertIn("wait", {p.get("nodeId") for p in self.entries(plan, "diagnostics")})
+            return
+        direct, _ = self.start(request, request="default-" + suffix)
+        self.assertEqual(self.finish(direct["runId"]), {"answer": 42})
+        selected, _ = self.start(entry, request="selected-" + suffix)
+        self.assertEqual(self.finish(selected["runId"]), {"answer": 42})
+
+    def test_last_output_of_a_completed_iteration_can_supply_a_join_handle(self):
+        worker = self.loop_worker()
+        for action, terminal, options in (
+            ("flow.repeat", "flow.return", {"count": 1}),
+            ("flow.loop", "flow.break", {"mode": "while", "condition": True}),
+            ("flow.loop", "flow.continue", {"mode": "until", "condition": True}),
+        ):
+            with self.subTest(action=action, terminal=terminal):
+                body = self.returning_body("body-" + terminal.split(".")[1], worker, terminal)
+                self.check_last_output(body, action, options)
+
+    def test_nested_loop_signal_skips_the_callers_later_output(self):
+        worker = self.loop_worker()
+        for signal in ("break", "continue"):
+            for fresh in (True, False):
+                with self.subTest(signal=signal, fresh=fresh):
+                    name = signal + ("-new" if fresh else "-old")
+                    leaf = self.returning_body(
+                        "leaf-" + name, worker, "flow." + signal, fresh=fresh
+                    )
+                    body = self.returning_body(
+                        "body-" + name, worker, "flow.return", nested=leaf, fresh=not fresh
+                    )
+                    self.check_last_output(body, "flow.repeat", {"count": 1}, valid=fresh)
+
     def test_join_accepts_a_fresh_handle_in_a_local_object(self):
         child = flow("worker", [node("return", "flow.return", {"values": {"answer": 42}})])
         child["name"] = "后台计算"

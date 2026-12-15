@@ -30,6 +30,7 @@ def reachable(definition, entry, *, checkpoint):
     return set(_order(nodes, entry, checkpoint))
 
 
+OUTPUT_ACTIONS = frozenset({"flow.return", "flow.break", "flow.continue"})
 _FIELDS = {"vars": "initialVariables", "run": "runVariables", "inputs": "inputs"}
 _RUNTIME = object()
 _PARTIAL = object()
@@ -77,9 +78,11 @@ class _PendingWrite:
 class _Completion:
     """Origins shared by all successful exits, before binding call arguments."""
 
-    output: dict
+    output: dict | _Returned | _Record
     shared: dict
     pending: dict[str, _PendingWrite]
+    definite: frozenset[str]
+    possible: frozenset[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,6 +263,22 @@ def _common(left, right, memo, checkpoint, depth=0):
     return memo[pair]
 
 
+def _intersection(left, right, checkpoint):
+    """Facts common to exits with the same continuation."""
+    if left is None or right is None:
+        return left or right
+    memo = {}
+    output = _common(left.output, right.output, memo, checkpoint)
+    shared = _common(left.shared, right.shared, memo, checkpoint)
+    return _Completion(
+        output if _origin(output) else {},
+        shared if type(shared) is dict else {},
+        {k: v for k, v in left.pending.items() if right.pending.get(k) is v},
+        left.definite & right.definite,
+        left.possible | right.possible,
+    )
+
+
 def merge_inherited(previous, incoming, *, checkpoint):
     """Merge two call sites, retaining only child-visible facts common to both."""
     merged, memo = {}, {}
@@ -310,7 +329,7 @@ class _Requirements:
         self.on_call = on_call
         self.child_returns = child_returns or {}
         self.summarizing = summarizing
-        self.returned = None
+        self.exits = {}
         self.writes = child_writes or {}
         self.child_parameters = child_parameters or {}
         self.checkpoint = checkpoint
@@ -556,8 +575,25 @@ class _Requirements:
             result["inputs", name] = self.bind(value)
         return result
 
+    def bind_exit(self, summary, bindings, *, pending):
+        output = _Returned(summary.output, (bindings,)) if summary.output else None
+        writers = summary.pending if pending else {}
+        fields = summary.shared
+        if writers:
+            fields = {**fields, **{k: writer.value for k, writer in writers.items()}}
+        shape = _Returned(fields, (bindings,))
+        shared = {}
+        for name in fields:
+            value, tail = _select(shape, (name,), self.checkpoint, symbolic=self.summarizing)
+            if not tail and _origin(value):
+                if name in writers:
+                    value = _PendingWrite(writers[name].owner.bound((bindings,)), value)
+                shared[name] = value
+        return output, shared
+
     def invoke(self, action, params, available, count, ref):
         definite, possible = self.writes.get(self.node, ((), ()))
+        failure_writes = possible
         mode = params.get("mode")
 
         def condition(state):
@@ -569,12 +605,26 @@ class _Requirements:
         # observes the completed child's writes, even with a one-iteration limit.
         first = condition(available) if mode == "while" else True
         if first is False or (action == "flow.repeat" and count == 0):
-            return (), (), _RUNTIME, {}
+            return available.copy(), _RUNTIME, ()
+        # A zero-iteration loop has no lastOutput. Only the successful path
+        # of an invocation known to run can publish its final child's handles.
+        guaranteed = first is True and (
+            action != "flow.repeat" or (count is not None and count > 0)
+        )
         resource = params["workflow"]
-        summary = self.child_returns.get(resource)
+        exits = self.child_returns.get(resource) or {}
+        summary = exits.get("flow.return")
+        continuing = None
+        if action != "flow.call":
+            # Only the owning loop consumes a signal. Break bypasses both
+            # the postcondition and the next iteration's arguments.
+            continuing = _intersection(summary, exits.get("flow.continue"), self.checkpoint)
+            summary = _intersection(continuing, exits.get("flow.break"), self.checkpoint)
         if summary:
-            # A matching join may prove a write that the call graph alone cannot.
-            definite = frozenset(definite) | (summary.shared.keys() & possible)
+            definite = summary.definite
+            # A live background writer can still fail after modifying run state.
+            if mode != "start":
+                possible = summary.possible
         types, required = self.child_parameters.get(resource, ({}, set()))
         if resource in self.child_parameters:
             names = params["inputs"].keys()
@@ -583,20 +633,34 @@ class _Requirements:
             if required - names:
                 self.fail("子流程缺少必填输入参数。")
         state = self.child_state(available, params["inputs"], types)
-        if action != "flow.call":
+        if action != "flow.call" and (not exits or continuing):
             # One post-iteration pass suffices: any subsequent writes to the
             # same names are already represented by unknown runtime values.
-            after = self.after(available, definite, possible)
+            written, touched = (
+                (continuing.definite, continuing.possible) if continuing else (definite, possible)
+            )
+            after = self.after(available, written, touched)
             repeat = count != 1
             if mode == "until":
                 repeat &= condition(after) is not True
-            elif mode == "while" and possible:
+            elif mode == "while" and touched:
                 repeat &= condition(after) is not False
-            if repeat and possible:
+            if repeat and touched:
                 later = self.child_state(after, params["inputs"], types)
                 state = merge_inherited(state, later, checkpoint=self.checkpoint)
         if self.on_call is not None:
             self.on_call(resource, state)
+        if mode == "wait" and exits:
+            # A signalled child terminates this frame without writing the
+            # call's store or running its normal successor. Errors still route.
+            if self.summarizing:
+                for kind, signal in exits.items():
+                    if kind != "flow.return":
+                        result, writes = self.bind_exit(signal, state, pending=True)
+                        success = self.after(available, signal.definite, signal.possible, writes)
+                        self.collect(kind, result or {}, success)
+            if summary is None:
+                return None, _RUNTIME, failure_writes
         output, shared = _RUNTIME, {}
         if summary:
             # Background arguments are captured at spawn, but shared reads can
@@ -606,34 +670,28 @@ class _Requirements:
                 bindings = {k: v for k, v in state.items() if k[0] == "inputs"}
                 # A nested lazy field must not fall through to an outer caller's run.
                 bindings["run", None] = _RUNTIME
-            if action == "flow.call" and summary.output:
-                output = _Returned(summary.output, (bindings,))
-            pending = summary.pending if mode == "wait" else {}
-            fields = summary.shared
-            if pending:
-                fields = {**fields, **{k: writer.value for k, writer in pending.items()}}
-            shape = _Returned(fields, (bindings,))
-            for name in fields.keys() & possible:
-                value, tail = _select(shape, (name,), self.checkpoint, symbolic=self.summarizing)
-                if not tail and _origin(value):
-                    if name in pending:
-                        value = _PendingWrite(pending[name].owner.bound((bindings,)), value)
-                    shared[name] = value
+            returned, shared = self.bind_exit(
+                summary, bindings, pending=guaranteed and mode != "start"
+            )
+            if guaranteed and returned:
+                output = returned if action == "flow.call" else {"lastOutput": returned}
         if mode == "start":
             # Keep the creator's effects and bindings even when another frame joins.
             output = _Handle(
                 "", definite=frozenset(definite), possible=frozenset(possible), output=output
             )
-        if mode == "start" or first is None or (action == "flow.repeat" and count is None):
+        if mode == "start" or not guaranteed:
             definite = ()
-        return definite, possible, output, shared
+        success = self.after(
+            available, definite, possible, shared, started=output if mode == "start" else None
+        )
+        return success, output, failure_writes
 
-    def collect(self, returned, success):
-        shared = {
-            name: value
-            for (scope, name), value in success.items()
-            if scope == "run" and _origin(value)
-        }
+    def collect(self, kind, returned, success):
+        # Summaries start with no run bindings, so only writes on paths
+        # reaching this exit count. A signal may skip later assignments.
+        touched = {name: value for (scope, name), value in success.items() if scope == "run"}
+        shared = {name: value for name, value in touched.items() if _origin(value)}
         pending = {
             name: write
             for (scope, name), write in success.items()
@@ -641,16 +699,14 @@ class _Requirements:
             and isinstance(write, _PendingWrite)
             and _origin(write.value)
         }
-        if self.returned is not None:
-            pending = {k: v for k, v in pending.items() if self.returned.pending.get(k) is v}
-            memo = {}
-            returned = _common(self.returned.output, returned, memo, self.checkpoint)
-            shared = _common(self.returned.shared, shared, memo, self.checkpoint)
-        self.returned = _Completion(
-            returned if type(returned) is dict else {},
-            shared if type(shared) is dict else {},
+        current = _Completion(
+            returned,
+            shared,
             pending,
+            frozenset(k for k, v in touched.items() if v is not _PARTIAL),
+            frozenset(touched),
         )
+        self.exits[kind] = _intersection(self.exits.get(kind), current, self.checkpoint)
 
     def visit(self, node, available):
         self.node, self.produced = node["id"], available
@@ -658,10 +714,9 @@ class _Requirements:
         ref = f"urn:deskweave:actions:1#/$defs/{action}/properties/params"
         fields = schema_contents(ref)["properties"]
         call = action in ("flow.call", "flow.repeat", "flow.loop")
-        background = action == "flow.call" and params["mode"] == "start"
         assigned, count, output = _RUNTIME, None, _RUNTIME
         definite, possible = (), ()
-        returned, shared, joined = {}, {}, None
+        returned, joined = {}, None
         for path, expression in value_roots(ref, params, self.checkpoint):
             if call and path[0] in ("inputs", "condition"):
                 continue
@@ -669,7 +724,7 @@ class _Requirements:
             if len(path) == 1 and "oneOf" in fields[path[0]]:
                 resolved = f"{ref}/properties/{path[0]}/oneOf/0"
             value = self.field(expression, resolved)
-            if self.summarizing and action == "flow.return" and _origin(value):
+            if self.summarizing and action in OUTPUT_ACTIONS and _origin(value):
                 returned[path[1]] = value
             if path == ("handle",) and action == "flow.join":
                 if isinstance(value, _Handle):
@@ -689,15 +744,11 @@ class _Requirements:
             ):
                 count = value.data
         if call:
-            definite, possible, output, shared = self.invoke(action, params, available, count, ref)
-        success = self.after(
-            available,
-            definite,
-            possible,
-            shared,
-            started=output if background else None,
-            joined=joined,
-        )
+            success, output, possible = self.invoke(action, params, available, count, ref)
+            if success is None:
+                return None, possible
+        else:
+            success = self.after(available, definite, possible, joined=joined)
         if joined is not None and joined.possible:
             success["joined", joined.invocation] = joined
         if action == "data.assign":
@@ -730,8 +781,10 @@ class _Requirements:
         if self.summarizing:
             outlets = ("yes", "no") if action == "logic.branch" else ("next",)
             # An implicit end still publishes the last assignment to run state.
-            if action == "flow.return" or any(node["on"].get(k) is None for k in outlets):
-                self.collect(returned, success)
+            if action in OUTPUT_ACTIONS or any(node["on"].get(k) is None for k in outlets):
+                self.collect(
+                    action if action in OUTPUT_ACTIONS else "flow.return", returned, success
+                )
         success["prev", None] = output
         if "store" in node:
             success["vars", node["store"]] = output
@@ -775,7 +828,7 @@ def start_requirements(
 
 
 def return_origins(definition, *, child_returns, child_writes, checkpoint):
-    """Prove handle forwarding on all normal exits without binding any caller's values."""
+    """Keep separate origins for ordinary returns and each loop signal."""
     check = _Requirements(
         definition.get("variables", {}),
         {},
@@ -789,7 +842,7 @@ def return_origins(definition, *, child_returns, child_writes, checkpoint):
         summarizing=True,
     )
     _walk(check, definition, definition["entry"], {}, checkpoint)
-    return check.returned or _Completion({}, {}, {})
+    return check.exits
 
 
 def _walk(check, definition, entry, inherited, checkpoint):
@@ -797,11 +850,13 @@ def _walk(check, definition, entry, inherited, checkpoint):
     incoming = {entry: merge_inherited(None, inherited or {}, checkpoint=checkpoint)}
     for identity in _order(nodes, entry, checkpoint):
         checkpoint()
-        available = incoming.pop(identity)
+        available = incoming.pop(identity, None)
+        if available is None:
+            continue
         node = nodes[identity]
         success, possible = check.visit(node, available)
         for outlet, target in node["on"].items():
-            if target is None:
+            if target is None or (success is None and outlet != "error"):
                 continue
             if outlet == "error":
                 result = check.after(available, (), possible)

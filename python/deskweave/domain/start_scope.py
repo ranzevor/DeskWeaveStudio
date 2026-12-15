@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 
 from deskweave.domain.start_requirements import (
+    OUTPUT_ACTIONS,
     merge_inherited,
     reachable,
     return_origins,
@@ -154,13 +155,20 @@ def selected_requirements(variables, shared, inputs, *, scope, programs, read, c
     # Compute reusable shapes bottom-up. Each caller binds its own arguments,
     # never the merged arguments used to check the child's preconditions.
     summaries = {}
-    if "flow.join" in scope.actions:
+    signals = bool(scope.actions & {"flow.break", "flow.continue"})
+    if "flow.join" in scope.actions or signals:
         for revision in reversed(scope.caller_order[1:]):
             checkpoint()
             use = programs[revision]
             # A helper may publish a handle and end without a return node.
             # A successful join inside that helper can make a possible write definite.
-            if "flow.return" in use.actions or scope.writes[revision][1]:
+            # A synchronous call may also forward a loop signal without
+            # reaching the rest of the calling frame.
+            if (
+                use.actions & OUTPUT_ACTIONS
+                or scope.writes[revision][1]
+                or (signals and "flow.call" in use.actions)
+            ):
                 summaries[revision] = return_origins(
                     read(revision),
                     child_returns={k: summaries.get(v) for k, v in use.links.items()},

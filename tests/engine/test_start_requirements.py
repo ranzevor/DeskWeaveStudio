@@ -702,6 +702,170 @@ class StartRequirementTests(unittest.TestCase):
         write["params"]["value"] = "old"
         self.assertFalse(accepted(wait))
 
+    def test_last_output_requires_a_guaranteed_successful_iteration_and_a_fresh_handle(self):
+        shape = return_origins(
+            {"entry": "finish", "nodes": [finish(ticket=path("inputs", "ticket"))]},
+            child_returns={},
+            child_writes={},
+            checkpoint=lambda: None,
+        )
+        start = node(
+            "start", "flow.call", {"mode": "start", "workflow": "worker", "inputs": {}}, next="each"
+        )
+        params = {"workflow": "helper", "inputs": {"ticket": path("calls", "start")}, "count": 2}
+        each = node("each", "flow.repeat", params, next="join")
+        each["store"] = "iteration"
+        join = node(
+            "join",
+            "flow.join",
+            {"handle": path("vars", "iteration", "lastOutput", "ticket"), "timeoutMs": 10},
+        )
+
+        def accepted():
+            return not self.inspect([start, each, join], returns={"helper": shape})[1]
+
+        self.assertTrue(accepted())
+        each["on"]["error"] = "join"
+        self.assertFalse(accepted())
+        del each["on"]["error"]
+        params["count"] = 0
+        self.assertFalse(accepted())
+        params["count"] = path("runtime", "iterationIndex")
+        self.assertFalse(accepted())
+        del params["count"]
+        each["action"] = "flow.loop"
+        params.update(mode="while", condition=False, maxIterations=2, timeoutMs=1000)
+        self.assertFalse(accepted())
+        params["condition"] = operation("less", path("runtime", "loop", "index"), 1)
+        self.assertFalse(accepted())
+        params.update(mode="until", condition=True)
+        self.assertTrue(accepted())
+        params["inputs"]["ticket"] = "prior-run"
+        self.assertFalse(accepted())
+
+    def test_nested_loop_signals_bypass_wait_successors_and_preserve_error_paths(self):
+        def summary(nodes, children=None, writes=None):
+            return return_origins(
+                {"entry": nodes[0]["id"], "nodes": nodes},
+                child_returns=children or {},
+                child_writes=writes or {},
+                checkpoint=lambda: None,
+            )
+
+        start = node(
+            "spawn", "flow.call", {"workflow": "worker", "mode": "start", "inputs": {}}, next="set"
+        )
+        share = assign("shared", path("calls", "spawn"), next="signal")
+        share["params"]["scope"] = "run"
+        signal = node("signal", "flow.break", {"values": {"ticket": path("calls", "spawn")}})
+        wait = node(
+            "wait", "flow.call", {"workflow": "leaf", "mode": "wait", "inputs": {}}, next="replace"
+        )
+        replace = node(
+            "replace",
+            "data.assign",
+            {"scope": "run", "name": "shared", "value": "old"},
+            next="finish",
+        )
+        unreachable = finish(ticket=path("vars", "skipped"))
+        effects = ({"shared"}, {"shared"})
+        each = node(
+            "each", "flow.repeat", {"workflow": "mid", "count": 1, "inputs": {}}, next="join"
+        )
+        join = node(
+            "join",
+            "flow.join",
+            {"handle": path("calls", "each", "lastOutput", "ticket"), "timeoutMs": 10},
+            next="shared",
+        )
+        check = node("shared", "flow.join", {"handle": path("run", "shared"), "timeoutMs": 10})
+
+        def inspect():
+            leaf = summary([start, share, signal])
+            mid = [wait, replace, unreachable]
+            self.assertEqual(
+                self.inspect(mid, writes={"wait": effects}, returns={"leaf": leaf}), ({}, [])
+            )
+            result = summary(mid, {"leaf": leaf}, {"wait": effects})
+            return self.inspect(
+                [each, join, check], writes={"each": effects}, returns={"mid": result}
+            )[1]
+
+        for kind in ("flow.break", "flow.continue"):
+            signal["action"] = kind
+            with self.subTest(kind=kind):
+                self.assertFalse(inspect())
+                wait["on"]["error"] = "replace"
+                leaf = summary([start, share, signal])
+                self.assertEqual(
+                    self.inspect([wait, replace, unreachable], returns={"leaf": leaf})[0],
+                    {"skipped": False},
+                )
+                del wait["on"]["error"]
+
+        each["action"] = "flow.loop"
+        each["params"] = {
+            "workflow": "mid",
+            "inputs": {},
+            "mode": "until",
+            "condition": path("vars", "condition"),
+            "maxIterations": 1,
+            "timeoutMs": 100,
+        }
+        self.assertEqual(
+            [problem["fieldPath"] for problem in inspect()], ["/initialVariables/condition"]
+        )
+        signal["action"] = "flow.break"
+        self.assertFalse(inspect())
+
+    def test_signal_and_normal_outputs_are_intersected_only_by_the_owning_loop(self):
+        def summary(nodes, children=None):
+            return return_origins(
+                {"entry": nodes[0]["id"], "nodes": nodes},
+                child_returns=children or {},
+                child_writes={},
+                checkpoint=lambda: None,
+            )
+
+        start = node(
+            "worker",
+            "flow.call",
+            {"workflow": "worker", "mode": "start", "inputs": {}},
+            next="choose",
+        )
+        choose = node("choose", "logic.branch", {"condition": True}, yes="signal", no="finish")
+        signal = node("signal", "flow.continue", {"values": {"ticket": "old"}})
+        wait = node(
+            "wait", "flow.call", {"workflow": "leaf", "inputs": {}, "mode": "wait"}, next="spawn"
+        )
+        spawn = node(
+            "spawn",
+            "flow.call",
+            {"workflow": "worker", "mode": "start", "inputs": {}},
+            next="finish",
+        )
+        each = node(
+            "each", "flow.repeat", {"workflow": "mid", "count": 1, "inputs": {}}, next="join"
+        )
+        join = node(
+            "join", "flow.join", {"handle": path("prev", "lastOutput", "ticket"), "timeoutMs": 10}
+        )
+
+        def accepted():
+            leaf = summary([start, choose, signal, finish()])
+            mid = summary([wait, spawn, finish(ticket=path("prev"))], {"leaf": leaf})
+            return not self.inspect([each, join], returns={"mid": mid})[1]
+
+        self.assertFalse(accepted())
+        signal["params"]["values"]["ticket"] = path("calls", "worker")
+        self.assertTrue(accepted())
+        signal["params"]["values"]["ticket"] = "old"
+        choose["on"]["no"] = "signal"
+        self.assertFalse(accepted())
+        wait["action"] = "flow.repeat"
+        wait["params"] = {"workflow": "leaf", "inputs": {}, "count": 1}
+        self.assertTrue(accepted())
+
     def test_join_output_keeps_the_original_background_call_arguments(self):
         source = return_origins(
             {"entry": "finish", "nodes": [finish(ticket=path("inputs", "id"))]},
