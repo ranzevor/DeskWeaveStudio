@@ -109,6 +109,8 @@ class AssetMigrationTests(test_backup_jobs.BackupCase):
         destination = self.root / "restored"
         self.assertFalse(restore_workspace(self.target, destination)["opened"])
         with Workspace(destination) as ws, closing(Engine(ws)) as engine:
+            with ws.transaction() as db:
+                self.assertIsNone(db.execute("SELECT 1 FROM blob_chunk").fetchone())
             copy = EngineCase()
             copy.workspace, copy.engine = ws, engine
             copy.editor = engine.open_session("manager", {"asset.read", "asset.write"}, local=True)

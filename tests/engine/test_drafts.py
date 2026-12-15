@@ -332,6 +332,33 @@ class DraftTests(EngineCase):
         )
         self.assertEqual(denied["error"]["code"], "ASSET_REFERENCED")
 
+    def test_draft_text_with_identical_bytes_survives_asset_reclamation(self):
+        self.assets = Assets(self.workspace)
+        item = self.asset()
+        original = self.directory / "objects/sha256" / item["sha256"]
+        text = original.read_text(encoding="utf-8")
+        with self.engine.open_document(self.editor, "hello") as document:
+            identity = document.editor_id
+            self.call(document, "draft.write", edit(document, text))
+        self.success(
+            "asset.delete", {"assetId": "line", "expectedCurrentVersion": item["assetVersion"]}
+        )
+        self.engine.close()
+        self.workspace = Workspace(self.directory)
+        self.engine = self.make_engine()
+        self.editor = self.connect()
+        with self.engine.open_document(self.editor, "hello", editor_id=identity) as document:
+            (entry,) = self.page(document, identity)["items"]
+            self.assertEqual(document.read(entry["sourceResource"]["resourceId"]), text.encode())
+            self.call(
+                document,
+                "draft.discard",
+                {"workflowId": "hello", "editorId": identity, "expectedEditVersion": 1},
+            )
+        self.engine.close()
+        with Workspace(self.directory):
+            self.assertFalse(original.exists())
+
     def test_an_old_version_in_the_retained_model_protects_the_entire_asset(self):
         self.assets = Assets(self.workspace)
         old = self.asset()

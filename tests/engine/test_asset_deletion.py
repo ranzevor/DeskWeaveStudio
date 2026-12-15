@@ -1,6 +1,8 @@
 from unittest.mock import patch
 
 from deskweave.adapters.assets import Assets
+from deskweave.adapters.workspace import Workspace
+from deskweave.coordination.directory import Directory
 from deskweave.errors import DeskWeaveError
 from tests.engine import test_assets
 from tests.engine.test_service import EngineCase
@@ -72,6 +74,108 @@ class AssetDeletionTests(EngineCase):
         )
         self.assertEqual(self.success("asset.delete", params, request_id="remove"), result)
         self.assertEqual(self.assets.get(replacement["assetVersion"])["asset_id"], "replacement")
+
+        objects = self.directory / "objects/sha256"
+        self.assertTrue((objects / current["sha256"]).exists())
+        self.engine.close()
+        with Workspace(self.directory) as opened:
+            self.assertFalse((objects / current["sha256"]).exists())
+            self.assertTrue(Assets(opened).read_range(sibling["assetVersion"], 0, 32)[1])
+            with opened.transaction() as db:
+                self.assertEqual(
+                    {r[0] for r in db.execute("SELECT content_hash FROM blob_chunk")},
+                    {old["sha256"]},
+                )
+
+    def test_only_verified_chunks_are_retired_and_an_interrupted_pass_can_resume(self):
+        first = self.asset()
+        second = self.asset(x=2, base=first["assetVersion"])
+        self.success("asset.delete", self.removal(second))
+        objects = self.directory / "objects/sha256"
+        loose = self.workspace._put_bytes(b"unregistered")
+        original = objects / first["sha256"]
+        changed = objects / second["sha256"]
+        changed.write_bytes(b"other")
+        self.engine.close()
+        with patch.object(Directory, "sync", side_effect=OSError), Workspace(self.directory) as ws:
+            self.assertFalse(original.exists())
+            with ws.transaction() as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM blob_chunk").fetchone()[0], 2)
+        with Workspace(self.directory) as ws:
+            self.assertEqual(changed.read_bytes(), b"other")
+            self.assertEqual((objects / loose).read_bytes(), b"unregistered")
+            with ws.transaction() as db:
+                self.assertEqual(
+                    [r[0] for r in db.execute("SELECT content_hash FROM blob_chunk")],
+                    [second["sha256"]],
+                )
+
+    def test_unsynced_removal_still_counts_against_the_batch_limit(self):
+        old = self.asset()
+        head = self.asset(x=2, base=old["assetVersion"])
+        self.success("asset.delete", self.removal(head))
+        paths = [self.directory / "objects/sha256" / a["sha256"] for a in (old, head)]
+        limit = max(p.stat().st_size for p in paths) + 1
+        self.engine.close()
+        with (
+            patch("deskweave.adapters.asset_reclamation.MAX_BLOB", limit),
+            patch.object(Directory, "sync", side_effect=OSError),
+            Workspace(self.directory) as ws,
+        ):
+            self.assertEqual(sum(p.exists() for p in paths), 1)
+            with ws.transaction() as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM blob_chunk").fetchone()[0], 2)
+        with Workspace(self.directory) as ws:
+            self.assertFalse(any(p.exists() for p in paths))
+            with ws.transaction() as db:
+                self.assertIsNone(db.execute("SELECT 1 FROM blob_chunk").fetchone())
+
+    def test_reuse_before_maintenance_and_an_open_without_remaining_time(self):
+        old = self.asset()
+        self.success("asset.delete", self.removal(old))
+        original = self.directory / "objects/sha256" / old["sha256"]
+        self.engine.close()
+        with self.assertRaises(DeskWeaveError) as mismatch:
+            Workspace(self.directory, _identity="different")
+        self.assertEqual(mismatch.exception.code, "RESOURCE_DENIED")
+        self.assertTrue(original.exists())
+        with Workspace(self.directory, _open_deadline=0) as ws:
+            self.assertTrue(original.exists())
+            self.assets = Assets(ws)
+            reused = self.asset("new")
+        self.assertEqual(reused["sha256"], old["sha256"])
+        with Workspace(self.directory) as ws:
+            self.assertTrue(Assets(ws).read_range(reused["assetVersion"], 0, 32)[1])
+
+    def test_a_pinned_backup_keeps_ownership_and_a_linked_object_is_left_alone(self):
+        old = self.asset()
+        head = self.asset(x=2, base=old["assetVersion"])
+        self.success("asset.delete", self.removal(head))
+        objects = self.directory / "objects/sha256"
+        linked = objects / old["sha256"]
+        other = self.directory.parent / "other"
+        other.hardlink_to(linked)
+        with self.workspace._pin_backup(lambda: None, "copy", job=False):
+            self.engine.close()
+            with self.assertRaises(DeskWeaveError) as busy, Workspace(self.directory):
+                self.fail("opened during a live backup")
+            self.assertEqual(busy.exception.code, "WORKSPACE_BUSY")
+            self.assertTrue((objects / head["sha256"]).exists())
+        with Workspace(self.directory):
+            self.assertTrue(linked.samefile(other))
+            self.assertFalse((objects / head["sha256"]).exists())
+
+    def test_missing_version_without_a_matching_deletion_prevents_reclamation(self):
+        old = self.asset()
+        head = self.asset(x=2, base=old["assetVersion"])
+        other = self.asset("other", "同一内容")
+        self.success("asset.delete", self.removal(head))
+        with self.workspace.transaction() as db:
+            db.execute("DELETE FROM asset_version WHERE id=?", (other["assetVersion"],))
+        self.engine.close()
+        with Workspace(self.directory):
+            for item in (old, head):
+                self.assertTrue((self.directory / "objects/sha256" / item["sha256"]).exists())
 
     def test_current_head_with_no_users_cannot_hide_a_late_reference_to_an_old_version(self):
         first = self.asset()

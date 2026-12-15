@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from deskweave.adapters import backup
 from deskweave.adapters.assets import Assets
+from deskweave.adapters.workspace import Workspace
 from deskweave.json import dumps
 from tests.engine.test_assets import trajectory
 from tests.engine.test_backup_jobs import BackupCase
@@ -146,3 +147,10 @@ class AssetBackupTests(BackupCase):
                 self.expect_code("ASSET_REFERENCED", "asset.delete", self.deletion(head))
             task.result(timeout=10)
         self.success("asset.delete", self.deletion(head))
+        self.engine.close()
+        with Workspace(self.directory) as ws, ws.transaction() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM blob_chunk").fetchone())
+        restored = self.root / "restored"
+        backup.restore_workspace(self.target, restored)
+        with Workspace(restored) as ws:
+            self.assertEqual(Assets(ws).read_range(head, 0, 4096)[1], dumps(trajectory()))
