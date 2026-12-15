@@ -35,7 +35,7 @@ from deskweave.contracts import method_schema, schema_contents, validate
 from deskweave.domain.platform import current_platform_tag
 from deskweave.domain.values import evaluate
 from deskweave.domain.workflow import validate_workflow
-from deskweave.engine import asset_deletion, asset_references
+from deskweave.engine import asset_deletion, asset_references, emergency_stop
 from deskweave.engine.actions import ActionPorts, LogicActions
 from deskweave.engine.inspection import Inspection
 from deskweave.engine.pagination import Pages
@@ -229,7 +229,8 @@ class Engine:
         self.register("event.read", self.events.read, {"run.read"})
         self.register("event.unsubscribe", self.events.unsubscribe, set())
         self.register("system.capabilities", self._system_capabilities, set())
-        self.register("emergency.status", self._emergency_status, {"desktop.stop"})
+        self.register("emergency.status", self._emergency, {"desktop.stop"})
+        self.register("emergency.stop", self._emergency, {"desktop.stop"})
 
     @property
     def methods(self) -> tuple[str, ...]:
@@ -634,13 +635,12 @@ class Engine:
                     raise DeskWeaveError("ACCESS_DENIED", "客户端会话已关闭。")
                 session.revalidate()
 
-            # This read has no workspace state. A busy SQLite transaction must not delay it.
-            desktop_status = name == "emergency.status"
-            if name in {"target.select", "asset.delete"}:
-                # Both methods publish durable results that must survive the caller.
-                # Target selection also waits for the Agent without holding a writer.
+            # Desktop control cannot wait for the Engine lock. Only the stop path
+            # needs a workspace writer, released before contacting the Agent.
+            emergency = name in {"emergency.status", "emergency.stop"}
+            if name in {"target.select", "asset.delete", "emergency.stop"}:
                 self.workspace.require_independent()
-            with nullcontext() if desktop_status else self._mutex:
+            with nullcontext() if emergency else self._mutex:
                 session = self._sessions.get(session_id)
                 if session is None or request["session"] != session_id:
                     raise DeskWeaveError("ACCESS_DENIED", "客户端会话无效。")
@@ -658,9 +658,10 @@ class Engine:
                     raise DeskWeaveError("ACCESS_DENIED", "当前客户端没有此操作权限。")
                 if self._draining and name in {"run.start", "run.prepare", "workspace.backup"}:
                     raise DeskWeaveError("WORKSPACE_CLOSED", "执行服务正在关闭。")
-                if desktop_status:
+                if emergency:
                     return method.handler(
                         session,
+                        name,
                         request["params"],
                         deadline,
                         current,
@@ -1265,8 +1266,8 @@ class Engine:
             del self._collections[identity]
         return {"closed": True}
 
-    def _emergency_status(
-        self, session, params, deadline, authorize, header, method, max_frame_bytes
+    def _emergency(
+        self, session, name, params, deadline, authorize, header, method, max_frame_bytes
     ):
         def remaining():
             authorize()
@@ -1276,10 +1277,14 @@ class Engine:
                 raise DeskWeaveError("WORKSPACE_CLOSED", "执行服务正在关闭。")
             left = deadline - self.monotonic()
             if left <= 0:
+                if name == "emergency.stop":
+                    raise DeskWeaveError(
+                        "DEADLINE_EXCEEDED", "急停请求已超时。", retry="afterQuery"
+                    )
                 raise DeskWeaveError("DEADLINE_EXCEEDED", "急停状态查询已超时。")
             return left
 
-        validate(method_schema("emergency.status", "params"), params, checkpoint=remaining)
+        validate(method_schema(name, "params"), params, checkpoint=remaining)
         while not self._desktop_lock.acquire(timeout=min(remaining(), 0.05)):
             pass
         try:
@@ -1288,10 +1293,17 @@ class Engine:
             agent_session = getattr(agent, "session", None)
         finally:
             self._desktop_lock.release()
+        cancel = _StatusCancellation(self, session, agent, epoch, agent_session)
+        if name == "emergency.stop":
+            result = emergency_stop.execute(
+                self, session, header["replyTo"], deadline, remaining, cancel
+            )
+            return self._response(
+                header, name, method, result, max_frame_bytes, checkpoint=remaining
+            )
         if not epoch or not agent_session:
             remaining()
             raise DeskWeaveError("SESSION_UNAVAILABLE", "桌面 Agent 尚未连接。")
-        cancel = _StatusCancellation(self, session, agent, epoch, agent_session)
 
         def check_connection():
             # The liveness probe checks the native process and consumes the caller's budget.
@@ -1498,6 +1510,8 @@ class Engine:
         self.backups.settle_admission(session, params["requestId"])
         with self.workspace.transaction() as connection:
             row = find_receipt(connection, session.client_id, params["requestId"])
+            if row is not None and row["method"] == "emergency.stop":
+                return emergency_stop.recover(self.workspace, session, row, status=True)
             if row is not None and row["method"] == "asset.delete":
                 return {
                     "requestId": params["requestId"],

@@ -113,6 +113,8 @@ Engine 将目标绑定到工作空间、稳定客户端身份、授权代次和�
 
 读取可有限重试。写入响应丢失时使用 request.status。workflow.save 查询返回 notReceived 时，客户端可沿用原请求 ID 与完全相同的参数恢复一次提交，按同键幂等结果处理；恢复失败保留具体原因，响应继续丢失时保持原身份。notReceived 本身不证明原提交已取消，不得创建新 ID 自动重做输入。Agent 收据记录原生输入提交状态，目标应用的结果由配置的后置检查确定。
 
+`emergency.stop` 要求 `desktop.stop` 权限。Engine 独立提交请求登记后才向原 Agent 派发，嵌入式宿主须在工作空间事务和请求预算外调用。原客户端在原版本授权仍有效时可通过 `request.status` 查询。已完成时返回原急停回执，明确拒绝时返回 `accepted=false`、`code` 和 `retry`。结果未核实或回执丢失时，查询返回 `state=uncertain` 和 `result=null`，同键重试返回 `EFFECT_UNCERTAIN`。同键重试不会再次派发。当前桌面是否仍锁定、是否需要人工接管，另用 `emergency.status` 查询。
+
 `target.select` 在兑换前独立提交请求登记。嵌入式宿主须在工作空间事务和请求预算外调用，避免外层回滚后仍保留已兑换的绑定。原授权的本地客户端可用 `request.status` 查询。结果未核实时（包括目标绑定回包丢失、截断或未通过校验），`state=uncertain`，`result=null`，同键重试返回 `EFFECT_UNCERTAIN`。Agent 明确拒绝，或 Engine 已确定无法发放目标并登记结果后，查询可读到 `accepted=false`、`code` 和 `retry`。同键重读原拒绝。写入选择结果遇到数据库占用时，Engine 沿用原请求期限，等待期间复核原 Agent、连接和窗口有效期。结果已经提交而应答超时时，可通过原请求查询。兑换成功后仅在原绑定有效时返回原结果。同键重读和 `request.status` 都在交付窗口令牌前再次核对原连接和有效期。绑定失效或 Engine 重启后查询已成功的选择返回 `TARGET_LOST`。重试不会再次兑换。
 
 已接收的 `run.start` 在原授权与流程权限仍有效时，同键同参重试返回原 `runId` 和接收状态，即使原目标或 `planId` 已失效。新请求重新检查目标与计划。原接收回执不表示输入已送达，当前运行及其效果通过 `run.snapshot` 和 `runEffects` 查询。断线后的核对只查询原输入段，见[输入段与回执](../development/execution-core.md#输入段与回执)。

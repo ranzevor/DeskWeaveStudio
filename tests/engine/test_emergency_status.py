@@ -1,8 +1,10 @@
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from deskweave.adapters.workspace import Workspace
 from deskweave.errors import DeskWeaveError
 from deskweave.json import dumps
 from deskweave.transport.native._common import Budget, Cancellation
@@ -15,6 +17,7 @@ ARMED = {
     "requiresManualTakeover": False,
 }
 LOCKED = {**ARMED, "state": "locked", "generation": 1, "cleanup": "pending"}
+STOP = {"state": "locked", "generation": 1, "cleanup": "pending"}
 
 
 class EmergencyStatusTests(EngineCase):
@@ -27,6 +30,7 @@ class EmergencyStatusTests(EngineCase):
             workspace_id=self.workspace.id,
             running=True,
             emergency_status=Mock(return_value=ARMED.copy()),
+            _run_emergency_stop=Mock(return_value=STOP.copy()),
             close=Mock(),
         )
         self.engine._desktop_agent = self.agent
@@ -74,16 +78,126 @@ class EmergencyStatusTests(EngineCase):
                 self.assertEqual(self.observe.call_args.args[-1], status)
                 self.observe.reset_mock()
 
-    def test_only_desktop_stop_can_query_and_no_control_method_is_exposed(self):
-        for method in ("emergency.stop", "emergency.rearm", "emergency.takeover.complete"):
+    def stop(self, key="stop", *, session=None, **kwargs):
+        return self.request(
+            "emergency.stop", {}, request_id=key, session=session or self.reader, **kwargs
+        )
+
+    def receipt(self, key="stop", *, session=None):
+        return self.success("request.status", {"requestId": key}, session=session or self.reader)
+
+    def test_only_desktop_stop_can_stop_or_query_and_unlock_stays_local(self):
+        self.assertIn("emergency.stop", self.engine.methods)
+        for method in ("emergency.rearm", "emergency.takeover.complete"):
             self.assertNotIn(method, self.engine.methods)
         controller = self.engine.open_session("controller", {"desktop.input", "run.control"})
         for session in (self.editor, controller):
             self.assertEqual(self.read(session=session)["error"]["code"], "ACCESS_DENIED")
-        invalid = self.request("emergency.status", {"leaseId": "private"}, session=self.reader)
-        self.assertEqual(invalid["error"]["code"], "INVALID_ARGUMENT")
+            self.assertEqual(self.stop(session=session)["error"]["code"], "ACCESS_DENIED")
+        for method in ("emergency.stop", "emergency.status"):
+            invalid = self.request(method, {"leaseId": "private"}, session=self.reader)
+            self.assertEqual(invalid["error"]["code"], "INVALID_ARGUMENT")
+        self.agent._run_emergency_stop.assert_not_called()
         self.agent.emergency_status.assert_not_called()
         self.observe.assert_not_called()
+
+    def test_pending_stop_releases_service_and_workspace_locks_and_never_redispatches(self):
+        entered, finish = threading.Event(), threading.Event()
+
+        def stop(attempt, *, timeout, cancel):
+            attempt.before_submit(1000)
+            attempt.submitted = True
+            entered.set()
+            self.assertTrue(finish.wait(5))
+            return STOP.copy()
+
+        self.agent._run_emergency_stop.side_effect = stop
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                with self.engine._mutex:
+                    original = pool.submit(self.stop)
+                    self.assertTrue(entered.wait(3))
+                self.assertEqual(self.receipt()["state"], "uncertain")
+                self.assertEqual(self.stop()["error"]["code"], "EFFECT_UNCERTAIN")
+                self.assertEqual(self.read()["result"], ARMED)
+            finally:
+                finish.set()
+            self.assertEqual(original.result(timeout=3)["result"], STOP)
+        self.agent._run_emergency_stop.assert_called_once()
+        self.assertEqual(self.receipt()["result"], STOP)
+
+    def test_receipt_requires_the_original_authorization_and_survives_reopen(self):
+        self.assertEqual(self.stop()["result"], STOP)
+        for rights, version in ((set(), 1), ({"desktop.stop"}, 2)):
+            changed = self.engine.open_session("reader", rights, authorization_version=version)
+            reply = self.request("request.status", {"requestId": "stop"}, session=changed)
+            self.assertEqual(reply["error"]["code"], "ACCESS_DENIED")
+            self.assertEqual(self.stop(session=changed)["error"]["code"], "ACCESS_DENIED")
+        other = self.engine.open_session("different", {"desktop.stop"})
+        self.assertEqual(self.receipt(session=other)["state"], "notReceived")
+        self.engine.close()
+        self.workspace = Workspace(self.directory)
+        self.engine = self.make_engine()
+        self.reader = self.engine.open_session("reader", {"desktop.stop"})
+        self.assertEqual(self.receipt()["result"], STOP)
+        self.assertEqual(self.stop()["result"], STOP)
+        self.assertEqual(self.stop("new")["error"]["code"], "SESSION_UNAVAILABLE")
+        self.assertEqual(self.receipt("new")["state"], "notReceived")
+
+    def test_unconfirmed_stop_and_verified_refusal_remain_distinct(self):
+        def refuse(attempt, **_):
+            attempt.submitted = True
+            attempt.refusal, attempt.refusal_retry = "INVALID_ARGUMENT", "never"
+            raise DeskWeaveError(attempt.refusal, "internal detail")
+
+        self.agent._run_emergency_stop.side_effect = refuse
+        original = self.stop()
+        self.assertEqual(original["error"]["code"], "INVALID_ARGUMENT")
+        self.assertNotIn("internal detail", str(original))
+        self.assertEqual(self.stop(), original)
+        self.assertEqual(
+            self.receipt()["result"],
+            {"accepted": False, "code": "INVALID_ARGUMENT", "retry": "never"},
+        )
+        self.agent._run_emergency_stop.side_effect = [OSError(), ARMED.copy()]
+        for key in ("disconnected", "wrong-shape"):
+            self.assertEqual(self.stop(key)["error"]["code"], "EFFECT_UNCERTAIN")
+            self.assertIsNone(self.receipt(key)["result"])
+            self.assertEqual(self.stop(key)["error"]["code"], "EFFECT_UNCERTAIN")
+        self.assertEqual(self.agent._run_emergency_stop.call_count, 3)
+
+    def test_nested_write_and_request_collision_cannot_submit_a_stop(self):
+        with self.workspace.transaction():
+            self.assertEqual(self.stop()["error"]["code"], "RESOURCE_DENIED")
+        self.assertEqual(self.receipt()["state"], "notReceived")
+        owner = self.engine.open_session("reader", {"desktop.stop", "workflow.write"})
+        self.save(request_id="same", session=owner)
+        self.assertEqual(self.stop("same")["error"]["code"], "REQUEST_CONFLICT")
+        self.agent._run_emergency_stop.assert_not_called()
+
+    def test_first_write_rechecks_deadline_session_and_agent_epoch(self):
+        from deskweave.agent import AgentProcess
+
+        sent = []
+        self.agent._stopping = threading.Event()
+        self.agent._deadline_ms = AgentProcess._deadline_ms
+        self.agent._call_with_budget = partial(AgentProcess._call_with_budget, self.agent)
+        self.agent._run_emergency_stop = partial(AgentProcess._run_emergency_stop, self.agent)
+
+        def delayed(change, _key, _request, *, guarded_write, **_options):
+            change()
+            guarded_write.before_write()
+            sent.append(True)
+            self.fail("已失效的请求仍可写入。")
+
+        for code, change in (
+            ("DEADLINE_EXCEEDED", lambda: self.elapsed.__setitem__(0, 1)),
+            ("SESSION_UNAVAILABLE", lambda: setattr(self.agent, "epoch", "changed")),
+            ("ACCESS_DENIED", lambda: self.engine.close_session(self.reader.id)),
+        ):
+            self.agent._exchange_frame = partial(delayed, change)
+            self.assertEqual(self.stop(code, deadline_ms=500)["error"]["code"], code)
+        self.assertEqual(sent, [])
 
     def test_no_live_connection_never_reports_an_armed_desktop(self):
         with patch.object(self.engine, "_desktop_agent", None):
