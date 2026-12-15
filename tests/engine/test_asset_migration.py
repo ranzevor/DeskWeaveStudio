@@ -53,11 +53,11 @@ class AssetMigrationTests(test_backup_jobs.BackupCase):
                 return result
 
             def commit(self):
-                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 12:
+                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 13:
                     raise sqlite3.OperationalError("migration interrupted")
                 super().commit()
 
-        for stage in ("CREATE TABLE asset_tombstone", "PRAGMA user_version=12", "commit"):
+        for stage in ("CREATE TABLE asset_tombstone", "PRAGMA user_version=13", "commit"):
             with self.subTest(stage=stage):
                 with (
                     patch(
@@ -73,7 +73,7 @@ class AssetMigrationTests(test_backup_jobs.BackupCase):
 
         self.workspace = Workspace(self.directory)
         with self.workspace.transaction() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 12)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 13)
             self.assertIsNone(db.execute("SELECT 1 FROM asset_tombstone").fetchone())
             self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
         self.engine = self.make_engine()

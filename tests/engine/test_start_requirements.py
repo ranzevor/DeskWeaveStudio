@@ -1,0 +1,457 @@
+from __future__ import annotations
+
+import unittest
+
+from deskweave.contracts import validate
+from deskweave.domain.start_requirements import merge_inherited, reachable, start_requirements
+from tests.engine.test_runtime import node, operation, path
+
+
+def finish(**values):
+    return node("finish", "flow.return", {"values": values})
+
+
+def assign(name, value, **outlets):
+    return node("set", "data.assign", {"name": name, "value": value}, **outlets)
+
+
+class StartRequirementTests(unittest.TestCase):
+    def inspect(
+        self,
+        nodes,
+        *,
+        entry=None,
+        local=None,
+        shared=None,
+        inputs=None,
+        children=None,
+        writes=None,
+        inherited=None,
+        on_call=None,
+    ):
+        required, diagnostics = start_requirements(
+            {"nodes": nodes},
+            entry or nodes[0]["id"],
+            local or {},
+            shared or {},
+            inputs or {},
+            checkpoint=lambda: None,
+            child_parameters=children,
+            child_writes=writes,
+            inherited=inherited,
+            on_call=on_call,
+        )
+        for item in required:
+            validate("urn:deskweave:query:1#/$defs/runRequirementsItem", item)
+        for problem in diagnostics:
+            validate("urn:deskweave:query:1#/$defs/diagnosticsItem", problem)
+        self.assertEqual(len(required), len({item["name"] for item in required}))
+        return {item["name"]: item["satisfied"] for item in required}, diagnostics
+
+    def test_only_paths_from_the_selected_node_need_values(self):
+        nodes = [
+            assign("month", path("vars", "skipped"), next="finish"),
+            finish(month=path("vars", "month"), attempts=path("run", "attempts")),
+        ]
+        self.assertEqual(reachable({"nodes": nodes}, "finish", checkpoint=lambda: None), {"finish"})
+        required, problems = self.inspect(nodes, entry="finish", local={"month": "2026-10"})
+        self.assertEqual(required, {"month": True, "run.attempts": False})
+        self.assertEqual(problems[0]["fieldPath"], "/runVariables/attempts")
+        self.assertEqual(problems[0]["nodeId"], "finish")
+
+    def test_both_branches_must_produce_a_value_before_the_join(self):
+        nodes = [
+            node("branch", "logic.branch", {"condition": True}, yes="set", no="other"),
+            assign("x", 1, next="finish"),
+            finish(value=path("vars", "x")),
+            node("other", "time.wait", {"durationMs": 0}, next="finish"),
+        ]
+        self.assertEqual(self.inspect(nodes)[0], {"x": False})
+        nodes[-1]["store"] = "x"
+        self.assertEqual(self.inspect(nodes), ({}, []))
+        nodes[-1]["on"]["error"] = "finish"
+        self.assertEqual(self.inspect(nodes)[0], {"x": False})
+        self.assertEqual(self.inspect(nodes, local={"x": 1}), ({"x": True}, []))
+
+    def test_initial_value_is_not_used_to_prune_a_branch_that_replaces_it(self):
+        nodes = [
+            node("branch", "logic.branch", {"condition": True}, yes="set", no="finish"),
+            assign("ready", True, next="finish"),
+            finish(ok=operation("and", path("vars", "ready"), path("vars", "needed"))),
+        ]
+        required, problems = self.inspect(nodes, local={"ready": False})
+        self.assertEqual(required, {"ready": True, "needed": False})
+        self.assertEqual(problems[0]["fieldPath"], "/initialVariables/needed")
+
+    def test_shared_write_and_nested_update_have_distinct_preconditions(self):
+        write = assign("x", 9, next="finish")
+        write["params"]["scope"] = "run"
+        nodes = [write, finish(shared=path("run", "x"), local=path("vars", "x"))]
+        self.assertEqual(self.inspect(nodes)[0], {"x": False})
+        write["params"]["path"] = ["items", 1]
+        for shared in ({}, {"x": {"items": [1]}}, {"x": False}):
+            self.assertFalse(self.inspect(nodes, shared=shared)[0]["run.x"])
+        required, problems = self.inspect(
+            nodes, local={"x": False}, shared={"x": {"items": [0, 1]}}
+        )
+        self.assertEqual(required, {"x": True, "run.x": True})
+        self.assertEqual(problems, [])
+
+    def test_runtime_expression_types_short_circuit_and_raw_literals(self):
+        wait = node("wait", "time.wait", {"durationMs": path("vars", "time")}, next="finish")
+        result = finish(
+            optional=operation("coalesce", path("run", "missing"), False),
+            quiet=operation("or", True, path("vars", "ignored")),
+            raw={"$literal": path("vars", "preserved")},
+            value=path("vars", "data"),
+        )
+        initial = {"time": 12.0, "data": path("vars", "not-an-expression")}
+        self.assertEqual(
+            self.inspect([wait, result], local=initial),
+            ({"time": True, "data": True}, []),
+        )
+        for bad in (True, "12", -1, 0.5):
+            required, problems = self.inspect([wait], local={"time": bad})
+            self.assertEqual(required, {"time": False})
+            self.assertEqual(problems[0]["fieldPath"], "/initialVariables/time")
+        arithmetic = finish(amount=operation("add", path("vars", "subtotal"), 1))
+        self.assertEqual(
+            self.inspect([arithmetic], local={"subtotal": False})[0], {"subtotal": False}
+        )
+
+    def test_dynamic_operand_does_not_hide_other_requirements(self):
+        first = assign("calculated", path("runtime", "runVariablesVersion"), next="finish")
+        last = finish(total=operation("add", path("vars", "calculated"), path("run", "tax")))
+        self.assertEqual(self.inspect([first, last])[0], {"run.tax": False})
+        self.assertEqual(self.inspect([first, last], shared={"tax": False})[0], {"run.tax": False})
+        self.assertEqual(self.inspect([first, last], shared={"tax": 0}), ({"run.tax": True}, []))
+
+    def test_known_assignment_can_short_circuit_but_missing_inputs_still_fail(self):
+        first = assign("ready", False, next="finish")
+        last = finish(ok=operation("and", path("vars", "ready"), path("vars", "unread")))
+        self.assertEqual(self.inspect([first, last]), ({}, []))
+        last = finish(total=operation("add", path("vars", "before"), path("run", "tax")))
+        required, problems = self.inspect([last], local={"before": True}, shared={"tax": 0})
+        self.assertEqual(required, {"before": False, "run.tax": True})
+        self.assertEqual(problems[0]["fieldPath"], "/initialVariables/before")
+
+    def test_child_inputs_use_fixed_parameter_types_and_runtime_outputs_are_deferred(self):
+        children = {"child": ({"count": "integer", "optional": "boolean"}, {"count"})}
+        for action, extra in (
+            ("flow.call", {"mode": "wait"}),
+            (
+                "flow.loop",
+                {"mode": "while", "condition": True, "timeoutMs": 100, "maxIterations": 1},
+            ),
+            ("flow.repeat", {"count": 1}),
+        ):
+            with self.subTest(action=action):
+                params = {"workflow": "child", **extra}
+                step = node("child", action, params, next="finish")
+                for invalid in ({}, {"count": 1, "extra": 0}, {"count": False}):
+                    params["inputs"] = invalid
+                    self.assertTrue(self.inspect([step], children=children)[1])
+                    self.assertEqual(
+                        self.inspect([step, finish()], entry="finish", children=children), ({}, [])
+                    )
+                params["inputs"] = {"count": path("vars", "number")}
+                required, problems = self.inspect([step], local={"number": "1"}, children=children)
+                self.assertEqual(required, {"number": False})
+                self.assertEqual(problems[0]["fieldPath"], "/initialVariables/number")
+                self.assertEqual(
+                    self.inspect([step], local={"number": 1.0}, children=children),
+                    ({"number": True}, []),
+                )
+                params["inputs"] = {"count": path("runtime", "iterationIndex")}
+                self.assertEqual(self.inspect([step], children=children), ({}, []))
+
+    def test_join_requires_a_handle_produced_on_the_selected_path(self):
+        call = node(
+            "call", "flow.call", {"workflow": "child", "mode": "start", "inputs": {}}, next="join"
+        )
+        call["store"] = "h"
+        join = node("join", "flow.join", {"handle": path("vars", "h"), "timeoutMs": 0})
+        for handle in (path("vars", "h"), path("calls", "call"), path("prev")):
+            join["params"]["handle"] = handle
+            self.assertEqual(self.inspect([call, join]), ({}, []))
+            self.assertTrue(self.inspect([call, join], entry="join", local={"h": "x"})[1])
+        join["params"]["handle"] = path("inputs", "handle")
+        self.assertTrue(self.inspect([join], inputs={"handle": "old-frame"})[1])
+        self.assertEqual(
+            self.inspect([finish(name=path("inputs", "handle"))], inputs={"handle": "old-frame"}),
+            ({}, []),
+        )
+
+    def test_handle_can_be_wrapped_copied_and_written_to_a_member(self):
+        call = node(
+            "call", "flow.call", {"workflow": "job", "mode": "start", "inputs": {}}, next="set"
+        )
+        call["store"] = "h"
+        store = assign("box", {"rows": [{"id": path("vars", "h")}]}, next="join")
+        store["store"] = "status"
+        join = node("join", "flow.join", {"timeoutMs": 10})
+        for prefix in (("vars", "box"), ("prev", "value"), ("vars", "status", "value")):
+            join["params"]["handle"] = path(*prefix, "rows", 0, "id")
+            self.assertEqual(self.inspect([call, store, join]), ({}, []))
+        store["params"]["value"] = path("vars", "h")
+        join["params"]["handle"] = path("prev", "value")
+        self.assertEqual(self.inspect([call, store, join]), ({}, []))
+        store["params"]["path"] = ["ids", 0]
+        join["params"]["handle"] = path("vars", "box", "ids", 0)
+        original = {"box": {"ids": ["old"]}}
+        self.assertEqual(self.inspect([call, store, join], local=original), ({"box": True}, []))
+        store["params"]["value"] = "old"
+        self.assertTrue(self.inspect([call, store, join], local=original)[1])
+
+    def test_shared_writes_are_guaranteed_only_on_successful_completion(self):
+        call = node(
+            "call", "flow.call", {"workflow": "job", "mode": "wait", "inputs": {}}, next="finish"
+        )
+        last = finish(ok=operation("and", path("run", "ready"), path("vars", "needed")))
+        writes = {"call": ({"ready"}, {"ready"})}
+        for initial in ({}, {"ready": False}):
+            required, _ = self.inspect([call, last], shared=initial, writes=writes)
+            self.assertEqual(required, {"needed": False})
+        last = finish(ok=path("run", "ready"))
+        call["on"]["error"] = "finish"
+        self.assertEqual(self.inspect([call, last], writes=writes)[0], {"run.ready": False})
+        del call["on"]["error"]
+        call["params"]["mode"] = "start"
+        self.assertEqual(self.inspect([call, last], writes=writes)[0], {"run.ready": False})
+        join = node(
+            "join", "flow.join", {"handle": path("calls", "call"), "timeoutMs": 100}, next="finish"
+        )
+        call["on"]["next"] = "join"
+        self.assertEqual(self.inspect([call, join, last], writes=writes), ({}, []))
+
+    def test_join_uses_the_writes_common_to_all_possible_fresh_handles(self):
+        branch = node("choose", "logic.branch", {"condition": True}, yes="a", no="b")
+        nodes = [branch]
+        for name in ("a", "b"):
+            call = node(
+                name,
+                "flow.call",
+                {"workflow": name, "mode": "start", "inputs": {}},
+                next="wrap" + name,
+            )
+            wrap = node(
+                "wrap" + name,
+                "data.assign",
+                {"name": "box", "value": {"id": path("prev")}},
+                next="join",
+            )
+            nodes.extend((call, wrap))
+        join = node(
+            "join",
+            "flow.join",
+            {"handle": path("vars", "box", "id"), "timeoutMs": 10},
+            next="finish",
+        )
+        nodes.extend((join, finish(both=path("run", "ready"), one=path("run", "onlyA"))))
+        writes = {"a": ({"ready", "onlyA"}, {"ready", "onlyA"}), "b": ({"ready"}, {"ready"})}
+        required, problems = self.inspect(nodes, writes=writes)
+        self.assertEqual(required, {"run.onlyA": False})
+        self.assertEqual([item["nodeId"] for item in problems], ["finish"])
+        nodes[4]["params"]["value"]["id"] = "old"
+        self.assertIn("join", {item["nodeId"] for item in self.inspect(nodes, writes=writes)[1]})
+
+    def test_until_condition_sees_child_writes_but_inputs_and_while_do_not(self):
+        params = {
+            "workflow": "job",
+            "mode": "until",
+            "condition": path("run", "done"),
+            "inputs": {},
+            "timeoutMs": 100,
+            "maxIterations": 1,
+        }
+        loop = node("loop", "flow.loop", params)
+        writes = {"loop": ({"done"}, {"done"})}
+        self.assertEqual(self.inspect([loop], writes=writes), ({}, []))
+        params["inputs"]["value"] = path("run", "done")
+        self.assertEqual(self.inspect([loop], writes=writes)[0], {"run.done": False})
+        params["inputs"].clear()
+        params["mode"] = "while"
+        self.assertEqual(self.inspect([loop], writes=writes)[0], {"run.done": False})
+
+    def test_child_inherits_only_run_values_and_its_explicit_arguments(self):
+        states = {}
+        start = node(
+            "start", "flow.call", {"workflow": "job", "mode": "start", "inputs": {}}, next="set"
+        )
+        start["store"] = "h"
+        write = assign("ready", True, next="child")
+        write["params"]["scope"] = "run"
+        call = node(
+            "child",
+            "flow.call",
+            {
+                "workflow": "child",
+                "mode": "wait",
+                "inputs": {"enabled": path("run", "ready"), "copied": path("vars", "h")},
+            },
+        )
+        self.inspect([start, write, call], local={"private": 42}, on_call=states.__setitem__)
+        state = states["child"]
+        self.assertEqual(
+            state.keys(), {("run", "ready"), ("inputs", "enabled"), ("inputs", "copied")}
+        )
+        self.assertIs(state["inputs", "enabled"].data, True)
+        child = finish(ok=operation("and", path("inputs", "enabled"), path("run", "needed")))
+        self.assertEqual(self.inspect([child], inherited=state)[0], {"run.needed": False})
+        join = node("join", "flow.join", {"handle": path("inputs", "copied"), "timeoutMs": 1})
+        self.assertEqual(self.inspect([join], inherited=state), ({}, []))
+
+    def test_child_failures_trace_actual_root_fields_and_keep_child_local_names_private(self):
+        states = {}
+        call = node(
+            "forward",
+            "flow.call",
+            {
+                "workflow": "child",
+                "mode": "wait",
+                "inputs": {"handle": path("vars", "old"), "delay": path("inputs", "duration")},
+            },
+        )
+        self.inspect(
+            [call], local={"old": "a" * 32}, inputs={"duration": -1}, on_call=states.__setitem__
+        )
+        state = states["child"]
+        join = node("join", "flow.join", {"handle": path("inputs", "handle"), "timeoutMs": 1})
+        needs, errors = self.inspect([join], inherited=state)
+        self.assertEqual(needs, {"old": False})
+        self.assertEqual(errors[0]["fieldPath"], "/initialVariables/old")
+        wait = node("wait", "time.wait", {"durationMs": path("vars", "delay")})
+        for source, expected in (
+            (path("run", "delay"), "/runVariables/delay"),
+            (path("inputs", "delay"), "/inputs/duration"),
+            (path("vars", "private"), "/startNode"),
+        ):
+            child = [assign("delay", source, next="wait"), wait]
+            needs, errors = self.inspect(
+                child, inherited=state, shared={"delay": "late"}, local={"private": False}
+            )
+            self.assertEqual([error["fieldPath"] for error in errors], [expected])
+            self.assertNotIn("private", needs)
+        wait["params"]["durationMs"] = operation("add", path("run", "delay"), path("run", "offset"))
+        needs, errors = self.inspect([wait], shared={"delay": 1, "offset": -2}, inherited=state)
+        self.assertEqual(needs, {"run.delay": False, "run.offset": False})
+        self.assertEqual(
+            {e["fieldPath"] for e in errors}, {"/runVariables/delay", "/runVariables/offset"}
+        )
+
+    def test_fresh_handle_keeps_its_creators_writes_across_calls_with_repeated_node_ids(self):
+        start = node(
+            "start", "flow.call", {"workflow": "job", "mode": "start", "inputs": {}}, next="set"
+        )
+        start["store"] = "h"
+        write = assign("shared", path("vars", "h"), next="forward")
+        write["params"]["scope"] = "run"
+        call = node(
+            "forward",
+            "flow.call",
+            {"workflow": "child", "mode": "wait", "inputs": {"handle": path("vars", "h")}},
+        )
+        states = {}
+        self.inspect(
+            [start, write, call],
+            writes={"start": ({"ready"}, {"ready"})},
+            on_call=states.__setitem__,
+        )
+        for handle in (path("inputs", "handle"), path("run", "shared")):
+            join = node("join", "flow.join", {"handle": handle, "timeoutMs": 1}, next="finish")
+            needs, errors = self.inspect(
+                [join, finish(ok=path("run", "ready"), other=path("run", "unrelated"))],
+                inherited=states["child"],
+                writes={"start": ({"unrelated"}, {"unrelated"})},
+            )
+            self.assertEqual(needs, {"run.unrelated": False})
+            self.assertEqual([error["fieldPath"] for error in errors], ["/runVariables/unrelated"])
+
+    def test_inherited_merge_retains_equal_arguments_and_checks_possible_writes(self):
+        def incoming(enabled, assign_first=False):
+            states = {}
+            call = node(
+                "call",
+                "flow.call",
+                {"workflow": "child", "mode": "wait", "inputs": {"enabled": enabled}},
+            )
+            write = assign("ready", True, next="call")
+            write["params"]["scope"] = "run"
+            self.inspect([write, call] if assign_first else [call], on_call=states.__setitem__)
+            return states["child"]
+
+        common = merge_inherited(incoming(False), incoming(False), checkpoint=lambda: None)
+        child = finish(ok=operation("and", path("inputs", "enabled"), path("run", "ready")))
+        self.assertEqual(self.inspect([child], inherited=common), ({}, []))
+        merged = merge_inherited(common, incoming(True, True), checkpoint=lambda: None)
+        self.assertEqual(self.inspect([child], inherited=merged)[0], {"run.ready": False})
+        self.assertEqual(
+            self.inspect([child], inherited=merged, shared={"ready": True}),
+            ({"run.ready": True}, []),
+        )
+
+    def test_zero_iteration_calls_are_skipped_and_later_inputs_observe_writes(self):
+        condition = operation("and", path("run", "ready"), path("vars", "needed"))
+        repeat = node(
+            "repeat", "flow.repeat", {"workflow": "job", "inputs": {"flag": condition}, "count": 0}
+        )
+        writes = {"repeat": ({"ready"}, {"ready"})}
+        for count in (0, 1, 2, 10000):
+            repeat["params"]["count"] = count
+            called = []
+            required, errors = self.inspect(
+                [repeat],
+                shared={"ready": False},
+                writes=writes,
+                on_call=lambda name, state, seen=called: seen.append(name),
+            )
+            self.assertEqual(called, ["job"] if count else [])
+            self.assertEqual("needed" in required, count > 1)
+            self.assertEqual(bool(errors), count > 1)
+        loop = node(
+            "loop",
+            "flow.loop",
+            {
+                "workflow": "job",
+                "inputs": {},
+                "condition": False,
+                "mode": "while",
+                "timeoutMs": 100,
+                "maxIterations": 3,
+            },
+        )
+        self.assertEqual(
+            self.inspect([loop], on_call=lambda *_: self.fail("zero iterations")), ({}, [])
+        )
+        loop["params"]["condition"] = operation(
+            "or", operation("not", path("run", "ready")), path("vars", "needed")
+        )
+        required, _ = self.inspect(
+            [loop], shared={"ready": False}, writes={"loop": writes["repeat"]}
+        )
+        self.assertEqual(required, {"run.ready": True, "needed": False})
+
+    def test_no_reuse_of_nested_location_or_receipt_from_a_prior_run(self):
+        for value in (
+            {"kind": "location", "token": "location-demo"},
+            {"locationToken": "location-demo"},
+            {"segmentId": "segment-demo", "state": "sent", "cleanup": "succeeded"},
+        ):
+            with self.subTest(value=value):
+                _, problems = self.inspect([finish()], inputs={"data": [value]})
+                self.assertEqual(problems[0]["fieldPath"], "/inputs/data")
+                self.assertNotIn("demo", str(problems))
+        self.assertEqual(self.inspect([finish()], local={"x": {"state": "sent"}}), ({}, []))
+
+    def test_reachability_is_iterative_and_honors_cancellation(self):
+        chain = [
+            node(f"n{i}", "time.wait", {"durationMs": 0}, next=f"n{i + 1}") for i in range(999)
+        ]
+        chain.append(node("n999", "time.wait", {"durationMs": 0}))
+        self.assertEqual(len(reachable({"nodes": chain}, "n0", checkpoint=lambda: None)), 1000)
+
+        def stop():
+            raise InterruptedError
+
+        with self.assertRaises(InterruptedError):
+            start_requirements({"nodes": chain}, "n0", {}, {}, {}, checkpoint=stop)

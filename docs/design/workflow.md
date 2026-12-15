@@ -117,4 +117,6 @@ data.assign 的 scope 默认为 local；scope=run 访问运行共享状态。nam
 
 run.prepare 接收固定版本、startNode、initialVariables、可选 runVariables、目标和预算，返回前置要求、诊断、有效期及 planId。仅检查从所选节点可达的执行路径，仍验证资源闭包与已声明参数；缺失的局部值必须由操作者填写。不得注入另一运行的后台调用句柄、定位令牌或输入收据。
 
+初始变量以固定定义为基础，`initialVariables` 按名称覆盖或补充局部值，`runVariables` 按名称覆盖或补充共享值。跳过的节点不产生结果。分支汇合处检查每条到达路径，错误出口不沿用失败节点的成功赋值。准备结果通过[需求与诊断集合](../development/run-plans.md#指定节点启动)提供补值位置。
+
 run.start 带 startNode 时必须同时提供 planId 与 initialVariables。计划绑定流程摘要、依赖、参数、初始状态、授权目标代次、接管策略与预算，默认 60 秒有效；任何一项变化都重新检查。服务端启动时再次验证，不因前端显示“检查通过”而跳过验证。运行快照记录所选入口和实际初始值；它是一次新运行，不沿用旧运行的外部效果。

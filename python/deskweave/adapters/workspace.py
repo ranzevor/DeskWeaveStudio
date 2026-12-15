@@ -18,15 +18,36 @@ from deskweave.adapters.draft_storage import check_drafts
 from deskweave.adapters.effect_schema import check_versioned_schema, initialize_versioned_schema
 from deskweave.adapters.receipts import find_receipt, replay_receipt, write_receipt
 from deskweave.adapters.workspace_files import only_engine_locks, publish_new
+from deskweave.domain.runs import validate_snapshot
 from deskweave.errors import DeskWeaveError
 from deskweave.json import digest, dumps, loads
 
-_STORAGE_VERSION = 12
+_STORAGE_VERSION = 13
 
 
 def utc_time(timestamp: float | None = None) -> str:
     value = datetime.now(UTC) if timestamp is None else datetime.fromtimestamp(timestamp, UTC)
     return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _check_legacy_plans(connection, read_bytes, checkpoint):
+    # Format 13 is the first workspace format that allows a non-default entry.
+    # Validate the old plan format before advancing the version in this transaction.
+    if connection.execute("PRAGMA user_version").fetchone()[0] >= 13:
+        return
+    for (identity,) in connection.execute("SELECT snapshot_hash FROM run"):
+        checkpoint()
+        if type(identity) is not str:
+            raise DeskWeaveError("STORAGE_CORRUPT", "旧运行的计划引用无效。")
+        try:
+            plan = loads(read_bytes(identity), max_bytes=33_554_432, checkpoint=checkpoint)
+            validate_snapshot(plan, checkpoint=checkpoint)
+        except DeskWeaveError as error:
+            if error.code not in {"INVALID_ARGUMENT", "LIMIT_EXCEEDED"}:
+                raise
+            raise DeskWeaveError("STORAGE_CORRUPT", "旧运行的计划内容损坏。") from error
+        if plan["formatVersion"] != "1.0":
+            raise DeskWeaveError("STORAGE_CORRUPT", "运行计划格式与旧工作空间版本不符。")
 
 
 def register_workspace_sql(connection):
@@ -329,6 +350,7 @@ class Workspace:
             initialize_versioned_schema(connection)
             if read_bytes is not None:
                 check_drafts(connection, read_bytes, checkpoint)
+                _check_legacy_plans(connection, read_bytes, checkpoint)
             connection.execute(f"PRAGMA user_version={_STORAGE_VERSION}")
 
     @staticmethod

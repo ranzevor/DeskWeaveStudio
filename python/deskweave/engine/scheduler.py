@@ -13,6 +13,8 @@ from deskweave.adapters.run_effects import RunEffectStore
 from deskweave.adapters.runs import RunStore
 from deskweave.domain.execution import TERMINAL, Frame, Run, bind_effects, compile_workflow
 from deskweave.domain.frozen import Value
+from deskweave.domain.runs import run_permissions
+from deskweave.domain.start_scope import program_use, start_scope
 from deskweave.engine.actions import LOGIC_PORTS
 from deskweave.engine.execution import Kernel, fault
 from deskweave.errors import DeskWeaveError
@@ -552,7 +554,8 @@ class Runtime:
                 > 67_108_864
             ):
                 raise DeskWeaveError("LIMIT_EXCEEDED", "运行定义总大小超过 64MiB。")
-            programs, bindings = {}, {}
+            programs, bindings, uses = {}, {}, {}
+            selected = plan["formatVersion"] == "1.1"
 
             def authorize():
                 access.revalidate()
@@ -565,12 +568,35 @@ class Runtime:
                     if record["definitionHash"] != reference["definitionHash"]:
                         raise DeskWeaveError("DEPENDENCY_MISMATCH", "流程版本内容已变化。")
                     program = compile_workflow(record["definition"], self.workspace.check_deadline)
-                    for node in program.nodes.values():
-                        if node["action"] not in self.supported_actions:
-                            raise DeskWeaveError(
-                                "METHOD_UNAVAILABLE", "执行器不支持此流程中的动作。"
-                            )
+                    if selected:
+                        uses[key[1]] = program_use(
+                            record["definition"],
+                            record["dependencies"],
+                            entry=plan["root"]["entry"]
+                            if key[1] == plan["root"]["revision"]
+                            else None,
+                            checkpoint=self.workspace.check_deadline,
+                        )
+                    elif any(
+                        node["action"] not in self.supported_actions
+                        for node in program.nodes.values()
+                    ):
+                        raise DeskWeaveError("METHOD_UNAVAILABLE", "执行器不支持此流程中的动作。")
                     programs[key], bindings[key] = program, record["dependencies"]
+                if selected:
+                    scope = start_scope(
+                        plan["root"]["revision"], uses, checkpoint=self.workspace.check_deadline
+                    )
+                    if not scope.actions <= self.supported_actions or scope.location_actions:
+                        raise DeskWeaveError("METHOD_UNAVAILABLE", "执行器不支持指定入口中的动作。")
+                    if (
+                        not scope.actions
+                        or scope.incompatible
+                        or not scope.targets <= plan["targets"].keys()
+                        or set(plan["requiredPermissions"])
+                        != run_permissions(scope.actions, has_assets=bool(plan["assets"]))
+                    ):
+                        raise DeskWeaveError("DEPENDENCY_MISMATCH", "指定入口与运行计划不一致。")
                 bind_effects(programs, bindings, self.workspace.check_deadline)
             plan["_bindings"] = bindings
             state = plan["initialState"]

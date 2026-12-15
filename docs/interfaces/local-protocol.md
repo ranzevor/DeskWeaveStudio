@@ -147,7 +147,7 @@ NAME_CONFLICT 指明当前名称占用；CURSOR_EXPIRED 要求以原筛选重新
 
 模板方法为 template.extract/candidates/names/commit/export/discard；观察方法为 observation.start/stop/session/query/read/export，参数与结果引用视觉对象 Schema。connection.read 返回无凭据的配置版本，可带 version 读取已保存历史。connection.configure 使用 expectedVersion 和 options；revokePreviousCredential 默认 false，keep 模式只允许 false。replace/none 显式撤销旧凭据时停止引用它的会话，历史记录继续关联原版本。
 
-指定节点启动的设计中，`run.prepare` 返回该节点的前置检查计划。`run.start` 的 `startNode`、`initialVariables`、`runVariables`、`planId` 和 `interruptPolicy` 按[流程设计](../design/workflow.md#指定节点启动)共同校验。旧运行身份不能作为初始调用上下文。[当前运行服务](../development/run-plans.md#内部接口)从流程入口启动。
+[从指定节点准备](../../examples/messages/run-prepare-node.json)时，`run.prepare` 检查可达步骤的前置值和目标。缺值时用 `query.read` 查看 `requirementsQuery` 与 `diagnosticsQuery`，补值后重新准备。`run.start` 的 `startNode`、`initialVariables`、`runVariables`、`planId` 和 `interruptPolicy` 按[流程设计](../design/workflow.md#指定节点启动)共同校验。旧运行身份不能作为初始调用上下文。[启动请求](../../examples/messages/run-start-node.json)须在原会话提交。即使没有要补的局部变量也要显式提供空的 `initialVariables`，详见[指定节点启动](../development/run-plans.md#指定节点启动)。
 
 observation.start 的 detached 默认 false，是否脱离客户端与记录状态分开；会话快照保留该选择。记录的 checkedAt 标识本次周期，capturedAt 可空；busy 跳过没有采集帧，unchanged 跳过记录实际差异值，不复用模型文本。
 

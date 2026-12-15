@@ -1,11 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:deskweave:run-plan:1",
-  "title": "内部持久化运行计划 1.0",
+  "title": "内部持久化运行计划 1.0 和 1.1",
   "type": "object",
   "properties": {
     "formatVersion": {
-      "const": "1.0"
+      "enum": [
+        "1.0",
+        "1.1"
+      ],
+      "description": "1.0 从流程默认入口运行。1.1 从指定节点创建新运行，root.entry 为选定节点，initialState 保留补值后的实际初始状态。"
     },
     "workspaceId": {
       "type": "string",
