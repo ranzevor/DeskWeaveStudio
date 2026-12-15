@@ -390,11 +390,13 @@ with engine.open_document(session, workflow_id) as document:
 2. 调用 `run.prepare` 查看前置要求和诊断，确认 `valid=true` 后，向 `run.start` 传入原参数和 `planId`。也可省略准备，直接从流程入口启动。两种方式都检查流程范围、`workflow.read`、`run.execute`、`desktop.input` 及依赖所需权限。
 3. 按接收结果中的 `runId` 查询 `run.snapshot`。使用 `effectsQuery.collectionId` 调用 `query.read`，查询种类为 `runEffects`。段状态 `sent` 表示 Agent 已完成发送，目标应用的结果需另行核实。
 
-具备 `desktop.input` 的本地会话持有有效窗口绑定且 Agent 连接可用时，`system.capabilities.actions` 才列出 `keyboard.text`、`keyboard.chord`、`pointer.click`、`pointer.move` 和 `pointer.drag`。实际启动还要通过[桌面急停检查](execution-core.md#桌面急停)。单次 `input.submit`、其他桌面动作和指定节点启动尚未接入运行服务。
+具备 `desktop.input` 的本地会话持有有效窗口绑定且 Agent 连接可用时，`system.capabilities.actions` 才列出键盘动作 `keyboard.text`、`keyboard.chord`、`keyboard.down`、`keyboard.up` 和指针动作 `pointer.click`、`pointer.move`、`pointer.drag`、`pointer.delta`、`pointer.scroll`、`pointer.button`。实际启动还要通过[桌面急停检查](execution-core.md#桌面急停)。单次 `input.submit`、其他桌面动作和指定节点启动尚未接入运行服务。
 
 关闭 Engine 时，调度器和桌面租约同时停止接收输入，备份作业收到取消通知。Engine 先关闭 Agent 连接并结束运行，再等待备份线程退出。即使文件复制仍在等待，已排队的窗口动作也不会开始。运行与备份收尾期间工作空间保持打开。
 
 [合成窗口示例](../../tests/engine/test_window_actions.py)按顺序执行四个节点。组合键按下 Shift 和 A 后逆序松开，指针移至 (120, 75)，在该点双击，再用 32 毫秒向右拖拽 48 个物理像素。四个节点共用一个窗口槽和一份桌面租约，分别产生可查询的输入段回执。流程共有 19 个输入事件。若上限为 18，前三个节点仍会完成，拖拽在按下按钮之前被拒绝。
+
+如果需要按住修饰键拖动，可在同一窗口依次执行 `keyboard.down`（ShiftLeft）、`pointer.button`（left、down）、`pointer.delta`（dx 为 -12、dy 为 8、durationMs 为 0）、`pointer.button`（left、up）和 `keyboard.up`（ShiftLeft）。随后可用 `pointer.scroll` 发送水平和垂直滚动量。按住期间暂停会释放实际按键和按钮，继续前需在本地确认[恢复计划](execution-core.md#原租约暂停与继续)。
 
 双击间隔中暂停时，首次点击已经完成。继续计划列出需要恢复的指针位置。用户在本地确认后，Agent 恢复原窗口和坐标，只执行余下的一次点击。
 

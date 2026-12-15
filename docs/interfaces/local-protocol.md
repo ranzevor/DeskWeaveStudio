@@ -95,7 +95,7 @@ Engine 消息结构见 [message.schema.json](../../contracts/message.schema.json
 
 connection.configure 的 keyMode 为 keep、replace 或 none。replace 才接收 writeOnly 的 apiKey，keep 复用已有凭据，none 适用于无密钥的本地服务。服务端不得把密钥回写到结果、配置查询或诊断。connection.test 只返回连接及模型可用性。
 
-input.submit 的 operation 是无出口、无 store 的单个输入节点，target 固定为 main，由 targetToken 绑定。轨迹操作还须提供一个 trajectoryVersions 映射，逻辑键与 operation.params.trajectory 对应，值为已授权资产版本。Engine 构造临时运行、固定依赖并统一登记和清理；请求结束后不跨请求保留按键。需要组合持有时使用完整轨迹或流程。桌面忙时准入即拒绝；deadlineMs 到期或取消仍要核对已发生的效果。
+input.submit 的 operation 是无出口、无 store 的单个输入节点，target 固定为 main，由 targetToken 绑定。轨迹操作还须提供一个 trajectoryVersions 映射，逻辑键与 operation.params.trajectory 对应，值为已授权资产版本。Engine 构造临时运行、固定依赖并统一登记和清理；请求结束后不跨请求保留按键。组合持有可使用完整轨迹或流程。需要跨节点按住键鼠时，使用同一窗口的[输入流程](../development/engine.md#窗口输入流程)。桌面忙时准入即拒绝；deadlineMs 到期或取消仍要核对已发生的效果。
 
 Agent 方法由 [Agent 契约](../../contracts/agent.schema.json)完整定义，覆盖平台能力、显示拓扑、租约、输入段、目标、截图、录制状态、资源与急停。公开客户端不直接调用 segment.submit；紧急停止入口只能撤销，不能扩大输入能力。Agent 参数与资源交接见[原生协议](desktop-agent.md)。
 
