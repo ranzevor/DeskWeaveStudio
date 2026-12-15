@@ -203,7 +203,7 @@ asset.references 的 assetId 分支查询全部版本；assetVersion 分支保�
 
 asset.delete 以逻辑 assetId 为整个删除单位，删除全部资产版本，不接收单个 assetVersion 作为目标。expectedCurrentVersion 必须等于提交时当前版本；任一版本被使用则整笔返回 ASSET_REFERENCED，不级联删除引用者。当前 Engine 覆盖流程版本、草稿、运行、调用帧、资产目录快照、有效读取资源、备份作业和在途备份。[资产接口示例](../development/assets.md#引用查询与删除)说明如何查看并释放占用。模板暂存与提交、活动观察基线、导出和恢复等引用由后续对应服务登记。判断基于逻辑版本关系，不以另一资产复用相同 blob 判定本资产仍被使用。可读取引用者分页返回名称和版本；不可读取引用只返回合计 hiddenReferences，不泄露其身份或内容。totalReferences 统计全部使用引用，空可见页不表示可删除。
 
-头版本不匹配返回 `REVISION_CONFLICT`。删除事务复查引用和访问权，移除索引、版本关系与名称占用，并保存删除墓碑与请求回执。提交前新增的引用会使删除失败。提交成功后原标识不能重新登记，已删版本不能再被绑定。名称可供新资产使用，内容延迟回收。原客户端持有原授权版本和删除所需权限时，可以通过 `request.status` 查询原回执，或用相同请求 ID 和参数取得原结果。对已删对象发起新的引用查询或删除请求返回 `ASSET_NOT_FOUND`。
+头版本不匹配返回 `REVISION_CONFLICT`。删除事务复查引用和访问权，移除索引、版本关系与名称占用，并保存删除墓碑与请求回执。提交前新增的引用会使删除失败。提交成功后原标识不能重新登记，已删版本不能再被绑定。名称可供新资产使用。下次打开工作空间时按[全局引用](../design/storage.md)延迟回收无引用内容，回收不改变原删除回执。原客户端持有原授权版本和删除所需权限时，可以通过 `request.status` 查询原回执，或用相同请求 ID 和参数取得原结果。对已删对象发起新的引用查询或删除请求返回 `ASSET_NOT_FOUND`。
 
 settings 使用[设置契约](../../contracts/settings.schema.json)及[配置规则](../operations/configuration.md)。整批 CAS 在外部资源准备后重新比较本层和合并基础版本；SETTINGS_CONFLICT 返回本层与基础实际版本，不返回秘密或静默改写客户端编辑。作用域不允许、重复键和跨键条件错误为 INVALID_ARGUMENT。所有字段错误指向具体键与对应业务名称。
 

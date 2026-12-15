@@ -75,6 +75,7 @@ class Workspace:
         name: str = "工作空间",
         _identity: str | None = None,
         _directory=None,
+        _open_deadline: float | None = None,
     ):
         if _identity is not None and (type(_identity) is not str or not 1 <= len(_identity) <= 128):
             raise ValueError("工作空间身份无效。")
@@ -226,6 +227,14 @@ class Workspace:
                 raise DeskWeaveError("SCHEMA_UNSUPPORTED", "工作空间数据库版本不受支持。")
             connection.execute("PRAGMA synchronous=FULL")
             self._initialize_storage(self.transaction(), self._read_bytes, self.check_deadline)
+            if (
+                version >= 11
+                and connection.execute("SELECT 1 FROM asset_tombstone LIMIT 1").fetchone()
+            ):
+                from deskweave.adapters.asset_reclamation import reclaim_on_open
+
+                check_directory()
+                reclaim_on_open(self, _open_deadline)
         except BaseException:
             self.close()
             raise

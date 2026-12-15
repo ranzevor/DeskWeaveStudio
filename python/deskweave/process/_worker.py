@@ -834,6 +834,7 @@ def main(config, engine_files, parent_files, load_desktop_provider=None):
                     create=config["create"],
                     _identity=coordination["workspace"] if coordination is not None else None,
                     _directory=selected_identity.directory if coordination is not None else None,
+                    _open_deadline=coordination["deadline"] if coordination is not None else None,
                 )
             )
             stack.callback(engine.close)
