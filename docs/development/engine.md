@@ -307,6 +307,32 @@ restored = restore_workspace(
 
 在临时合成工作空间运行 `uv run --frozen python -m unittest tests.engine.test_workspace_backup tests.engine.test_workspace_backup_failures tests.engine.test_pause_backup tests.engine.test_operation_migration tests.engine.test_backup_jobs tests.engine.test_backup_job_recovery tests.engine.test_backup_host tests.engine.test_workspace_restore tests.engine.test_restore_ledger tests.engine.test_restore_restart tests.engine.test_restore_storage -q`，覆盖并发保存、历史版本、恢复后编辑、引用缺失、格式升级、目录替换、取消、回执丢失和进程中断。
 
+## 分层设置
+
+[设置示例](../../examples/engine/settings.py)演示用户修改排队上限、工作空间覆盖和恢复继承。可以在仓库根目录运行 `uv run --frozen python examples/engine/settings.py`。
+
+```python
+from deskweave.domain.settings import Settings
+
+settings = Settings("windows")
+current = settings.read("workspace")
+result = settings.update({
+    "scope": "workspace",
+    "expectedVersion": current["version"],
+    "expectedBaseVersion": current["baseVersion"],
+    "updates": [{"op": "set", "key": "runtime.maxQueuedRuns", "value": 4}],
+})
+print(result["snapshot"]["sources"]["runtime.maxQueuedRuns"])
+```
+
+每个 `Settings` 实例在内存中管理一个用户和一个工作空间。平台可选 `windows`、`macos` 或 `linux`。读取 `user` 得到平台默认值和用户覆盖，读取 `workspace` 再叠加工作空间覆盖。两个作用域的初始版本均为 0。
+
+提交前核对本层版本和继承来源的版本。用户层的 `expectedBaseVersion` 为 `None`。工作空间层填写所读快照的 `baseVersion`，即使本层未变，用户层被修改也会返回 `SETTINGS_CONFLICT`。此时重新读取并核对修改。批次中有任一项不合法，整批保留原值。
+
+`{"op": "reset", "key": "runtime.maxQueuedRuns"}` 删除覆盖，恢复继承。设置为与继承值相同的值仍会建立覆盖。重复写入同一覆盖或重置不存在的覆盖不增加版本。结果按请求顺序列出每一项是否改变和生效方式。修改预览刷新率后，`pending` 指向对应的用户设置版本。
+
+快照列出[设置目录](../../contracts/settings-catalog.json)中的 23 项。按[批量更新契约](../../contracts/settings.schema.json)可设置或重置其中的 21 项，`storage.runRetentionEnabled` 和 `storage.observationRetentionEnabled` 保持关闭。快捷键按平台检查保留组合与冲突。这里的结果用于本地计算，实际设置持久化、快捷键注册、Agent 重启及 `settings.read` 和 `settings.update` 服务入口尚未接入。详见[配置规则](../operations/configuration.md)。
+
 ## 测试时钟
 
 服务功能测试通过 `EngineCase.make_engine()` 注入可控的墙上时间与单调时钟，重开工作空间沿用同一时钟来源。容量、分页、内容和持久化用例按数据与状态断言；超时用例显式推进单调时钟，检查截止前、截止点、回滚和恢复。并发用例通过锁竞争事件确认第二个请求已经等待，再推进第一个请求的预算。查询响应阶段的回归覆盖首屏与续页、结果校验与完整响应编码，并核对快照及游标回滚、配额恢复与原游标重试。
