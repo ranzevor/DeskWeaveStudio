@@ -443,6 +443,69 @@ class SelectedEntryTests(EngineCase):
         )
         backup_workspace(self.workspace, self.directory.parent / "after-join")
 
+    def test_waiting_helper_can_return_the_current_background_handle(self):
+        worker = flow("worker", [node("done", "flow.return", {"values": {"answer": 42}})])
+        worker["name"] = "生成结果"
+        handle = path("inputs", "ticket")
+        helper = flow(
+            "helper",
+            [node("echo", "flow.return", {"values": {"direct": handle, "box": [{"id": handle}]}})],
+            parameters={"ticket": {"required": True, "type": "string", "sensitive": False}},
+        )
+        helper["name"] = "转交本次调用"
+        bindings = {
+            job["id"]: {
+                "kind": "workflow",
+                "workflowId": job["id"],
+                "revision": self.saved(job)["revision"],
+            }
+            for job in (worker, helper)
+        }
+        spawn = node(
+            "spawn",
+            "flow.call",
+            {"mode": "start", "workflow": "worker", "inputs": {}},
+            next="relay",
+        )
+        spawn["store"] = "ticket"
+        relay = node(
+            "relay",
+            "flow.call",
+            {"mode": "wait", "workflow": "helper", "inputs": {"ticket": path("vars", "ticket")}},
+            next="direct",
+        )
+        relay["store"] = "output"
+        launcher = flow(
+            "launcher",
+            [
+                spawn,
+                relay,
+                node(
+                    "direct",
+                    "flow.join",
+                    {"handle": path("vars", "output", "direct"), "timeoutMs": 1000},
+                    next="wrapped",
+                ),
+                node(
+                    "wrapped",
+                    "flow.join",
+                    {"handle": path("calls", "relay", "box", 0, "id"), "timeoutMs": 1000},
+                    next="done",
+                ),
+                node("done", "flow.return", {"values": {"answer": path("prev", "answer")}}),
+            ],
+            resources={key: {"kind": "workflow"} for key in bindings},
+        )
+        params = self.saved(launcher, bindings)
+        normal, _ = self.start(params, request="default-entry")
+        self.assertEqual(self.finish(normal["runId"]), {"answer": 42})
+        selected, _ = self.start(
+            params | {"startNode": "spawn", "initialVariables": {}}, request="selected-entry"
+        )
+        self.assertEqual(self.finish(selected["runId"]), {"answer": 42})
+        old = params | {"startNode": "relay", "initialVariables": {"ticket": normal["runId"]}}
+        self.assertFalse(self.success("run.prepare", old)["valid"])
+
     def test_join_accepts_a_fresh_handle_in_a_local_object(self):
         child = flow("worker", [node("return", "flow.return", {"values": {"answer": 42}})])
         child["name"] = "后台计算"

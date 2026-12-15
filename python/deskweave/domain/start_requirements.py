@@ -51,6 +51,93 @@ class _Provided:
     sources: frozenset[tuple[str, str]]
 
 
+@dataclass(frozen=True, slots=True)
+class _Parameter:
+    """A path relative to a particular invocation's arguments or shared state."""
+
+    path: tuple
+
+
+@dataclass(frozen=True, slots=True)
+class _Record:
+    """Alternative records at a merge, plus fields replaced after that merge."""
+
+    sources: tuple
+    writes: dict
+
+
+@dataclass(frozen=True, slots=True)
+class _Returned:
+    """An immutable return shape and its nested call-site bindings."""
+
+    shape: dict | _Record
+    bindings: tuple[dict, ...]
+
+
+def _select(result, tail, checkpoint, *, symbolic):
+    # Only intersect fields that are actually read. The same record may reach
+    # the read through many branches of a diamond with identical bindings.
+    pending = [(result, tuple(tail), ())]
+    seen, memo, selected = set(), {}, None
+    while pending:
+        value, rest, bindings = _follow(*pending.pop(), checkpoint, symbolic)
+        if isinstance(value, _Record) and rest:
+            key = id(value), rest, tuple(map(id, bindings))
+            if key not in seen:
+                seen.add(key)
+                pending.extend((source, rest, bindings) for source in value.sources)
+            continue
+        if not pending and selected is None:
+            return value, rest
+        if rest:
+            return _RUNTIME, ()
+        selected = value if selected is None else _common(selected, value, memo, checkpoint)
+        if selected is _RUNTIME:
+            break
+    return selected, ()
+
+
+def _follow(result, tail, bindings, checkpoint, symbolic):
+    while True:
+        checkpoint()
+        if isinstance(result, _Returned):
+            bindings = result.bindings + bindings
+            if len(bindings) > 32:  # Maximum workflow call depth.
+                return _RUNTIME, (), ()
+            result = result.shape
+        elif isinstance(result, _Parameter):
+            path = result.path
+            if not bindings:
+                if len(path) + len(tail) > 66:  # Two context names plus JSON depth.
+                    return _RUNTIME, (), ()
+                return _Parameter(path + tail), (), ()
+            state, bindings = bindings[0], bindings[1:]
+            if len(path) == 1:
+                if not tail:
+                    result = {k: v for (root, k), v in state.items() if root == path[0]}
+                    continue
+                path, tail = path + tail[:1], tail[1:]
+            if path[:2] not in state and path[0] == "run" and (bindings or symbolic):
+                result = _Parameter(path)
+                continue
+            result = state.get(path[:2], _RUNTIME)
+            if result is _PARTIAL:
+                return _RUNTIME, (), ()
+            tail = path[2:] + tail
+        elif isinstance(result, _Record) and tail:
+            if tail[0] not in result.writes:
+                return result, tail, bindings
+            result = result.writes[tail[0]]
+            tail = tail[1:]
+        elif type(result) is dict and tail:
+            result = result.get(tail[0], _RUNTIME)
+            tail = tail[1:]
+        elif isinstance(result, (dict, _Record)) and bindings:
+            return _Returned(result, bindings), (), ()
+        else:
+            return result, tail, ()
+
+
 class _Deferred(Exception):
     """A reachable node, rather than an initial value, supplies this operand."""
 
@@ -58,15 +145,26 @@ class _Deferred(Exception):
 # Retain proven handles and source fields without expanding an entire result
 # after each assignment. Unmodified subtrees are shared.
 def _origin(value):
-    return isinstance(value, (_Handle, _Provided)) or type(value) is dict
+    return isinstance(value, (_Handle, _Provided, _Parameter, _Returned, _Record, dict))
 
 
-def _update(current, path, value):
+def _update(current, path, value, checkpoint):
     if not path:
         return value if _origin(value) else _RUNTIME
     key, *tail = path
+    if isinstance(current, (_Record, _Returned, _Parameter)):
+        record = current if isinstance(current, _Record) else _Record((current,), {})
+        writes = record.writes.copy()
+        child = None
+        if tail:
+            child, rest = _select(current, (key,), checkpoint, symbolic=True)
+            if rest:
+                child = None
+        # An ordinary replacement must mask the old field even without an origin.
+        writes[key] = _update(child, tail, value, checkpoint)
+        return _Record(record.sources, writes)
     children = current.copy() if type(current) is dict else {}
-    replacement = _update(children.get(key), tail, value)
+    replacement = _update(children.get(key), tail, value, checkpoint)
     if _origin(replacement):
         children[key] = replacement
     else:
@@ -79,6 +177,8 @@ def _common(left, right, memo, checkpoint, depth=0):
         return left
     if left is _PARTIAL or right is _PARTIAL:
         return _PARTIAL
+    if isinstance(left, _Parameter) and isinstance(right, _Parameter) and left == right:
+        return left
     if isinstance(left, _Handle) and isinstance(right, _Handle):
         return _Handle(
             "",
@@ -90,6 +190,11 @@ def _common(left, right, memo, checkpoint, depth=0):
             return _Provided(left.value, left.sources | right.sources)
     if type(left) is Value and type(right) is Value and left.kind == right.kind and left == right:
         return left
+    if isinstance(left, (dict, _Record, _Returned)) and isinstance(
+        right, (dict, _Record, _Returned)
+    ):
+        if type(left) is not dict or type(right) is not dict:
+            return _Record((left, right), {})
     if type(left) is not dict or type(right) is not dict or depth >= 64:
         return _RUNTIME
     # Repeatedly wrapping the same handle tree must not expand an exponential
@@ -150,8 +255,13 @@ class _Requirements:
         child_writes,
         inherited,
         on_call,
+        child_returns,
+        summarizing=False,
     ):
         self.on_call = on_call
+        self.child_returns = child_returns or {}
+        self.summarizing = summarizing
+        self.returned = None
         self.writes = child_writes or {}
         self.child_parameters = child_parameters or {}
         self.checkpoint = checkpoint
@@ -165,7 +275,7 @@ class _Requirements:
         self.last_read = None
         initial = {"vars": variables, "run": shared, "inputs": inputs}
         for scope, fields in initial.items():
-            if scope == "run" and inherited is not None:
+            if summarizing or (scope == "run" and inherited is not None):
                 continue
             for name, raw in fields.items():
                 if _contains_effect(raw, checkpoint):
@@ -216,15 +326,19 @@ class _Requirements:
         if key in self.produced and self.produced[key] is not _PARTIAL:
             result = self.produced[key]
             tail = path[1 if scope == "prev" else 2 :]
-            while type(result) is dict and tail:
-                result = result.get(tail[0], _RUNTIME)
-                tail = tail[1:]
-            if type(result) is dict or result is _RUNTIME:
+            result, tail = _select(result, tail, self.checkpoint, symbolic=self.summarizing)
+            if isinstance(result, (dict, _Returned, _Parameter, _Record)) or result is _RUNTIME:
                 raise _Deferred(result)
             if isinstance(result, _Provided):
                 self.last_sources = result.sources
                 result = result.value
             return self.lookup(path, result, tail)
+        if (
+            self.summarizing
+            and key not in self.produced
+            and (scope == "inputs" or (scope == "run" and len(path) > 1))
+        ):
+            raise _Deferred(_Parameter(tuple(path)))
         if len(path) == 1 and any(root == scope for root, _ in self.produced):
             raise _Deferred
         self.last_sources = self.initial_sources(key)
@@ -257,10 +371,16 @@ class _Requirements:
         # The runtime evaluator handles raw literals, nested paths, coalescing and
         # short-circuiting. If a result is not known yet, check the other operands.
         def resolve(path):
-            value = self.read(path)
+            op = expression.get("$expr", {}).get("op") if type(expression) is dict else None
+            try:
+                value = self.read(path)
+            except PathMissing:
+                # A write on just one incoming edge can shadow a coalesce fallback.
+                if op != "path" and self.produced.get(self.last_read) is _PARTIAL:
+                    raise _Deferred from None
+                raise
             # The initial value is required on at least one path, but must not
             # short-circuit checks for another path where it has been replaced.
-            op = expression.get("$expr", {}).get("op") if type(expression) is dict else None
             if self.produced.get(self.last_read) is _PARTIAL:
                 self.partial = True
                 if op != "path":
@@ -372,7 +492,7 @@ class _Requirements:
         # observes the completed child's writes, even with a one-iteration limit.
         first = condition(available) if mode == "while" else True
         if first is False or (action == "flow.repeat" and count == 0):
-            return (), ()
+            return (), (), _RUNTIME
         resource = params["workflow"]
         types, required = self.child_parameters.get(resource, ({}, set()))
         if resource in self.child_parameters:
@@ -398,7 +518,9 @@ class _Requirements:
             self.on_call(resource, state)
         if mode == "start" or first is None or (action == "flow.repeat" and count is None):
             definite = ()
-        return definite, possible
+        shape = self.child_returns.get(resource)
+        output = _Returned(shape, (state,)) if mode == "wait" and shape else _RUNTIME
+        return definite, possible, output
 
     def visit(self, node, available):
         self.node, self.produced = node["id"], available
@@ -407,8 +529,9 @@ class _Requirements:
         fields = schema_contents(ref)["properties"]
         call = action in ("flow.call", "flow.repeat", "flow.loop")
         background = action == "flow.call" and params["mode"] == "start"
-        assigned, count = _RUNTIME, None
+        assigned, count, output = _RUNTIME, None, _RUNTIME
         definite, possible = (), ()
+        returned = {}
         for path, expression in value_roots(ref, params, self.checkpoint):
             if call and path[0] in ("inputs", "condition"):
                 continue
@@ -416,6 +539,8 @@ class _Requirements:
             if len(path) == 1 and "oneOf" in fields[path[0]]:
                 resolved = f"{ref}/properties/{path[0]}/oneOf/0"
             value = self.field(expression, resolved)
+            if self.summarizing and action == "flow.return" and _origin(value):
+                returned[path[1]] = value
             if path == ("handle",) and action == "flow.join":
                 if isinstance(value, _Handle):
                     definite, possible = value.definite, value.possible
@@ -430,10 +555,17 @@ class _Requirements:
             ):
                 count = value.data
         if call:
-            definite, possible = self.invoke(action, params, available, count, ref)
+            definite, possible, output = self.invoke(action, params, available, count, ref)
+        if self.summarizing:
+            outlets = ("yes", "no") if action == "logic.branch" else ("next",)
+            # An implicit successful end also returns an object, but no handles.
+            if action == "flow.return" or any(node["on"].get(k) is None for k in outlets):
+                if self.returned is None:
+                    self.returned = returned
+                else:
+                    self.returned = _common(self.returned, returned, {}, self.checkpoint)
 
         success = self.after(available, definite, possible)
-        output = _RUNTIME
         if background:
             # A child may have an unrelated node with the same id as the creator.
             # Bind completion effects here, never look them up in a waiting frame.
@@ -454,7 +586,7 @@ class _Requirements:
             if _origin(assigned):
                 output = {"value": assigned}
             if path:
-                assigned = _update(available.get(key), path, assigned)
+                assigned = _update(available.get(key), path, assigned, self.checkpoint)
             elif isinstance(assigned, Value) and assigned.kind in ("array", "object"):
                 assigned = _RUNTIME
             success[key] = assigned
@@ -478,11 +610,47 @@ def start_requirements(
     child_writes=None,
     inherited=None,
     on_call=None,
+    child_returns=None,
 ):
     """Return the variable requirements and diagnostics for a fresh root frame."""
     check = _Requirements(
-        variables, shared, inputs, checkpoint, child_parameters, child_writes, inherited, on_call
+        variables,
+        shared,
+        inputs,
+        checkpoint,
+        child_parameters,
+        child_writes,
+        inherited,
+        on_call,
+        child_returns,
     )
+    _walk(check, definition, entry, inherited, checkpoint)
+    required = [
+        {"kind": "variable", "name": name, "satisfied": satisfied}
+        for name, satisfied in check.requirements.items()
+    ]
+    return required, list(check.problems.values())
+
+
+def return_origins(definition, *, child_returns, child_writes, checkpoint):
+    """Prove handle forwarding on all normal exits without binding any caller's values."""
+    check = _Requirements(
+        definition.get("variables", {}),
+        {},
+        {},
+        checkpoint,
+        None,
+        child_writes,
+        {},
+        None,
+        child_returns,
+        summarizing=True,
+    )
+    _walk(check, definition, definition["entry"], {}, checkpoint)
+    return check.returned if type(check.returned) is dict else {}
+
+
+def _walk(check, definition, entry, inherited, checkpoint):
     nodes = {node["id"]: node for node in definition["nodes"]}
     incoming = {entry: merge_inherited(None, inherited or {}, checkpoint=checkpoint)}
     for identity in _order(nodes, entry, checkpoint):
@@ -507,8 +675,3 @@ def start_requirements(
                 left, right = previous.get(key, _PARTIAL), result.get(key, _PARTIAL)
                 merged[key] = _common(left, right, memo, checkpoint)
             incoming[target] = merged
-    required = [
-        {"kind": "variable", "name": name, "satisfied": satisfied}
-        for name, satisfied in check.requirements.items()
-    ]
-    return required, list(check.problems.values())

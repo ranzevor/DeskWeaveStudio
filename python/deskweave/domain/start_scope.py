@@ -5,7 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 
-from deskweave.domain.start_requirements import merge_inherited, reachable, start_requirements
+from deskweave.domain.start_requirements import (
+    merge_inherited,
+    reachable,
+    return_origins,
+    start_requirements,
+)
 from deskweave.errors import DeskWeaveError
 
 _POSITION_KEYS = {
@@ -146,6 +151,20 @@ def program_use(definition, bindings, *, entry=None, checkpoint):
 
 def selected_requirements(variables, shared, inputs, *, scope, programs, read, checkpoint):
     """Propagate shared state from each call site before visiting its child version."""
+    # Compute reusable shapes bottom-up. Each caller binds its own arguments,
+    # never the merged arguments used to check the child's preconditions.
+    summaries = {}
+    if "flow.join" in scope.actions:
+        for revision in reversed(scope.caller_order[1:]):
+            checkpoint()
+            use = programs[revision]
+            if "flow.return" in use.actions:
+                summaries[revision] = return_origins(
+                    read(revision),
+                    child_returns={k: summaries.get(v) for k, v in use.links.items()},
+                    child_writes=use.flow.effects(scope.writes, checking=True),
+                    checkpoint=checkpoint,
+                )
     pending, required, diagnostics = {}, {}, {}
     for index, revision in enumerate(scope.caller_order):
         checkpoint()
@@ -177,6 +196,7 @@ def selected_requirements(variables, shared, inputs, *, scope, programs, read, c
             child_writes=use.flow.effects(scope.writes, checking=True),
             inherited=pending.pop(revision, None),
             on_call=collect,
+            child_returns={k: summaries.get(v) for k, v in use.links.items()},
         )
         for item in needs:
             name = item["name"]

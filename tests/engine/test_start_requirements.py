@@ -3,7 +3,12 @@ from __future__ import annotations
 import unittest
 
 from deskweave.contracts import validate
-from deskweave.domain.start_requirements import merge_inherited, reachable, start_requirements
+from deskweave.domain.start_requirements import (
+    merge_inherited,
+    reachable,
+    return_origins,
+    start_requirements,
+)
 from tests.engine.test_runtime import node, operation, path
 
 
@@ -28,6 +33,7 @@ class StartRequirementTests(unittest.TestCase):
         writes=None,
         inherited=None,
         on_call=None,
+        returns=None,
     ):
         required, diagnostics = start_requirements(
             {"nodes": nodes},
@@ -40,6 +46,7 @@ class StartRequirementTests(unittest.TestCase):
             child_writes=writes,
             inherited=inherited,
             on_call=on_call,
+            child_returns=returns,
         )
         for item in required:
             validate("urn:deskweave:query:1#/$defs/runRequirementsItem", item)
@@ -430,6 +437,165 @@ class StartRequirementTests(unittest.TestCase):
             [loop], shared={"ready": False}, writes={"loop": writes["repeat"]}
         )
         self.assertEqual(required, {"run.ready": True, "needed": False})
+
+    def test_sync_output_is_bound_separately_for_each_call_site_and_nested_helper(self):
+        def summary(nodes, children=None):
+            return return_origins(
+                {"nodes": nodes, "entry": nodes[0]["id"]},
+                child_returns=children or {},
+                child_writes={},
+                checkpoint=lambda: None,
+            )
+
+        def call(name, resource, ticket, after):
+            return node(
+                name,
+                "flow.call",
+                {
+                    "workflow": resource,
+                    "mode": "wait",
+                    "inputs": {"id": ticket},
+                },
+                next=after,
+            )
+
+        inner = summary(
+            [
+                assign("copy", path("inputs", "id"), next="finish"),
+                finish(box=[path("prev", "value")]),
+            ]
+        )
+        outer = summary(
+            [
+                call("pass", "inner", path("inputs", "id"), "finish"),
+                finish(ticket=path("prev", "box", 0)),
+            ],
+            {"inner": inner},
+        )
+        launch = node(
+            "launch",
+            "flow.call",
+            {"mode": "start", "workflow": "worker", "inputs": {}},
+            next="first",
+        )
+        first = call("first", "helper", path("prev"), "second")
+        second = call("second", "helper", path("vars", "old"), "join")
+        join = node(
+            "join", "flow.join", {"handle": path("calls", "first", "ticket"), "timeoutMs": 100}
+        )
+        steps = [launch, first, second, join]
+        result = self.inspect(steps, local={"old": "old"}, returns={"helper": outer})
+        self.assertEqual(result[1], [])
+        join["params"]["handle"] = path("calls", "second", "ticket")
+        result = self.inspect(steps, local={"old": "old"}, returns={"helper": outer})
+        self.assertEqual(result[1][0]["fieldPath"], "/initialVariables/old")
+
+    def test_forwarded_handle_survives_branch_merge_and_sibling_updates(self):
+        ticket = path("inputs", "ticket")
+        helper = return_origins(
+            {"entry": "finish", "nodes": [finish(ticket=ticket, rows=[{"ticket": ticket}])]},
+            child_returns={},
+            child_writes={},
+            checkpoint=lambda: None,
+        )
+        spawn = node(
+            "spawn",
+            "flow.call",
+            {"mode": "start", "workflow": "worker", "inputs": {}},
+            next="branch",
+        )
+        spawn["store"] = "h"
+        branch = node("branch", "logic.branch", {"condition": True}, yes="left", no="right")
+
+        def relay(name):
+            params = {"mode": "wait", "workflow": "helper", "inputs": {"ticket": path("vars", "h")}}
+            return {**node(name, "flow.call", params, next="join"), "store": "box"}
+
+        left, right = relay("left"), relay("right")
+        join = node(
+            "join", "flow.join", {"handle": path("vars", "box", "ticket"), "timeoutMs": 100}
+        )
+        steps = [spawn, branch, left, right, join]
+
+        def accepted():
+            return not self.inspect(steps, returns={"helper": helper})[1]
+
+        with self.subTest(route="merge"):
+            self.assertTrue(accepted())
+            right["params"]["inputs"]["ticket"] = "old"
+            self.assertFalse(accepted())
+
+        spawn["on"]["next"] = "left"
+        left["on"]["next"] = "set"
+        write = assign("box", "tag", next="join")
+        steps = [spawn, left, write, join]
+        for prefix in ([], ["rows", 0]):
+            with self.subTest(route="update", prefix=prefix):
+                join["params"]["handle"] = path("vars", "box", *prefix, "ticket")
+                write["params"]["path"] = [*prefix, "comment"]
+                self.assertTrue(accepted())
+                write["params"]["path"] = [*prefix, "ticket"]
+                self.assertFalse(accepted())
+
+    def test_only_guaranteed_returns_can_supply_a_waited_handle(self):
+        launch = node(
+            "launch",
+            "flow.call",
+            {"mode": "start", "workflow": "worker", "inputs": {}},
+            next="helper",
+        )
+        helper = node(
+            "helper",
+            "flow.call",
+            {
+                "mode": "wait",
+                "workflow": "helper",
+                "inputs": {"fresh": path("prev")},
+            },
+            next="join",
+        )
+        join = node("join", "flow.join", {"handle": path("prev", "ticket"), "timeoutMs": 100})
+
+        def accepted(nodes):
+            summary = return_origins(
+                {"entry": "choose", "nodes": nodes},
+                child_returns={},
+                child_writes={},
+                checkpoint=lambda: None,
+            )
+            return not self.inspect([launch, helper, join], returns={"helper": summary})[1]
+
+        fresh = path("inputs", "fresh")
+        branch = node("choose", "logic.branch", {"condition": True}, yes="finish", no="other")
+        other = node("other", "flow.return", {"values": {"ticket": fresh}})
+        self.assertTrue(accepted([branch, finish(ticket=fresh), other]))
+        for ordinary in ("old", {"$literal": fresh}):
+            other["params"]["values"]["ticket"] = ordinary
+            self.assertFalse(accepted([branch, finish(ticket=fresh), other]))
+        self.assertFalse(
+            accepted([branch, finish(ticket=fresh), node("other", "time.wait", {"durationMs": 0})])
+        )
+        branch["on"]["no"] = "set"
+        self.assertFalse(
+            accepted(
+                [
+                    branch,
+                    assign("old", "stale", next="finish"),
+                    finish(ticket=operation("coalesce", path("vars", "old"), fresh)),
+                ]
+            )
+        )
+
+        branch["on"] = {"yes": "set", "no": "spawn"}
+        write_old = assign("old", "stale", next="spawn")
+        own_worker = node(
+            "spawn",
+            "flow.call",
+            {"mode": "start", "workflow": "worker", "inputs": {}},
+            next="finish",
+        )
+        output = finish(ticket=operation("coalesce", path("vars", "old"), path("calls", "spawn")))
+        self.assertFalse(accepted([branch, write_old, own_worker, output]))
 
     def test_no_reuse_of_nested_location_or_receipt_from_a_prior_run(self):
         for value in (
