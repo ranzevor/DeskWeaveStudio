@@ -289,15 +289,27 @@ class DesktopAgentTests(unittest.TestCase):
             self.assertEqual(other.probe(), other.epoch)
 
     def test_trajectory_bad_digest_and_unpaired_events_discard_the_upload(self):
-        data = (_ROOT / "examples" / "invalid" / "unpaired-trajectory.json").read_bytes()
+        unpaired = (_ROOT / "examples" / "invalid" / "unpaired-trajectory.json").read_bytes()
         with _agent_fixture_mode(self.agent_installation, "--test-emergency-desktop"):
             instance = self._start()
         with instance:
-            for digest, code in (
-                ("0" * 64, "CONTENT_HASH_MISMATCH"),
-                (hashlib.sha256(data).hexdigest(), "INVALID_CONTENT"),
+            fractional = (
+                _ROOT / "examples" / "platform" / "invalid-v10-fractional.json"
+            ).read_bytes()
+            future = dumps(
+                {
+                    "formatVersion": "2.0",
+                    "coordinateMode": "event",
+                    "events": [{"kind": "text", "text": "ok", "atUs": 0}],
+                }
+            )
+            for data, digest, code in (
+                (unpaired, "0" * 64, "CONTENT_HASH_MISMATCH"),
+                (unpaired, hashlib.sha256(unpaired).hexdigest(), "INVALID_CONTENT"),
+                (future, hashlib.sha256(future).hexdigest(), "SCHEMA_UNSUPPORTED"),
+                (fractional, hashlib.sha256(fractional).hexdigest(), "SCHEMA_UNSUPPORTED"),
             ):
-                upload = instance.resource_prepare(len(data), digest)["uploadId"]
+                upload = instance.resource_prepare(float(len(data)), digest)["uploadId"]
                 instance.resource_write(upload, 0, data)
                 for expected in (code, "RESOURCE_DENIED"):
                     with self.assertRaises(DeskWeaveError) as caught:

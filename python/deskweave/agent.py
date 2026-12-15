@@ -2052,10 +2052,14 @@ class AgentProcess(Resource):
             raise closed()
         return Budget(timeout, Cancellation(cancel, self._stopping))
 
-    def resource_prepare(self, length: int, sha256: str, *, timeout=10, cancel=None) -> dict:
+    def resource_prepare(
+        self, length: int | float, sha256: str, *, timeout=10, cancel=None
+    ) -> dict:
         return self._resource_prepare(length, sha256, self._resource_budget(timeout, cancel))
 
     def _resource_prepare(self, length, sha256, budget):
+        if type(length) is float and length.is_integer():
+            length = int(length)
         params = {
             "mediaType": "application/json",
             "purpose": "trajectory",

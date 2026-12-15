@@ -2,7 +2,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use deskweave_platform_api::{PlatformError, TrajectoryDocument, format_utc_timestamp};
+use deskweave_platform_api::{
+    PlatformError, TrajectoryDocument, TrajectoryVersion, format_utc_timestamp,
+};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::protocol::{generate_session_id, is_hex, parse_strict_object, sha256_hex};
@@ -74,9 +77,9 @@ impl Resources {
         }
         let length = params
             .get("length")
-            .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|n| (1..=MAX_OBJECT_BYTES).contains(n))
+            .and_then(Value::as_f64)
+            .filter(|n| n.fract() == 0.0 && (1.0..=MAX_OBJECT_BYTES as f64).contains(n))
+            .map(|n| n as usize)
             .ok_or_else(invalid)?;
         let sha256 = params
             .get("sha256")
@@ -241,6 +244,11 @@ fn validate(bytes: &[u8], sha256: &str, deadline: Instant) -> Result<(), Platfor
     let mut object = parse_strict_object(bytes)
         .map_err(|_| PlatformError::invalid_argument("轨迹必须是严格的 UTF-8 JSON 对象。"))?;
     check_time(deadline)?;
+    if let Some(version @ Value::String(_)) = object.get("formatVersion")
+        && TrajectoryVersion::deserialize(version).is_err()
+    {
+        return Err(PlatformError::schema_unsupported("轨迹格式版本不受支持。"));
+    }
     // Serde also accepts positional structs and externally tagged unit enums.
     // The wire schema requires object fields, scalar enums and named arrays.
     if !normalize_fields(&mut object) {
@@ -249,9 +257,10 @@ fn validate(bytes: &[u8], sha256: &str, deadline: Instant) -> Result<(), Platfor
     let document: TrajectoryDocument = serde_json::from_value(Value::Object(object))
         .map_err(|_| PlatformError::new("INVALID_CONTENT", "轨迹结构无效。"))?;
     check_time(deadline)?;
-    document
-        .validate()
-        .map_err(|error| PlatformError::new("INVALID_CONTENT", error.message))
+    document.validate().map_err(|error| match error.code {
+        "SCHEMA_UNSUPPORTED" => error,
+        _ => PlatformError::new("INVALID_CONTENT", error.message),
+    })
 }
 
 fn normalize_fields(object: &mut Map<String, Value>) -> bool {
@@ -369,6 +378,32 @@ mod tests {
         store.expire();
         assert!(store.entries.lock().unwrap().is_empty());
         assert_eq!(seal(&owner).unwrap_err().code, "RESOURCE_DENIED");
+    }
+
+    #[test]
+    fn declared_length_accepts_only_integral_json_numbers_in_range() {
+        let store = Resources::default();
+        let who = owner();
+        let mut params = json!({
+            "purpose":"trajectory","mediaType":"application/json","sha256":sha256_hex(SAMPLE),
+            "length":64.0,
+        });
+        store.prepare(&who, params.as_object().unwrap()).unwrap();
+        for n in [
+            json!(true),
+            json!(1.5),
+            json!(0),
+            json!(MAX_OBJECT_BYTES + 1),
+        ] {
+            params["length"] = n;
+            assert_eq!(
+                store
+                    .prepare(&who, params.as_object().unwrap())
+                    .unwrap_err()
+                    .code,
+                "INVALID_ARGUMENT"
+            );
+        }
     }
 
     #[test]
