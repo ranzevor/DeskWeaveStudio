@@ -1309,16 +1309,13 @@ class RunPublicTests(EngineCase):
             runtime.close()
         self.assertTrue(authority._closed)
 
-    def test_serve_connection_subscribe_concurrent_revoke_does_not_fail(self):
+    def _connection_fixture(self):
         from types import SimpleNamespace
 
-        from deskweave.errors import DeskWeaveError
         from deskweave.transport.authority import ConnectionAuthority
         from deskweave.transport.connection import ClientConnection
-        from deskweave.transport.native.service import serve_connection
         from deskweave.transport.protocol import ConnectionPolicy, PeerIdentity
 
-        run = self.start()
         identity = PeerIdentity(
             "windows",
             "fixture-user",
@@ -1332,7 +1329,34 @@ class RunPublicTests(EngineCase):
         credential = authority.authorize(ConnectionPolicy(frozenset({"run.read"})), lifetime=60.0)
         ticket = authority.issue(credential, identity)
         client = ClientConnection(ticket, identity, identity)
+        channel = SimpleNamespace(
+            local=identity,
+            peer=identity,
+            max_frame_bytes=16384,
+            check=lambda _check_time=None: None,
+            _check_identity=lambda _check_time=None: None,
+            close=lambda: None,
+        )
+        return authority, credential, client, channel
+
+    def test_serve_connection_subscribe_concurrent_revoke_does_not_fail(self):
+        from threading import Event, current_thread
+
+        from deskweave.errors import DeskWeaveError
+        from deskweave.transport.native.service import serve_connection
+
+        run = self.start()
+        authority, credential, client, channel = self._connection_fixture()
         queued = [client.start()]
+        receiver, revoked = current_thread(), Event()
+        sweep = authority.sweep
+
+        def sweep_after_revocation():
+            # Isolate revocation during the subscription reply. The concurrent
+            # maintenance rejection is exercised by _serve_during_revocation.
+            if current_thread() is not receiver:
+                self.assertTrue(revoked.wait(5))
+            sweep()
 
         def receive(*, budget):
             budget.check()
@@ -1348,28 +1372,90 @@ class RunPublicTests(EngineCase):
             elif payload.get("kind") == "connection.ready":
                 client.receive(payload)
                 queued.append(
-                    {
-                        "protocolVersion": "1.0",
-                        "kind": "request",
-                        "id": "sub-race",
-                        "method": "event.subscribe",
-                        "params": {"runId": run},
-                    }
+                    client.request("event.subscribe", {"runId": run}, request_id="sub-race")
                 )
             elif payload.get("replyTo") == "sub-race":
+                self.assertTrue(payload["ok"], payload)
+                self.assertIn(payload["result"]["subscriptionId"], self.engine.events.subscriptions)
                 authority.revoke(credential)
+                revoked.set()
 
-        channel = SimpleNamespace(
-            local=identity,
-            peer=identity,
-            max_frame_bytes=16384,
-            check=lambda _check_time=None: None,
-            _check_identity=lambda _check_time=None: None,
-            receive=receive,
-            send=send,
-            close=lambda: None,
-        )
-        with self.assertRaises(DeskWeaveError) as ctx:
+        channel.receive, channel.send = receive, send
+        with (
+            patch.object(authority, "sweep", sweep_after_revocation),
+            self.assertRaises(DeskWeaveError) as ctx,
+        ):
             serve_connection(channel, authority)
         self.assertEqual(ctx.exception.code, "TRANSPORT_CLOSED")
         self.assertEqual(self.engine.events.subscriptions, {})
+
+    def _serve_during_revocation(self, cleanup_error=None, *, revoke_at_send=False):
+        from threading import Event
+
+        from deskweave.transport.native._common import Budget
+        from deskweave.transport.native.service import serve_connection
+
+        authority, credential, client, channel = self._connection_fixture()
+        waiting, sending, closed = Event(), Event(), Event()
+        queued = [client.start()]
+
+        def receive(*, budget):
+            if queued:
+                return queued.pop()
+            waiting.set()
+            if revoke_at_send:
+                self.assertTrue(sending.wait(5))
+                authority.revoke(credential)
+            else:
+                self.assertTrue(closed.wait(5))
+            budget.check()
+            self.fail("revoked connection still reading")
+
+        def send(payload, *, cancel=None, **_options):
+            if cancel is not None:
+                sending.set()
+                self.assertTrue(cancel.wait(5))
+                Budget(2, cancel=cancel).check()
+                self.fail("event delivered after revocation")
+            answer = client.receive(payload)
+            if answer is not None:
+                queued.append(answer)
+
+        def pending(_session):
+            self.assertTrue(waiting.wait(5))
+            if revoke_at_send:
+                return "subscription", [{"seq": 1}]
+            # Invalidate the grant between the two checks of the maintenance
+            # budget, before the revoking thread closes the transport.
+            with authority._lock:
+                authority._revoke_client_locked(credential.client_id)
+
+        def close():
+            if not closed.is_set():
+                closed.set()
+                if cleanup_error is not None:
+                    raise cleanup_error
+
+        channel.receive, channel.send, channel.close = receive, send, close
+        with patch.object(self.engine.events, "pending", pending):
+            serve_connection(channel, authority)
+
+    def test_maintenance_revocation_interrupts_receive_once(self):
+        from deskweave.errors import DeskWeaveError
+
+        with self.assertRaises(DeskWeaveError) as caught:
+            self._serve_during_revocation()
+        self.assertEqual(caught.exception.code, "ACCESS_DENIED")
+
+    def test_revocation_cancels_a_pending_send_without_another_failure(self):
+        from deskweave.errors import DeskWeaveError
+
+        with self.assertRaises(DeskWeaveError) as caught:
+            self._serve_during_revocation(revoke_at_send=True)
+        self.assertEqual(caught.exception.code, "TRANSPORT_CLOSED")
+
+    def test_maintenance_revocation_preserves_channel_close_failure(self):
+        failure = OSError("channel cleanup")
+        with self.assertRaises(BaseExceptionGroup) as caught:
+            self._serve_during_revocation(failure)
+        self.assertIn(failure, caught.exception.exceptions)
