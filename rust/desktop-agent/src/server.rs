@@ -26,6 +26,9 @@ use crate::protocol::{
     valid_method_name, valid_workspace_id, write_frame,
 };
 
+use crate::resource_channel::{ResourceAccess, ResourceHub};
+use crate::resources::Owner;
+
 pub(crate) const MAX_CLIENTS: usize = 32;
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -36,9 +39,11 @@ const MAX_IN_FLIGHT_PAUSE: usize = 4;
 const MAX_IN_FLIGHT_RELEASE: usize = 4;
 const MAX_IN_FLIGHT_RENEW: usize = 4;
 const MAX_IN_FLIGHT_QUERY: usize = 4;
+const MAX_IN_FLIGHT_SEALS: usize = 2;
 const EMERGENCY_CHALLENGE_TTL: Duration = Duration::from_secs(30);
 
 pub(crate) struct ServerConfig {
+    pub(crate) initial_engine_pid: u32,
     pub(crate) agent_epoch: String,
     pub(crate) scope: String,
     pub(crate) owner_identity: [String; 2],
@@ -84,6 +89,7 @@ struct Shared {
     changed: Condvar,
     stop: StopSignal,
     leases: Arc<LeaseCoordinator>,
+    resources: Arc<ResourceHub>,
 }
 
 impl Shared {
@@ -94,6 +100,7 @@ impl Shared {
 
 struct ConnectionSlot {
     shared: Arc<Shared>,
+    engine_pid: u32,
     authenticated: bool,
 }
 
@@ -436,10 +443,31 @@ fn execute_validated_request(
     is_draining: &dyn Fn() -> bool,
     session_closing: &AtomicBool,
     session_stop: &StopSignal,
+    resources: Option<&ResourceAccess>,
 ) -> io::Result<Vec<u8>> {
     let id = &req.id;
     let params = &req.params;
     match req.method.as_str() {
+        "resource.prepare" | "resource.seal" => {
+            let Some(access) = resources else {
+                return serialize_error(id, "RESOURCE_DENIED", "轨迹资源连接不可用。", "never");
+            };
+            if session_stop.is_triggered()
+                || session_closing.load(Ordering::Acquire)
+                || is_draining()
+            {
+                return serialize_error(id, "SESSION_UNAVAILABLE", "控制会话已结束。", "never");
+            }
+            if Instant::now() >= req.deadline {
+                return serialize_error(id, "DEADLINE_EXCEEDED", "轨迹资源请求已超时。", "never");
+            }
+            let result = if req.method == "resource.prepare" {
+                access.hub.store.prepare(&access.owner, params)
+            } else {
+                access.hub.store.seal(&access.owner, params, req.deadline)
+            };
+            serialize_result(id, result)
+        }
         "emergency.stop" => serialize_result(id, leases.handle_emergency_stop(params, desktop)),
         "emergency.status" => serialize_result(
             id,
@@ -916,6 +944,20 @@ fn serve_session_with_coordinator<S: SessionStream + 'static>(
     leases.attach_desktop(Arc::clone(&desktop));
     let session_stop = stop.child()?;
     let (mut reader, writer) = stream.split()?;
+    let registration = slot
+        .as_ref()
+        .map(|slot| {
+            slot.shared.resources.register(
+                Owner {
+                    engine_pid: slot.engine_pid,
+                    session: ctx.session_id.clone(),
+                    workspace_id: ctx.workspace_id.clone(),
+                },
+                &session_stop,
+            )
+        })
+        .transpose()?;
+    let resources = registration.as_ref().map(|r| &r.0);
     let writer = Arc::new(SessionWriter::new(writer, session_stop.clone()));
     let session_closing = Arc::new(AtomicBool::new(false));
     let in_flight_blocking = Arc::new(AtomicUsize::new(0));
@@ -1017,6 +1059,23 @@ fn serve_session_with_coordinator<S: SessionStream + 'static>(
                 }
                 Ok(EnvelopeCheck::Valid(req)) => {
                     let worker_slot = match req.method.as_str() {
+                        "resource.seal" if resources.is_some() => {
+                            let Some(guard) = resources.and_then(|access| {
+                                try_acquire_worker_slot(&access.hub.sealing, MAX_IN_FLIGHT_SEALS)
+                            }) else {
+                                let payload = serialize_error(
+                                    &req.id,
+                                    "LIMIT_EXCEEDED",
+                                    "并发轨迹校验数量超出上限。",
+                                    "afterQuery",
+                                )?;
+                                if let Err(err) = writer.write_framed(&payload, req.write_budget) {
+                                    break Err(err);
+                                }
+                                continue;
+                            };
+                            Some(guard)
+                        }
                         "lease.release" => {
                             let Some(guard) =
                                 try_acquire_worker_slot(&in_flight_release, MAX_IN_FLIGHT_RELEASE)
@@ -1125,6 +1184,7 @@ fn serve_session_with_coordinator<S: SessionStream + 'static>(
                         let w_closing = Arc::clone(&session_closing);
                         let w_stop = session_stop.clone();
                         let w_writer = Arc::clone(&writer);
+                        let w_resources = resources.cloned();
                         match thread::Builder::new().spawn(move || {
                             let _guard = guard;
                             if let Ok(payload) = execute_validated_request(
@@ -1136,6 +1196,7 @@ fn serve_session_with_coordinator<S: SessionStream + 'static>(
                                 w_draining.as_ref(),
                                 w_closing.as_ref(),
                                 &w_stop,
+                                w_resources.as_ref(),
                             ) {
                                 let _ = w_writer.write_framed(&payload, req.write_budget);
                             }
@@ -1164,6 +1225,7 @@ fn serve_session_with_coordinator<S: SessionStream + 'static>(
                             is_draining.as_ref(),
                             session_closing.as_ref(),
                             &session_stop,
+                            resources,
                         )?;
                         if let Err(err) = writer.write_framed(&payload, req.write_budget) {
                             break Err(err);
@@ -1177,6 +1239,7 @@ fn serve_session_with_coordinator<S: SessionStream + 'static>(
 
     writer.poison_and_stop();
     session_closing.store(true, Ordering::Release);
+    drop(registration);
     leases.on_session_closed(&ctx.session_id, desktop.as_ref());
     for handle in workers {
         let _ = handle.join();
@@ -1264,9 +1327,21 @@ fn handle_attached<S: SessionStream + 'static>(
     let Ok(session_id) = generate_session_id() else {
         return;
     };
-    if !slot.promote() {
-        return;
-    }
+    let transfer = if let Some(chunk) = &registration.resource_chunk {
+        let Some((owner, stop)) =
+            shared
+                .resources
+                .authorize_chunk(peer_pid, &registration.workspace_id, chunk)
+        else {
+            return;
+        };
+        Some((chunk, owner, stop))
+    } else {
+        if !slot.promote() {
+            return;
+        }
+        None
+    };
     let proof = attach_ready_proof(
         &hello.proof_key,
         peer_pid,
@@ -1288,6 +1363,16 @@ fn handle_attached<S: SessionStream + 'static>(
         if write_frame(&mut io, &ready).is_err() {
             return;
         }
+    }
+    if let Some((chunk, owner, stop)) = transfer {
+        let _ = shared.resources.receive_chunk(
+            &mut stream,
+            chunk,
+            &owner,
+            &stop,
+            shared.config.frame_read_timeout,
+        );
+        return;
     }
     let ctx = SessionContext {
         agent_epoch: shared.config.agent_epoch.clone(),
@@ -1347,6 +1432,7 @@ fn run_with_leases<S: SessionStream + 'static, L: SessionListener + 'static>(
         changed: Condvar::new(),
         stop,
         leases,
+        resources: Arc::default(),
     });
     let hotkey = start_emergency_hotkey(&shared.config, &shared.leases);
     let result = run_sessions_with_hotkey(initial, initial_session, listener, &shared, hotkey);
@@ -1421,6 +1507,7 @@ fn run_sessions<S: SessionStream + 'static, L: SessionListener + 'static>(
     let initial_shared = Arc::clone(shared);
     let initial_slot = ConnectionSlot {
         shared: Arc::clone(shared),
+        engine_pid: shared.config.initial_engine_pid,
         authenticated: true,
     };
     let initial_handle = thread::Builder::new().spawn(move || {
@@ -1488,6 +1575,7 @@ fn run_sessions<S: SessionStream + 'static, L: SessionListener + 'static>(
                 (
                     ConnectionSlot {
                         shared: Arc::clone(&accept_shared),
+                        engine_pid: peer_pid,
                         authenticated: false,
                     },
                     AttachedThreadGuard {
@@ -1517,7 +1605,13 @@ fn run_sessions<S: SessionStream + 'static, L: SessionListener + 'static>(
         let mut state = shared.state.lock().unwrap();
         loop {
             if state.active_sessions > 0 {
-                state = shared.changed.wait(state).unwrap();
+                let (guard, _) = shared
+                    .changed
+                    .wait_timeout(state, Duration::from_secs(1))
+                    .unwrap();
+                drop(guard);
+                shared.resources.store.expire();
+                state = shared.state.lock().unwrap();
                 continue;
             }
             let since = *state.idle_since.get_or_insert_with(Instant::now);
@@ -1799,6 +1893,7 @@ mod tests {
         desktop: Arc<dyn DesktopSession>,
     ) -> ServerConfig {
         ServerConfig {
+            initial_engine_pid: process::id(),
             agent_epoch: "a".repeat(64),
             scope: "b".repeat(64),
             owner_identity: ["1".into(), "2".into()],
@@ -4149,6 +4244,7 @@ mod tests {
                 &|| false,
                 &AtomicBool::new(false),
                 &stop,
+                None,
             )
             .unwrap();
             let response: Value = serde_json::from_slice(&bytes).unwrap();
@@ -4217,6 +4313,7 @@ mod tests {
                     &|| false,
                     &AtomicBool::new(false),
                     &stop,
+                    None,
                 )
                 .unwrap(),
             };

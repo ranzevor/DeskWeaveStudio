@@ -2,6 +2,8 @@ mod lease;
 mod native;
 mod platform;
 mod protocol;
+mod resource_channel;
+mod resources;
 mod server;
 
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -254,6 +256,7 @@ fn run() -> io::Result<()> {
                         | deskweave_platform_api::BackendKind::LinuxWaylandPortal
                 ));
     let config = ServerConfig {
+        initial_engine_pid: bootstrap.engine_pid,
         agent_epoch: bootstrap.agent_epoch.clone(),
         scope: registration.scope,
         owner_identity,
