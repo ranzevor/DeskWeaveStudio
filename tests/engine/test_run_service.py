@@ -1306,15 +1306,11 @@ class RunPublicTests(EngineCase):
             elif payload.get("kind") == "connection.ready":
                 client.receive(payload)
                 queued.append(
-                    {
-                        "protocolVersion": "1.0",
-                        "kind": "request",
-                        "id": "sub-race",
-                        "method": "event.subscribe",
-                        "params": {"runId": run},
-                    }
+                    client.request("event.subscribe", {"runId": run}, request_id="sub-race")
                 )
             elif payload.get("replyTo") == "sub-race":
+                self.assertTrue(payload["ok"], payload)
+                self.assertIn(payload["result"]["subscriptionId"], self.engine.events.subscriptions)
                 authority.revoke(credential)
 
         channel.receive, channel.send = receive, send
