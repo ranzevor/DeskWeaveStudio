@@ -9,12 +9,14 @@ import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+from deskweave.adapters.assets import Assets
 from deskweave.contracts import schema_issues
 from deskweave.domain.execution import TERMINAL
 from deskweave.domain.execution_control import compute_segment_payload_hash
 from deskweave.domain.frozen import Value
 from deskweave.engine.execution import fault
 from deskweave.errors import DeskWeaveError
+from deskweave.json import loads
 
 # Leave one transport polling interval or clock tick for encoding and the
 # first write. The final check still uses the actual remaining time.
@@ -62,6 +64,31 @@ def _motion_bounds(params):
     if distance is not None:
         minimum = maximum = min(maximum, max(minimum, math.ceil(distance / 8)))
     return minimum + extra, maximum + extra
+
+
+def _trajectory(kernel, change, frame, source):
+    run = change.run
+    run.access.require("asset.read")
+    key = source["trajectory"]
+    binding = run.plan["_bindings"][frame.workflow][key]
+    pinned = run.plan["_assets"].get(binding.get("assetVersion"))
+    if (
+        not pinned
+        or pinned["kind"] != "trajectory"
+        or any(pinned[k] != binding.get(k) for k in ("assetId", "kind", "sha256"))
+    ):
+        raise DeskWeaveError("DEPENDENCY_MISMATCH", "轨迹与运行固定的资产版本不符。")
+    # Reserve the event count before the waiting frame is committed. The input
+    # worker checks the bytes against this count before it can upload anything.
+    row = Assets(kernel.store.workspace).get(pinned["assetVersion"])
+    metadata = loads(row["metadata"], checkpoint=kernel.checkpoint)
+    count = metadata.get("eventCount") if type(metadata) is dict else None
+    if type(count) is not int or not 1 <= count <= 100_000:
+        raise DeskWeaveError("STORAGE_CORRUPT", "轨迹事件数量无效。")
+    params = {"target": "main", "trajectory": key}
+    if "displayMapping" in source:
+        params["displayMapping"] = source["displayMapping"]
+    return params, (count, count), pinned
 
 
 def _resolve_input(kernel, change, frame, node):
@@ -156,6 +183,7 @@ class _Input:
     token: str = field(repr=False)
     operation: dict = field(repr=False)
     event_bounds: tuple[int, int] = field(repr=False)
+    asset: dict | None = field(default=None, repr=False)
     segment: str = field(default_factory=lambda: uuid.uuid4().hex)
     cancel: threading.Event = field(default_factory=threading.Event)
     payload_hash: str = ""
@@ -214,6 +242,7 @@ class TextInputs:
 
     actions = frozenset(
         {
+            "input.trajectory",
             "keyboard.text",
             "keyboard.chord",
             "keyboard.down",
@@ -273,7 +302,11 @@ class TextInputs:
         reservation = self._reservations.get(run.id)
         if reservation and reservation.owner == frame.id and reservation.target != token:
             raise DeskWeaveError("RESOURCE_DENIED", "按住键鼠期间不能切换输入窗口。")
-        params, bounds = _resolve_input(kernel, change, frame, node)
+        asset = None
+        if node["action"] == "input.trajectory":
+            params, bounds, asset = _trajectory(kernel, change, frame, node["params"])
+        else:
+            params, bounds = _resolve_input(kernel, change, frame, node)
         kernel._guard(change, frame, frame.sensitive)
         self._charge(kernel, change, frame, bounds[1])
         operation = {
@@ -283,7 +316,7 @@ class TextInputs:
             "params": params,
             "on": {},
         }
-        task = _Input(run.id, frame.id, slot, reference, token, operation, bounds)
+        task = _Input(run.id, frame.id, slot, reference, token, operation, bounds, asset=asset)
         frame.state = "waiting"
         frame.phase = {"kind": "input", "segmentId": task.segment, "sensitive": frame.sensitive}
         change.pending_input = task
@@ -421,6 +454,8 @@ class TextInputs:
     def _check(self, runtime, task, *, deadline_ms=None):
         access = self._current(runtime, task).access
         access.require("desktop.input")
+        if task.asset is not None:
+            access.require("asset.read")
         # An expired target forbids a new write, but the original segment
         # still has to be resolved through its Agent, lease and payload hash.
         if not task.checking and access.target(task.slot, task.reference, "window") != task.token:
@@ -539,11 +574,45 @@ class TextInputs:
         monitor.check_agent(agent, slot.epoch, slot.session)
         return slot
 
+    def _upload(self, runtime, task, slot):
+        monitor = runtime.lease_control.monitor
+        permit = runtime.input_permit(task.run_id)
+        _, left = self._check(runtime, task)
+        expires = time.monotonic() + left
+
+        def reading():
+            self._current(runtime, task)
+            if time.monotonic() >= expires:
+                raise DeskWeaveError("DEADLINE_EXCEEDED", "读取轨迹超过可用时间。")
+
+        def revalidate():
+            permit()
+            monitor.check_agent(slot.agent, slot.epoch, slot.session)
+            _, remaining = self._check(runtime, task)
+            return remaining
+
+        # Read on the input worker, outside the step lock. Only the immutable
+        # dependency and the segment digest belong to the run, never upload ids.
+        with runtime.workspace.budget(expires, authorize=reading):
+            data, count = Assets(runtime.workspace).read_window_trajectory(task.asset)
+        if count != task.event_bounds[1] or len(data) != task.asset["length"]:
+            raise DeskWeaveError("STORAGE_CORRUPT", "轨迹与输入段的事件预算或长度不符。")
+        sealed = slot.agent.upload_trajectory(
+            data, timeout=revalidate(), cancel=task.cancel, checkpoint=revalidate
+        )
+        revalidate()
+        if sealed["sha256"] != task.asset["sha256"] or sealed["length"] != len(data):
+            raise DeskWeaveError("DEPENDENCY_MISMATCH", "封存内容与固定轨迹版本不符。")
+        return {"resourceId": sealed["resourceId"], "sha256": sealed["sha256"]}
+
     def _exchange(self, runtime, task):
+        resource = None
         while not task.checking:
             task.shorter_deadline = False
             slot = self._reservation(runtime, task)
-            task.payload_hash = compute_segment_payload_hash(task.token, task.operation)
+            if task.asset is not None and resource is None:
+                resource = self._upload(runtime, task, slot)
+            task.payload_hash = compute_segment_payload_hash(task.token, task.operation, resource)
             _, left = self._check(runtime, task)
             try:
                 return slot.agent.segment_submit(
@@ -552,6 +621,7 @@ class TextInputs:
                     task.token,
                     task.operation,
                     payload_hash=task.payload_hash,
+                    **({"trajectory_ref": resource} if resource is not None else {}),
                     timeout=left,
                     cancel=task.cancel,
                 )
@@ -582,12 +652,19 @@ class TextInputs:
         except DeskWeaveError as error:
             # A pause that won before delivery may be followed by an explicit
             # resume. A query always remains a query, never a new submission.
-            if run.control_version != task.version and error.code == "RESOURCE_DENIED":
-                if task.checking:
-                    return
-                effect = runtime.effect_store.lookup(task.segment, None)
-                if effect is None or effect.state == "not_sent":
-                    return
+            if run.control_version != task.version:
+                if error.code == "RESOURCE_DENIED":
+                    if task.checking:
+                        return
+                    effect = runtime.effect_store.lookup(task.segment, None)
+                    if effect is None or effect.state == "not_sent":
+                        return
+                elif task.asset is not None and not task.checking and error.code == "DESKTOP_BUSY":
+                    # Pause can win while the Agent is still decoding the trajectory.
+                    # Only a confirmed non-admission permits continuation of this id.
+                    effect = runtime.effect_store.lookup(task.segment, None)
+                    if effect is not None and effect.state == "not_sent":
+                        return
             # A failed status check, including loss of authorization before
             # the query, cannot be handled as a rejected write by on.error.
             task.outcome = _uncertain() if task.checking else error

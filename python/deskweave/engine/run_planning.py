@@ -188,10 +188,36 @@ class RunService:
                     sensitive.append(key)
         return inputs, sorted(sensitive)
 
+    def _check_trajectories(self, resolver, root, calls, trajectories):
+        # The plan retains the entire dependency graph, but a declared asset
+        # or an uncalled child need not be playable by this input port.
+        pending, visited, checked = [root], set(), set()
+        while pending:
+            self.workspace.check_deadline()
+            key = pending.pop()
+            if key in visited:
+                continue
+            visited.add(key)
+            bindings = resolver.records[key]["dependencies"]
+            for name in calls.get(key, ()):
+                child = bindings[name]
+                pending.append((child["workflowId"], child["revision"]))
+            for name, target_kind, mode in trajectories.get(key, ()):
+                self.workspace.check_deadline()
+                if target_kind != "window":
+                    raise DeskWeaveError("METHOD_UNAVAILABLE", "轨迹回放仅支持窗口目标。")
+                if mode != "original":
+                    raise DeskWeaveError("METHOD_UNAVAILABLE", "窗口轨迹暂不支持逐屏映射。")
+                binding = bindings[name]
+                if binding["assetVersion"] not in checked:
+                    resolver.assets.read_window_trajectory(binding)
+                    checked.add(binding["assetVersion"])
+
     def _prepare(self, access, params, report=None):
         access.require("run.execute")
         root = None
         actions = set()
+        calls, trajectories = {}, {}
 
         def visit(identity, revision, definition):
             nonlocal root
@@ -217,15 +243,29 @@ class RunService:
                             "执行器尚不支持用定位令牌指定指针位置。",
                             details={"action": action},
                         )
+                if action in {"flow.call", "flow.repeat", "flow.loop"}:
+                    calls.setdefault((identity, revision), set()).add(node["params"]["workflow"])
+                elif action == "input.trajectory":
+                    source = node["params"]
+                    trajectories.setdefault((identity, revision), []).append(
+                        (
+                            source["trajectory"],
+                            definition["targets"][source["target"]]["kind"],
+                            source.get("displayMapping", {}).get("mode", "original"),
+                        )
+                    )
                 actions.add(action)
 
-        graph = Dependencies(
+        resolver = Dependencies(
             self.workspace, access.workflow, lambda: access.require("asset.read")
-        ).resolve(params["workflowId"], params["revision"], visitor=visit)
+        )
+        graph = resolver.resolve(params["workflowId"], params["revision"], visitor=visit)
         if root.get("kind", "workflow") != "workflow":
             raise DeskWeaveError("INVALID_WORKFLOW", "循环体不能作为根流程启动。")
         required = run_permissions(actions, has_assets=bool(graph.assets))
         access.require(*required)
+        if trajectories:
+            self._check_trajectories(resolver, graph.root, calls, trajectories)
         manifest = graph.manifest()
         if report is not None:
             report["workflows"] = sorted({item["workflowId"] for item in manifest["workflows"]})
@@ -368,7 +408,15 @@ class RunService:
                 if plan_provider is None:
                     raise DeskWeaveError("METHOD_UNAVAILABLE", "运行准备服务未接入。")
                 source = plan_provider(params["planId"], params)
-                access.check_snapshot(source.value(checkpoint=self.workspace.check_deadline))
+                snapshot = source.value(checkpoint=self.workspace.check_deadline)
+                access.check_snapshot(snapshot)
+                if "desktop.input" in snapshot["requiredPermissions"] and any(
+                    item["kind"] == "trajectory" for item in snapshot["assets"]
+                ):
+                    # Chunk indexes and trajectory metadata are outside the
+                    # snapshot. Check them again before accepting a prepared run.
+                    if self._prepare(access, params).content != source.content:
+                        raise DeskWeaveError("RUN_PLAN_STALE", "轨迹运行计划已变化，请重新准备。")
                 plan = RunPlan(source.content, payload_hash)
             else:
                 plan = self._prepare(access, params)

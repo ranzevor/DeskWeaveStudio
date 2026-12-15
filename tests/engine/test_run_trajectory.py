@@ -1,0 +1,237 @@
+import io
+import time
+from threading import Event
+from unittest.mock import patch
+
+from deskweave.adapters.assets import Assets
+from deskweave.domain.execution_control import compute_segment_payload_hash
+from deskweave.errors import DeskWeaveError
+from deskweave.json import dumps
+from tests.engine import test_assets, test_lease_control_agent, test_run_text_agent
+from tests.engine.test_lease_control_agent import control
+from tests.engine.test_run_text import RIGHTS
+from tests.engine.test_run_text_agent import transmitted_inputs
+from tests.engine.test_runtime import flow, node, path
+from tests.engine.test_service import EngineCase
+
+
+class TrajectoryRunTests(EngineCase):
+    setUpClass = test_run_text_agent.TextRunAgentTests.setUpClass
+    make_engine = test_run_text_agent.TextRunAgentTests.make_engine
+    _desktop = test_run_text_agent.TextRunAgentTests._desktop
+    _wait_for_state = test_run_text_agent.TextRunAgentTests._wait_for_state
+    stored = test_run_text_agent.TextRunAgentTests.stored
+    assert_effects = test_run_text_agent.TextRunAgentTests.assert_effects
+    assert_sent = test_run_text_agent.TextRunAgentTests.assert_sent
+    assert_released = test_run_text_agent.TextRunAgentTests.assert_released
+
+    def setUp(self):
+        super().setUp()
+        self.assets = Assets(self.workspace)
+        self.editor = self.engine.open_session("runner", RIGHTS | {"asset.read"}, local=True)
+
+    def tearDown(self):
+        self.engine.close()
+        super().tearDown()
+
+    def prepare_input(self, *, start_us=0, limit=4, mapping=None, picker=None):
+        target = self.success(
+            "target.select", {"selectionGrant": "test-grant-win-a"}, session=picker
+        )
+        value = test_assets.trajectory()
+        for event in value["events"]:
+            event["atUs"] += start_us
+        raw = b"  " + dumps(value) + b"\n"
+        asset = self.assets.put("line", "线条", "trajectory", io.BytesIO(raw))
+        params = {"target": "editor", "trajectory": "stroke"}
+        if mapping is not None:
+            params["displayMapping"] = mapping
+        play = node("play", "input.trajectory", params, next="done")
+        play["store"] = "delivery"
+        done = node("done", "flow.return", {"values": {"receipt": path("vars", "delivery")}})
+        workflow = flow(
+            "draw",
+            [play, done],
+            targets={"editor": {"kind": "window", "required": True}},
+            resources={"stroke": {"kind": "trajectory"}},
+        )
+        workflow["limits"]["inputEvents"] = limit
+        saved = self.success(
+            "workflow.save",
+            {
+                "workflowId": "draw",
+                "definition": workflow,
+                "baseRevision": None,
+                "draftVersion": 1,
+                "dependencies": {"stroke": test_assets.AssetsTests.binding(asset)},
+            },
+        )
+        return (
+            asset,
+            raw,
+            {
+                "workflowId": "draw",
+                "revision": saved["revision"],
+                "targets": {"editor": target["targetToken"]},
+                "inputs": {},
+                "detached": False,
+            },
+        )
+
+    def test_prepared_replay_uses_original_version_bytes_and_one_receipt(self):
+        with self._desktop() as (client, _), transmitted_inputs(client) as writes:
+            asset, raw, params = self.prepare_input(mapping={"mode": "original"})
+            self.assertIn("input.trajectory", self.success("system.capabilities", {})["actions"])
+            plan = self.success("run.prepare", params)
+            self.assertTrue(plan["valid"])
+            self.assets.put(
+                "line",
+                "线条",
+                "trajectory",
+                io.BytesIO(dumps(test_assets.trajectory(9))),
+                expected_version=asset["assetVersion"],
+            )
+            start = {**params, "planId": plan["planId"]}
+            with patch.object(
+                client, "upload_trajectory", wraps=client.upload_trajectory
+            ) as upload:
+                accepted = self.success("run.start", start, request_id="play")
+                run = accepted["runId"]
+                self._wait_for_state(run, "succeeded")
+                self.assertEqual(self.success("run.start", start, request_id="play"), accepted)
+                upload.assert_called_once()
+                self.assertEqual(upload.call_args.args[0], raw)
+            self.assertEqual(
+                [m for m, _ in writes], ["lease.acquire", "segment.submit", "lease.release"]
+            )
+            segment = writes[1][1]
+            reference = segment["trajectoryRef"]
+            self.assertEqual(reference["sha256"], asset["sha256"])
+            self.assertEqual(segment["operation"]["params"]["trajectory"], "stroke")
+            self.assertEqual(
+                segment["payloadHash"],
+                compute_segment_payload_hash(
+                    segment["targetToken"], segment["operation"], reference
+                ),
+            )
+            self.assert_sent(client, run, segment)
+            self.assertNotIn(reference["resourceId"], str(self.stored(segment["segmentId"])))
+
+    def test_paused_stroke_resumes_original_cursor_after_local_confirmation(self):
+        with self._desktop() as (client, _), transmitted_inputs(client) as writes:
+            _, _, params = self.prepare_input(start_us=2_000_000)
+            self.controller = self.engine.open_session("controller", {"run.control"})
+            with patch.object(
+                client, "upload_trajectory", wraps=client.upload_trajectory
+            ) as upload:
+                current, segment, _ = test_run_text_agent.TextRunAgentTests.active(
+                    self, client, writes, params=params
+                )
+                run = current["runId"]
+                self.success("run.pause", control(current))
+                paused = self._wait_for_state(run, "paused")
+                checkpoint = client.lease_status(segment["leaseId"])["pauseSnapshot"]
+                cursor = checkpoint["cursor"]
+                self.assertEqual(cursor["segmentId"], segment["segmentId"])
+                self.assertEqual(cursor["eventCount"], 4)
+                self.assertEqual(cursor["payloadHash"], segment["payloadHash"])
+                self.assertEqual(paused["resume"]["availability"], "needsLocalConfirmation")
+                _, confirmed = test_lease_control_agent.LeaseControlAgentTests.confirm(
+                    self, paused, checkpoint
+                )
+                self.success("run.resume", confirmed)
+                self._wait_for_state(run, "succeeded")
+                upload.assert_called_once()
+            self.assertEqual(
+                [m for m, _ in writes],
+                ["lease.acquire", "segment.submit", "lease.pause", "lease.resume", "lease.release"],
+            )
+            self.assert_sent(client, run, segment)
+
+    def test_pause_during_admission_continues_only_a_known_unsent_segment(self):
+        with self._desktop() as (client, _), transmitted_inputs(client) as writes:
+            _, _, params = self.prepare_input()
+            exchange = client._exchange_frame
+            pending, rejected = Event(), Event()
+            attempts = []
+
+            def pause_before_admission(key, outgoing, **options):
+                if outgoing["method"] == "segment.submit":
+                    attempts.append(outgoing["params"]["segmentId"])
+                    if len(attempts) == 1:
+                        # Model a signed submit reaching the Agent while it is
+                        # expanding the sealed trajectory outside the lease lock.
+                        guard = options["guarded_write"]
+                        guard.before_write()
+                        guard.submitted = True
+                        pending.set()
+                        self.assertTrue(rejected.wait(8))
+                        error = DeskWeaveError(
+                            "DESKTOP_BUSY",
+                            "租约已暂停。",
+                            retry="afterQuery",
+                            details={"segmentAdmitted": False},
+                        )
+                        return {
+                            "protocolVersion": "1.0",
+                            "kind": "response",
+                            "replyTo": key,
+                            "ok": False,
+                            "error": error.as_dict(),
+                        }
+                return exchange(key, outgoing, **options)
+
+            with patch.object(client, "_exchange_frame", side_effect=pause_before_admission):
+                run = self.success("run.start", params)["runId"]
+                try:
+                    self.assertTrue(pending.wait(8))
+                    current = self.success("run.snapshot", {"runId": run})
+                    self.success("run.pause", control(current))
+                    paused = self._wait_for_state(run, "paused")
+                finally:
+                    rejected.set()
+                end = time.monotonic() + 5
+                while self.stored(attempts[0])["state"] != "not_sent":
+                    self.assertLess(time.monotonic(), end)
+                    time.sleep(0.01)
+                self.assertEqual([m for m, _ in writes], ["lease.acquire", "lease.pause"])
+                self.success("run.resume", control(paused))
+                self._wait_for_state(run, "succeeded")
+            self.assertEqual(attempts, [attempts[0]] * 2)
+            self.assertEqual([m for m, _ in writes].count("segment.submit"), 1)
+            self.assertEqual(self.stored(attempts[0])["state"], "sent")
+
+    def test_insufficient_budget_fails_before_upload_or_input(self):
+        with self._desktop() as (client, _), transmitted_inputs(client) as writes:
+            _, _, params = self.prepare_input(limit=3)
+            with patch.object(
+                client, "upload_trajectory", wraps=client.upload_trajectory
+            ) as upload:
+                run = self.success("run.start", params)["runId"]
+                self._wait_for_state(run, "failed")
+                upload.assert_not_called()
+            self.assertEqual(writes, [])
+
+    def test_a_bound_window_without_asset_access_cannot_offer_or_plan_a_replay(self):
+        with self._desktop() as (client, _), transmitted_inputs(client) as writes:
+            limited = self.engine.open_session("limited", RIGHTS, local=True)
+            _, _, params = self.prepare_input(picker=limited)
+            self.editor = limited
+            actions = self.success("system.capabilities", {})["actions"]
+            self.assertIn("keyboard.text", actions)
+            self.assertNotIn("input.trajectory", actions)
+            result = self.request("run.prepare", params)
+            self.assertEqual(result["error"]["code"], "ACCESS_DENIED")
+            self.assertEqual(writes, [])
+
+    def test_display_mapping_is_not_silently_applied_to_window_coordinates(self):
+        with self._desktop() as (client, _), transmitted_inputs(client) as writes:
+            _, _, params = self.prepare_input(
+                mapping={
+                    "mode": "displayLocal",
+                    "displays": [{"sourceDisplayId": "a", "targetDisplayId": "b"}],
+                }
+            )
+            reply = self.request("run.prepare", params)
+            self.assertEqual(reply["error"]["code"], "METHOD_UNAVAILABLE")
+            self.assertEqual(writes, [])

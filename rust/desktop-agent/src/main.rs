@@ -212,6 +212,7 @@ fn run() -> io::Result<()> {
                 "合成急停桌面不提供显示拓扑。",
             )),
         );
+        fixture.disable_input_history();
         fixture.register_grant(
             "test-grant-win-a",
             TargetDescriptor {

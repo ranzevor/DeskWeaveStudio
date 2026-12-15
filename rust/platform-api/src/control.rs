@@ -13,7 +13,9 @@ use crate::topology::{
     DisplayLocalTopology, DisplayPoint, DisplayTopology, LocalDisplay, MAX_COORD_F64,
     MAX_COORD_I64, MIN_COORD_I64, PhysicalPoint, PhysicalTopology, Rotation, valid_id,
 };
-use crate::trajectory::{MAX_AT_US, PointerButton};
+use crate::trajectory::{
+    ButtonState, DisplayMapping, MAX_AT_US, PointerButton, TrajectoryDocument, TrajectoryEvent,
+};
 
 pub const MAX_SEGMENT_EVENTS: u64 = 1_000_000;
 pub const DEFAULT_PRESS_DURATION_MS: u64 = 50;
@@ -1349,13 +1351,10 @@ fn generate_smooth_deltas(dx: i64, dy: i64, duration_ms: u64) -> Vec<AtomicInput
     events
 }
 
-/// Validates a resolved `segment.submit` `operation` and expands it into ordered atomic native events.
-pub fn expand_input_operation(
-    operation: &Value,
+fn input_parameters<'a>(
+    operation: &'a Value,
     trajectory_ref: Option<&TrajectoryRef>,
-    current_pointer: Option<&PausePoint>,
-    topology: Option<&DisplayTopology>,
-) -> Result<Vec<AtomicInputEvent>, PlatformError> {
+) -> Result<(&'a str, &'a Map<String, Value>), PlatformError> {
     reject_unresolved_expressions(operation)?;
     let Some(obj) = operation.as_object() else {
         return Err(PlatformError::invalid_argument("operation 必须为对象。"));
@@ -1406,6 +1405,120 @@ pub fn expand_input_operation(
             "trajectoryRef 仅用于且必须用于 input.trajectory 动作。",
         ));
     }
+    if let Some(reference) = trajectory_ref {
+        reference.validate()?;
+        if !params
+            .get("trajectory")
+            .and_then(Value::as_str)
+            .is_some_and(valid_node_id)
+            || params
+                .keys()
+                .any(|field| !matches!(field.as_str(), "target" | "trajectory" | "displayMapping"))
+        {
+            return Err(PlatformError::invalid_argument(
+                "input.trajectory 参数无效。",
+            ));
+        }
+        if let Some(mapping) = params.get("displayMapping") {
+            match DisplayMapping::deserialize(mapping) {
+                Ok(DisplayMapping::Original {}) => {}
+                Ok(DisplayMapping::DisplayLocal { .. }) => {
+                    return Err(PlatformError::capability_not_implemented(
+                        "窗口轨迹暂不支持逐屏映射。",
+                    ));
+                }
+                Err(_) => return Err(PlatformError::invalid_argument("轨迹显示映射无效。")),
+            }
+        }
+    }
+    Ok((action, params))
+}
+
+/// Keep the recorded samples and their deadlines, including the first wait.
+/// A recorded text event is one atomic string, even when it contains several scalars.
+pub fn expand_window_trajectory(
+    operation: &Value,
+    reference: &TrajectoryRef,
+    document: TrajectoryDocument,
+    topology: Option<&DisplayTopology>,
+) -> Result<Vec<AtomicInputEvent>, PlatformError> {
+    input_parameters(operation, Some(reference))?;
+    document.validate()?;
+    if document.source.is_some() {
+        return Err(PlatformError::capability_not_implemented(
+            "窗口轨迹暂不支持带来源的显示映射。",
+        ));
+    }
+    if matches!(topology, Some(DisplayTopology::DisplayLocal(_))) {
+        return Err(PlatformError::invalid_argument(
+            "跨坐标空间回放需要轨迹来源。",
+        ));
+    }
+
+    let mut events = Vec::with_capacity(document.events.len());
+    let mut previous = 0;
+    for event in document.events {
+        let at = event.at_us();
+        let action = match event {
+            TrajectoryEvent::PointerMove { x, y, .. } => {
+                if x.fract() != 0.0 || y.fract() != 0.0 {
+                    return Err(PlatformError::schema_unsupported(
+                        "窗口物理坐标不能表示小数位置。",
+                    ));
+                }
+                let point = PhysicalPoint {
+                    x: x as i64,
+                    y: y as i64,
+                };
+                if let Some(DisplayTopology::Physical(map)) = topology
+                    && !map
+                        .displays
+                        .iter()
+                        .any(|display| display.bounds.contains_point(point))
+                {
+                    return Err(PlatformError::invalid_argument(
+                        "轨迹位置超出当前显示区域。",
+                    ));
+                }
+                NativeInputAction::PointerMovePhysical(point)
+            }
+            TrajectoryEvent::PointerDelta { dx, dy, .. } => {
+                NativeInputAction::PointerDelta { dx, dy }
+            }
+            TrajectoryEvent::PointerButton { button, state, .. } => match state {
+                ButtonState::Down => NativeInputAction::PointerButtonDown(button),
+                ButtonState::Up => NativeInputAction::PointerButtonUp(button),
+            },
+            TrajectoryEvent::PointerScroll { dx, dy, .. } => {
+                NativeInputAction::PointerScroll { dx, dy }
+            }
+            TrajectoryEvent::KeyDown { key, .. } => NativeInputAction::KeyDown(key),
+            TrajectoryEvent::KeyUp { key, .. } => NativeInputAction::KeyUp(key),
+            TrajectoryEvent::Text { text, .. } => NativeInputAction::UnicodeText(text),
+        };
+        if matches!(&action, NativeInputAction::KeyDown(text) | NativeInputAction::KeyUp(text) | NativeInputAction::UnicodeText(text) if text.contains('\0'))
+        {
+            return Err(PlatformError::invalid_argument(
+                "轨迹按键和文本不能包含空字节。",
+            ));
+        }
+        events.push(AtomicInputEvent {
+            delay_before_us: at - previous,
+            action,
+        });
+        previous = at;
+    }
+    Ok(events)
+}
+
+/// Validates a resolved `segment.submit` `operation` and expands it into ordered atomic native events.
+pub fn expand_input_operation(
+    operation: &Value,
+    trajectory_ref: Option<&TrajectoryRef>,
+    current_pointer: Option<&PausePoint>,
+    topology: Option<&DisplayTopology>,
+) -> Result<Vec<AtomicInputEvent>, PlatformError> {
+    let (action, params) = input_parameters(operation, trajectory_ref)?;
 
     match action {
         "pointer.move" => {
@@ -1622,30 +1735,9 @@ pub fn expand_input_operation(
             }
             Ok(events)
         }
-        "input.trajectory" => {
-            let Some(tref) = trajectory_ref else {
-                return Err(PlatformError::invalid_argument(
-                    "input.trajectory 缺少 trajectoryRef。",
-                ));
-            };
-            tref.validate()?;
-            let Some(traj_key) = params.get("trajectory").and_then(Value::as_str) else {
-                return Err(PlatformError::invalid_argument("缺少 trajectory 键。"));
-            };
-            if !valid_node_id(traj_key) {
-                return Err(PlatformError::invalid_argument("trajectory 键格式无效。"));
-            }
-            if !(2..=3).contains(&params.len())
-                || (params.len() == 3 && !params.contains_key("displayMapping"))
-            {
-                return Err(PlatformError::invalid_argument(
-                    "input.trajectory 参数无效。",
-                ));
-            }
-            Err(PlatformError::capability_not_implemented(
-                "轨迹回放尚未接入。",
-            ))
-        }
+        "input.trajectory" => Err(PlatformError::capability_not_implemented(
+            "轨迹回放需要已封存的轨迹内容。",
+        )),
         _ => Err(PlatformError::invalid_argument("未知输入动作。")),
     }
 }
@@ -1653,6 +1745,60 @@ pub fn expand_input_operation(
 #[cfg(test)]
 mod timestamp_tests {
     use super::*;
+
+    #[test]
+    fn window_trajectory_preserves_first_wait_coincident_events_and_original_samples() {
+        let mut operation = json!({
+            "id":"line", "title":"line", "action":"input.trajectory", "on":{},
+            "params":{"target":"main","trajectory":"ink","displayMapping":{"mode":"original"}}
+        });
+        let reference = TrajectoryRef {
+            resource_id: "path".into(),
+            sha256: "a".repeat(64),
+        };
+        let mut document: TrajectoryDocument = serde_json::from_value(json!({
+            "formatVersion":"1.1","coordinateMode":"event","events":[
+                {"kind":"pointer.move","atUs":125,"x":14,"y":82},
+                {"kind":"pointer.scroll","atUs":125,"dx":0.25,"dy":-1.5},
+                {"kind":"text","atUs":200,"text":"A🧵"}
+            ]
+        }))
+        .unwrap();
+        let events =
+            expand_window_trajectory(&operation, &reference, document.clone(), None).unwrap();
+        assert_eq!(
+            events,
+            vec![
+                AtomicInputEvent {
+                    delay_before_us: 125,
+                    action: NativeInputAction::PointerMovePhysical(PhysicalPoint { x: 14, y: 82 })
+                },
+                AtomicInputEvent {
+                    delay_before_us: 0,
+                    action: NativeInputAction::PointerScroll { dx: 0.25, dy: -1.5 }
+                },
+                AtomicInputEvent {
+                    delay_before_us: 75,
+                    action: NativeInputAction::UnicodeText("A🧵".into())
+                },
+            ]
+        );
+        operation["params"]["displayMapping"] = json!({"mode":"displayLocal","displays":[]});
+        assert!(expand_window_trajectory(&operation, &reference, document.clone(), None).is_err());
+        operation["params"]
+            .as_object_mut()
+            .unwrap()
+            .remove("displayMapping");
+        if let TrajectoryEvent::PointerMove { x, .. } = &mut document.events[0] {
+            *x = 14.5;
+        }
+        assert_eq!(
+            expand_window_trajectory(&operation, &reference, document, None)
+                .unwrap_err()
+                .code,
+            "SCHEMA_UNSUPPORTED"
+        );
+    }
 
     #[test]
     fn rfc3339_offsets_and_fractional_seconds_preserve_instant_order() {

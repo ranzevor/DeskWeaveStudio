@@ -50,6 +50,8 @@ Engine 完成表达式求值、类型与预算校验后，提交单个输入操�
 
 轨迹通过 trajectoryRef 指向 Agent 已封存资源，逻辑键仍与原运行快照关联。Agent 在封存和播放前验证轨迹结构、时间、配对、事件数量与内容摘要，不读取 Engine 任意路径。
 
+每个新的轨迹输入段使用独立封存的资源。Agent 先核对当前控制会话、工作空间、摘要、目标和原租约。接纳输入段时，封存项转交该段，后续暂停和继续沿用已固定的事件。相同段号和载荷摘要的重放返回原回执。其他新段不能复用已消费的资源标识。未接纳的请求不消耗有效资源。
+
 payloadHash 覆盖含 targetToken、operation 以及可选 trajectorySha256 的对象，采用 RFC 8785 的 UTF-8 确定编码后计算 SHA-256。资源句柄只用于传输，同一轨迹换用新句柄不改变内容身份；摘要与实际资源不符则拒绝。收据另外绑定经认证拥有者、运行、租约和代次。
 
 提交相同段标识时，租约标识、代次和参数摘要都相同才返回已知收据。查询 `segment.status` 时，原有调用可只提供 `segmentId` 和 `payloadHash`。也可[同时传入原 `leaseId` 和 `generation`](../../examples/messages/agent-segment-status.json)。二者必须成对出现。指定的原租约、代次或摘要与已有收据不符时返回 `REQUEST_CONFLICT`。

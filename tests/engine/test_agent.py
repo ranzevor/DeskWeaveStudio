@@ -237,6 +237,44 @@ class DesktopAgentTests(unittest.TestCase):
             self._read_error("RESOURCE_DENIED", lambda: attached.resource_write(upload, 0, raw))
             self.assertEqual(first.probe(), attached.probe())
 
+    def test_trajectory_pause_before_chunk_write_keeps_control_session(self):
+        data = (
+            b'{"formatVersion":"1.1","coordinateMode":"event",'
+            b'"events":[{"kind":"text","text":"a","atUs":0}]}'
+        )
+        uploads = []
+        paused = False
+        send = NativeChannel._send_resource_chunk
+
+        def sign(claim, budget):
+            if chunk := loads(claim).get("resourceChunk"):
+                uploads.append(chunk["uploadId"])
+            return _SignatureRequest(claim, budget)
+
+        def pause_before_write(channel, block, *, budget):
+            nonlocal paused
+            paused = True
+            send(channel, block, budget=budget)
+
+        def check():
+            if paused:
+                raise DeskWeaveError("RESOURCE_DENIED", "合成运行已经暂停。")
+
+        authority = agent.AgentAuthority((self.local,), sign)
+        with _agent_fixture_mode(self.agent_installation, "--test-emergency-desktop"):
+            instance = self._start(authority=authority)
+        with instance:
+            with patch.object(NativeChannel, "_send_resource_chunk", pause_before_write):
+                self._read_error(
+                    "RESOURCE_DENIED", lambda: instance.upload_trajectory(data, checkpoint=check)
+                )
+            self.assertTrue(paused)
+            self.assertEqual(instance.probe(), instance.epoch)
+            # Accepting offset zero proves the paused transfer did not advance the upload.
+            (upload,) = uploads
+            self.assertEqual(instance.resource_write(upload, 0, data), len(data))
+            self.assertEqual(instance.resource_seal(upload)["length"], len(data))
+
     def test_trajectory_upload_is_owned_by_the_preparing_control_session(self):
         data = (_ROOT / "examples" / "authoring" / "edited-trajectory.json").read_bytes()
         with _agent_fixture_mode(self.agent_installation, "--test-emergency-desktop"):

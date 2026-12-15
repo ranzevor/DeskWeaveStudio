@@ -2084,18 +2084,29 @@ class AgentProcess(Resource):
     ) -> int:
         return self._resource_write(upload_id, offset, data, self._resource_budget(timeout, cancel))
 
-    def _resource_write(self, upload_id, offset, data, budget):
+    def _resource_write(self, upload_id, offset, data, budget, *, checkpoint=None):
         if type(data) is not bytes:
             raise DeskWeaveError("INVALID_ARGUMENT", "轨迹分块必须是字节串。")
         chunk = _ResourceChunk(self.session, upload_id, offset, len(data))
         control = self._channel
         self._check_upload_session(control)
+        # A run may pause while this block's connection is authenticating.
+        # Guard only the raw block, outside the shared control channel locks.
+        guarded = (
+            GuardedFrameWrite(budget, self._stopping, before_submit=checkpoint)
+            if checkpoint is not None
+            else None
+        )
         try:
-            reply = self._transfer_block(control, chunk, data, budget)
+            reply = self._transfer_block(control, chunk, data, budget, guarded or budget)
         except Exception as error:
-            # A failed block alone does not revoke the control session. A local
-            # ownership refusal during registration does, even if the file returns.
-            if isinstance(error, DeskWeaveError) and error.code == "RESOURCE_DENIED":
+            # A local run refusal and a changed Agent owner can both report
+            # RESOURCE_DENIED. Only the latter invalidates the control session.
+            if (
+                isinstance(error, DeskWeaveError)
+                and error.code == "RESOURCE_DENIED"
+                and not (guarded is not None and guarded.refused)
+            ):
                 self._abort(error)
             elif not self._stopping.is_set():
                 self._check_upload_session(control)
@@ -2126,7 +2137,7 @@ class AgentProcess(Resource):
                 self._abort(error)
             raise
 
-    def _transfer_block(self, control, chunk, data, budget):
+    def _transfer_block(self, control, chunk, data, budget, write_budget):
         current = self._peer
         if current is None:
             raise closed()
@@ -2159,7 +2170,7 @@ class AgentProcess(Resource):
                     runtime=runtime,
                 )
                 self._check_upload_session(control)
-                channel._send_resource_chunk(data, budget=budget)
+                channel._send_resource_chunk(data, budget=write_budget)
                 return channel.receive(budget=budget)
 
     def resource_seal(self, upload_id: str, *, timeout=10, cancel=None) -> dict:
@@ -2189,20 +2200,26 @@ class AgentProcess(Resource):
 
         return self._call_with_budget("resource.seal", params, budget, sealed)
 
-    def upload_trajectory(self, data: bytes, *, timeout=30, cancel=None) -> dict:
+    def upload_trajectory(self, data: bytes, *, timeout=30, cancel=None, checkpoint=None) -> dict:
         """Upload one immutable trajectory using a shared deadline for all exchanges."""
         budget = self._resource_budget(timeout, cancel)
         if type(data) is not bytes or not 1 <= len(data) <= _MAX_TRAJECTORY_BYTES:
             raise DeskWeaveError("INVALID_ARGUMENT", "轨迹必须是非空字节串，最大为 32 MiB。")
         budget.check()
         digest = hashlib.sha256(data).hexdigest()
+        if checkpoint is not None:
+            checkpoint()
         prepared = self._resource_prepare(len(data), digest, budget)
         upload_id = prepared["uploadId"]
         offset = 0
         while offset < len(data):
             budget.check()
+            if checkpoint is not None:
+                checkpoint()
             block = data[offset : offset + prepared["maxChunkBytes"]]
-            offset = self._resource_write(upload_id, offset, block, budget)
+            offset = self._resource_write(upload_id, offset, block, budget, checkpoint=checkpoint)
+        if checkpoint is not None:
+            checkpoint()
         return self._resource_seal(upload_id, budget, expected=(len(data), digest))
 
     def desktop_capabilities(self, *, timeout=10, cancel=None) -> dict:

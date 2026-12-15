@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import sqlite3
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from PIL import Image
@@ -11,6 +12,7 @@ from deskweave.adapters.assets import Assets
 from deskweave.adapters.blobs import Blobs
 from deskweave.adapters.workspace import Workspace
 from deskweave.domain.assets import validate_trajectory
+from deskweave.engine.run_planning import RunAccess, RunService
 from deskweave.errors import DeskWeaveError
 from deskweave.json import dumps
 from tests.engine.test_draft_migration import DRAFT_TABLES
@@ -515,6 +517,118 @@ class AssetsTests(EngineCase):
         asset = self.assets.put("float-time", "轨迹时间", "trajectory", io.BytesIO(raw))
         self.assertEqual(asset["metadata"]["durationUs"], 3)
         self.assertEqual(self.assets.read_range(asset["assetVersion"], 0, len(raw))[1], raw)
+
+    def test_window_trajectory_reads_original_version_and_counts_whole_text(self):
+        value = trajectory()
+        value["formatVersion"] = "1.1"
+        value["events"].extend(
+            [
+                {"kind": "pointer.scroll", "atUs": 2.0, "dx": 0.125, "dy": -1.5},
+                {"kind": "text", "atUs": 2, "text": "窗口" * 20_000},
+            ]
+        )
+        raw = json.dumps(value, indent=2).encode()
+        first = self.assets.put("line", "线条", "trajectory", io.BytesIO(raw), duration_us=9)
+        binding = self.binding(first)
+        self.asset(x=20, base=first["assetVersion"])
+        self.assertEqual(self.assets.read_window_trajectory(binding), (raw, 6))
+        for changes in [{"assetId": "other"}, {"kind": "image"}, {"sha256": "0" * 64}]:
+            with self.subTest(changes=changes), self.assertRaises(DeskWeaveError) as caught:
+                self.assets.read_window_trajectory(binding | changes)
+            self.assertEqual(caught.exception.code, "DEPENDENCY_MISMATCH")
+        with self.workspace.transaction() as connection:
+            connection.execute(
+                "UPDATE blob_chunk SET sha256=? WHERE content_hash=? AND position=1",
+                ("0" * 64, binding["sha256"]),
+            )
+        with self.assertRaises(DeskWeaveError) as caught:
+            self.assets.read_window_trajectory(binding)
+        self.assertEqual(caught.exception.code, "STORAGE_CORRUPT")
+
+    def test_window_trajectory_rejects_unrepresentable_events(self):
+        for name, events, code in [
+            (
+                "fraction",
+                [{"kind": "pointer.move", "atUs": 0, "x": 1.5, "y": 2}],
+                "SCHEMA_UNSUPPORTED",
+            ),
+            ("text", [{"kind": "text", "atUs": 0, "text": "a\x00b"}], "INVALID_ARGUMENT"),
+            (
+                "key",
+                [{"kind": f"key.{state}", "atUs": 0, "key": "\x00"} for state in ("down", "up")],
+                "INVALID_ARGUMENT",
+            ),
+        ]:
+            with self.subTest(name=name):
+                raw = dumps({"formatVersion": "1.1", "coordinateMode": "event", "events": events})
+                asset = self.assets.put(name, name, "trajectory", io.BytesIO(raw))
+                with self.assertRaises(DeskWeaveError) as caught:
+                    self.assets.read_window_trajectory(self.binding(asset))
+                self.assertEqual(caught.exception.code, code)
+
+    def test_window_trajectory_checks_later_event_shapes_and_version_rules(self):
+        for event in [
+            {"kind": "unknown", "atUs": 1},
+            {"kind": "text", "text": "x", "atUs": 1, "extra": 2},
+            {"kind": "pointer.scroll", "atUs": 1, "dx": 1.5, "dy": 0},
+            {"kind": "pointer.move", "atUs": 1, "x": True, "y": 0},
+        ]:
+            with self.subTest(event=event), self.assertRaises(DeskWeaveError):
+                value = trajectory()
+                value["events"][1] = event
+                validate_trajectory(value, for_window=True)
+
+    def test_window_plan_retains_unused_asset_and_rechecks_played_metadata_at_start(self):
+        played = self.binding(self.asset())
+        with (ROOT / "examples/trajectories/drawing-cross-screen.json").open("rb") as stream:
+            other = self.binding(self.assets.put("screen", "跨屏", "trajectory", stream))
+        with self.assertRaises(DeskWeaveError) as caught:
+            self.assets.read_window_trajectory(other)
+        self.assertEqual(caught.exception.code, "METHOD_UNAVAILABLE")
+        save = self.params("replay", {"line": played, "other": other})
+        save["definition"].update(
+            targets={"main": {"kind": "window", "required": True}},
+            entry="draw",
+            nodes=[
+                {
+                    "id": "draw",
+                    "action": "input.trajectory",
+                    "title": "画线",
+                    "params": {"target": "main", "trajectory": "line"},
+                    "on": {},
+                }
+            ],
+        )
+        revision = self.success("workflow.save", save)["revision"]
+        planner = RunService(self.workspace, ports=SimpleNamespace(actions={"input.trajectory"}))
+        access = RunAccess(
+            "runner",
+            "grant",
+            1,
+            {"run.execute", "workflow.read", "desktop.input", "asset.read"},
+            authorize_target=lambda *_args: None,
+        )
+        params = {
+            "workflowId": "replay",
+            "revision": revision,
+            "inputs": {},
+            "targets": {"main": "window-token"},
+            "detached": False,
+        }
+        plan = planner.prepare(access, params)
+        self.assertEqual({item["assetId"] for item in plan.value()["assets"]}, {"line", "screen"})
+        with self.workspace.transaction() as connection:
+            connection.execute(
+                "UPDATE asset_version SET metadata=json_set(metadata,'$.eventCount',3) WHERE id=?",
+                (played["assetVersion"],),
+            )
+        with self.assertRaises(DeskWeaveError) as caught:
+            planner.accept(
+                access, "start", params | {"planId": "prepared"}, plan_provider=lambda *_args: plan
+            )
+        self.assertEqual(caught.exception.code, "STORAGE_CORRUPT")
+        with self.workspace.transaction() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM run").fetchone()[0], 0)
 
     def test_image_formats_use_selected_decoders(self):
         from deskweave.adapters.assets import IMAGE_FORMATS
