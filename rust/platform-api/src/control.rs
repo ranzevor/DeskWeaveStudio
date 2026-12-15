@@ -1643,7 +1643,7 @@ pub fn expand_input_operation(
                 ));
             }
             Err(PlatformError::capability_not_implemented(
-                "轨迹资源封存与回放尚未接入。",
+                "轨迹回放尚未接入。",
             ))
         }
         _ => Err(PlatformError::invalid_argument("未知输入动作。")),
