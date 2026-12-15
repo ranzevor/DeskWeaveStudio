@@ -14,13 +14,14 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from weakref import WeakSet
 
+from deskweave.adapters.draft_storage import check_drafts
 from deskweave.adapters.effect_schema import check_versioned_schema, initialize_versioned_schema
 from deskweave.adapters.receipts import find_receipt, replay_receipt, write_receipt
 from deskweave.adapters.workspace_files import only_engine_locks, publish_new
 from deskweave.errors import DeskWeaveError
 from deskweave.json import digest, dumps, loads
 
-_STORAGE_VERSION = 11
+_STORAGE_VERSION = 12
 
 
 def utc_time(timestamp: float | None = None) -> str:
@@ -203,13 +204,13 @@ class Workspace:
             if not 0 <= version <= _STORAGE_VERSION:
                 raise DeskWeaveError("SCHEMA_UNSUPPORTED", "工作空间数据库版本不受支持。")
             connection.execute("PRAGMA synchronous=FULL")
-            self._initialize_storage(self.transaction())
+            self._initialize_storage(self.transaction(), self._read_bytes, self.check_deadline)
         except BaseException:
             self.close()
             raise
 
     @staticmethod
-    def _initialize_storage(transaction) -> None:
+    def _initialize_storage(transaction, read_bytes=None, checkpoint=lambda: None) -> None:
         with transaction as connection:
             check_versioned_schema(connection)
             register_workspace_sql(connection)
@@ -326,6 +327,8 @@ class Workspace:
 
             initialize_run_leases(connection)
             initialize_versioned_schema(connection)
+            if read_bytes is not None:
+                check_drafts(connection, read_bytes, checkpoint)
             connection.execute(f"PRAGMA user_version={_STORAGE_VERSION}")
 
     @staticmethod
@@ -661,6 +664,12 @@ class Workspace:
     def _put_object(self, value: object) -> str:
         self.check_deadline()
         data = dumps(value, max_bytes=33_554_432, checkpoint=self.check_deadline)
+        return self._put_bytes(data)
+
+    def _put_bytes(self, data: bytes) -> str:
+        self.check_deadline()
+        if len(data) > 33_554_432:
+            raise DeskWeaveError("LIMIT_EXCEEDED", "工作空间对象超过大小限制。")
         identity = hashlib.sha256(data).hexdigest()
         path = self.path / "objects/sha256" / identity
         if path.is_symlink() or not path.resolve().is_relative_to(self.path):
@@ -673,6 +682,11 @@ class Workspace:
         return identity
 
     def _read_object(self, identity: str):
+        return loads(
+            self._read_bytes(identity), max_bytes=33_554_432, checkpoint=self.check_deadline
+        )
+
+    def _read_bytes(self, identity: str) -> bytes:
         if len(identity) != 64 or any(char not in "0123456789abcdef" for char in identity):
             raise DeskWeaveError("STORAGE_CORRUPT", "工作空间对象引用无效。")
         path = self.path / "objects/sha256" / identity
@@ -683,10 +697,10 @@ class Workspace:
                 raise DeskWeaveError("STORAGE_CORRUPT", "工作空间对象超过大小限制。")
             data = path.read_bytes()
         except FileNotFoundError as error:
-            raise DeskWeaveError("STORAGE_CORRUPT", "流程引用的内容缺失。") from error
+            raise DeskWeaveError("STORAGE_CORRUPT", "工作空间引用的内容缺失。") from error
         if hashlib.sha256(data).hexdigest() != identity:
-            raise DeskWeaveError("STORAGE_CORRUPT", "流程引用的内容损坏。")
-        return loads(data, max_bytes=33_554_432, checkpoint=self.check_deadline)
+            raise DeskWeaveError("STORAGE_CORRUPT", "工作空间引用的内容损坏。")
+        return data
 
     def save_receipt(self, client: str, request_id: str, params: dict) -> dict | None:
         payload_hash = digest(

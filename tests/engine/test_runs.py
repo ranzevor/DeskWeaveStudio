@@ -16,6 +16,7 @@ from deskweave.domain.runs import RunPlan
 from deskweave.engine.run_planning import DEFAULT_LIMITS, RunAccess, RunService
 from deskweave.errors import DeskWeaveError
 from deskweave.json import dumps
+from tests.engine.test_draft_migration import DRAFT_TABLES
 from tests.engine.test_service import EngineCase, workflow
 
 
@@ -446,6 +447,7 @@ class RunTests(EngineCase):
         self.engine.close()
         with closing(sqlite3.connect(self.directory / "data/workspace.db")) as connection:
             for name in [
+                *DRAFT_TABLES,
                 "asset_tombstone",
                 "object_event",
                 "operation",
@@ -502,7 +504,7 @@ class RunTests(EngineCase):
                 ).fetchone()
             )
             self.assertEqual(after, before)
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 11)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 12)
         self.assertEqual(
             self.success("request.status", {"requestId": before[1]})["result"],
             json.loads(before[5]),
@@ -581,6 +583,7 @@ class RunTests(EngineCase):
         self.engine.close()
         with closing(sqlite3.connect(self.directory / "data/workspace.db")) as connection:
             for name in (
+                *DRAFT_TABLES,
                 "asset_tombstone",
                 "object_event",
                 "operation",
@@ -610,7 +613,7 @@ class RunTests(EngineCase):
         self.assertEqual(self.runs.store.read(accepted["runId"])["state"], "interrupted")
         self.assertEqual(self.runs.accept(self.access, "accepted-v4", params), accepted)
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 11)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 12)
             self.assertEqual(
                 connection.execute("SELECT COUNT(*) FROM execution_run").fetchone()[0], 0
             )

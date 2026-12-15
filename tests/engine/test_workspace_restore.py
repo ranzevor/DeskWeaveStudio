@@ -123,6 +123,50 @@ class WorkspaceRestoreTests(unittest.TestCase):
             self.assertTrue(all(directory._closed for directory in directories))
             self.assertFalse(self.destination.exists())
 
+    def test_restored_copy_recovers_unfinished_source_and_its_model_after_explicit_open(self):
+        from deskweave.engine.service import Engine
+        from deskweave.json import dumps, loads
+        from tests.engine.test_drafts import edit
+        from tests.engine.test_service import workflow
+
+        definition = workflow()
+        model = {"source": dumps(definition).decode(), "definition": definition, "dependencies": {}}
+        text = '{\r\n  "name": "未完成'
+        engine = Engine(self.workspace, threaded=False)
+        try:
+            caller = engine.open_session("studio", {"workflow.write"}, local=True)
+            with engine.open_document(caller, "hello") as document:
+                editor = document.editor_id
+                params = edit(document, text, 2, model=model, model_version=1)
+                reply = document.call("draft.write", params, request_id="pending")
+                self.assertTrue(reply["ok"], reply)
+            source = self.root / "含草稿的备份"
+            backup.backup_workspace(self.workspace, source)
+        finally:
+            engine.close()
+
+        with self.connect() as service:
+            result = restore_example.restore(service, source, self.destination)
+        self.assertFalse(result["opened"])
+        self.assertFalse((self.destination / ".engine.lock").exists())
+        restored = Engine(Workspace(self.destination), threaded=False)
+        try:
+            caller = restored.open_session("studio", {"workflow.write"}, local=True)
+            with restored.open_document(caller, "hello", editor_id=editor) as document:
+                page = document.call(
+                    "draft.read",
+                    {"workflowId": "hello", "editorId": editor, "cursor": None, "pageSize": 1},
+                    request_id="recover",
+                )
+                self.assertTrue(page["ok"], page)
+                (item,) = page["result"]["items"]
+                self.assertEqual((item["editVersion"], item["modelEditVersion"]), (2, 1))
+                self.assertEqual(document.read(item["sourceResource"]["resourceId"]), text.encode())
+                recovered = loads(document.read(item["lastValidModelResource"]["resourceId"]))
+                self.assertEqual(recovered, model)
+        finally:
+            restored.close()
+
     def test_reconnect_recovers_the_original_job_without_opening_or_recopying(self):
         manifest = (self.source / "manifest.json").read_bytes()
         copy = self.enterContext(

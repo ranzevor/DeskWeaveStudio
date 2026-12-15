@@ -12,6 +12,7 @@ from deskweave.engine.service import Engine
 from deskweave.errors import DeskWeaveError
 from deskweave.json import dumps, loads
 from tests.engine import test_lease_control, test_run_lease_recovery
+from tests.engine.test_draft_migration import drop_draft_tables
 from tests.engine.test_run_emergency_monitor import RELEASED
 from tests.engine.test_workspace_backup import (
     drop_operation_tables,
@@ -63,6 +64,7 @@ class LegacyControlBackupTests(unittest.TestCase):
         with closing(sqlite3.connect(self.database)) as db, db:
             for name in ("pause_record", "resume_plan"):
                 self.assertEqual(db.execute(f"SELECT count(*) FROM {name}").fetchone()[0], 0)
+            drop_draft_tables(db)
             db.execute("DROP TABLE asset_tombstone")
             drop_operation_tables(db)
             drop_pause_tables(db)
@@ -92,7 +94,7 @@ class LegacyControlBackupTests(unittest.TestCase):
         self.assertEqual((target / "data/workspace.db").read_bytes(), original)
         with Workspace(target) as copy:
             with copy.transaction() as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 11)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 12)
                 self.assertEqual(db.execute("SELECT count(*) FROM pause_record").fetchone()[0], 0)
             with closing(Engine(copy, threaded=False)) as engine:
                 client = test_run_lease_recovery.RunLeaseRecoveryTests()
@@ -198,7 +200,7 @@ class PauseBackupTests(unittest.TestCase):
         result = backup_workspace(self.case.workspace, self.backup)
         self.assertEqual(self.source_history(), self.original)
         manifest = loads((self.backup / result["manifestResource"]).read_bytes())
-        self.assertEqual(manifest["storageVersion"], 11)
+        self.assertEqual(manifest["storageVersion"], 12)
         self.assertFalse(self.restored.exists())
         restored = restore_workspace(
             self.backup,
@@ -211,7 +213,7 @@ class PauseBackupTests(unittest.TestCase):
         for root in (self.backup, self.restored):
             path = (root / "data/workspace.db").resolve(strict=True)
             with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 11)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 12)
                 self.assertEqual(_history(db), self.original)
             for item in root.rglob("*"):
                 if item.is_file():

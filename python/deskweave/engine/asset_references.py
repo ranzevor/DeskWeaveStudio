@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import uuid
 from heapq import merge
 
+from deskweave.engine import draft_records
 from deskweave.errors import DeskWeaveError
-from deskweave.json import digest, dumps, loads
+from deskweave.json import digest, loads
 
 # Revisions and run plans are immutable. A new frame can begin in an existing
 # run, so its creation sequence needs a separate upper bound.
@@ -43,6 +45,17 @@ WITH versions AS (
 """
 
 
+# A mutable branch is counted once per public (editor, asset version) pair.
+_DRAFTS = f"""
+SELECT r.editor_id AS owner, r.asset_version AS version,
+       MAX(CASE WHEN {draft_records.VISIBLE} THEN '本地草稿' END) AS label
+FROM asset_version v JOIN draft_asset_ref r ON r.asset_version=v.id
+JOIN draft d USING(workflow_id,editor_id)
+WHERE v.asset_id=:asset AND (:version IS NULL OR v.id=:version)
+GROUP BY r.editor_id,r.asset_version
+"""
+
+
 def _bounds(db, asset_id, asset_version):
     source = {"asset": asset_id, "version": asset_version}
     for table in ("revision", "run", "frame"):
@@ -51,13 +64,7 @@ def _bounds(db, asset_id, asset_version):
 
 
 def _access(session):
-    return {
-        "workflow_read": "workflow.read" in session.permissions,
-        "run_read": "run.read" in session.permissions,
-        "workflows": None
-        if session.workflow_ids is None
-        else dumps(sorted(session.workflow_ids)).decode(),
-    }
+    return draft_records.access(session) | {"run_read": "run.read" in session.permissions}
 
 
 def _catalogs(engine, db, session, asset_id, asset_version):
@@ -106,6 +113,8 @@ def uses(engine, db, session, asset_id, asset_version=None):
     arguments = _bounds(db, asset_id, asset_version) | _access(session)
     for row in db.execute(_REFERENCES + "SELECT * FROM refs", arguments):
         yield tuple(row)
+    for owner, version, label in db.execute(_DRAFTS, arguments):
+        yield "draft", owner, version, label
     yield from _individual(engine, db, session, asset_id, asset_version)
     for kind, owner, upper, label in _ranges(engine, db, session, asset_id, asset_version):
         for (version,) in db.execute(
@@ -113,6 +122,33 @@ def uses(engine, db, session, asset_id, asset_version=None):
             (asset_id, upper, asset_version, asset_version),
         ):
             yield kind, owner, version, label
+
+
+def _keep_drafts(db, source, arguments):
+    # The number of draft branches is not bounded by the control frame.
+    # Keep only visible member IDs on this connection, never the draft content.
+    total, visible = db.execute(
+        f"SELECT COUNT(*),COUNT(label) FROM ({_DRAFTS})", arguments
+    ).fetchone()
+    if visible:
+        db.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS reference_draft (snapshot_key TEXT, "
+            "owner TEXT,version TEXT,PRIMARY KEY(snapshot_key,owner,version)) WITHOUT ROWID"
+        )
+        db.execute(
+            "CREATE TEMP TRIGGER IF NOT EXISTS release_reference_drafts "
+            "AFTER DELETE ON main.query_snapshot "
+            "WHEN json_extract(OLD.source,'$.draftUseKey') IS NOT NULL BEGIN "
+            "DELETE FROM reference_draft "
+            "WHERE snapshot_key=json_extract(OLD.source,'$.draftUseKey'); END"
+        )
+        source["draftUseKey"] = uuid.uuid4().hex
+        db.execute(
+            f"INSERT INTO temp.reference_draft SELECT :key,owner,version FROM ({_DRAFTS}) "
+            "WHERE label IS NOT NULL",
+            arguments | {"key": source["draftUseKey"]},
+        )
+    return total, visible
 
 
 def _keep_versions(db, asset_id, upper):
@@ -152,9 +188,13 @@ def _snapshot(engine, db, session, params):
         raise DeskWeaveError("ASSET_NOT_FOUND", "资产或版本不存在。")
     asset_id, head, count = row
     source = _bounds(db, asset_id, version)
+    arguments = source | _access(session)
     total, visible = db.execute(
-        _REFERENCES + "SELECT COUNT(*),COUNT(label) FROM refs", source | _access(session)
+        _REFERENCES + "SELECT COUNT(*),COUNT(label) FROM refs", arguments
     ).fetchone()
+    drafts, shown = _keep_drafts(db, source, arguments)
+    total += drafts
+    visible += shown
 
     # Catalog, resource and job limits bound the number of mutable owners.
     # The query retains visible metadata without acquiring new content pins.
@@ -191,6 +231,18 @@ def _snapshot(engine, db, session, params):
     }
 
 
+def _draft_rows(db, source, position, limit):
+    if "draftUseKey" not in source or position[0] > "draft":
+        return
+    after = position[1:] if position[0] == "draft" else ("", "")
+    for owner, version in db.execute(
+        "SELECT owner,version FROM temp.reference_draft WHERE snapshot_key=? "
+        "AND (owner,version)>(?,?) ORDER BY owner,version LIMIT ?",
+        (source["draftUseKey"], *after, limit),
+    ):
+        yield "draft", owner, version, "本地草稿"
+
+
 def _range_rows(db, source, position, limit):
     for kind, owner, upper, label in source.get("ranges", ()):
         if (kind, owner) < position[:2]:
@@ -217,7 +269,10 @@ def read(engine, session, params):
         )
         live = (tuple(item) for item in source["items"] if tuple(item[:3]) > after)
         for kind, owner, version, label in merge(
-            map(tuple, rows), live, _range_rows(db, source, after, limit)
+            map(tuple, rows),
+            live,
+            _draft_rows(db, source, after, limit),
+            _range_rows(db, source, after, limit),
         ):
             yield (
                 [kind, owner, version],

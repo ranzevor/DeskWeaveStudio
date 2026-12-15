@@ -299,7 +299,7 @@ restored = restore_workspace(
 
 备份需要 Python 的 [SQLite 序列化接口](https://docs.python.org/3.12/library/sqlite3.html#sqlite3.Connection.serialize)。页数乘以页大小超过 [SQLite 单次分配上限](https://www.sqlite.org/compile.html#max_allocation_size) 2,147,483,391 字节时返回 `LIMIT_EXCEEDED`。峰值内存随数据库快照大小线性增长，序列化时 SQLite 的连续缓冲区和 Python 字节串可能同时占用内存。临时库也可能使用磁盘空间。运行库不支持序列化或分配内存失败时返回 `STORAGE_ERROR`。独立存放的资产和文档按摘要分块复制，不计入数据库序列化上限。
 
-`restore_workspace` 支持格式 8、9、10、11 的完整备份。恢复到新目录时保留原数据库版本，成功时 `opened` 为 `false`，注册位置和现有连接不变。首次显式打开格式 8、9、10 的恢复副本时，Engine 将它升级到格式 11。两个结果中的 `manifestResource` 都相对于所选备份目录，指向同一份 `manifest.json`。提供 `expected_manifest_sha256` 可将恢复绑定到指定清单。省略时仍逐项核对[完整备份格式](../design/storage.md#完整备份格式)及内容一致性。
+`restore_workspace` 支持格式 8～12 的完整备份。恢复到新目录时保留原数据库版本，成功时 `opened` 为 `false`，注册位置和现有连接不变。首次显式打开格式 8～11 的恢复副本时，Engine 将它升级到格式 12。两个结果中的 `manifestResource` 都相对于所选备份目录，指向同一份 `manifest.json`。提供 `expected_manifest_sha256` 可将恢复绑定到指定清单。省略时仍逐项核对[完整备份格式](../design/storage.md#完整备份格式)及内容一致性。
 
 两个入口都可传入无参 `checkpoint`，在等待工作空间、复制、校验和目录同步期间检查取消或期限。SQLite 单次序列化在调用前后检查取消。回调抛出 `DeskWeaveError("CANCELLED", ...)` 时中止。完成标记暂存并刷新后再检查一次取消，随后重新核对目录和已校验文件，独占发布备份清单或恢复目录的 `workspace.json`。
 
@@ -322,6 +322,7 @@ restored = restore_workspace(
 | workflow.read | 读取指定版本；支持 auto、inline 和 resource，协商后大于 256KiB 的模型默认资源化 |
 | workflow.validate | 校验格式、节点、出口、入口、可达性、图环、目标槽、资源类型和参数默认值 |
 | workflow.revisions | 固定快照中的历史版本分页 |
+| draft.read / draft.write / draft.discard | 在[本地文档会话](#本地编辑草稿)中分页读取、按编辑代次保存或丢弃草稿 |
 | workspace.open | [启动器连接](workspace-coordination.md#本地目录授权与工作空间打开)兑换一次性目录授权，返回工作空间身份、描述文件格式与业务权限 |
 | workspace.catalog | 流程、资产与运行目录的名称、状态筛选，以及排序和分页 |
 | query.read / query.close | 诊断、运行准备需求、运行帧与副作用集合筛选、稳定序号、总数、快照和释放 |
@@ -347,6 +348,41 @@ restored = restore_workspace(
 | system.capabilities | 返回平台标识、组件版本、已实现动作、有界容量；会话协商 `platform-capabilities-v1` 且已连接 Agent 时透传并复验 `desktop` 能力摘要 |
 
 `workflow.save` 固定图像、轨迹和子流程的正式版本，核对依赖内容与完整授权范围；存储接口、复制规则和容量见[资产版本与流程依赖](assets.md)。`trajectoryEdit` 封存完整轨迹 JSON，由资产编辑应用服务进行时长与正式版本提交。方法与参数见[本机协议](../interfaces/local-protocol.md)。
+
+## 本地编辑草稿
+
+M1 的嵌入式宿主通过 `engine.open_document(session, workflow_id, *, editor_id=None, read_only=False, revalidate=None)` 取得文档会话。宿主先核验窗口身份，传入具有 `workflow.write` 且覆盖该流程的本地会话。可用无参回调 `revalidate` 在窗口授权失效时抛出异常。草稿方法只通过文档会话调用，通用 `Engine.dispatch` 不提供 `draft.*`。
+
+新窗口省略 `editor_id`，从 `document.editor_id` 取得新分支标识。下例把尚未输入完整的源码保存为第一份草稿，此时还没有有效模型。
+
+```python
+from uuid import uuid4
+
+with engine.open_document(session, workflow_id) as document:
+    request_id = uuid4().hex
+    params = {
+        "workflowId": workflow_id,
+        "editorId": document.editor_id,
+        "expectedEditVersion": None,
+        "editVersion": 1,
+        "baseRevision": None,
+        "source": {"kind": "inline", "text": '{"name":'},
+        "lastValidModel": None,
+        "modelEditVersion": None,
+    }
+    reply = document.call("draft.write", params, request_id=request_id)
+    if reply["ok"]:
+        snapshot = reply["result"]
+        original = document.read(snapshot["sourceResource"]["resourceId"])
+```
+
+后续写入用已确认代次作为 `expectedEditVersion`，提交更大的 `editVersion`。源码有效时，`lastValidModel` 的内嵌值采用 `{"kind":"inline","value":model}`，`model` 包含 `source`、`definition` 和 `dependencies`，`modelEditVersion` 等于本次代次。源码无效时保留最后有效模型及其原代次。旧代次写入返回 `REVISION_CONFLICT`。放弃分支用 `draft.discard` 核对已确认代次，迟到的写入不能重建该分支。字段和诊断见[草稿协议](../interfaces/local-protocol.md#编辑草稿的持久化)。
+
+恢复时沿用原客户端身份和授权版本。通过 `draft.read` 传 `editorId=null` 分页列出分支，选定后以原 `editor_id` 重新打开。同一分支只能有一个写入窗口，其他窗口可用 `read_only=True` 查看。调用 `document.call(method, params, request_id=..., deadline_ms=30000)` 后若未收到应答，先用 `request.status` 查询原请求。相同请求 ID 和参数重试会返回原应答。旧句柄失效后，用 `draft.read` 重新取得资源。
+
+大内容按[私有分块规则](../design/persistence-transactions.md#内容通道与字节校验)上传。用 `document.begin(role, length, sha256)` 为 `source` 或 `model` 取得上传编号，再用 `document.write(upload_id, offset, data)` 依次写入 UTF-8 字节。单块最多 4 MiB，原文和模型合计最多 32 MiB。把 `document.seal(upload_id)` 返回的引用放入对应字段。闲置上传 60 秒后过期，主动释放用 `document.discard_upload(upload_id)`。读取快照用 `document.read(resource_id, offset=0, length=4194304)`，返回指定区间的字节。快照资源只在原文档会话内读取，不能通过通用 `resource.read` 获取。
+
+[草稿用例](../../tests/engine/test_drafts.py)演示原文和模型恢复、分支冲突、资源读取与[资产删除保护](assets.md#引用查询与删除)。
 
 ## 窗口输入流程
 
@@ -390,7 +426,7 @@ restored = restore_workspace(
 
 表达式预览的完整参数和结果各限 256KiB，目录、版本和诊断查询的完整结果也限 256KiB。预算从方法 Schema 的 `x-maxUtf8Bytes` 读取，保留 `$ref` 同层注解。分页在达到字节上限前结束本页，游标从最后返回项之后继续；单项放不入页面时返回 `QUERY_ITEM_TOO_LARGE`。实际游标位置合计最多一百万条。
 
-工作空间数据库使用格式 11。打开格式 1～10 时，Engine 在独占工作空间的同一事务中补齐目录索引、版本引用、回执归属、执行状态、运行视图、输入租约、输入段、效果历史、暂停记录、继续计划、备份作业及其状态事件和资产删除表。已有版本、内容与回执保持不变。升级失败会回滚，排除故障后可以重新打开。升级成功后，最高支持格式 10 的 Engine 会以 `SCHEMA_UNSUPPORTED` 拒绝打开该库。
+工作空间数据库使用格式 12。首次打开格式 1～11 时，Engine 独占工作空间，在同一事务中补齐各版的表和索引，包括草稿、丢弃记录及资产与流程版本引用。已有版本、内容与回执保持不变。升级失败会回滚，排除故障后可以重新打开。升级成功后，最高支持格式 11 的 Engine 会以 `SCHEMA_UNSUPPORTED` 拒绝打开该库。
 
 Engine 启动时把未完成的运行标为 `interrupted`，取消未完成帧，保留已提交的结果和原请求回执。目标绑定、临时计划、查询、变量快照与事件订阅失效。旧租约的释放结果尚未确认时，新输入受到限制，纯逻辑流程仍可启动。重连条件见[运行服务的桌面急停处理](execution-core.md#桌面急停)。
 
