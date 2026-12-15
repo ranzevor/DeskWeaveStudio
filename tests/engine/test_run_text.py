@@ -29,6 +29,11 @@ RIGHTS = {
 WINDOW_ACTIONS = {
     "keyboard.text",
     "keyboard.chord",
+    "keyboard.down",
+    "keyboard.up",
+    "pointer.button",
+    "pointer.delta",
+    "pointer.scroll",
     "pointer.click",
     "pointer.move",
     "pointer.drag",

@@ -916,6 +916,58 @@ class TextActionTests(EngineCase):
         self.runtime.signal(self.run, "stop")
         self.finish("cancelled")
 
+    def check_expired_held_child(self, *, pending):
+        targets = {"editor": {"kind": "window", "required": True}}
+        key = {"key": "ShiftLeft", "target": "editor"}
+        child = flow(
+            "nested",
+            [
+                node("press", "keyboard.down", key, next="hold"),
+                node("hold", "time.wait", {"durationMs": 1000}, next="release"),
+                node("release", "keyboard.up", key),
+            ],
+            targets=targets,
+        )
+        child["limits"]["activeMs"] = 1750
+        call = {"workflow": "child", "inputs": {}, "mode": "wait"}
+        parent = flow(
+            "parent",
+            [node("start", "flow.call", call)],
+            resources={"child": {"kind": "workflow"}},
+            targets=targets,
+        )
+        dependency = {
+            "kind": "workflow",
+            "workflowId": child["id"],
+            "revision": self.save(child)["revision"],
+        }
+        revision = runtime.RuntimeTests.save_flow(self, parent, {"child": dependency})
+        params = {**launch(parent, revision, self.token), "inputs": {}}
+        self.run = self.success("run.start", params)["runId"]
+        self.monitor._poll()
+        while not self.writes:
+            self.assertTrue(self.runtime.tick())
+        if not pending:
+            self.runtime.pump()
+        self.assertEqual(bool(self.runtime.text_inputs._pending), pending)
+        point = pause_status(held=[{"kind": "key", "key": "ShiftLeft"}], token=self.token)
+        self.agent.pause.side_effect = None
+        self.agent.pause.return_value = self.agent.lease_status.return_value = point
+        self.elapsed[0] = 0.25
+        self.assertEqual(self.control_text("pause").result(timeout=2)["state"], "paused")
+        run = self.runtime._active[self.run]
+        run.started = run.paused_at - 1.75
+        self.assertEqual(self.control_text("resume").exception(timeout=2).code, "LIMIT_EXCEEDED")
+        self.agent.resume.assert_not_called()
+        self.finish("failed")
+        self.assertEqual(len(self.writes), 1)
+
+    def test_expired_child_cannot_restore_a_key_between_nodes(self):
+        self.check_expired_held_child(pending=False)
+
+    def test_expired_child_cannot_restore_a_key_before_processing_the_down_receipt(self):
+        self.check_expired_held_child(pending=True)
+
     def test_expired_child_cannot_resume_a_paused_cursor(self):
         active = self.pause_child("wait")
         active.started = active.paused_at - 1.75
