@@ -9,6 +9,7 @@ from deskweave.adapters.workspace import Workspace, utc_time
 from deskweave.engine.run_planning import RunService
 from deskweave.json import digest
 from tests.engine import test_pause_migration
+from tests.engine.test_draft_migration import DRAFT_TABLES, drop_draft_tables
 from tests.engine.test_workspace_backup import drop_operation_tables
 
 
@@ -28,6 +29,7 @@ class OperationMigrationTests(unittest.TestCase):
         used = case.prepare("used", 45)
         with case.workspace.transaction() as db:
             case.consume(db, used)
+            drop_draft_tables(db)
             db.execute("DROP TABLE asset_tombstone")
             drop_operation_tables(db)
             db.execute("PRAGMA user_version=9")
@@ -43,9 +45,12 @@ class OperationMigrationTests(unittest.TestCase):
         case = self.case
         with Workspace(case.directory) as workspace:
             version, _, rows = case.contents()
-            self.assertEqual(version, 11)
+            self.assertEqual(version, 12)
             self.assertEqual(
-                rows, original[2] | {"operation": [], "object_event": [], "asset_tombstone": []}
+                rows,
+                original[2]
+                | {"operation": [], "object_event": [], "asset_tombstone": []}
+                | {name: [] for name in DRAFT_TABLES},
             )
             self.assertEqual(
                 RunService(workspace).accept(case.access, "start", case.params), case.accepted
@@ -76,7 +81,7 @@ class OperationMigrationTests(unittest.TestCase):
                 return cursor
 
             def commit(self):
-                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 11:
+                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 12:
                     raise sqlite3.OperationalError("migration interrupted")
                 super().commit()
 
@@ -84,7 +89,7 @@ class OperationMigrationTests(unittest.TestCase):
             "CREATE TABLE operation",
             "CREATE INDEX operation_state",
             "CREATE TABLE object_event",
-            "PRAGMA user_version=11",
+            "PRAGMA user_version=12",
             "commit",
         ):
             with self.subTest(stage=stage):
@@ -121,6 +126,7 @@ class OperationMigrationTests(unittest.TestCase):
 
     def test_format_ten_rejects_missing_objects_and_altered_ddl_without_repair(self):
         with self.case.workspace.transaction() as db:
+            drop_draft_tables(db)
             db.execute("DROP TABLE asset_tombstone")
             db.execute("PRAGMA user_version=10")
         self.case.workspace.close()

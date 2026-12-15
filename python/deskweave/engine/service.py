@@ -142,6 +142,7 @@ class Engine:
         self.run_queries = RunQueries(self)
         self.inspection = Inspection(self)
         self.events = RunEvents(self)
+        self._documents = set()
         self._sessions: dict[str, Session] = {}
         self._closing_sessions: dict[str, Session] = {}
         self._collections: dict[str, dict] = {}
@@ -335,6 +336,21 @@ class Engine:
             self._draining = True
             self._desktop_stopping.set()
             return True
+
+    def open_document(
+        self, session, workflow_id, *, editor_id=None, read_only=False, revalidate=None
+    ):
+        """Register one local Host window without exposing draft methods to generic clients."""
+        from deskweave.engine.drafts import open_document
+
+        return open_document(
+            self,
+            session,
+            workflow_id,
+            editor_id=editor_id,
+            read_only=read_only,
+            revalidate=revalidate,
+        )
 
     def grant_backup_output(
         self,
@@ -538,6 +554,9 @@ class Engine:
     def close_session(self, session_id: str) -> None:
         with self._mutex:
             session = self._sessions.pop(session_id, None)
+            for document in tuple(self._documents):
+                if document.session.id == session_id:
+                    document.close()
             if session is not None:
                 self._closing_sessions[session.id] = session
             failures = []

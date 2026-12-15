@@ -5,6 +5,7 @@ from unittest.mock import patch
 from deskweave.adapters.workspace import Workspace
 from deskweave.engine.run_planning import RunAccess, RunService
 from deskweave.errors import DeskWeaveError
+from tests.engine.test_draft_migration import DRAFT_TABLES, drop_draft_tables
 from tests.engine.test_runs import definition
 from tests.engine.test_service import EngineCase
 
@@ -38,6 +39,7 @@ class EffectMigrationTests(EngineCase):
 
     def legacy_format(self, version):
         with self.workspace.transaction() as db:
+            drop_draft_tables(db)
             db.execute("DROP TABLE asset_tombstone")
             db.execute("DROP TABLE object_event")
             db.execute("DROP TABLE operation")
@@ -76,6 +78,7 @@ class EffectMigrationTests(EngineCase):
                     "resume_plan",
                     "operation",
                     "object_event",
+                    *DRAFT_TABLES,
                     "asset_tombstone",
                 )
                 if table in tables
@@ -91,7 +94,7 @@ class EffectMigrationTests(EngineCase):
 
     def assert_upgraded(self, previous):
         version, _, rows = self.contents()
-        self.assertEqual(version, 11)
+        self.assertEqual(version, 12)
         new_tables = (
             "effect_intent",
             "run_effect_version",
@@ -99,6 +102,7 @@ class EffectMigrationTests(EngineCase):
             "resume_plan",
             "operation",
             "object_event",
+            *DRAFT_TABLES,
             "asset_tombstone",
         )
         self.assertEqual(rows, previous | {name: [] for name in new_tables})
@@ -127,7 +131,7 @@ class EffectMigrationTests(EngineCase):
                 return result
 
             def commit(self):
-                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 11:
+                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 12:
                     self.execute("SELECT segment_id FROM run_effect_version")
                     raise sqlite3.OperationalError("failed after version change")
                 super().commit()
@@ -178,7 +182,7 @@ class EffectMigrationTests(EngineCase):
                 self.assert_rejected()
                 db.execute(remove)
         with Workspace(self.directory):
-            self.assertEqual(self.contents()[0], 11)
+            self.assertEqual(self.contents()[0], 12)
 
     def test_format_eight_requires_original_constraints_and_indexes(self):
         self.legacy_format(8)
@@ -270,7 +274,7 @@ class EffectMigrationTests(EngineCase):
                 for (sql,) in definitions:
                     db.execute(sql)
         with Workspace(self.directory):
-            self.assertEqual(self.contents()[0], 11)
+            self.assertEqual(self.contents()[0], 12)
 
     def test_workspace_identity_effect_fields_and_historical_intervals(self):
         with self.workspace.transaction() as db:

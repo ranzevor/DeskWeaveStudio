@@ -1,6 +1,7 @@
 from unittest.mock import patch
 
 from deskweave.adapters.assets import Assets
+from deskweave.adapters.workspace import utc_time
 from deskweave.engine.run_planning import RunService
 from tests.engine import test_assets, test_runs
 from tests.engine.test_service import EngineCase
@@ -35,6 +36,44 @@ class AssetReferenceTests(EngineCase):
 
     def references(self, *, session=None, **params):
         return self.success("asset.references", params, session=session)
+
+    def test_large_draft_page_retains_members_but_never_pins_the_original_asset(self):
+        item = self.asset()
+        version = item["assetVersion"]
+        now = utc_time()
+        with self.workspace.transaction() as db:
+            # Only the ownership and reference indexes participate in this query.
+            db.executemany(
+                "INSERT INTO draft VALUES('doc',?1,?2,1,NULL,1,?3,?3,1,'valid',?3,?4)",
+                (
+                    (f"{i:032x}", "other" if i == 0 else "manager", item["sha256"], now)
+                    for i in range(12_001)
+                ),
+            )
+            db.execute(
+                "INSERT INTO draft_asset_ref SELECT workflow_id,editor_id,? FROM draft",
+                (version,),
+            )
+
+        scope = {"assetId": "line", "pageSize": 1}
+        page = self.references(**scope)
+        self.assertEqual((page["totalReferences"], page["hiddenReferences"]), (12_001, 1))
+        self.assertEqual(page["references"][0]["ownerId"], f"{1:032x}")
+        with self.workspace.transaction() as db:
+            db.execute("DELETE FROM draft WHERE owner_principal='manager'")
+        hidden = self.references(assetVersion=version)
+        self.assertEqual((hidden["totalReferences"], hidden["hiddenReferences"]), (1, 1))
+        self.assertEqual(hidden["references"], [])
+        removal = {"assetId": "line", "expectedCurrentVersion": version}
+        self.assertEqual(self.request("asset.delete", removal)["error"]["code"], "ASSET_REFERENCED")
+        with self.workspace.transaction() as db:
+            db.execute("DELETE FROM draft")
+        self.assertTrue(self.success("asset.delete", removal)["deleted"])
+        second = self.references(**scope, cursor=page["nextCursor"])
+        self.assertEqual(second["references"][0]["ownerId"], f"{2:032x}")
+        self.success("query.close", {"snapshotId": page["snapshotId"]})
+        with self.workspace.transaction() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM temp.reference_draft").fetchone())
 
     def test_old_versions_are_deduplicated_and_later_writes_do_not_move_pages(self):
         first = self.asset()

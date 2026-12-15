@@ -1,4 +1,4 @@
-"""Versioned workspace tables for input, pause, resume, backup and asset deletion."""
+"""Versioned workspace tables for input, pause, resume, backup, assets and drafts."""
 
 from deskweave.errors import DeskWeaveError
 
@@ -181,11 +181,79 @@ _ASSET_DELETION = {
     ),
 }
 
+
+def _edit_version(column):
+    return f"typeof({column})='integer' AND {column} BETWEEN 0 AND 9007199254740991"
+
+
+_DRAFT_OWNER = (
+    "workflow_id TEXT NOT NULL CHECK(typeof(workflow_id)='text' AND workflow_id<>'' "
+    "AND length(workflow_id)<=256),"
+    "editor_id TEXT NOT NULL CHECK(typeof(editor_id)='text' AND editor_id<>'' "
+    "AND length(editor_id)<=256),"
+    "owner_principal TEXT NOT NULL CHECK(typeof(owner_principal)='text' AND owner_principal<>'' "
+    "AND length(owner_principal)<=128),"
+    f"authorization_version INTEGER NOT NULL CHECK({_positive('authorization_version')}),"
+)
+
+_DRAFT_REF = (
+    "FOREIGN KEY(workflow_id,editor_id) REFERENCES draft(workflow_id,editor_id) ON DELETE CASCADE"
+)
+
+_DRAFTS = {
+    "draft": (
+        "CREATE TABLE draft ("
+        f"{_DRAFT_OWNER}"
+        "base_revision TEXT REFERENCES revision(id),"
+        f"edit_version INTEGER NOT NULL CHECK({_edit_version('edit_version')}),"
+        f"source_hash TEXT NOT NULL CHECK({_hash('source_hash')}),"
+        f"model_hash TEXT CHECK(model_hash IS NULL OR ({_hash('model_hash')})),"
+        "model_edit_version INTEGER CHECK(model_edit_version IS NULL OR "
+        f"({_edit_version('model_edit_version')})),"
+        "validation_state TEXT NOT NULL CHECK(validation_state IN ('valid','invalid')),"
+        f"diagnostics_hash TEXT NOT NULL CHECK({_hash('diagnostics_hash')}),"
+        f"saved_at TEXT NOT NULL CHECK({_timestamp('saved_at')}),"
+        "PRIMARY KEY(workflow_id,editor_id),"
+        "CHECK((model_hash IS NULL)=(model_edit_version IS NULL)),"
+        "CHECK((validation_state='valid' AND model_edit_version IS edit_version) OR "
+        "(validation_state='invalid' AND "
+        "(model_edit_version IS NULL OR model_edit_version<edit_version))))"
+    ),
+    "draft_tombstone": (
+        "CREATE TABLE draft_tombstone ("
+        f"{_DRAFT_OWNER}"
+        f"discarded_version INTEGER NOT NULL CHECK({_edit_version('discarded_version')}),"
+        "request_key TEXT NOT NULL CHECK(typeof(request_key)='text' AND request_key<>'' "
+        "AND length(request_key)<=128),"
+        f"discarded_at TEXT NOT NULL CHECK({_timestamp('discarded_at')}),"
+        f"retain_until TEXT NOT NULL CHECK({_timestamp('retain_until')}),"
+        "PRIMARY KEY(workflow_id,editor_id),"
+        "CHECK(retain_until>=strftime('%Y-%m-%dT%H:%M:%SZ',discarded_at,'+1 day')))"
+    ),
+    "draft_asset_ref": (
+        "CREATE TABLE draft_asset_ref (workflow_id TEXT NOT NULL,editor_id TEXT NOT NULL,"
+        "asset_version TEXT NOT NULL REFERENCES asset_version(id),"
+        f"PRIMARY KEY(workflow_id,editor_id,asset_version),{_DRAFT_REF})"
+    ),
+    "draft_asset_target": "CREATE INDEX draft_asset_target ON draft_asset_ref(asset_version)",
+    "draft_workflow_ref": (
+        "CREATE TABLE draft_workflow_ref (workflow_id TEXT NOT NULL,editor_id TEXT NOT NULL,"
+        "target_revision TEXT NOT NULL REFERENCES revision(id),"
+        f"PRIMARY KEY(workflow_id,editor_id,target_revision),{_DRAFT_REF})"
+    ),
+    "draft_workflow_target": (
+        "CREATE INDEX draft_workflow_target ON draft_workflow_ref(target_revision)"
+    ),
+}
+
+DRAFT_TABLES = ("draft", "draft_tombstone", "draft_asset_ref", "draft_workflow_ref")
+
 _FORMATS = (
     (8, _SCHEMA, {"effect_intent": ["u"], "run_effect_version": ["c", "pk"]}, "输入段"),
     (9, _PAUSE, {"pause_record": ["c", "pk"], "resume_plan": ["pk"]}, "暂停与继续"),
     (10, _OPERATION, {"operation": ["pk", "u"], "object_event": ["pk"]}, "作业与事件"),
     (11, _ASSET_DELETION, {"asset_tombstone": ["pk"]}, "资产删除"),
+    (12, _DRAFTS, {table: ["pk"] for table in DRAFT_TABLES}, "草稿"),
 )
 
 
