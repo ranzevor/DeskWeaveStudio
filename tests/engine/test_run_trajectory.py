@@ -1,6 +1,7 @@
 import io
 import time
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from deskweave.adapters.assets import Assets
@@ -136,10 +137,20 @@ class TrajectoryRunTests(EngineCase):
                 self.assertEqual(cursor["eventCount"], 4)
                 self.assertEqual(cursor["payloadHash"], segment["payloadHash"])
                 self.assertEqual(paused["resume"]["availability"], "needsLocalConfirmation")
-                _, confirmed = test_lease_control_agent.LeaseControlAgentTests.confirm(
-                    self, paused, checkpoint
-                )
-                self.success("run.resume", confirmed)
+                # The synthetic Agent does not advance its lease clock during
+                # local review. Keep the plan on that clock, without pausing IPC.
+                plans = self.engine.runs.control.plans
+                wall, mono = plans.clock(), time.monotonic()
+                clock = SimpleNamespace(monotonic=lambda: mono)
+                with (
+                    patch("deskweave.engine.lease_control.time", clock),
+                    patch("deskweave.engine.run_resume.time", clock),
+                    patch.object(plans, "clock", lambda: wall),
+                ):
+                    _, confirmed = test_lease_control_agent.LeaseControlAgentTests.confirm(
+                        self, paused, checkpoint
+                    )
+                    self.success("run.resume", confirmed)
                 self._wait_for_state(run, "succeeded")
                 upload.assert_called_once()
             self.assertEqual(

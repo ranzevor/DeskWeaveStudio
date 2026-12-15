@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use deskweave_platform_api::{
     EmergencyConfirmationBinding, EmergencyControl, EmergencyHotkeyEvent, EmergencyHotkeyListener,
@@ -11,6 +11,16 @@ use deskweave_platform_api::{EmergencyHotkey, PlatformOs};
 
 #[cfg(target_os = "macos")]
 mod native;
+
+const PROBE_TIMEOUT: Duration = Duration::from_millis(100);
+const PROBE_PERIOD: Duration = Duration::from_millis(75);
+const SESSION_EVIDENCE_MAX_AGE: Duration = Duration::from_millis(250);
+
+// Session evidence is dated at the start of the probe. Spending another
+// full period after a slow read can expire it before the next result arrives.
+fn session_probe_delay(elapsed: Duration) -> Duration {
+    PROBE_PERIOD.saturating_sub(elapsed)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Availability {
@@ -393,6 +403,25 @@ mod tests {
 
     use super::*;
     use crate::{MacOsBackend, MacOsRawProbe};
+
+    #[test]
+    fn session_probe_time_counts_towards_the_next_sample() {
+        let fast = Duration::from_millis(20);
+        assert_eq!(session_probe_delay(fast), Duration::from_millis(55));
+        assert_eq!(session_probe_delay(PROBE_PERIOD), Duration::ZERO);
+
+        // Two successful reads and one AppKit dispatch must fit within
+        // the first sample's lifetime without extending the expiry.
+        let dispatch = Duration::from_millis(50);
+        for read in [
+            Duration::from_millis(90),
+            PROBE_TIMEOUT - Duration::from_nanos(1),
+        ] {
+            let wait = session_probe_delay(read);
+            assert_eq!(wait, Duration::ZERO);
+            assert!(read + wait + read + dispatch < SESSION_EVIDENCE_MAX_AGE);
+        }
+    }
 
     struct Fixture {
         sample: DesktopEvents,
