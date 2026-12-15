@@ -52,11 +52,15 @@ def _motion_bounds(params):
     cap = min(2_000, max(2, duration // 4))
     minimum = min(cap, max(2, duration // 8))
     maximum = min(cap, max(minimum, 250))
-    if "from" in params:
+    distance = None
+    if "dx" in params:
+        distance = math.hypot(params["dx"], params["dy"])
+    elif "from" in params:
         start, end = params["from"], params["to"]
         if start.get("displayId") == end.get("displayId"):
             distance = math.hypot(end["x"] - start["x"], end["y"] - start["y"])
-            minimum = maximum = min(maximum, max(minimum, math.ceil(distance / 8)))
+    if distance is not None:
+        minimum = maximum = min(maximum, max(minimum, math.ceil(distance / 8)))
     return minimum + extra, maximum + extra
 
 
@@ -99,6 +103,25 @@ def _resolve_input(kernel, change, frame, node):
         params["keys"] = list(keys)
         integer("pressDurationMs", 0, 10_000)
         count = 2 * len(keys)
+    elif action in {"keyboard.down", "keyboard.up"}:
+        if "\x00" in source["key"]:
+            raise DeskWeaveError("INVALID_ARGUMENT", "按键名称不能含空字符。")
+        params["key"] = source["key"]
+        count = 1
+    elif action == "pointer.button":
+        params["button"] = source["button"]
+        params["state"] = source["state"]
+        count = 1
+    elif action == "pointer.scroll":
+        for key in ("dx", "dy"):
+            value = kernel._value(change, frame, source[key])
+            kernel._guard(change, frame, value.sensitive)
+            if value.kind != "number" or not -10_000 <= value.data <= 10_000:
+                error = DeskWeaveError("INVALID_ARGUMENT", "滚动量应为 -10000 至 10000 的数值。")
+                error.sensitive = value.sensitive
+                raise error
+            params[key] = value.data
+        count = 1
     elif action == "pointer.click":
         position("position")
         params["button"] = source["button"]
@@ -107,8 +130,11 @@ def _resolve_input(kernel, change, frame, node):
         if "pressDurationMs" in source:
             integer("pressDurationMs", 0, 10_000)
         count = 1 + 2 * params["clicks"]
-    elif action in {"pointer.move", "pointer.drag"}:
-        if action == "pointer.drag":
+    elif action in {"pointer.move", "pointer.drag", "pointer.delta"}:
+        if action == "pointer.delta":
+            for key in ("dx", "dy"):
+                integer(key, -2_147_483_648, 2_147_483_647)
+        elif action == "pointer.drag":
             position("from")
             position("to")
             params["button"] = source["button"]
@@ -145,6 +171,14 @@ class _Input:
     def key(self):
         return self.run_id, self.frame_id
 
+    def presses(self, held):
+        action, params = self.operation["action"], self.operation["params"]
+        if action == "keyboard.down":
+            return held == [{"kind": "key", "key": params["key"]}]
+        if action == "pointer.button" and params["state"] == "down":
+            return held == [{"kind": "button", "button": params["button"]}]
+        return False
+
 
 @dataclass(slots=True)
 class _Reservation:
@@ -153,13 +187,44 @@ class _Reservation:
     session: str
     targets: tuple[str, ...] = field(repr=False)
     lease: tuple[str, int] | None = None
+    owner: str | None = None
+    target: str | None = field(default=None, repr=False)
+    held: set[tuple[str, str]] = field(default_factory=set, repr=False)
+
+    def sent(self, task):
+        # Mirror only the end of a confirmed segment. The Agent owns the
+        # actual press order, intermediate events and cleanup during a pause.
+        action, params = task.operation["action"], task.operation["params"]
+        if action == "keyboard.down":
+            self.held.add(("key", params["key"]))
+        elif action == "keyboard.up":
+            self.held.discard(("key", params["key"]))
+        elif action == "keyboard.chord":
+            self.held.difference_update(("key", key) for key in params["keys"])
+        elif action == "pointer.button" and params["state"] == "down":
+            self.held.add(("button", params["button"]))
+        elif action in {"pointer.button", "pointer.click", "pointer.drag"}:
+            self.held.discard(("button", params["button"]))
+        self.owner = task.frame_id if self.held else None
+        self.target = task.token if self.held else None
 
 
 class TextInputs:
     """One input segment at a time, across all calls of an Engine's active root."""
 
     actions = frozenset(
-        {"keyboard.text", "keyboard.chord", "pointer.click", "pointer.move", "pointer.drag"}
+        {
+            "keyboard.text",
+            "keyboard.chord",
+            "keyboard.down",
+            "keyboard.up",
+            "pointer.button",
+            "pointer.click",
+            "pointer.move",
+            "pointer.drag",
+            "pointer.delta",
+            "pointer.scroll",
+        }
     )
 
     def __init__(self):
@@ -205,6 +270,9 @@ class TextInputs:
         token = run.access.target(slot, reference, kind)
         if kind != "window":
             raise DeskWeaveError("METHOD_UNAVAILABLE", "输入动作仅支持已绑定的窗口。")
+        reservation = self._reservations.get(run.id)
+        if reservation and reservation.owner == frame.id and reservation.target != token:
+            raise DeskWeaveError("RESOURCE_DENIED", "按住键鼠期间不能切换输入窗口。")
         params, bounds = _resolve_input(kernel, change, frame, node)
         kernel._guard(change, frame, frame.sensitive)
         self._charge(kernel, change, frame, bounds[1])
@@ -241,6 +309,12 @@ class TextInputs:
                 runtime.signal(run.id, "stop")
         if ending:
             self._reservations.pop(run.id, None)
+        else:
+            slot = self._reservations.get(run.id)
+            if slot is not None and slot.owner is not None and slot.owner in change.removed:
+                # A completed or cancelled child cannot hand its pressed
+                # keys to another frame. Stop and release the original lease.
+                runtime.signal(run.id, "stop")
 
     @staticmethod
     def _deadline(run, task):
@@ -253,6 +327,10 @@ class TextInputs:
             or frame.phase.get("segmentId") != task.segment
         ):
             raise _denied()
+        return TextInputs._frame_deadline(run, frames, frame)
+
+    @staticmethod
+    def _frame_deadline(run, frames, frame):
         cancellations = {}
 
         def limit(current):
@@ -283,16 +361,40 @@ class TextInputs:
         slot = self._reservations.get(run.id)
         pause = point.snapshot
         cursor = pause["cursor"]
-        if slot is None or cursor is None:
+        if slot is None or (cursor is None and not pause["heldInputs"]):
             return float("inf")
+        if (
+            slot.agent is not entry.connection.agent
+            or slot.session != entry.connection.session
+            or slot.epoch != pause["agentEpoch"]
+            or slot.lease != (pause["leaseId"], pause["generation"])
+        ):
+            raise _uncertain()
+        if cursor is None:
+            # Between nodes, resuming still presses the held inputs again.
+            # Preserve the owner's call and join deadlines, even during a wait.
+            if slot.owner is not None:
+                frame = run.frames.get(slot.owner)
+                if frame is None or slot.target != pause["inputTargetToken"]:
+                    raise _uncertain()
+                return self._frame_deadline(run, run.frames, frame)
+            # The Agent may have finished the first press just before pausing
+            # while its receipt is still in flight or being queried.
+            for task in self._pending.values():
+                if (
+                    task.run_id == run.id
+                    and (task is self._active or task.checking)
+                    and task.outcome is None
+                    and task.payload_hash
+                    and task.token == pause["inputTargetToken"]
+                    and task.presses(pause["heldInputs"])
+                ):
+                    return self._deadline(run, task)
+            raise _uncertain()
         for task in self._pending.values():
             if task.run_id == run.id and task.segment == cursor["segmentId"]:
                 if (
                     task.outcome is None
-                    and slot.agent is entry.connection.agent
-                    and slot.session == entry.connection.session
-                    and slot.epoch == pause["agentEpoch"]
-                    and slot.lease == (pause["leaseId"], pause["generation"])
                     and task.payload_hash == cursor["payloadHash"]
                     and task.token == pause["inputTargetToken"]
                     and task.event_bounds[0] <= cursor["eventCount"] <= task.event_bounds[1]
@@ -500,6 +602,7 @@ class TextInputs:
             ):
                 runtime.signal(run.id, "pause")
         elif reply["state"] == "sent" and reply["cleanup"] in {"notRequired", "succeeded"}:
+            self._reservations[task.run_id].sent(task)
             task.outcome = {key: reply[key] for key in ("segmentId", "state", "cleanup")}
         elif reply["state"] == "rejected":
             task.outcome = DeskWeaveError("RESOURCE_DENIED", "桌面 Agent 拒绝了输入段。")
@@ -513,10 +616,13 @@ class TextInputs:
         def work():
             try:
                 reply = self._exchange(runtime, task)
-            except Exception as error:
-                # Native inputs and diagnostics do not belong to the run outcome.
+            except BaseException as error:
+                # The scheduler follows this future, not the executor's own.
+                # An interrupted worker must also unblock the next lease.
                 code = error.code if isinstance(error, DeskWeaveError) else "EFFECT_UNCERTAIN"
                 future.set_exception(DeskWeaveError(code, "桌面输入未完成。"))
+                if not isinstance(error, Exception):
+                    raise
             else:
                 future.set_result(reply)
             finally:
@@ -533,6 +639,28 @@ class TextInputs:
                     runtime.wake()
 
         return dispatch
+
+    def _held_task(self, run, owner):
+        # A parallel call waits its turn. If the owner itself joins a
+        # blocked call, fail that input instead of waiting on each other.
+        waiting = [owner]
+        seen = set()
+        while waiting:
+            identity = waiting.pop()
+            if identity in seen or identity not in run.frames:
+                continue
+            seen.add(identity)
+            task = self._pending.get((run.id, identity))
+            if task is not None:
+                if identity != owner and task.outcome is None:
+                    task.outcome = DeskWeaveError("DESKTOP_BUSY", "其他调用仍按住键鼠。")
+                return task
+            frame = run.frames[identity]
+            if frame.phase.get("child"):
+                waiting.append(frame.phase["child"])
+            if frame.state == "collecting":
+                waiting.extend(frame.children)
+        return None
 
     def advance(self, runtime):
         """Sample completions under the step lock. Run IPC after releasing it."""
@@ -557,10 +685,19 @@ class TextInputs:
             or run.id in runtime._operating
             or runtime.held_for_lease(run.id)
             or runtime.emergency_for(run.id) is not None
-            or task.due > time.monotonic()
         ):
             return
+        slot = self._reservations.get(run.id)
+        if slot is not None and slot.owner is not None:
+            task = self._held_task(run, slot.owner)
+        if task is None or task.due > time.monotonic():
+            return
         if task.outcome is not None:
+            if isinstance(task.outcome, DeskWeaveError) and task.outcome.code == "ACCESS_DENIED":
+                runtime._system_stop(
+                    run, runtime.clock(), "cancelled", fault("ACCESS_DENIED", "运行授权已失效。")
+                )
+                return True
             if isinstance(task.outcome, DeskWeaveError) and task.outcome.code in {
                 "EFFECT_UNCERTAIN",
                 "SESSION_UNAVAILABLE",

@@ -25,6 +25,24 @@ DEFAULT_LIMITS = {
 
 
 @dataclass(frozen=True, slots=True)
+class _RunCheck:
+    check: Callable[[], None] = field(repr=False)
+
+    def __call__(self):
+        try:
+            self.check()
+        except DeskWeaveError:
+            raise
+        except BaseException as error:
+            from asyncio import CancelledError
+            from concurrent.futures import CancelledError as FutureCancelled
+
+            if isinstance(error, (CancelledError, FutureCancelled)):
+                raise DeskWeaveError("ACCESS_DENIED", "运行授权检查已取消。") from None
+            raise
+
+
+@dataclass(frozen=True, slots=True)
 class RunAccess:
     client_id: str
     authorization_ref: str
@@ -57,6 +75,8 @@ class RunAccess:
             and not callable(self.authorize_target)
         ):
             raise ValueError("运行授权上下文无效。")
+        if not isinstance(self.revalidate, _RunCheck):
+            object.__setattr__(self, "revalidate", _RunCheck(self.revalidate))
         object.__setattr__(self, "permissions", frozenset(self.permissions))
         if self.workflow_ids is not None:
             object.__setattr__(self, "workflow_ids", frozenset(self.workflow_ids))
