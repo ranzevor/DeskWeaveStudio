@@ -8,17 +8,12 @@ from deskweave.adapters.receipts import find_receipt, replay_receipt
 from deskweave.adapters.runs import RunStore
 from deskweave.contracts import method_schema, validate
 from deskweave.domain.runs import RunPlan, run_permissions
+from deskweave.domain.start_scope import program_use, selected_requirements, start_scope
 from deskweave.domain.values import matches_type
 from deskweave.domain.workflow import validate_workflow
 from deskweave.engine.actions import LOGIC_PORTS
 from deskweave.errors import DeskWeaveError
 from deskweave.json import digest, dumps, json_pointer, loads
-
-_POINTER_POSITIONS = {
-    "pointer.move": ("position",),
-    "pointer.click": ("position",),
-    "pointer.drag": ("from", "to"),
-}
 
 DEFAULT_LIMITS = {
     "activeMs": 600_000,
@@ -134,16 +129,20 @@ class RunService:
         self.store = RunStore(workspace)
         self.max_unfinished = max_unfinished
 
-    def _parameters(self, params):
+    def _parameters(self, params, *, preparing=False):
         value = loads(
             dumps(params, checkpoint=self.workspace.check_deadline),
             checkpoint=self.workspace.check_deadline,
         )
         validate(
-            method_schema("run.start", "params"), value, checkpoint=self.workspace.check_deadline
+            method_schema("run.prepare" if preparing else "run.start", "params"),
+            value,
+            checkpoint=self.workspace.check_deadline,
         )
-        if any(key in value for key in ("startNode", "initialVariables", "debug")):
+        if "debug" in value or ("initialVariables" in value and "startNode" not in value):
             raise DeskWeaveError("METHOD_UNAVAILABLE", "该运行入口尚未接入执行服务。")
+        if preparing and "startNode" in value:
+            value.setdefault("initialVariables", {})
         return {"interruptPolicy": "pause", **value}
 
     def _inputs(self, definition, supplied, report=None):
@@ -188,7 +187,7 @@ class RunService:
                     sensitive.append(key)
         return inputs, sorted(sensitive)
 
-    def _check_trajectories(self, resolver, root, calls, trajectories):
+    def _check_trajectories(self, resolver, root, programs):
         # The plan retains the entire dependency graph, but a declared asset
         # or an uncalled child need not be playable by this input port.
         pending, visited, checked = [root], set(), set()
@@ -198,11 +197,12 @@ class RunService:
             if key in visited:
                 continue
             visited.add(key)
-            bindings = resolver.records[key]["dependencies"]
-            for name in calls.get(key, ()):
+            bindings = resolver.bindings_for(*key)
+            program = programs[key[1]]
+            for name in program.links:
                 child = bindings[name]
                 pending.append((child["workflowId"], child["revision"]))
-            for name, target_kind, mode in trajectories.get(key, ()):
+            for name, target_kind, mode in program.trajectories:
                 self.workspace.check_deadline()
                 if target_kind != "window":
                     raise DeskWeaveError("METHOD_UNAVAILABLE", "轨迹回放仅支持窗口目标。")
@@ -215,57 +215,60 @@ class RunService:
 
     def _prepare(self, access, params, report=None):
         access.require("run.execute")
-        root = None
-        actions = set()
-        calls, trajectories = {}, {}
-
-        def visit(identity, revision, definition):
-            nonlocal root
-            if validate_workflow(definition, checkpoint=self.workspace.check_deadline):
-                raise DeskWeaveError("INVALID_WORKFLOW", "运行引用的流程存在结构或连接错误。")
-            if (identity, revision) == (params["workflowId"], params["revision"]):
-                root = definition
-            for node in definition["nodes"]:
-                self.workspace.check_deadline()
-                action = node["action"]
-                if action not in self.supported_actions:
-                    raise DeskWeaveError(
-                        "METHOD_UNAVAILABLE",
-                        "执行器不支持此流程中的动作。",
-                        details={"action": action},
-                    )
-                for key in _POINTER_POSITIONS.get(action, ()):
-                    position = node["params"][key]
-                    # Expressions may still yield a point. Only inspect literal positions here.
-                    if position.get("$literal", position).get("kind") == "location":
-                        raise DeskWeaveError(
-                            "METHOD_UNAVAILABLE",
-                            "执行器尚不支持用定位令牌指定指针位置。",
-                            details={"action": action},
-                        )
-                if action in {"flow.call", "flow.repeat", "flow.loop"}:
-                    calls.setdefault((identity, revision), set()).add(node["params"]["workflow"])
-                elif action == "input.trajectory":
-                    source = node["params"]
-                    trajectories.setdefault((identity, revision), []).append(
-                        (
-                            source["trajectory"],
-                            definition["targets"][source["target"]]["kind"],
-                            source.get("displayMapping", {}).get("mode", "original"),
-                        )
-                    )
-                actions.add(action)
-
+        checkpoint = self.workspace.check_deadline
+        root, entry = None, params.get("startNode")
+        programs, definitions = {}, {}
+        total_bytes = 0
         resolver = Dependencies(
             self.workspace, access.workflow, lambda: access.require("asset.read")
         )
+
+        def visit(identity, revision, definition):
+            nonlocal root, total_bytes
+            if entry is not None:
+                total_bytes += resolver.byte_length(identity, revision)
+                if total_bytes > 67_108_864:
+                    raise DeskWeaveError("LIMIT_EXCEEDED", "运行定义总大小超过 64MiB。")
+                definitions[revision] = definition
+            if validate_workflow(definition, checkpoint=checkpoint):
+                raise DeskWeaveError("INVALID_WORKFLOW", "运行引用的流程存在结构或连接错误。")
+            is_root = (identity, revision) == (params["workflowId"], params["revision"])
+            if is_root:
+                root = definition
+            programs[revision] = program_use(
+                definition,
+                resolver.bindings_for(identity, revision),
+                entry=entry if is_root else None,
+                checkpoint=checkpoint,
+            )
+
         graph = resolver.resolve(params["workflowId"], params["revision"], visitor=visit)
         if root.get("kind", "workflow") != "workflow":
             raise DeskWeaveError("INVALID_WORKFLOW", "循环体不能作为根流程启动。")
+        scope = None
+        if entry is not None:
+            scope = start_scope(params["revision"], programs, checkpoint=checkpoint)
+            actions, locations = scope.actions, scope.location_actions
+        else:
+            actions = {a for program in programs.values() for a in program.actions}
+            locations = {a for program in programs.values() for a in program.location_actions}
+        unsupported = actions - self.supported_actions
+        if unsupported:
+            raise DeskWeaveError(
+                "METHOD_UNAVAILABLE",
+                "执行器不支持此流程中的动作。",
+                details={"action": min(unsupported)},
+            )
+        if locations:
+            raise DeskWeaveError(
+                "METHOD_UNAVAILABLE",
+                "执行器尚不支持用定位令牌指定指针位置。",
+                details={"action": min(locations)},
+            )
         required = run_permissions(actions, has_assets=bool(graph.assets))
         access.require(*required)
-        if trajectories:
-            self._check_trajectories(resolver, graph.root, calls, trajectories)
+        if "input.trajectory" in actions:
+            self._check_trajectories(resolver, graph.root, programs)
         manifest = graph.manifest()
         if report is not None:
             report["workflows"] = sorted({item["workflowId"] for item in manifest["workflows"]})
@@ -275,6 +278,17 @@ class RunService:
                 if (item["workflowId"], item["revision"])
                 == (params["workflowId"], params["revision"])
             )
+        if scope is not None and not programs[params["revision"]].actions:
+            if report is None:
+                _invalid("指定的启动节点不存在。", "startNode")
+            report["diagnostics"].append(
+                {
+                    "code": "INVALID_ARGUMENT",
+                    "message": "指定的启动节点不存在。",
+                    "fieldPath": "/startNode",
+                }
+            )
+            return None
         inputs, sensitive = self._inputs(root, params["inputs"], report)
         # The engine can resolve a stored reference only against a live
         # selection. Never persist its native target token in plans or frames.
@@ -291,8 +305,23 @@ class RunService:
                     "fieldPath": "/targets",
                 }
             )
+        if scope is not None and scope.incompatible:
+            for slot in sorted(scope.incompatible):
+                message = "调用路径中缺少同名且类型匹配的子流程目标槽。"
+                if report is None:
+                    _invalid(message, "targets", slot)
+                report["diagnostics"].append(
+                    {
+                        "code": "INVALID_ARGUMENT",
+                        "message": message,
+                        "fieldPath": json_pointer(("targets", slot)),
+                    }
+                )
         for slot, spec in root["targets"].items():
-            satisfied = not spec["required"] or slot in targets
+            if scope is not None and slot not in scope.targets and slot not in targets:
+                continue
+            needed = spec["required"] if scope is None else slot in scope.targets
+            satisfied = not needed or slot in targets
             if not satisfied:
                 if report is None:
                     _invalid("缺少必填目标槽。", "targets", slot)
@@ -315,29 +344,61 @@ class RunService:
             shared,
             checkpoint=self.workspace.check_deadline,
         )
+        variables = root["variables"]
+        if scope is not None:
+            variables = {**variables, **params["initialVariables"]}
+            validate(
+                "urn:deskweave:workflow:1#/properties/variables", variables, checkpoint=checkpoint
+            )
+            needs, problems = selected_requirements(
+                variables,
+                shared,
+                inputs,
+                scope=scope,
+                programs=programs,
+                read=definitions.__getitem__,
+                checkpoint=checkpoint,
+            )
+            if report is not None:
+                invalid = {item["fieldPath"] for item in problems}
+                for item in report["requirements"]:
+                    if (
+                        item["kind"] == "input"
+                        and json_pointer(("inputs", item["name"])) in invalid
+                    ):
+                        item["satisfied"] = False
+                report["requirements"].extend(needs)
+                report["diagnostics"].extend(problems)
+            elif problems:
+                first = problems[0]
+                raise DeskWeaveError(
+                    first["code"], first["message"], details={"fieldPath": first["fieldPath"]}
+                )
         limits = {
             key: min(int(root["limits"][key]), int(value))
             for key, value in params.get("limits", DEFAULT_LIMITS).items()
         }
         if report is not None:
-            report["requirements"].extend(
-                {"name": name, "kind": "variable", "satisfied": True} for name in root["variables"]
-            )
+            if scope is None:
+                report["requirements"].extend(
+                    {"name": name, "kind": "variable", "satisfied": True}
+                    for name in root["variables"]
+                )
             if report["diagnostics"]:
                 return None
         snapshot = {
-            "formatVersion": "1.0",
+            "formatVersion": "1.1" if scope is not None else "1.0",
             "workspaceId": self.workspace.id,
             "name": root["name"],
             "root": {
                 "workflowId": params["workflowId"],
                 "revision": params["revision"],
-                "entry": root["entry"],
+                "entry": entry if scope is not None else root["entry"],
             },
             **manifest,
             "initialState": {
                 "inputs": inputs,
-                "variables": root["variables"],
+                "variables": variables,
                 "runVariables": shared,
                 "sensitiveInputs": sensitive,
             },
@@ -363,12 +424,12 @@ class RunService:
 
     def prepare(self, access: RunAccess, params: dict) -> RunPlan:
         with self.workspace.budget(None, authorize=access.revalidate):
-            return self._prepare(access, self._parameters(params))
+            return self._prepare(access, self._parameters(params, preparing=True))
 
     def inspect(self, access, params):
         report = {"diagnostics": [], "requirements": []}
         with self.workspace.budget(None, authorize=access.revalidate):
-            plan = self._prepare(access, self._parameters(params), report)
+            plan = self._prepare(access, self._parameters(params, preparing=True), report)
             report["requirements"].sort(
                 key=lambda item: (item["kind"], item["name"].encode("utf-16-be"))
             )

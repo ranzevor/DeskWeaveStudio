@@ -1,4 +1,4 @@
-"""SQLite snapshots and immutable content references for workspace formats 8 to 12."""
+"""SQLite snapshots and immutable content references for workspace formats 8 to 13."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from deskweave.adapters.run_leases import initialize_run_leases
 from deskweave.adapters.workspace import _STORAGE_VERSION, Workspace, register_workspace_sql
 from deskweave.errors import DeskWeaveError
 
-RESTORABLE_VERSIONS = (8, 9, 10, 11, 12)
+RESTORABLE_VERSIONS = (8, 9, 10, 11, 12, 13)
 
 # Request, segment, pause and resume digests and chunk checksums authenticate
 # other data. Only the following columns identify immutable workspace objects.
@@ -86,7 +86,7 @@ def _current_structure():
 
 def _check_structure(db, version):
     expected, migrated_receipt = _current_structure()
-    # Formats 9 to 12 added tables and indexes without reshaping older tables.
+    # Formats 9 to 12 added tables and indexes. Format 13 keeps the schema of 12.
     if version < 12:
         omit = set(DRAFT_TABLES)
         if version < 11:

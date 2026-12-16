@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from deskweave.adapters.assets import Assets
+from deskweave.adapters.runs import RunStore
 from deskweave.domain.execution_control import compute_segment_payload_hash
 from deskweave.errors import DeskWeaveError
 from deskweave.json import dumps
@@ -117,6 +118,30 @@ class TrajectoryRunTests(EngineCase):
             )
             self.assert_sent(client, run, segment)
             self.assertNotIn(reference["resourceId"], str(self.stored(segment["segmentId"])))
+
+    def test_selected_entry_skips_playback_but_keeps_the_fixed_asset(self):
+        with self._desktop() as (client, _), transmitted_inputs(client) as writes:
+            asset, _, params = self.prepare_input(
+                mapping={
+                    "mode": "displayLocal",
+                    "displays": [{"sourceDisplayId": "a", "targetDisplayId": "b"}],
+                }
+            )
+            reached = self.request("run.prepare", params | {"startNode": "play"})
+            self.assertEqual(reached["error"]["code"], "METHOD_UNAVAILABLE")
+            params.update(startNode="done", initialVariables={"delivery": "skipped"}, targets={})
+            self.editor = self.engine.open_session(
+                "reader", {"run.execute", "run.read", "workflow.read", "asset.read"}, local=True
+            )
+            plan = self.success("run.prepare", params)
+            self.assertTrue(plan["valid"])
+            run = self.success("run.start", params | {"planId": plan["planId"]})["runId"]
+            self._wait_for_state(run, "succeeded")
+            snapshot = RunStore(self.workspace).read(run)["snapshot"]
+            self.assertEqual(snapshot["assets"][0]["assetVersion"], asset["assetVersion"])
+            self.assertIn("asset.read", snapshot["requiredPermissions"])
+            self.assertNotIn("desktop.input", snapshot["requiredPermissions"])
+            self.assertEqual(writes, [])
 
     def test_paused_stroke_resumes_original_cursor_after_local_confirmation(self):
         with self._desktop() as (client, _), transmitted_inputs(client) as writes:

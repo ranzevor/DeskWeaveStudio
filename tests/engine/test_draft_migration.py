@@ -50,11 +50,11 @@ class DraftMigrationTests(unittest.TestCase):
                 return result
 
             def commit(self):
-                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 12:
+                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 13:
                     raise sqlite3.OperationalError("migration interrupted")
                 super().commit()
 
-        for stage in ("CREATE TABLE draft_tombstone", "PRAGMA user_version=12", "commit"):
+        for stage in ("CREATE TABLE draft_tombstone", "PRAGMA user_version=13", "commit"):
             with (
                 self.subTest(stage=stage),
                 patch(
@@ -68,7 +68,7 @@ class DraftMigrationTests(unittest.TestCase):
                     Workspace(self.directory)
                 self.assertEqual(self.database.read_bytes(), before)
         with Workspace(self.directory) as workspace, workspace.transaction() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 12)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 13)
             for name in DRAFT_TABLES:
                 self.assertEqual(db.execute(f"SELECT count(*) FROM {name}").fetchone()[0], 0)
             self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
