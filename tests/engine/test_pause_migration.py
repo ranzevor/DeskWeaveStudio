@@ -182,7 +182,7 @@ class PauseMigrationTests(EngineCase):
         for phase in ("upgrade", "reopen"):
             with self.subTest(phase=phase), Workspace(self.directory) as workspace:
                 version, _, rows = self.contents()
-                self.assertEqual(version, 12)
+                self.assertEqual(version, 13)
                 self.assertEqual(
                     rows,
                     before
@@ -231,7 +231,7 @@ class PauseMigrationTests(EngineCase):
                 return result
 
             def commit(self):
-                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 12:
+                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 13:
                     raise sqlite3.OperationalError("migration interrupted")
                 super().commit()
 
@@ -250,7 +250,7 @@ class PauseMigrationTests(EngineCase):
                 self.assertEqual(self.contents(), original)
         with Workspace(self.directory):
             version, _, rows = self.contents()
-            self.assertEqual(version, 12)
+            self.assertEqual(version, 13)
             self.assertEqual(
                 rows,
                 original[2]
@@ -281,7 +281,7 @@ class PauseMigrationTests(EngineCase):
                 self.assert_rejected()
                 db.execute(drop)
         with Workspace(self.directory):
-            self.assertEqual(self.contents()[0], 12)
+            self.assertEqual(self.contents()[0], 13)
 
     def test_format_nine_refuses_missing_objects_or_weakened_constraints(self):
         with self.workspace.transaction() as db:

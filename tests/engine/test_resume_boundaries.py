@@ -474,6 +474,7 @@ class ResumeBoundaryTests(unittest.TestCase):
                 release.set()
 
     def test_a_new_pause_can_interrupt_after_the_previous_pause_deadline(self):
+        self.lease.controls.plans.clock = lambda: self.case.now[0]
         active, release = threading.Event(), threading.Event()
         previous = self.lease.controls.point(self.run_id, self.lease.version)
         elapsed = self.case.elapsed

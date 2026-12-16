@@ -625,6 +625,44 @@ class TextRunTests(EngineCase):
         self.engine.close_session(self.editor.id)
         self.editor = self.engine.open_session("runner", RIGHTS, local=True)
 
+    def test_lease_rebuild_cannot_extend_the_original_window_grant(self):
+        # Advance both target clocks together, independent of time spent setting up the run.
+        wall, mono = self.now[0], time.monotonic()
+        self.engine.monotonic = lambda: mono + (self.now[0] - wall)
+        params = self.params()
+        exchange = self.agent._exchange_frame
+        attempts = []
+
+        def expire(key, request, **options):
+            if request["method"] != "lease.acquire":
+                return exchange(key, request, **options)
+            guard = options["guarded_write"]
+            attempts.append(guard)
+            self.now[0] += 1
+            try:
+                return exchange(key, request, **options)
+            finally:
+                # Expire the target after the stale first frame has been refused.
+                self.now[0] += 20
+
+        with patch.object(self.agent, "_exchange_frame", expire):
+            run = self.success("run.start", params)["runId"]
+            self.terminal(run, "failed")
+        self.assertEqual(self.result(run)["error"]["code"], "TARGET_LOST")
+        self.assertEqual(len(attempts), 1)
+        self.assertTrue(attempts[0].refused)
+        self.assertFalse(attempts[0].submitted)
+        self.agent.acquire.assert_not_called()
+        self.agent.send.assert_not_called()
+
+    def test_verified_lease_refusal_does_not_rebuild_or_send_input(self):
+        self.agent.acquire.side_effect = DeskWeaveError("RESOURCE_DENIED", "目标不可用。")
+        run = self.success("run.start", self.params())["runId"]
+        self.terminal(run, "failed")
+        self.assertEqual(self.result(run)["error"]["code"], "RESOURCE_DENIED")
+        self.agent.acquire.assert_called_once()
+        self.agent.send.assert_not_called()
+
     def test_final_scheduler_lock_wait_revalidates_the_original_window_before_writing(self):
         params = self.params()
         runtime = self.engine.runs.runtime

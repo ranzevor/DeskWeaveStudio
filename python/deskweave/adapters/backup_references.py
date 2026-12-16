@@ -1,5 +1,6 @@
 """Check persisted workflow versions and run plans without opening a workspace."""
 
+from collections import ChainMap
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 
@@ -7,6 +8,8 @@ from deskweave.adapters.dependencies import MAX_BINDINGS, AssetVersion, Workflow
 from deskweave.contracts import validate
 from deskweave.domain.frozen import Value
 from deskweave.domain.runs import run_permissions, validate_snapshot
+from deskweave.domain.start_requirements import reachable
+from deskweave.domain.start_scope import ProgramUse, program_use, selected_requirements, start_scope
 from deskweave.domain.values import matches_type, validate_result
 from deskweave.domain.workflow import validate_workflow
 from deskweave.errors import DeskWeaveError
@@ -20,9 +23,8 @@ class _Revision:
     dependencies_hash: str
     children: set[str]
     assets: set[str]
-    actions: set[str]
+    use: ProgramUse
     nodes: set[str]
-    callees: set[str]
     binding_count: int
     input_types: dict[str, str]
     required_inputs: set[str]
@@ -102,13 +104,8 @@ def check_bindings(db, read_document, checkpoint):
             dependencies_hash,
             children,
             {item[1] for item in assets},
-            {node["action"] for node in definition["nodes"]},
+            program_use(definition, bindings, checkpoint=checkpoint),
             {node["id"] for node in definition["nodes"]},
-            {
-                bindings[node["params"]["workflow"]]["revision"]
-                for node in definition["nodes"]
-                if node["action"] in {"flow.call", "flow.loop", "flow.repeat"}
-            },
             len(bindings),
             input_types={k: v["type"] for k, v in parameters.items()},
             required_inputs={k for k, v in parameters.items() if v["required"] or "default" in v},
@@ -126,30 +123,42 @@ def _invalid_plan():
     return DeskWeaveError("STORAGE_CORRUPT", "运行计划与固定流程或资产版本不一致。")
 
 
-def _check_root(plan, root, contract, checkpoint):
+def _check_root(plan, root, contract, checkpoint, scope):
     state = plan["initialState"]
     targets = root["targets"]
     if (
         root.get("kind", "workflow") != "workflow"
         or plan["name"] != root["name"]
-        or plan["root"]["entry"] != root["entry"]
+        or plan["root"]["entry"] not in contract.nodes
         or not plan["targets"].keys() <= targets.keys()
         or not root.get("runVariables", {}).keys() <= state["runVariables"].keys()
         or any(value > root["limits"][key] for key, value in plan["limits"].items())
-        or digest(state["variables"], checkpoint=checkpoint) != contract.variables_hash
     ):
         raise _invalid_plan()
+    if scope is None:
+        if (
+            plan["root"]["entry"] != root["entry"]
+            or digest(state["variables"], checkpoint=checkpoint) != contract.variables_hash
+        ):
+            raise _invalid_plan()
+    else:
+        if (
+            not root["variables"].keys() <= state["variables"].keys()
+            or scope.incompatible
+            or not scope.targets <= plan["targets"].keys()
+        ):
+            raise _invalid_plan()
     if contract.check_inputs(state["inputs"]) != set(state["sensitiveInputs"]):
         raise _invalid_plan()
     for key, spec in targets.items():
         if key in plan["targets"]:
             if plan["targetKinds"][key] != spec["kind"]:
                 raise _invalid_plan()
-        elif spec["required"]:
+        elif scope is None and spec["required"]:
             raise _invalid_plan()
 
 
-def _check_closure(db, run, revision, plan, graph, checkpoint, byte_length):
+def _check_closure(db, run, revision, plan, graph, checkpoint, byte_length, scope):
     # Neither the plan nor the run indexes establish reachability. Both must describe
     # exactly the versions reached through the root's checked immutable bindings.
     workflows = {item["revision"]: item for item in plan["workflows"]}
@@ -170,7 +179,10 @@ def _check_closure(db, run, revision, plan, graph, checkpoint, byte_length):
         reached.add(current)
         pending.update(node.children - reached)
         versions.update(node.assets)
-        actions.update(node.actions)
+        if scope is None:
+            actions.update(node.use.actions)
+    if scope is not None:
+        actions = scope.actions
     if (
         reached != workflows.keys()
         or versions != assets.keys()
@@ -198,11 +210,23 @@ def _check_closure(db, run, revision, plan, graph, checkpoint, byte_length):
     return reached
 
 
-def _check_frames(db, run, root_frame, plan, revisions, graph, checkpoint):
+def _check_frames(db, run, root_frame, plan, revisions, graph, checkpoint, root_nodes, uses):
     root_state = digest(plan["initialState"], checkpoint=checkpoint)
-    for frame, parent, workflow, revision, state, caller, owner, version, node in db.execute(
+    needs_origin = plan["formatVersion"] == "1.1"
+    for (
+        frame,
+        parent,
+        workflow,
+        revision,
+        state,
+        caller,
+        owner,
+        version,
+        node,
+        status,
+    ) in db.execute(
         "SELECT f.id,f.parent_id,f.workflow_id,f.revision_id,f.state_hash,p.revision_id,"
-        "e.run_id,v.version,v.node_id FROM frame f "
+        "e.run_id,v.version,v.node_id,v.state FROM frame f "
         "JOIN run_frame_version v ON v.run_id=f.run_id AND v.frame_id=f.id "
         "LEFT JOIN frame p ON p.run_id=f.run_id AND p.id=f.parent_id AND p.sequence<f.sequence "
         "LEFT JOIN execution_frame e ON e.frame_id=f.id WHERE f.run_id=?",
@@ -212,20 +236,27 @@ def _check_frames(db, run, root_frame, plan, revisions, graph, checkpoint):
         if (
             revision not in revisions
             or graph[revision].workflow_id != workflow
-            or node not in graph[revision].nodes
+            or node not in (root_nodes if frame == root_frame else graph[revision].nodes)
             or (owner is not None and owner != run)
             or (version == 0 and (frame != root_frame or node != plan["root"]["entry"]))
         ):
             raise DeskWeaveError("STORAGE_CORRUPT", "调用帧或历史节点与运行计划不一致。")
         if frame == root_frame:
+            if version == 0 and needs_origin:
+                if status != "queued":
+                    raise _invalid_plan()
+                needs_origin = False
             if parent is not None or revision != plan["root"]["revision"] or state != root_state:
                 raise DeskWeaveError("STORAGE_CORRUPT", "根调用帧与运行初始状态不一致。")
-        elif owner is None or caller not in revisions or revision not in graph[caller].callees:
+        elif owner is None or caller not in revisions or revision not in uses[caller].children:
             # Only an actual call, loop or repeat node can create a child frame.
             raise DeskWeaveError("STORAGE_CORRUPT", "子调用帧与父流程的调用目标不一致。")
+    if needs_origin:
+        raise _invalid_plan()
 
 
-def _check_initial_values(db, run, root_frame, initial, parameters, checkpoint):
+def _check_initial_values(db, run, root_frame, plan, parameters, checkpoint):
+    initial = plan["initialState"]
     scopes = {
         (root_frame, "inputs"): initial["inputs"],
         (root_frame, "local"): initial["variables"],
@@ -255,7 +286,9 @@ def _check_initial_values(db, run, root_frame, initial, parameters, checkpoint):
             raise DeskWeaveError("STORAGE_CORRUPT", "运行初始值或敏感标签与计划不一致。")
     # Formats 4 and 5 had no version-zero projection. Where present, the primary key
     # makes membership plus count an exact comparison of the three initial scopes.
-    if count and count != sum(len(entries) for entries in scopes.values()):
+    if (count or plan["formatVersion"] == "1.1") and count != sum(
+        len(entries) for entries in scopes.values()
+    ):
         raise DeskWeaveError("STORAGE_CORRUPT", "运行初始变量记录不完整。")
 
 
@@ -378,6 +411,8 @@ def check_plans(db, workspace_id, read_document, checkpoint, byte_length, bindin
         "WHERE f.parent_id IS NOT u.parent_id LIMIT 1"
     ).fetchone():
         raise DeskWeaveError("STORAGE_CORRUPT", "未处理调用错误与父帧不一致。")
+    storage_version = db.execute("PRAGMA user_version").fetchone()[0]
+    defaults = {key: contract.use for key, contract in bindings.items()}
     for run, workflow, revision, identity, client, ref, version, detached, root_frame in db.execute(
         "SELECT id,workflow_id,revision_id,snapshot_hash,owner_client_id,"
         "authorization_ref,authorization_version,detached,root_frame_id FROM run"
@@ -395,11 +430,48 @@ def check_plans(db, workspace_id, read_document, checkpoint, byte_length, bindin
             or plan["detached"] != detached
         ):
             raise _invalid_plan()
-        revisions = _check_closure(db, run, revision, plan, bindings, checkpoint, byte_length)
         root = read_document(bindings[revision].definition_hash)
-        _check_root(plan, root, bindings[revision], checkpoint)
-        _check_frames(db, run, root_frame, plan, revisions, bindings, checkpoint)
-        _check_initial_values(
-            db, run, root_frame, plan["initialState"], root["parameters"], checkpoint
+        uses, root_nodes, scope = defaults, bindings[revision].nodes, None
+        if plan["formatVersion"] == "1.1":
+            entry = plan["root"]["entry"]
+            if storage_version < 13 or entry not in root_nodes:
+                raise _invalid_plan()
+            links = read_document(bindings[revision].dependencies_hash)
+            use = program_use(root, links, entry=entry, checkpoint=checkpoint)
+            uses = ChainMap({revision: use}, defaults)
+            root_nodes = reachable(root, entry, checkpoint=checkpoint)
+            scope = start_scope(revision, uses, checkpoint=checkpoint)
+        revisions = _check_closure(
+            db, run, revision, plan, bindings, checkpoint, byte_length, scope
         )
+        _check_root(plan, root, bindings[revision], checkpoint, scope)
+        if scope is not None:
+            state = plan["initialState"]
+
+            def definition_for(key, *, root_key=revision, current=root):
+                return current if key == root_key else read_document(bindings[key].definition_hash)
+
+            _, problems = selected_requirements(
+                state["variables"],
+                state["runVariables"],
+                state["inputs"],
+                scope=scope,
+                programs=uses,
+                read=definition_for,
+                checkpoint=checkpoint,
+            )
+            if problems:
+                raise _invalid_plan()
+        _check_frames(
+            db,
+            run,
+            root_frame,
+            plan,
+            revisions if scope is None else scope.revisions,
+            bindings,
+            checkpoint,
+            root_nodes,
+            uses,
+        )
+        _check_initial_values(db, run, root_frame, plan, root["parameters"], checkpoint)
         _check_child_inputs(db, run, bindings, read_document, checkpoint)

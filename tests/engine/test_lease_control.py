@@ -979,6 +979,7 @@ class RunLeaseControlTests(unittest.TestCase):
         self.assertEqual(self.command("stop").result(timeout=2)["state"], "stopping")
 
     def test_wire_control_returns_committed_result_without_reading_a_new_snapshot(self):
+        self.use_lease_clock()
         self.runtime.start()
         with patch.object(
             self.runtime.store, "snapshot", side_effect=sqlite3.OperationalError("read")
