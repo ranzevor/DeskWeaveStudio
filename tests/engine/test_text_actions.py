@@ -503,6 +503,32 @@ class TextActionTests(EngineCase):
         self.assertEqual(self.attempts, [])
         self.finish("failed")
 
+    def test_unsent_lease_keeps_only_the_remaining_wait_budget(self):
+        encoded, written = self.delay_encoded_window_request("lease.acquire")
+        self.elapsed[0] = 56
+        self.start()
+        self.finish()
+        self.assertEqual(len(encoded), 2)
+        self.assertGreater(encoded[0][1], 3800)
+        self.assertEqual(written, [encoded[1]])
+        self.assertLessEqual(written[0][1], 3800)
+        self.agent.acquire.assert_called_once()
+        wait = self.agent.acquire.call_args.args[0]["waitMs"]
+        self.assertGreater(wait, 0)
+        self.assertLessEqual(wait, 1800)
+        self.assertEqual(len(self.writes), 1)
+
+    def test_spent_lease_wait_does_not_turn_into_an_immediate_acquisition(self):
+        encoded, written = self.delay_encoded_window_request("lease.acquire")
+        self.elapsed[0] = 57.9
+        self.start()
+        self.finish("failed")
+        self.assertEqual(len(encoded), 1)
+        self.assertGreater(encoded[0][1], 2000)
+        self.assertEqual(written, [])
+        self.agent.acquire.assert_not_called()
+        self.assertEqual(self.attempts, [])
+
     def test_encoded_segment_is_rebuilt_only_after_a_not_sent_receipt(self):
         encoded, written = self.delay_encoded_window_request("segment.submit")
         store = self.runtime.effect_store

@@ -73,6 +73,7 @@ class _TextRequest:
     registration: _Registration
     worker: threading.Thread
     check: Callable[[int], None]
+    grant_excluded: bool = False
 
 
 @dataclass(slots=True)
@@ -685,11 +686,12 @@ class RunEmergency:
             self._admit_acquire(run_id)
             if run_id in self._text_requests:
                 raise DeskWeaveError("RESOURCE_DENIED", "此运行正在申请输入租约。")
-            self._text_requests[run_id] = _TextRequest(
+            request = _TextRequest(
                 agent, self._registered[run_id], threading.current_thread(), check
             )
+            self._text_requests[run_id] = request
         try:
-            yield
+            yield request
         finally:
             with self._condition:
                 del self._text_requests[run_id]
@@ -808,6 +810,8 @@ class RunEmergency:
             if reserved and not attempt.may_be_granted:
                 self._save_reply(run_id, entry, None, prior_record, budget)
             self._refused(run_id, entry, previous, error, attempt, budget)
+            if application is not None:
+                application.grant_excluded = not attempt.may_be_granted and attempt.receipt is None
             raise
 
         try:
