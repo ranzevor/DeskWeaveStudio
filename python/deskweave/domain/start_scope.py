@@ -88,6 +88,7 @@ class ProgramUse:
     targets: dict[str, str]
     required: set[str]
     location_actions: set[str]
+    trajectories: tuple[tuple[str, str, str], ...]
     parameters: tuple[dict[str, str], set[str]]
     flow: SharedFlow
 
@@ -111,6 +112,7 @@ def program_use(definition, bindings, *, entry=None, checkpoint):
     """Children enter normally. Only the root starts in the middle of its graph."""
     selected = None if entry is None else reachable(definition, entry, checkpoint=checkpoint)
     actions, links, locations = set(), {}, set()
+    trajectories = []
     calls, assignments, exits = {}, {}, {}
     targets = {key: spec["kind"] for key, spec in definition["targets"].items()}
     required = set()
@@ -125,6 +127,14 @@ def program_use(definition, bindings, *, entry=None, checkpoint):
         actions.add(action)
         if "target" in params:
             required.add(params["target"])
+        if action == "input.trajectory":
+            trajectories.append(
+                (
+                    params["trajectory"],
+                    targets[params["target"]],
+                    params.get("displayMapping", {}).get("mode", "original"),
+                )
+            )
         if action == "data.assign" and params.get("scope") == "run":
             assignments[node["id"]] = params["name"]
         if action in {"flow.call", "flow.repeat", "flow.loop"}:
@@ -147,7 +157,9 @@ def program_use(definition, bindings, *, entry=None, checkpoint):
             outlets = ("yes", "no") if node["action"] == "logic.branch" else ("next",)
             exits[node["id"]] = tuple(edges.get(k) for k in outlets), edges.get("error")
     flow = SharedFlow(entry or definition["entry"], calls, assignments, exits)
-    return ProgramUse(actions, links, targets, required, locations, (types, mandatory), flow)
+    return ProgramUse(
+        actions, links, targets, required, locations, tuple(trajectories), (types, mandatory), flow
+    )
 
 
 def selected_requirements(variables, shared, inputs, *, scope, programs, read, checkpoint):

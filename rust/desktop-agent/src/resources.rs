@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deskweave_platform_api::{
-    PlatformError, TrajectoryDocument, TrajectoryVersion, format_utc_timestamp,
+    PlatformError, TrajectoryDocument, TrajectoryRef, TrajectoryVersion, format_utc_timestamp,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -42,6 +42,40 @@ struct Entry {
 #[derive(Default)]
 pub(crate) struct Resources {
     entries: Mutex<HashMap<String, Entry>>,
+}
+
+/// Keeps the checked allocation identifiable while parsing outside both locks.
+pub(crate) struct Playback<'a> {
+    store: &'a Resources,
+    owner: &'a Owner,
+    upload_id: String,
+    bytes: Arc<Vec<u8>>,
+}
+
+fn missing() -> PlatformError {
+    PlatformError::new("RESOURCE_NOT_FOUND", "未找到当前会话可用的封存轨迹。")
+}
+
+impl Playback<'_> {
+    /// The coordinator already owns the lease lock. Only successful receipt
+    /// publication transfers the recording from the upload pool to that segment.
+    pub(crate) fn admit(
+        self,
+        publish: impl FnOnce() -> Result<(), PlatformError>,
+    ) -> Result<(), PlatformError> {
+        let mut entries = self.store.entries.lock().unwrap();
+        if !entries.get(&self.upload_id).is_some_and(|item| {
+            item.owner == *self.owner
+                && matches!(item.phase, Phase::Sealed(_))
+                && Arc::ptr_eq(&item.bytes, &self.bytes)
+                && item.expires > Instant::now()
+        }) {
+            return Err(missing());
+        }
+        publish()?;
+        entries.remove(&self.upload_id);
+        Ok(())
+    }
 }
 
 impl Resources {
@@ -144,6 +178,39 @@ impl Resources {
         Ok(data.len())
     }
 
+    pub(crate) fn playback<'a>(
+        &'a self,
+        owner: &'a Owner,
+        reference: &TrajectoryRef,
+        deadline: Instant,
+    ) -> Result<(Playback<'a>, TrajectoryDocument), PlatformError> {
+        let source = {
+            let entries = self.active();
+            let (id, item) = entries
+                .iter()
+                .find(|(_, entry)| {
+                    entry.owner == *owner
+                        && matches!(&entry.phase, Phase::Sealed(resource)
+                    if resource["resourceId"] == reference.resource_id)
+                })
+                .ok_or_else(missing)?;
+            if item.sha256 != reference.sha256 {
+                return Err(PlatformError::new(
+                    "CONTENT_HASH_MISMATCH",
+                    "轨迹资源摘要不匹配。",
+                ));
+            }
+            Playback {
+                store: self,
+                owner,
+                upload_id: id.clone(),
+                bytes: Arc::clone(&item.bytes),
+            }
+        };
+        let document = decode(&source.bytes, &reference.sha256, deadline)?;
+        Ok((source, document))
+    }
+
     pub(crate) fn seal(
         &self,
         owner: &Owner,
@@ -181,8 +248,14 @@ impl Resources {
         };
 
         // Validation holds no store lock. Only the same still-live allocation may publish.
-        let checked =
-            validate(&bytes, &sha256, deadline).and_then(|()| descriptor(bytes.len(), &sha256));
+        let checked = decode(&bytes, &sha256, deadline)
+            .and_then(|document| {
+                document.validate().map_err(|error| match error.code {
+                    "SCHEMA_UNSUPPORTED" => error,
+                    _ => PlatformError::new("INVALID_CONTENT", error.message),
+                })
+            })
+            .and_then(|()| descriptor(bytes.len(), &sha256));
         self.publish(owner, id, &bytes, checked, deadline)
     }
 
@@ -228,12 +301,17 @@ fn new_id() -> Result<String, PlatformError> {
 
 fn check_time(deadline: Instant) -> Result<(), PlatformError> {
     if Instant::now() >= deadline {
-        return Err(PlatformError::new("DEADLINE_EXCEEDED", "轨迹封存已超时。"));
+        return Err(PlatformError::new("DEADLINE_EXCEEDED", "轨迹校验已超时。"));
     }
     Ok(())
 }
 
-fn validate(bytes: &[u8], sha256: &str, deadline: Instant) -> Result<(), PlatformError> {
+fn decode(
+    bytes: &[u8],
+    sha256: &str,
+    deadline: Instant,
+) -> Result<TrajectoryDocument, PlatformError> {
+    check_time(deadline)?;
     if sha256_hex(bytes) != sha256 {
         return Err(PlatformError::new(
             "CONTENT_HASH_MISMATCH",
@@ -257,10 +335,7 @@ fn validate(bytes: &[u8], sha256: &str, deadline: Instant) -> Result<(), Platfor
     let document: TrajectoryDocument = serde_json::from_value(Value::Object(object))
         .map_err(|_| PlatformError::new("INVALID_CONTENT", "轨迹结构无效。"))?;
     check_time(deadline)?;
-    document.validate().map_err(|error| match error.code {
-        "SCHEMA_UNSUPPORTED" => error,
-        _ => PlatformError::new("INVALID_CONTENT", error.message),
-    })
+    Ok(document)
 }
 
 fn normalize_fields(object: &mut Map<String, Value>) -> bool {
@@ -329,6 +404,65 @@ mod tests {
         let result = store.prepare(owner, params.as_object().unwrap()).unwrap();
         assert_eq!(result["maxChunkBytes"], MAX_CHUNK_BYTES);
         result["uploadId"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn only_the_original_live_seal_can_be_transferred_to_a_segment() {
+        let store = Resources::default();
+        let who = owner();
+        let id = prepare(&store, &who, SAMPLE);
+        store.append(&who, &id, 0, SAMPLE).unwrap();
+        let deadline = Instant::now() + RETENTION;
+        let params = json!({"uploadId": id});
+        let descriptor = store
+            .seal(&who, params.as_object().unwrap(), deadline)
+            .unwrap();
+        let reference = TrajectoryRef {
+            resource_id: descriptor["resourceId"].as_str().unwrap().to_owned(),
+            sha256: sha256_hex(SAMPLE),
+        };
+        let other = Owner {
+            session: "different".into(),
+            ..who.clone()
+        };
+        assert!(matches!(
+            store.playback(&other, &reference, deadline),
+            Err(error) if error.code == "RESOURCE_NOT_FOUND"
+        ));
+        let wrong = TrajectoryRef {
+            sha256: "0".repeat(64),
+            ..reference.clone()
+        };
+        assert!(matches!(
+            store.playback(&who, &wrong, deadline),
+            Err(error) if error.code == "CONTENT_HASH_MISMATCH"
+        ));
+
+        let read = || store.playback(&who, &reference, deadline).unwrap().0;
+        assert_eq!(
+            read()
+                .admit(|| Err(PlatformError::new("LIMIT_EXCEEDED", "full")))
+                .unwrap_err()
+                .code,
+            "LIMIT_EXCEEDED"
+        );
+        let (expired, revoked) = (read(), read());
+        store.entries.lock().unwrap().get_mut(&id).unwrap().expires = Instant::now();
+        assert_eq!(
+            expired
+                .admit(|| panic!("expired seal admitted"))
+                .unwrap_err()
+                .code,
+            "RESOURCE_NOT_FOUND"
+        );
+        store.revoke(&who);
+        assert_eq!(
+            revoked
+                .admit(|| panic!("revoked seal admitted"))
+                .unwrap_err()
+                .code,
+            "RESOURCE_NOT_FOUND"
+        );
     }
 
     #[test]

@@ -631,6 +631,7 @@ fn execute_validated_request(
             desktop,
             req.deadline,
             Some(session_stop.probe_cancel()),
+            resources,
         ) {
             Ok(result) => serialize_success(id, result),
             Err(failure) => {
@@ -834,7 +835,13 @@ fn handle_confirmation_register<W: SessionWrite>(
     }
 }
 
-struct InFlightGuard(Arc<AtomicUsize>);
+pub(crate) struct InFlightGuard(Arc<AtomicUsize>);
+
+impl ResourceAccess {
+    pub(crate) fn try_trajectory_check(&self) -> Option<InFlightGuard> {
+        try_acquire_worker_slot(&self.hub.sealing, MAX_IN_FLIGHT_SEALS)
+    }
+}
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
@@ -1060,9 +1067,9 @@ fn serve_session_with_coordinator<S: SessionStream + 'static>(
                 Ok(EnvelopeCheck::Valid(req)) => {
                     let worker_slot = match req.method.as_str() {
                         "resource.seal" if resources.is_some() => {
-                            let Some(guard) = resources.and_then(|access| {
-                                try_acquire_worker_slot(&access.hub.sealing, MAX_IN_FLIGHT_SEALS)
-                            }) else {
+                            let Some(guard) =
+                                resources.and_then(ResourceAccess::try_trajectory_check)
+                            else {
                                 let payload = serialize_error(
                                     &req.id,
                                     "LIMIT_EXCEEDED",
@@ -4125,6 +4132,10 @@ mod tests {
     }
 
     impl deskweave_platform_api::InputEmitter for ScriptedDesktop {
+        fn supports_window_trajectory(&self) -> bool {
+            self.inner.emitter().supports_window_trajectory()
+        }
+
         fn submit_event(
             &self,
             token: &deskweave_platform_api::TargetToken,
@@ -4282,10 +4293,334 @@ mod tests {
             &scripted,
             Instant::now() - Duration::from_millis(1),
             None,
+            None,
         );
         let failure = result.unwrap_err();
         assert_eq!(failure.error.code, "DEADLINE_EXCEEDED");
         assert!(failure.not_admitted);
+    }
+
+    struct WindowPlayback {
+        desktop: Arc<ScriptedDesktop>,
+        leases: LeaseCoordinator,
+        ctx: SessionContext,
+        lease: deskweave_platform_api::LeaseAcquireResult,
+        access: crate::resource_channel::Registration,
+        reference: deskweave_platform_api::TrajectoryRef,
+    }
+
+    impl WindowPlayback {
+        fn new(events: Value) -> Self {
+            use deskweave_platform_api::TrajectoryRef;
+            let (_, mut caps) = macos_topology_and_caps();
+            let fixture: deskweave_platform_api::TrajectoryDocument = serde_json::from_slice(
+                include_bytes!("../../../examples/platform/physical-v11.json"),
+            )
+            .unwrap();
+            let topology = fixture.source.unwrap().as_topology();
+            caps.topology_version = Some(topology.version());
+            let desktop = Arc::new(ScriptedDesktop::new(caps, Ok(topology)));
+            desktop
+                .inner
+                .register_grant("grant", target_desc("win", "2099-01-01T00:00:00Z"));
+            let leases = LeaseCoordinator::new();
+            leases.attach_desktop(Arc::clone(&desktop) as Arc<dyn DesktopSession>);
+            let ctx = initial_ctx();
+            leases
+                .handle_target_bind(
+                    &json_obj(json!({"selectionGrant":"grant"})),
+                    &ctx,
+                    desktop.as_ref(),
+                )
+                .unwrap();
+            let lease = leases
+                .handle_lease_acquire(
+                    &json_obj(json!({"runId":"run","targets":["win"],"waitMs":0})),
+                    &ctx,
+                    desktop.as_ref(),
+                    || false,
+                    5000,
+                )
+                .unwrap();
+            let owner = Owner {
+                engine_pid: 1,
+                session: ctx.session_id.clone(),
+                workspace_id: ctx.workspace_id.clone(),
+            };
+            let hub = Arc::new(ResourceHub::default());
+            let stop = StopSignal::new().unwrap();
+            let access = hub.register(owner.clone(), &stop).unwrap();
+            let deadline = || Instant::now() + Duration::from_secs(5);
+            let bytes = serde_json::to_vec(&json!({
+                "formatVersion":"1.0","coordinateMode":"event","events":events
+            }))
+            .unwrap();
+            let digest = sha256_hex(&bytes);
+            let upload = hub.store.prepare(&owner,&json_obj(json!({
+            "purpose":"trajectory","mediaType":"application/json","length":bytes.len(),"sha256":digest
+        }))).unwrap();
+            let id = upload["uploadId"].as_str().unwrap();
+            hub.store.append(&owner, id, 0, &bytes).unwrap();
+            let sealed = hub
+                .store
+                .seal(&owner, &json_obj(json!({"uploadId":id})), deadline())
+                .unwrap();
+            let reference = TrajectoryRef {
+                resource_id: sealed["resourceId"].as_str().unwrap().to_owned(),
+                sha256: digest,
+            };
+            Self {
+                desktop,
+                leases,
+                ctx,
+                lease,
+                access,
+                reference,
+            }
+        }
+
+        fn submit(
+            &self,
+            name: &str,
+            action: &str,
+            params: Value,
+            resource: Option<&deskweave_platform_api::TrajectoryRef>,
+        ) -> Result<deskweave_platform_api::SegmentResult, crate::lease::SegmentSubmitError>
+        {
+            let Self {
+                desktop,
+                leases,
+                ctx,
+                lease,
+                access,
+                ..
+            } = self;
+            let op = json!({"id":"input","title":"input","action":action,"params":params,"on":{}});
+            let mut request = json!({
+                "leaseId":lease.lease_id, "generation":lease.generation, "segmentId":name,
+                "targetToken":"win","operation":op,
+                "payloadHash":compute_segment_payload_hash("win",&op,resource).unwrap()
+            });
+            if let Some(item) = resource {
+                request["trajectoryRef"] = json!(item);
+            }
+            leases.handle_segment_submit_with_deadline(
+                request.as_object().unwrap(),
+                ctx,
+                desktop.as_ref(),
+                Instant::now() + Duration::from_secs(5),
+                None,
+                Some(&access.0),
+            )
+        }
+
+        fn play(
+            &self,
+            id: &str,
+        ) -> Result<deskweave_platform_api::SegmentResult, crate::lease::SegmentSubmitError>
+        {
+            self.submit(
+                id,
+                "input.trajectory",
+                json!({"target":"main","trajectory":"ink"}),
+                Some(&self.reference),
+            )
+        }
+
+        fn pause(&self) -> deskweave_platform_api::LeaseSnapshot {
+            let Self {
+                desktop,
+                leases,
+                ctx,
+                lease,
+                ..
+            } = self;
+            leases
+                .handle_lease_pause(
+                    &json_obj(json!({"leaseId":lease.lease_id,"generation":lease.generation})),
+                    ctx,
+                    desktop.as_ref(),
+                    5000,
+                )
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn window_trajectory_paused_before_admission_keeps_the_original_seal() {
+        use deskweave_platform_api::SegmentState;
+        let case = WindowPlayback::new(json!([{"atUs":0,"kind":"text","text":"合成窗口"}]));
+        case.desktop.inner.disable_input_history();
+        let paused = thread::scope(|scope| {
+            let (entered, release) = case.desktop.gate_verify_on(1);
+            let work = scope.spawn(|| case.play("ink"));
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            let paused = case.pause();
+            release.send(()).unwrap();
+            for failure in [
+                work.join().unwrap().unwrap_err(),
+                case.play("ink").unwrap_err(),
+            ] {
+                assert_eq!(failure.error.code, "DESKTOP_BUSY");
+                assert!(failure.not_admitted);
+            }
+            paused
+        });
+        let snapshot = paused.pause_snapshot.unwrap();
+        assert!(snapshot.cursor.is_none());
+        case.leases.handle_lease_resume(
+            &json_obj(json!({
+                "leaseId":case.lease.lease_id,"generation":case.lease.generation,
+                "pauseId":snapshot.pause_id,"resumeAttemptId":"continue","resumePlanHash":"c".repeat(64)
+            })),
+            &case.ctx, case.desktop.as_ref(), 5000,
+        ).unwrap();
+        let sent = case.play("ink").unwrap();
+        assert_eq!(sent.state, SegmentState::Sent);
+        assert!(case.desktop.inner.submitted_actions().is_empty());
+        case.pause();
+        assert_eq!(case.play("ink").unwrap(), sent);
+    }
+
+    #[test]
+    fn window_trajectory_at_zero_still_pauses_on_late_dispatch() {
+        use deskweave_platform_api::{HeldInput, SegmentState};
+        let case = WindowPlayback::new(json!([
+            {"atUs":0,"kind":"key.down","key":"KeyA"},
+            {"atUs":0,"kind":"key.up","key":"KeyA"}
+        ]));
+        let result = thread::scope(|scope| {
+            let (entered, release) = case.desktop.gate_submit_on(1);
+            let work = scope.spawn(|| case.play("zero"));
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            case.desktop.inner.fake_clock().advance_us(35_000);
+            release.send(()).unwrap();
+            work.join().unwrap().unwrap()
+        });
+        assert_eq!(result.state, SegmentState::Paused);
+        assert_eq!(case.play("zero").unwrap(), result);
+        let paused = case
+            .leases
+            .handle_lease_status(
+                &json_obj(json!({"leaseId":case.lease.lease_id})),
+                &case.ctx,
+                case.desktop.as_ref(),
+            )
+            .unwrap();
+        assert_eq!(paused.reason.as_deref(), Some("INPUT_TIMING_OVERRUN"));
+        let snap = paused.pause_snapshot.unwrap();
+        assert_eq!(
+            case.desktop.inner.released_batches(),
+            vec![vec![HeldInput::Key { key: "KeyA".into() }]]
+        );
+        let cursor = snap.cursor.unwrap();
+        assert_eq!((cursor.next_event_index, cursor.event_count), (1, 2));
+        assert_eq!(case.desktop.inner.submitted_actions().len(), 1);
+        let plan = "a".repeat(64);
+        case.leases
+            .register_confirmation(
+                "confirm-zero",
+                crate::lease::RegisteredConfirmation {
+                    owner_workspace: case.ctx.workspace_id.clone(),
+                    lease_id: case.lease.lease_id.clone(),
+                    pause_id: snap.pause_id.clone(),
+                    agent_epoch: case.ctx.agent_epoch.clone(),
+                    generation: case.lease.generation,
+                    checkpoint_hash: snap.checkpoint_hash,
+                    resume_plan_hash: plan.clone(),
+                    restore_target_token: Some("win".to_owned()),
+                    pointer_to_restore: None,
+                    expires_at_us: u64::MAX,
+                },
+            )
+            .unwrap();
+        let active = case
+            .leases
+            .handle_lease_resume(
+                &json_obj(json!({
+                    "leaseId":case.lease.lease_id, "generation":case.lease.generation,
+                    "pauseId":snap.pause_id, "resumeAttemptId":"attempt-zero",
+                    "resumePlanHash":plan, "confirmationGrant":"confirm-zero"
+                })),
+                &case.ctx,
+                case.desktop.as_ref(),
+                5000,
+            )
+            .unwrap();
+        assert_eq!(active.state, deskweave_platform_api::LeaseState::Active);
+        assert_eq!(case.play("zero").unwrap().state, SegmentState::Sent);
+        use NativeInputAction::{KeyDown, KeyUp};
+        assert_eq!(
+            case.desktop
+                .inner
+                .submitted_actions()
+                .into_iter()
+                .map(|(_, action)| action)
+                .collect::<Vec<_>>(),
+            vec![
+                KeyDown("KeyA".into()),
+                KeyDown("KeyA".into()),
+                KeyUp("KeyA".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn window_trajectory_transfers_once_and_preserves_holds_across_nodes() {
+        use deskweave_platform_api::{PhysicalPoint, PointerButton, SegmentState};
+        let case = WindowPlayback::new(json!([
+                {"atUs":0,"kind":"pointer.move","x":-3,"y":4},
+                {"atUs":0,"kind":"key.down","key":"KeyA"},
+                {"atUs":0,"kind":"pointer.button","button":"left","state":"down"},
+                {"atUs":0,"kind":"pointer.delta","dx":3,"dy":5},
+                {"atUs":0,"kind":"pointer.button","button":"left","state":"up"},
+                {"atUs":0,"kind":"key.up","key":"KeyA"},
+                {"atUs":0,"kind":"text","text":"织🧵"}
+        ]));
+        let key = |id: &str, action: &str, key: &str| {
+            case.submit(id, action, json!({"target":"main","key":key}), None)
+                .unwrap()
+        };
+        key("press", "keyboard.down", "KeyA");
+        let conflict = case.play("conflict").unwrap_err();
+        assert!(conflict.not_admitted);
+        assert_eq!(conflict.error.code, "RESOURCE_DENIED");
+        key("release", "keyboard.up", "KeyA");
+        key("shift", "keyboard.down", "ShiftLeft");
+        let sent = case.play("draw").unwrap();
+        assert_eq!(sent.state, SegmentState::Sent);
+        assert_eq!(case.play("draw").unwrap(), sent);
+        let missing = case.play("next").unwrap_err();
+        assert!(missing.not_admitted);
+        assert_eq!(missing.error.code, "RESOURCE_NOT_FOUND");
+        use NativeInputAction::*;
+        assert_eq!(
+            case.desktop
+                .inner
+                .submitted_actions()
+                .into_iter()
+                .map(|(_, action)| action)
+                .collect::<Vec<_>>(),
+            vec![
+                KeyDown("KeyA".into()),
+                KeyUp("KeyA".into()),
+                KeyDown("ShiftLeft".into()),
+                PointerMovePhysical(PhysicalPoint { x: -3, y: 4 }),
+                KeyDown("KeyA".into()),
+                PointerButtonDown(PointerButton::Left),
+                PointerDelta { dx: 3.0, dy: 5.0 },
+                PointerButtonUp(PointerButton::Left),
+                KeyUp("KeyA".into()),
+                UnicodeText("织🧵".into())
+            ]
+        );
+        let paused = case.pause();
+        assert_eq!(
+            paused.pause_snapshot.unwrap().held_inputs,
+            vec![deskweave_platform_api::HeldInput::Key {
+                key: "ShiftLeft".into()
+            }]
+        );
     }
 
     #[test]

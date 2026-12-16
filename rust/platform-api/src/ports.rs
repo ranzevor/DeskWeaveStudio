@@ -572,6 +572,11 @@ pub enum CleanupOutcome {
 
 /// Port 7: Native single-event input emitter & held-input release boundary.
 pub trait InputEmitter: Send + Sync {
+    /// Opt in only when the emitter can submit isolated window recordings as stored.
+    fn supports_window_trajectory(&self) -> bool {
+        false
+    }
+
     fn submit_event(
         &self,
         token: &TargetToken,

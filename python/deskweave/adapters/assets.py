@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import hashlib
 import unicodedata
 import uuid
+from collections.abc import Mapping
 from tempfile import TemporaryFile
 
-from deskweave.adapters.blobs import MAX_BLOB, Blobs
+from deskweave.adapters.blobs import BLOCK, MAX_BLOB, Blobs
 from deskweave.adapters.workspace import utc_time
 from deskweave.domain.assets import validate_trajectory
 from deskweave.errors import DeskWeaveError
 from deskweave.json import dumps, loads
 
 MAX_IMAGE_PIXELS = 64_000_000
+MAX_WINDOW_TRAJECTORY = 33_554_432
 IMAGE_FORMATS = ("PNG", "JPEG", "WEBP", "BMP", "GIF", "TIFF", "ICO")
 
 
@@ -168,3 +171,70 @@ class Assets:
             row = self.get(version)
             data = self.blobs.read_range(row["content_hash"], row["byte_length"], offset, length)
             return row, data
+
+    def read_window_trajectory(self, binding, *, checkpoint=None) -> tuple[bytes, int]:
+        def check():
+            self.workspace.check_deadline()
+            if checkpoint is not None:
+                checkpoint()
+
+        with self.workspace.budget(None):
+            check()
+            if (
+                not isinstance(binding, Mapping)
+                or binding.get("kind") != "trajectory"
+                or any(
+                    type(binding.get(k)) is not str for k in ("assetId", "assetVersion", "sha256")
+                )
+            ):
+                raise DeskWeaveError("DEPENDENCY_MISMATCH", "窗口轨迹缺少固定版本绑定。")
+            row = self.get(binding["assetVersion"])
+            identity, length = row["content_hash"], row["byte_length"]
+            if (
+                row["kind"] != "trajectory"
+                or row["asset_id"] != binding.get("assetId")
+                or identity != binding.get("sha256")
+            ):
+                raise DeskWeaveError("DEPENDENCY_MISMATCH", "轨迹依赖与指定版本不一致。")
+            if type(length) is not int or length <= 0 or row["media_type"] != "application/json":
+                raise DeskWeaveError("STORAGE_CORRUPT", "轨迹内容长度或媒体类型无效。")
+            if length > MAX_WINDOW_TRAJECTORY:
+                raise DeskWeaveError("LIMIT_EXCEEDED", "窗口轨迹内容超过 32MiB。")
+            # Read whole blocks within the range API's 4 MiB limit. Verify the
+            # assembled bytes themselves before parsing or transferring them.
+            with self.workspace.transaction() as connection:
+                count = connection.execute(
+                    "SELECT COUNT(*) FROM blob_chunk WHERE content_hash=?", (identity,)
+                ).fetchone()[0]
+            if count != (length + BLOCK - 1) // BLOCK:
+                raise DeskWeaveError("STORAGE_CORRUPT", "轨迹内容分块数量不匹配。")
+            pieces = []
+            for offset in range(0, length, 16 * BLOCK):
+                check()
+                pieces.append(self.blobs.read_range(identity, length, offset, 16 * BLOCK))
+            raw = b"".join(pieces)
+            del pieces
+            if len(raw) != length or hashlib.sha256(raw).hexdigest() != identity:
+                raise DeskWeaveError("STORAGE_CORRUPT", "轨迹内容与版本摘要不符。")
+            try:
+                metadata = loads(row["metadata"], checkpoint=check)
+            except DeskWeaveError as error:
+                if error.code != "INVALID_ARGUMENT":
+                    raise
+                raise DeskWeaveError("STORAGE_CORRUPT", "轨迹版本元数据无效。") from error
+            if (
+                type(metadata) is not dict
+                or type(metadata.get("eventCount")) is not int
+                or type(metadata.get("durationUs")) is not int
+            ):
+                raise DeskWeaveError("STORAGE_CORRUPT", "轨迹版本元数据无效。")
+            actual = validate_trajectory(
+                loads(raw, max_bytes=MAX_WINDOW_TRAJECTORY, checkpoint=check),
+                duration_us=metadata["durationUs"],
+                checkpoint=check,
+                for_window=True,
+            )
+            if metadata != actual:
+                raise DeskWeaveError("STORAGE_CORRUPT", "轨迹版本元数据与内容不符。")
+            check()
+            return raw, actual["eventCount"]

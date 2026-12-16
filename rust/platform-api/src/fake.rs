@@ -45,6 +45,12 @@ struct FakeReleaseGate {
     panics: bool,
 }
 
+#[derive(Default)]
+struct InputHistory {
+    submitted: Vec<(TargetToken, NativeInputAction)>,
+    released: Vec<Vec<HeldInput>>,
+}
+
 struct FakeState {
     capabilities: CapabilitySnapshot,
     topology: Result<DisplayTopology, PlatformError>,
@@ -55,8 +61,7 @@ struct FakeState {
     pointer_error: Option<PlatformError>,
     targets: HashMap<String, (TargetDescriptor, TargetStatus)>,
     grants: HashMap<String, TargetDescriptor>,
-    submitted: Vec<(TargetToken, NativeInputAction)>,
-    released: Vec<Vec<HeldInput>>,
+    history: Option<InputHistory>,
     secrets: HashMap<(String, String), Vec<u8>>,
 }
 
@@ -90,8 +95,7 @@ impl FakeDesktopSession {
                 pointer_error: None,
                 targets: HashMap::new(),
                 grants: HashMap::new(),
-                submitted: Vec::new(),
-                released: Vec::new(),
+                history: Some(InputHistory::default()),
                 secrets: HashMap::new(),
             }),
             release_gate: Mutex::new(FakeReleaseGate::default()),
@@ -214,12 +218,29 @@ impl FakeDesktopSession {
         }
     }
 
+    /// Long-lived fixtures need current input state, not copies of prior events.
+    pub fn disable_input_history(&self) {
+        self.state.lock().unwrap().history = None;
+    }
+
     pub fn submitted_actions(&self) -> Vec<(TargetToken, NativeInputAction)> {
-        self.state.lock().unwrap().submitted.clone()
+        self.state
+            .lock()
+            .unwrap()
+            .history
+            .as_ref()
+            .map(|h| h.submitted.clone())
+            .unwrap_or_default()
     }
 
     pub fn released_batches(&self) -> Vec<Vec<HeldInput>> {
-        self.state.lock().unwrap().released.clone()
+        self.state
+            .lock()
+            .unwrap()
+            .history
+            .as_ref()
+            .map(|h| h.released.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -465,6 +486,10 @@ impl InputRecorder for FakeDesktopSession {
 }
 
 impl InputEmitter for FakeDesktopSession {
+    fn supports_window_trajectory(&self) -> bool {
+        true
+    }
+
     fn submit_event(
         &self,
         token: &TargetToken,
@@ -496,7 +521,9 @@ impl InputEmitter for FakeDesktopSession {
                 _ => {}
             }
         }
-        state.submitted.push((token.clone(), action.clone()));
+        if let Some(history) = &mut state.history {
+            history.submitted.push((token.clone(), action.clone()));
+        }
         Ok(state.submission_outcome)
     }
 
@@ -516,7 +543,9 @@ impl InputEmitter for FakeDesktopSession {
         assert!(!panics, "injected fake input-release panic");
         let mut state = self.state.lock().unwrap();
         let outcome = state.cleanup_outcome;
-        state.released.push(held.to_vec());
+        if let Some(history) = &mut state.history {
+            history.released.push(held.to_vec());
+        }
         Ok(outcome)
     }
 

@@ -17,8 +17,8 @@ pub use control::{
     LeaseReleaseReason, LeaseReleaseResult, LeaseSnapshot, LeaseState, MAX_PRESS_DURATION_MS,
     MAX_SEGMENT_EVENTS, PausePoint, PauseSnapshot, ResolvedPosition, ResumeContext, ResumePlan,
     SegmentCursor, SegmentResult, SegmentState, TargetBindResult, TargetState, TrajectoryRef,
-    compute_segment_payload_hash, expand_input_operation, format_utc_timestamp,
-    parse_utc_timestamp, parse_utc_timestamp_nanos, quintic_progress,
+    compute_segment_payload_hash, expand_input_operation, expand_window_trajectory,
+    format_utc_timestamp, parse_utc_timestamp, parse_utc_timestamp_nanos, quintic_progress,
     reject_unresolved_expressions, sort_held_inputs, sort_target_states,
 };
 pub use emergency::{

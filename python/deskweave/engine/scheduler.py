@@ -18,6 +18,7 @@ from deskweave.domain.start_scope import program_use, start_scope
 from deskweave.engine.actions import LOGIC_PORTS
 from deskweave.engine.execution import Kernel, fault
 from deskweave.errors import DeskWeaveError
+from deskweave.json import digest
 
 
 class YieldStep(Exception):
@@ -565,8 +566,12 @@ class Runtime:
                 for reference in plan["workflows"]:
                     key = reference["workflowId"], reference["revision"]
                     record = self.workspace.read(*key)
-                    if record["definitionHash"] != reference["definitionHash"]:
-                        raise DeskWeaveError("DEPENDENCY_MISMATCH", "流程版本内容已变化。")
+                    if (
+                        record["definitionHash"] != reference["definitionHash"]
+                        or digest(record["dependencies"], checkpoint=self.workspace.check_deadline)
+                        != reference["dependenciesHash"]
+                    ):
+                        raise DeskWeaveError("DEPENDENCY_MISMATCH", "流程版本或固定依赖已变化。")
                     program = compile_workflow(record["definition"], self.workspace.check_deadline)
                     if selected:
                         uses[key[1]] = program_use(
@@ -599,6 +604,7 @@ class Runtime:
                         raise DeskWeaveError("DEPENDENCY_MISMATCH", "指定入口与运行计划不一致。")
                 bind_effects(programs, bindings, self.workspace.check_deadline)
             plan["_bindings"] = bindings
+            plan["_assets"] = {item["assetVersion"]: item for item in plan["assets"]}
             state = plan["initialState"]
             inputs = Value.build(
                 {

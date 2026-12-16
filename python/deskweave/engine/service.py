@@ -1421,6 +1421,8 @@ class Engine:
         actions = self.runs.ports.actions
         if not self.targets.has_window(session):
             actions = actions - TextInputs.actions
+        elif "asset.read" not in session.permissions:
+            actions = actions - {"input.trajectory"}
         base = {
             "platform": current_platform_tag(),
             "componentVersions": {"engine": _engine_version()},

@@ -82,6 +82,42 @@ class RuntimeTests(EngineCase):
         self.runtime.pump()
         return self.runtime.result(run, access=self.access)
 
+    def test_attach_rejects_swapping_two_pinned_trajectory_bindings(self):
+        from deskweave.adapters.assets import Assets
+        from tests.engine.test_assets import AssetsTests
+
+        self.assets = Assets(self.workspace)
+        self.editor = self.engine.open_session(
+            "editor", {"workflow.read", "workflow.write", "asset.read"}, local=True
+        )
+        bindings = {
+            key: AssetsTests.binding(AssetsTests.asset(self, key, key, x=index))
+            for index, key in enumerate(("line", "spare"), start=1)
+        }
+        value = definition()
+        value["resources"] = {key: {"kind": "trajectory"} for key in bindings}
+        revision = self.save_flow(value, bindings)
+        accepted = self.planner.accept(
+            self.access,
+            "swap",
+            {
+                "workflowId": value["id"],
+                "revision": revision,
+                "inputs": {},
+                "targets": {},
+                "detached": False,
+            },
+        )
+        record = self.workspace.read(value["id"], revision)
+        record["dependencies"] = {"line": bindings["spare"], "spare": bindings["line"]}
+        with (
+            patch.object(self.workspace, "read", return_value=record),
+            self.assertRaises(DeskWeaveError) as mismatch,
+        ):
+            self.runtime.attach(accepted["runId"], self.access)
+        self.assertEqual(mismatch.exception.code, "DEPENDENCY_MISMATCH")
+        self.assertNotIn(accepted["runId"], self.runtime._active)
+
     def test_assignment_branch_assert_and_return(self):
         run = self.start(
             flow(

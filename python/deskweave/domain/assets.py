@@ -1,20 +1,60 @@
 from __future__ import annotations
 
-from deskweave.contracts import validate
+from deskweave.contracts import schema_contents, validate, validator
 from deskweave.errors import DeskWeaveError
+
+_TRAJECTORY = "urn:deskweave:trajectory:1"
 
 
 def _invalid(message):
     raise DeskWeaveError("INVALID_CONTENT", message)
 
 
-def validate_trajectory(value, *, duration_us=None, checkpoint=lambda: None):
-    validate("urn:deskweave:trajectory:1", value, checkpoint=checkpoint)
+def _validate_window_format(value, checkpoint):
+    events = value.get("events") if type(value) is dict else None
+    if type(events) is not list or len(events) <= 1 or "source" in value:
+        validate(_TRAJECTORY, value, checkpoint=checkpoint)
+        return
+    # Validate the envelope and first event normally. The event branches are
+    # disjoint by kind, so long recordings need only one branch per later event.
+    schema = schema_contents(_TRAJECTORY)
+    event_schema = schema["properties"]["events"]
+    if len(events) > event_schema["maxItems"]:
+        _invalid("轨迹事件数量超过上限。")
+    validate(_TRAJECTORY, {**value, "events": events[:1]}, checkpoint=checkpoint)
+    base = validator(_TRAJECTORY)
+    branches = {}
+    for branch in event_schema["items"]["oneOf"]:
+        rule = schema_contents(_TRAJECTORY + branch["$ref"])
+        branches[rule["properties"]["kind"]["const"]] = base.evolve(schema=rule)
+    legacy = None
+    if value["formatVersion"] == "1.0":
+        legacy = base.evolve(schema=schema["allOf"][0]["then"]["properties"]["events"]["items"])
+    for index in range(1, len(events)):
+        checkpoint()
+        event = events[index]
+        kind = event.get("kind") if type(event) is dict else None
+        if (
+            type(kind) is not str
+            or kind not in branches
+            or not branches[kind].is_valid(event)
+            or (legacy is not None and not legacy.is_valid(event))
+        ):
+            _invalid("轨迹事件不符合当前格式。")
+
+
+def validate_trajectory(value, *, duration_us=None, checkpoint=lambda: None, for_window=False):
+    if for_window:
+        _validate_window_format(value, checkpoint)
+    else:
+        validate(_TRAJECTORY, value, checkpoint=checkpoint)
     events, mode = value["events"], value["coordinateMode"]
     duration = int(events[-1]["atUs"]) + 1 if duration_us is None else duration_us
     if type(duration) is not int or not 1 <= duration <= 86_400_000_001:
         _invalid("轨迹时长无效。")
     source = value.get("source")
+    if for_window and source is not None:
+        raise DeskWeaveError("METHOD_UNAVAILABLE", "窗口轨迹暂不支持带来源的显示映射。")
     local, selected, displays = False, set(), {}
     if source:
         topology = source["topology"]
@@ -103,10 +143,14 @@ def validate_trajectory(value, *, duration_us=None, checkpoint=lambda: None):
         if not previous <= event["atUs"] < duration:
             _invalid("轨迹事件时间逆序或超出时长。")
         previous, kind = event["atUs"], event["kind"]
+        if for_window and ("\x00" in event.get("key", "") or "\x00" in event.get("text", "")):
+            raise DeskWeaveError("INVALID_ARGUMENT", "轨迹按键和文本不能含空字符。")
         if kind == "pointer.move":
             if mode == "relative":
                 _invalid("相对轨迹不能包含绝对位置。")
             check_point(event)
+            if for_window and (event["x"] % 1 or event["y"] % 1):
+                raise DeskWeaveError("SCHEMA_UNSUPPORTED", "窗口物理坐标不能表示小数位置。")
         if kind == "pointer.delta":
             if mode in {"physical", "display"}:
                 _invalid("绝对轨迹不能包含相对位移。")
