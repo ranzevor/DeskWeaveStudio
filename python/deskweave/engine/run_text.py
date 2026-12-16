@@ -418,7 +418,7 @@ class TextInputs:
             raise _denied()
         return run
 
-    def _check(self, runtime, task, *, deadline_ms=None):
+    def _check(self, runtime, task, *, deadline_ms=None, acquiring=False):
         access = self._current(runtime, task).access
         access.require("desktop.input")
         # An expired target forbids a new write, but the original segment
@@ -443,7 +443,9 @@ class TextInputs:
             # The Agent starts a relative timer on receipt. An unchanged
             # absolute expiry does not cover time spent waiting after encoding.
             if deadline < task.deadline or deadline_ms / 1000 > left:
-                task.shorter_deadline = True
+                # A new join or loop deadline invalidates a pending lease request.
+                # Only an unsent segment may adapt to a different frame deadline.
+                task.shorter_deadline = not acquiring or deadline == task.deadline
                 raise _denied()
             return run, left
 
@@ -472,7 +474,7 @@ class TextInputs:
             raise _denied()
         self._check(runtime, task, deadline_ms=deadline_ms)
 
-    def _reservation(self, runtime, task):
+    def _reservation(self, runtime, task, retry_deadline=None):
         monitor = runtime.lease_control.monitor
         run, _ = self._check(runtime, task)
         permit = runtime.input_permit(run.id)
@@ -518,7 +520,7 @@ class TextInputs:
                 ):
                     raise _denied()
                 monitor.check_agent(agent, slot.epoch, slot.session)
-                self._check(runtime, task, deadline_ms=deadline_ms)
+                self._check(runtime, task, deadline_ms=deadline_ms, acquiring=True)
 
             def check_request(deadline_ms):
                 permit(lambda: authorize_request(deadline_ms))
@@ -526,11 +528,14 @@ class TextInputs:
             with monitor.text_request(run.id, agent, check_request) as request:
                 permit()
                 _, left = self._check(runtime, task)
+                wait_ms = min(60_000, max(0, int(left * 1000) - 2000))
+                if retry_deadline is not None and (not wait_ms or task.deadline != retry_deadline):
+                    raise _denied()
                 try:
                     result = agent.lease_acquire(
                         run.id,
                         list(targets),
-                        wait_ms=min(60_000, max(0, int(left * 1000) - 2000)),
+                        wait_ms=wait_ms,
                         interrupt_policy=run.plan["interruptPolicy"],
                         timeout=left,
                         cancel=task.cancel,
@@ -539,7 +544,8 @@ class TextInputs:
                     # The local write guard rejected the encoded deadline. A
                     # refusal code alone cannot rule out a grant on the Agent.
                     if (
-                        task.shorter_deadline
+                        wait_ms > 0
+                        and task.shorter_deadline
                         and request.grant_excluded
                         and error.code == "RESOURCE_DENIED"
                     ):
@@ -551,11 +557,13 @@ class TextInputs:
         return slot
 
     def _exchange(self, runtime, task):
+        retry_deadline = None
         while not task.checking:
             task.shorter_deadline = False
-            slot = self._reservation(runtime, task)
+            slot = self._reservation(runtime, task, retry_deadline)
             if slot is None:
-                # Recheck the original selection, permissions and remaining budget.
+                # Recheck the original selection, permissions and remaining wait.
+                retry_deadline = task.deadline
                 continue
             task.payload_hash = compute_segment_payload_hash(task.token, task.operation)
             _, left = self._check(runtime, task)
