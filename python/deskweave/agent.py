@@ -22,6 +22,7 @@ from deskweave.coordination.startup import InvalidDiscovery, check_idle
 from deskweave.domain.execution_control import (
     compute_segment_payload_hash,
     validate_emergency_status_result,
+    validate_emergency_stop_result,
     validate_emergency_unlock_result,
     validate_lease_acquire_result,
     validate_lease_release_result,
@@ -1970,7 +1971,7 @@ class AgentProcess(Resource):
         if remote_error is not None:
             if command_attempt is not None:
                 command_attempt.refusal = remote_error.code
-                if method in {"lease.pause", "lease.resume"}:
+                if method in {"lease.pause", "lease.resume", "emergency.stop"}:
                     command_attempt.refusal_retry = remote_error.retry
                 else:
                     command_attempt.not_admitted = (
@@ -2290,6 +2291,15 @@ class AgentProcess(Resource):
             timeout=timeout,
             cancel=cancel,
             validator=validate_lease_snapshot,
+        )
+
+    def _run_emergency_stop(self, attempt, *, timeout, cancel) -> dict:
+        return self._call_with_budget(
+            "emergency.stop",
+            {},
+            Budget(timeout, Cancellation(cancel, self._stopping)),
+            validate_emergency_stop_result,
+            command_attempt=attempt,
         )
 
     def emergency_status(self, *, timeout=10, cancel=None) -> dict:
