@@ -1,0 +1,381 @@
+import io
+import sqlite3
+import threading
+import time
+from functools import partial
+from unittest.mock import patch
+
+from deskweave.adapters.assets import Assets
+from deskweave.engine.service import Engine
+from deskweave.errors import DeskWeaveError
+from deskweave.json import dumps
+from tests.engine.test_assets import trajectory
+from tests.engine.test_backup_job_recovery import CommitFault
+from tests.engine.test_run_text import SyntheticAgent
+from tests.engine.test_runtime import node
+from tests.engine.test_service import EngineCase
+
+
+def submit(token, action="keyboard.text", *, intent="draw", **values):
+    if not values:
+        values = {"text": "织🧵e\u0301", "intervalMs": 0}
+    return {
+        "intentId": intent,
+        "targetToken": token,
+        "operation": node("input", action, {"target": "main", **values}),
+    }
+
+
+def wait_for(case, job, *, until=("succeeded", "cancelled", "failed", "uncertain")):
+    end = time.monotonic() + 10
+    while True:
+        state = case.success("operation.get", {"operationId": job["operationId"]})
+        if state["state"] in until:
+            return state
+        case.assertLess(time.monotonic(), end, state["state"])
+        time.sleep(0.01)
+
+
+class InputJobsTests(EngineCase):
+    def make_engine(self):
+        return Engine(self.workspace, clock=lambda: self.now[0])
+
+    def setUp(self):
+        with patch(
+            "deskweave.adapters.workspace.sqlite3.connect",
+            partial(sqlite3.connect, factory=CommitFault),
+        ):
+            super().setUp()
+        self.editor = self.engine.open_session("owner", {"desktop.input"}, local=True)
+        self.agent = self.engine._desktop_agent = SyntheticAgent(self.engine, self.engine.clock)
+        self.token = self.success("target.select", {"selectionGrant": "synthetic-picker"})[
+            "targetToken"
+        ]
+        self.params = submit(self.token)
+
+    def tearDown(self):
+        self.engine.close()
+        super().tearDown()
+
+    def denied(self, code, method, params, **options):
+        reply = self.request(method, params, **options)
+        self.assertFalse(reply["ok"], reply)
+        self.assertEqual(reply["error"]["code"], code)
+        return reply["error"]
+
+    def test_submit_uses_one_lease_and_replays_after_disconnect(self):
+        job = self.success("input.submit", self.params, request_id="write")
+        self.assertEqual(job["state"], "running")
+        self.assertTrue(job["accepted"])
+        state = wait_for(self, job)
+        self.assertEqual(state["state"], "succeeded", state["error"])
+        request = self.agent.acquire.call_args.args[0]
+        self.assertEqual(request["waitMs"], 0)
+        self.assertEqual(request["targets"], [self.token])
+        self.assertEqual(state["result"]["runId"], request["runId"])
+        self.assertEqual(state["result"]["intentId"], "draw")
+        actual = self.agent.send.call_args.args[0]
+        self.assertEqual(actual["operation"]["params"], self.params["operation"]["params"])
+        self.assertEqual(state["result"]["receipt"]["segmentId"], actual["segmentId"])
+        self.assertEqual(state["result"]["receipt"]["state"], "sent")
+        self.engine.close_session(self.editor.id)
+        self.editor = self.engine.open_session("owner", {"desktop.input"}, local=True)
+        self.now[0] += 25
+        self.assertEqual(self.success("input.submit", self.params, request_id="write"), job)
+        receipt = self.success("request.status", {"requestId": "write"})
+        self.assertEqual((receipt["state"], receipt["result"]), ("finished", job))
+        self.assertEqual(wait_for(self, job), state)
+        self.assertEqual(
+            self.success("operation.cancel", {"operationId": job["operationId"]}), state
+        )
+        self.denied(
+            "REQUEST_CONFLICT",
+            "input.submit",
+            self.params | {"intentId": "new"},
+            request_id="write",
+        )
+        self.agent.acquire.assert_called_once()
+        self.agent.send.assert_called_once()
+        self.agent.release.assert_called_once()
+        with self.workspace.transaction() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM workflow").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM operation").fetchone()[0], 1)
+
+    def test_busy_is_rejected_without_queueing_or_another_call(self):
+        self.agent.acquire.side_effect = DeskWeaveError("DESKTOP_BUSY", "正在使用。")
+        for _ in range(2):
+            self.denied("DESKTOP_BUSY", "input.submit", self.params, request_id="busy")
+        receipt = self.success("request.status", {"requestId": "busy"})
+        self.assertFalse(receipt["result"]["accepted"])
+        self.assertEqual(receipt["state"], "finished")
+        self.assertEqual(wait_for(self, receipt)["error"]["code"], "DESKTOP_BUSY")
+        self.agent.acquire.assert_called_once()
+        self.agent.send.assert_not_called()
+
+    def test_original_authority_and_permissions_are_required(self):
+        job = self.success("input.submit", self.params, request_id="write")
+        self.assertEqual(wait_for(self, job)["state"], "succeeded")
+        for caller in [
+            self.engine.open_session("other", {"desktop.input"}, local=True),
+            self.engine.open_session(
+                "owner", {"desktop.input"}, local=True, authorization_version=2
+            ),
+            self.engine.open_session("owner", {"desktop.input"}),
+            self.engine.open_session("owner", {"workspace.manage"}, local=True),
+        ]:
+            if caller.client_id == "owner":
+                self.denied(
+                    "ACCESS_DENIED", "request.status", {"requestId": "write"}, session=caller
+                )
+            for method in ("operation.get", "operation.cancel"):
+                self.denied(
+                    "ACCESS_DENIED", method, {"operationId": job["operationId"]}, session=caller
+                )
+        self.denied("REQUEST_CONFLICT", "input.submit", self.params, request_id="duplicate-intent")
+        self.agent.send.assert_called_once()
+
+    def test_failure_to_start_worker_keeps_the_committed_acceptance(self):
+        original = threading.Thread.start
+
+        def start(worker):
+            if worker.name == "deskweave-input":
+                raise RuntimeError("模拟无法启动输入线程。")
+            return original(worker)
+
+        with patch.object(threading.Thread, "start", start):
+            job = self.success("input.submit", self.params, request_id="accepted")
+        self.assertTrue(job["accepted"])
+        self.assertEqual(self.success("input.submit", self.params, request_id="accepted"), job)
+        self.assertEqual(wait_for(self, job)["state"], "failed")
+        self.agent.acquire.assert_called_once()
+        self.agent.send.assert_not_called()
+        self.agent.release.assert_called_once()
+        self.assertFalse(self.engine.has_work)
+
+    def test_unreadable_commit_never_schedules_an_orphan_job(self):
+        db = self.workspace._connection
+        for outcome in ("rollback", "accepted"):
+            db.failure = ("queued", "queued", outcome)
+            db.read_limit = db.failed_reads + 2
+            self.denied("STORAGE_UNAVAILABLE", "input.submit", self.params, request_id="admit")
+            status = self.success("request.status", {"requestId": "admit"})
+            self.assertFalse(self.engine.has_work)
+            self.assertEqual(
+                status["state"], "finished" if outcome == "accepted" else "notReceived"
+            )
+        self.assertFalse(status["result"]["accepted"])
+        self.assertEqual(wait_for(self, status)["state"], "failed")
+        self.agent.acquire.assert_not_called()
+        self.agent.send.assert_not_called()
+
+    def test_failed_local_settlement_retries_only_the_receipt(self):
+        db = self.workspace._connection
+        db.failure = ("succeeded", "settled", "rollback")
+        job = self.success("input.submit", self.params, request_id="settle")
+        self.assertEqual(wait_for(self, job)["state"], "succeeded")
+        self.assertIsNone(db.failure)
+        self.assertEqual(self.success("input.submit", self.params, request_id="settle"), job)
+        self.agent.acquire.assert_called_once()
+        self.agent.send.assert_called_once()
+        self.agent.release.assert_called_once()
+
+    def test_admission_rechecks_connection_authorization_before_first_byte(self):
+        exchange = self.agent._exchange_frame
+        revoked = threading.Event()
+
+        def authorize():
+            if revoked.is_set():
+                raise DeskWeaveError("ACCESS_DENIED", "连接已失效。")
+
+        def stop(key, request, **options):
+            if request["method"] == "lease.acquire":
+                revoked.set()
+            return exchange(key, request, **options)
+
+        with patch.object(self.agent, "_exchange_frame", stop):
+            reply = self.engine.dispatch(
+                self.editor.id,
+                {
+                    "protocolVersion": "1.0",
+                    "kind": "request",
+                    "id": "check-connection",
+                    "session": self.editor.id,
+                    "workspace": self.workspace.id,
+                    "method": "input.submit",
+                    "deadlineMs": 30000,
+                    "params": self.params,
+                },
+                authorize=authorize,
+            )
+        self.assertEqual(reply["error"]["code"], "ACCESS_DENIED")
+        self.agent.acquire.assert_not_called()
+        self.agent.send.assert_not_called()
+
+    def test_cancel_or_revoke_during_grant_preserves_the_release_identity(self):
+        for command in ("cancel", "revoke"):
+            with self.subTest(command=command):
+
+                def grant(params, command=command):
+                    reply = self.agent.grant(params)
+                    if command == "revoke":
+                        self.engine.revoke_client("owner")
+                    else:
+                        status = self.success("request.status", {"requestId": command})
+                        result = self.success(
+                            "operation.cancel", {"operationId": status["operationId"]}
+                        )
+                        self.assertEqual(result["state"], "cancelling")
+                    return reply
+
+                self.agent.acquire.side_effect = grant
+                self.denied(
+                    "CANCELLED" if command == "cancel" else "ACCESS_DENIED",
+                    "input.submit",
+                    submit(self.token, intent=command),
+                    request_id=command,
+                )
+                if command == "cancel":
+                    status = self.success("request.status", {"requestId": command})
+                    self.assertEqual(status["state"], "finished")
+                    self.assertFalse(status["result"]["accepted"])
+                    self.assertEqual(wait_for(self, status)["state"], "cancelled")
+                release = self.agent.release.call_args.args[0]
+                self.assertEqual((release["leaseId"], release["generation"]), ("lease", 11))
+                self.agent.send.assert_not_called()
+        self.assertEqual(self.agent.release.call_count, 2)
+
+    def test_probe_cannot_outlive_the_client_authorization_on_either_first_write(self):
+        original = self.agent._exchange_frame
+        for method in ("lease.acquire", "segment.submit"):
+            with self.subTest(method=method):
+                expires = self.now[0] + 0.08
+
+                def check(expires=expires):
+                    if self.now[0] >= expires:
+                        raise DeskWeaveError("ACCESS_DENIED", "客户端授权到期。")
+
+                def probe(agent):
+                    self.now[0] += 0.10
+                    return True
+
+                def exchange(key, request, method=method, **options):
+                    if request["method"] != method:
+                        return original(key, request, **options)
+                    with patch.object(SyntheticAgent, "running", property(probe)):
+                        return original(key, request, **options)
+
+                actor = self.engine.open_session(
+                    "owner", {"desktop.input"}, local=True, revalidate=check
+                )
+                with patch.object(self.agent, "_exchange_frame", exchange):
+                    self.request(
+                        "input.submit",
+                        submit(self.token, intent=method),
+                        session=actor,
+                        request_id=method,
+                    )
+                    status = self.success("request.status", {"requestId": method})
+                    result = wait_for(self, status)
+                self.assertEqual(result["error"]["code"], "ACCESS_DENIED")
+                self.agent.send.assert_not_called()
+        self.agent.acquire.assert_called_once()
+        self.agent.release.assert_called_once()
+
+    def test_reentry_cannot_observe_an_uncommitted_acceptance(self):
+        seen = []
+
+        def check():
+            db = self.workspace._connection
+            if (
+                self.agent.acquire.called
+                and db.in_transaction
+                and not seen
+                and db.execute(
+                    "SELECT 1 FROM operation WHERE state='running' AND effect_stage='leased'"
+                ).fetchone()
+            ):
+                seen.append(self.request("request.status", {"requestId": "race"}))
+                raise DeskWeaveError("ACCESS_DENIED", "提交时授权已撤销。")
+
+        actor = self.engine.open_session("owner", {"desktop.input"}, local=True, revalidate=check)
+        self.denied("ACCESS_DENIED", "input.submit", self.params, session=actor, request_id="race")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["error"]["code"], "RESOURCE_DENIED")
+        result = self.success("request.status", {"requestId": "race"})
+        self.assertFalse(result["result"]["accepted"])
+        self.agent.send.assert_not_called()
+        self.agent.release.assert_called_once()
+
+    def test_rollback_without_visible_receipt_is_settled_before_retry_or_idle(self):
+        db = self.workspace._connection
+        for check in (True, False):
+            request = "status" if check else "retry"
+            db.failure = ("queued", "queued", "rollback")
+            db.read_limit = db.failed_reads + 4
+            self.denied("STORAGE_UNAVAILABLE", "input.submit", self.params, request_id=request)
+            if check:
+                status = self.success("request.status", {"requestId": request})
+                self.assertEqual(status["state"], "notReceived")
+            else:
+                value = self.success("input.submit", self.params, request_id=request)
+                self.assertEqual(wait_for(self, value)["state"], "succeeded")
+                task = self.engine.inputs._active
+                if task is not None:
+                    self.assertTrue(task.done.wait(5))
+            self.assertFalse(self.engine.inputs._pending)
+        self.agent.send.assert_called_once()
+        self.assertTrue(self.engine.begin_idle_shutdown())
+
+    def test_deletion_before_the_job_pins_an_asset_is_not_corruption(self):
+        actor = self.engine.open_session(
+            "owner", {"desktop.input", "asset.read", "asset.write"}, local=True
+        )
+        old = Assets(self.workspace).put(
+            "line", "线", "trajectory", io.BytesIO(dumps(trajectory()))
+        )
+        params = submit(self.token, "input.trajectory", trajectory="stroke")
+        params["trajectoryVersions"] = {"stroke": old["assetVersion"]}
+        ready = self.agent.emergency_status.return_value
+
+        def delete(**kwargs):
+            self.success(
+                "asset.delete",
+                {"assetId": "line", "expectedCurrentVersion": old["assetVersion"]},
+                session=actor,
+            )
+            return ready
+
+        self.agent.emergency_status.side_effect = delete
+        for _ in range(2):
+            self.denied(
+                "RESOURCE_NOT_FOUND", "input.submit", params, session=actor, request_id="deleted"
+            )
+        self.agent.acquire.assert_not_called()
+        self.agent.send.assert_not_called()
+
+    def test_cancel_before_first_segment_byte_releases_without_dispatch(self):
+        exchange = self.agent._exchange_frame
+        started, finish = threading.Event(), threading.Event()
+
+        def pause(key, request, **options):
+            if request["method"] == "segment.submit":
+                started.set()
+                self.assertTrue(finish.wait(8))
+            return exchange(key, request, **options)
+
+        with patch.object(self.agent, "_exchange_frame", pause):
+            job = self.success("input.submit", self.params)
+            try:
+                self.assertTrue(started.wait(5))
+                self.assertTrue(self.engine.has_work)
+                args = {"operationId": job["operationId"]}
+                marked = self.success("operation.cancel", args, request_id="cancel")
+                self.assertEqual(marked["state"], "cancelling")
+            finally:
+                finish.set()
+            final = wait_for(self, job)
+        self.assertEqual(final["state"], "cancelled", final)
+        self.assertEqual(self.success("operation.cancel", args, request_id="cancel"), marked)
+        self.assertEqual(self.success("request.status", {"requestId": "cancel"})["result"], marked)
+        self.agent.send.assert_not_called()
+        self.agent.release.assert_called_once()

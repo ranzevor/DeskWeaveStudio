@@ -55,6 +55,18 @@ WHERE v.asset_id=:asset AND (:version IS NULL OR v.id=:version)
 GROUP BY r.editor_id,r.asset_version
 """
 
+# Terminal input jobs release their foreign key in the settlement transaction.
+_INPUTS = """
+SELECT o.id AS owner, o.asset_version AS version,
+       CASE WHEN o.owner_client_id=:input_owner AND o.authorization_ref=:input_owner
+            AND o.authorization_version=:generation THEN '单次输入' END AS label
+FROM asset_version v JOIN operation o ON o.asset_version=v.id
+WHERE v.asset_id=:asset AND (:version IS NULL OR v.id=:version)
+AND o.method='input.submit'
+"""
+
+_MUTABLE = (("draft", _DRAFTS), ("operation", _INPUTS))
+
 
 def _bounds(db, asset_id, asset_version):
     source = {"asset": asset_id, "version": asset_version}
@@ -64,7 +76,12 @@ def _bounds(db, asset_id, asset_version):
 
 
 def _access(session):
-    return draft_records.access(session) | {"run_read": "run.read" in session.permissions}
+    return draft_records.access(session) | {
+        "run_read": "run.read" in session.permissions,
+        "input_owner": session.client_id
+        if session.local and {"desktop.input", "asset.read"} <= session.permissions
+        else None,
+    }
 
 
 def _catalogs(engine, db, session, asset_id, asset_version):
@@ -113,8 +130,9 @@ def uses(engine, db, session, asset_id, asset_version=None):
     arguments = _bounds(db, asset_id, asset_version) | _access(session)
     for row in db.execute(_REFERENCES + "SELECT * FROM refs", arguments):
         yield tuple(row)
-    for owner, version, label in db.execute(_DRAFTS, arguments):
-        yield "draft", owner, version, label
+    for kind, query in _MUTABLE:
+        for owner, version, label in db.execute(query, arguments):
+            yield kind, owner, version, label
     yield from _individual(engine, db, session, asset_id, asset_version)
     for kind, owner, upper, label in _ranges(engine, db, session, asset_id, asset_version):
         for (version,) in db.execute(
@@ -124,29 +142,30 @@ def uses(engine, db, session, asset_id, asset_version=None):
             yield kind, owner, version, label
 
 
-def _keep_drafts(db, source, arguments):
-    # The number of draft branches is not bounded by the control frame.
-    # Keep only visible member IDs on this connection, never the draft content.
+def _keep_members(db, source, arguments, kind, query):
+    # Neither draft branches nor unresolved inputs are bounded by the control frame.
+    # Keep only visible member IDs on this connection, never the original content.
     total, visible = db.execute(
-        f"SELECT COUNT(*),COUNT(label) FROM ({_DRAFTS})", arguments
+        f"SELECT COUNT(*),COUNT(label) FROM ({query})", arguments
     ).fetchone()
     if visible:
+        key = f"{kind}UseKey"
         db.execute(
-            "CREATE TEMP TABLE IF NOT EXISTS reference_draft (snapshot_key TEXT, "
+            f"CREATE TEMP TABLE IF NOT EXISTS reference_{kind} (snapshot_key TEXT, "
             "owner TEXT,version TEXT,PRIMARY KEY(snapshot_key,owner,version)) WITHOUT ROWID"
         )
         db.execute(
-            "CREATE TEMP TRIGGER IF NOT EXISTS release_reference_drafts "
+            f"CREATE TEMP TRIGGER IF NOT EXISTS release_reference_{kind}s "
             "AFTER DELETE ON main.query_snapshot "
-            "WHEN json_extract(OLD.source,'$.draftUseKey') IS NOT NULL BEGIN "
-            "DELETE FROM reference_draft "
-            "WHERE snapshot_key=json_extract(OLD.source,'$.draftUseKey'); END"
+            f"WHEN json_extract(OLD.source,'$.{key}') IS NOT NULL BEGIN "
+            f"DELETE FROM reference_{kind} "
+            f"WHERE snapshot_key=json_extract(OLD.source,'$.{key}'); END"
         )
-        source["draftUseKey"] = uuid.uuid4().hex
+        source[key] = uuid.uuid4().hex
         db.execute(
-            f"INSERT INTO temp.reference_draft SELECT :key,owner,version FROM ({_DRAFTS}) "
+            f"INSERT INTO temp.reference_{kind} SELECT :key,owner,version FROM ({query}) "
             "WHERE label IS NOT NULL",
-            arguments | {"key": source["draftUseKey"]},
+            arguments | {"key": source[key]},
         )
     return total, visible
 
@@ -192,9 +211,10 @@ def _snapshot(engine, db, session, params):
     total, visible = db.execute(
         _REFERENCES + "SELECT COUNT(*),COUNT(label) FROM refs", arguments
     ).fetchone()
-    drafts, shown = _keep_drafts(db, source, arguments)
-    total += drafts
-    visible += shown
+    for kind, query in _MUTABLE:
+        members, shown = _keep_members(db, source, arguments, kind, query)
+        total += members
+        visible += shown
 
     # Catalog, resource and job limits bound the number of mutable owners.
     # The query retains visible metadata without acquiring new content pins.
@@ -231,16 +251,17 @@ def _snapshot(engine, db, session, params):
     }
 
 
-def _draft_rows(db, source, position, limit):
-    if "draftUseKey" not in source or position[0] > "draft":
+def _member_rows(db, source, position, limit, kind, label):
+    key = f"{kind}UseKey"
+    if key not in source or position[0] > kind:
         return
-    after = position[1:] if position[0] == "draft" else ("", "")
+    after = position[1:] if position[0] == kind else ("", "")
     for owner, version in db.execute(
-        "SELECT owner,version FROM temp.reference_draft WHERE snapshot_key=? "
+        f"SELECT owner,version FROM temp.reference_{kind} WHERE snapshot_key=? "
         "AND (owner,version)>(?,?) ORDER BY owner,version LIMIT ?",
-        (source["draftUseKey"], *after, limit),
+        (source[key], *after, limit),
     ):
-        yield "draft", owner, version, "本地草稿"
+        yield kind, owner, version, label
 
 
 def _range_rows(db, source, position, limit):
@@ -271,7 +292,8 @@ def read(engine, session, params):
         for kind, owner, version, label in merge(
             map(tuple, rows),
             live,
-            _draft_rows(db, source, after, limit),
+            _member_rows(db, source, after, limit, "draft", "本地草稿"),
+            _member_rows(db, source, after, limit, "operation", "单次输入"),
             _range_rows(db, source, after, limit),
         ):
             yield (

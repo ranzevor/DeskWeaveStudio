@@ -4,13 +4,20 @@ import uuid
 from contextlib import closing
 from unittest.mock import patch
 
+from deskweave.adapters.backup import backup_workspace, restore_workspace
+from deskweave.adapters.backup_operations import OperationStore
 from deskweave.adapters.backup_snapshot import references
 from deskweave.adapters.workspace import Workspace, utc_time
 from deskweave.engine.run_planning import RunService
+from deskweave.errors import DeskWeaveError
 from deskweave.json import digest
 from tests.engine import test_pause_migration
 from tests.engine.test_draft_migration import DRAFT_TABLES, drop_draft_tables
-from tests.engine.test_workspace_backup import drop_operation_tables
+from tests.engine.test_workspace_backup import (
+    drop_operation_tables,
+    update_database_manifest,
+    use_legacy_operations,
+)
 
 
 class OperationMigrationTests(unittest.TestCase):
@@ -45,7 +52,7 @@ class OperationMigrationTests(unittest.TestCase):
         case = self.case
         with Workspace(case.directory) as workspace:
             version, _, rows = case.contents()
-            self.assertEqual(version, 13)
+            self.assertEqual(version, 14)
             self.assertEqual(
                 rows,
                 original[2]
@@ -69,8 +76,7 @@ class OperationMigrationTests(unittest.TestCase):
             self.case.assert_rejected("SCHEMA_UNSUPPORTED")
         self.assert_upgraded(original)
 
-    def test_migration_and_version_change_roll_back_together_and_can_retry(self):
-        original = self.format_nine()
+    def assert_rolls_back(self, original, stages):
         connect = sqlite3.connect
 
         class Interrupted(sqlite3.Connection):
@@ -81,17 +87,11 @@ class OperationMigrationTests(unittest.TestCase):
                 return cursor
 
             def commit(self):
-                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 13:
+                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 14:
                     raise sqlite3.OperationalError("migration interrupted")
                 super().commit()
 
-        for stage in (
-            "CREATE TABLE operation",
-            "CREATE INDEX operation_state",
-            "CREATE TABLE object_event",
-            "PRAGMA user_version=13",
-            "commit",
-        ):
+        for stage in (*stages, "PRAGMA user_version=14", "commit"):
             with self.subTest(stage=stage):
                 with (
                     patch(
@@ -104,7 +104,114 @@ class OperationMigrationTests(unittest.TestCase):
                 ):
                     Workspace(self.case.directory)
                 self.assertEqual(self.case.contents(), original)
+
+    def test_migration_and_version_change_roll_back_together_and_can_retry(self):
+        original = self.format_nine()
+        self.assert_rolls_back(
+            original,
+            ("CREATE TABLE operation", "CREATE INDEX operation_state", "CREATE TABLE object_event"),
+        )
         self.assert_upgraded(original)
+
+    def test_format_thirteen_preserves_backup_jobs_events_indexes_and_receipts(self):
+        case = self.case
+        session = case.engine.open_session("owner", {"workspace.manage"}, local=True)
+        store = OperationStore(case.workspace)
+        with store.write() as tx:
+            row = tx.create(session, "queued", digest("request"), digest("output"))
+        with store.write() as tx:
+            row = tx.move(row, "running", stage="copying")
+        saved = store.snapshot(row)
+        root = case.directory.parent
+        source, target = root / "backup", root / "restored"
+        backup_workspace(case.workspace, source)
+        with closing(sqlite3.connect(source / "data/workspace.db")) as db, db:
+            use_legacy_operations(db)
+            db.execute("CREATE INDEX owner_lookup ON operation(owner_client_id)")
+            db.execute("PRAGMA user_version=13")
+        update_database_manifest(source, storage_version=13)
+        self.assertFalse(restore_workspace(source, target)["opened"])
+        original = (source / "data/workspace.db").read_bytes()
+        self.assertEqual((target / "data/workspace.db").read_bytes(), original)
+        with Workspace(target) as restored, restored.transaction() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 14)
+            self.assertIsNotNone(
+                db.execute("SELECT 1 FROM sqlite_master WHERE name='owner_lookup'").fetchone()
+            )
+            self.assertEqual(db.execute("SELECT count(*) FROM object_event").fetchone()[0], 2)
+            self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
+            self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+            upgraded = OperationStore(restored)
+            job = upgraded.read(db, row["id"])
+            self.assertEqual(job, row)
+            self.assertEqual(upgraded.snapshot(job), saved)
+            self.assertEqual(
+                upgraded.replay(db, session, "queued", "workspace.backup", row["params_hash"])[
+                    "operationId"
+                ],
+                row["id"],
+            )
+        self.assertEqual((source / "data/workspace.db").read_bytes(), original)
+        with patch("deskweave.adapters.workspace._STORAGE_VERSION", 13):
+            with self.assertRaises(DeskWeaveError) as error, Workspace(target):
+                self.fail("Opened a newer operation format")
+            self.assertEqual(error.exception.code, "SCHEMA_UNSUPPORTED")
+
+        with case.workspace.transaction() as db:
+            use_legacy_operations(db)
+            db.execute("PRAGMA user_version=13")
+        case.workspace.close()
+        self.assert_rolls_back(
+            case.contents(),
+            (
+                "DROP TABLE main.operation",
+                "INSERT INTO operation(",
+                "CREATE INDEX operation_asset_target",
+            ),
+        )
+        with Workspace(case.directory) as reopened:
+            self.assertEqual(OperationStore(reopened).get(row["id"]), row)
+
+    def test_format_thirteen_rolls_back_invalid_jobs_and_orphaned_events(self):
+        case = self.case
+        session = case.engine.open_session("owner", {"workspace.manage"}, local=True)
+        with OperationStore(case.workspace).write() as tx:
+            row = tx.create(session, "queued", digest("request"), digest("output"))
+        with case.workspace.transaction() as db:
+            use_legacy_operations(db)
+            db.execute("PRAGMA user_version=13")
+        case.workspace.close()
+        with closing(sqlite3.connect(self.database)) as db:
+            db.execute("PRAGMA ignore_check_constraints=ON")
+            db.execute("UPDATE operation SET backup_id='damaged'")
+            db.commit()
+            case.assert_rejected()
+            db.execute("UPDATE operation SET backup_id=?", (row["backup_id"],))
+            db.execute("UPDATE object_event SET object_id=?", (uuid.uuid4().hex,))
+            db.commit()
+            case.assert_rejected()
+
+    def test_format_thirteen_refuses_reserved_names_and_extra_write_constraints(self):
+        with self.case.workspace.transaction() as db:
+            use_legacy_operations(db)
+            db.execute("PRAGMA user_version=13")
+        self.case.workspace.close()
+        with closing(sqlite3.connect(self.database)) as db:
+            for sql, undo in (
+                (
+                    "CREATE INDEX operation_asset_target ON operation(owner_client_id)",
+                    "DROP INDEX operation_asset_target",
+                ),
+                ("CREATE UNIQUE INDEX extra ON operation(output_ref)", "DROP INDEX extra"),
+                (
+                    "CREATE TABLE extra(id TEXT REFERENCES operation(id) ON DELETE CASCADE)",
+                    "DROP TABLE extra",
+                ),
+            ):
+                with self.subTest(sql=sql):
+                    db.execute(sql)
+                    self.case.assert_rejected()
+                    db.execute(undo)
 
     def test_format_nine_rejects_reserved_names_before_rebuilding_queries(self):
         original = self.format_nine()
@@ -128,6 +235,7 @@ class OperationMigrationTests(unittest.TestCase):
         with self.case.workspace.transaction() as db:
             drop_draft_tables(db)
             db.execute("DROP TABLE asset_tombstone")
+            use_legacy_operations(db)
             db.execute("PRAGMA user_version=10")
         self.case.workspace.close()
         with closing(sqlite3.connect(self.database)) as db:
@@ -263,6 +371,43 @@ class OperationSchemaTests(unittest.TestCase):
                     self.insert(state=state, error_hash=digest("error"))
         with self.assertRaises(sqlite3.IntegrityError):
             self.insert(state="uncertain", error_hash=digest("error"), finished_at=self.now)
+
+    def test_input_columns_are_exclusive_and_intents_are_scoped_to_the_owner(self):
+        def prepare(**values):
+            defaults = {
+                "method": "input.submit",
+                "run_id": uuid.uuid4().hex,
+                "intent_id": uuid.uuid4().hex,
+                "segment_id": uuid.uuid4().hex,
+                "backup_id": None,
+                "output_ref": None,
+            }
+            return self.insert(**(defaults | values))
+
+        queued = prepare()
+        prepare(owner_client_id="other", intent_id=queued["intent_id"])
+        for field, value in (
+            ("run_id", queued["run_id"]),
+            ("segment_id", queued["segment_id"]),
+            ("intent_id", queued["intent_id"]),
+            ("intent_id", "bad\x00id"),
+            ("run_id", None),
+            ("segment_id", "bad"),
+            ("asset_version", "missing"),
+            ("backup_id", uuid.uuid4().hex),
+            ("output_ref", digest("destination")),
+            ("effect_stage", "copying"),
+        ):
+            with self.subTest(field=field, value=value), self.assertRaises(sqlite3.IntegrityError):
+                prepare(**{field: value})
+        for values in (
+            {"intent_id": "input"},
+            {"backup_id": None},
+            {"output_ref": None},
+            {"effect_stage": "leased"},
+        ):
+            with self.subTest(fields=values), self.assertRaises(sqlite3.IntegrityError):
+                self.insert(**values)
 
     def test_events_require_an_existing_operation_and_unique_positive_sequence(self):
         identity = self.insert()["id"]

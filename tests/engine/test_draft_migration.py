@@ -32,9 +32,12 @@ class DraftMigrationTests(unittest.TestCase):
         self.database = self.directory / "data/workspace.db"
 
     def format_eleven(self):
+        from tests.engine.test_workspace_backup import use_legacy_operations
+
         with Workspace(self.directory, create=True) as workspace:
             with workspace.transaction() as db:
                 drop_draft_tables(db)
+                use_legacy_operations(db)
                 db.execute("PRAGMA user_version=11")
 
     def test_format_eleven_interruption_rolls_back_before_retry(self):
@@ -50,11 +53,11 @@ class DraftMigrationTests(unittest.TestCase):
                 return result
 
             def commit(self):
-                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 13:
+                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 14:
                     raise sqlite3.OperationalError("migration interrupted")
                 super().commit()
 
-        for stage in ("CREATE TABLE draft_tombstone", "PRAGMA user_version=13", "commit"):
+        for stage in ("CREATE TABLE draft_tombstone", "PRAGMA user_version=14", "commit"):
             with (
                 self.subTest(stage=stage),
                 patch(
@@ -68,7 +71,7 @@ class DraftMigrationTests(unittest.TestCase):
                     Workspace(self.directory)
                 self.assertEqual(self.database.read_bytes(), before)
         with Workspace(self.directory) as workspace, workspace.transaction() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 13)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 14)
             for name in DRAFT_TABLES:
                 self.assertEqual(db.execute(f"SELECT count(*) FROM {name}").fetchone()[0], 0)
             self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())

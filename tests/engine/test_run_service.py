@@ -11,6 +11,7 @@ from deskweave.engine.scheduler import Runtime
 from tests.engine.test_draft_migration import DRAFT_TABLES, drop_draft_tables
 from tests.engine.test_runs import definition
 from tests.engine.test_service import EngineCase
+from tests.engine.test_workspace_backup import use_legacy_operations
 
 
 class RunStorageTests(EngineCase):
@@ -154,7 +155,7 @@ class RunStorageTests(EngineCase):
         self.assertEqual(self.rows("command_receipt"), receipts)
         self.assertEqual(len(self.rows("run_frame_version")), 1)
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 13)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 14)
             self.assertEqual(
                 connection.execute(
                     "SELECT frame_count FROM run_metrics WHERE run_id=?", (run,)
@@ -261,7 +262,7 @@ class RunStorageTests(EngineCase):
         run, original = self.format_six()
         self.workspace = Workspace(self.directory)
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 13)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 14)
             self.assertEqual(
                 [row[1] for row in connection.execute("PRAGMA table_info(run_input_lease)")],
                 ["run_id", "agent_epoch", "lease_id", "generation", "cleanup"],
@@ -277,7 +278,7 @@ class RunStorageTests(EngineCase):
 
         class FailingConnection(sqlite3.Connection):
             def commit(self):
-                if self.execute("PRAGMA user_version").fetchone()[0] == 13:
+                if self.execute("PRAGMA user_version").fetchone()[0] == 14:
                     self.execute("SELECT run_id FROM run_input_lease")
                     raise sqlite3.OperationalError("format nine commit failed")
                 super().commit()
@@ -295,7 +296,7 @@ class RunStorageTests(EngineCase):
         self.assert_original_database(6, original)
         self.workspace = Workspace(self.directory)
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 13)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 14)
             self.assertIsNone(connection.execute("SELECT 1 FROM run_input_lease").fetchone())
             self.assertEqual(self.business_rows(connection), original)
         self.assertEqual(RunStore(self.workspace).read(run)["state"], "succeeded")
@@ -306,6 +307,7 @@ class RunStorageTests(EngineCase):
         self.assertEqual(saved["snapshot"]["formatVersion"], "1.0")
         self.runtime.close()
         with self.workspace.transaction() as db:
+            use_legacy_operations(db)
             db.execute("PRAGMA user_version=12")
             original = self.business_rows(db)
         self.workspace.close()
@@ -315,8 +317,8 @@ class RunStorageTests(EngineCase):
 
         class Interrupted(sqlite3.Connection):
             def commit(self):
-                if self.execute("PRAGMA user_version").fetchone()[0] == 13:
-                    raise sqlite3.OperationalError("format 13 commit interrupted")
+                if self.execute("PRAGMA user_version").fetchone()[0] == 14:
+                    raise sqlite3.OperationalError("format 14 commit interrupted")
                 super().commit()
 
         with (
@@ -324,13 +326,13 @@ class RunStorageTests(EngineCase):
                 "deskweave.adapters.workspace.sqlite3.connect",
                 side_effect=lambda *args, **kwargs: connect(*args, factory=Interrupted, **kwargs),
             ),
-            self.assertRaisesRegex(sqlite3.OperationalError, "format 13 commit interrupted"),
+            self.assertRaisesRegex(sqlite3.OperationalError, "format 14 commit interrupted"),
         ):
             Workspace(self.directory)
         self.assertEqual(database.read_bytes(), before)
         self.workspace = Workspace(self.directory)
         with self.workspace.transaction() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 13)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 14)
             self.assertEqual(self.business_rows(db), original)
         self.assertEqual(RunStore(self.workspace).read(run), saved)
 
@@ -348,6 +350,7 @@ class RunStorageTests(EngineCase):
             with self.subTest(identity=identity):
                 with closing(sqlite3.connect(database)) as db, db:
                     db.execute("UPDATE run SET snapshot_hash=? WHERE id=?", (identity, run))
+                    use_legacy_operations(db)
                     db.execute("PRAGMA user_version=12")
                 before = database.read_bytes()
                 with self.assertRaises(DeskWeaveError) as caught, Workspace(self.directory):
@@ -360,11 +363,11 @@ class RunStorageTests(EngineCase):
 
         _, original = self.format_six()
         with closing(sqlite3.connect(self.directory / "data/workspace.db")) as connection:
-            connection.execute("PRAGMA user_version=14")
+            connection.execute("PRAGMA user_version=15")
         with self.assertRaises(DeskWeaveError) as caught:
             Workspace(self.directory)
         self.assertEqual(caught.exception.code, "SCHEMA_UNSUPPORTED")
-        self.assert_original_database(14, original)
+        self.assert_original_database(15, original)
 
     def lease_database(self):
         run = self.accepted()

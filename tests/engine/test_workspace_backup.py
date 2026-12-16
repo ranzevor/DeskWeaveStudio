@@ -13,6 +13,7 @@ from unittest.mock import patch
 from deskweave.adapters.assets import Assets
 from deskweave.adapters.backup import backup_workspace, restore_workspace
 from deskweave.adapters.blobs import BLOCK
+from deskweave.adapters.effect_schema import LEGACY_OPERATIONS
 from deskweave.adapters.runs import RunStore
 from deskweave.adapters.workspace import Workspace, register_workspace_sql
 from deskweave.contracts import validate
@@ -42,6 +43,19 @@ def _save(workspace, request, value, dependencies=None, base=None):
             "dependencies": dependencies or {},
         },
     )["revision"]
+
+
+def use_legacy_operations(db):
+    # Pre-14 fixtures must have the backup-only DDL, including its original keys.
+    jobs = db.execute("SELECT * FROM operation").fetchall()
+    events = db.execute("SELECT * FROM object_event").fetchall()
+    drop_operation_tables(db)
+    for statement in LEGACY_OPERATIONS.values():
+        db.execute(statement)
+    columns = [entry[1] for entry in db.execute("PRAGMA table_info(operation)")]
+    values = ",".join("?" for _ in columns)
+    db.executemany(f"INSERT INTO operation VALUES({values})", (row[: len(columns)] for row in jobs))
+    db.executemany("INSERT INTO object_event VALUES(?,?,?,?,?,?)", events)
 
 
 def drop_operation_tables(db):
@@ -84,7 +98,7 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(raw).hexdigest(), result["manifestSha256"])
         manifest = loads(raw)
         self.assertEqual(manifest["backupId"], result["backupId"])
-        self.assertEqual(manifest["storageVersion"], 13)
+        self.assertEqual(manifest["storageVersion"], 14)
         self.assertEqual(
             result["totalBytes"],
             sum(
@@ -104,7 +118,7 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.assertIs(restored["opened"], False)
         for root in (self.backup, self.restored):
             with self.read_snapshot(root) as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 13)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 14)
         self.assertFalse((self.restored / ".engine.lock").exists())
         self.assertFalse((self.backup / "workspace.json").exists())
         self.assertEqual(
@@ -1009,13 +1023,13 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.roundtrip()
         database = self.restored / "data/workspace.db"
         before = database.read_bytes()
-        for version in (7, 8, 9, 10, 11, 12):
+        for version in (7, 8, 9, 10, 11, 12, 13):
             with (
                 self.subTest(version=version),
                 patch("deskweave.adapters.workspace._STORAGE_VERSION", version),
             ):
                 with self.assertRaises(DeskWeaveError) as error, Workspace(self.restored):
-                    self.fail("An older engine opened a format 13 database")
+                    self.fail("An older engine opened a format 14 database")
                 self.assertEqual(error.exception.code, "SCHEMA_UNSUPPORTED")
                 self.assertEqual(database.read_bytes(), before)
         with Workspace(self.restored) as copy:
@@ -1032,6 +1046,8 @@ class WorkspaceBackupTests(unittest.TestCase):
                 db.execute("DROP TABLE asset_tombstone")
             if version < 10:
                 drop_operation_tables(db)
+            else:
+                use_legacy_operations(db)
             if version == 8:
                 drop_pause_tables(db)
             db.execute(f"PRAGMA user_version={version}")
@@ -1067,7 +1083,7 @@ class WorkspaceBackupTests(unittest.TestCase):
         with Workspace(self.restored) as restored:
             self.assertEqual(restored.id, self.workspace.id)
             with restored.transaction() as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 13)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 14)
                 self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
                 for table in (
                     "pause_record",
@@ -1112,6 +1128,9 @@ class WorkspaceBackupTests(unittest.TestCase):
 
     def test_format_twelve_restore_preserves_old_receipts_until_open(self):
         self.assert_legacy_restore(self.reopen_format_three(), 12)
+
+    def test_format_thirteen_restore_migrates_backup_only_jobs_at_open(self):
+        self.assert_legacy_restore(self.reopen_format_three(), 13)
 
     def test_large_asset_range_reads_and_chunk_verification(self):
         from PIL import Image

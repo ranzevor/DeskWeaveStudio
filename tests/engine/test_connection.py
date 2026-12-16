@@ -2,7 +2,9 @@ import copy
 import hashlib
 import json
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -20,6 +22,8 @@ from deskweave.transport.protocol import (
     PeerIdentity,
     negotiate,
 )
+from tests.engine.test_input_jobs import submit
+from tests.engine.test_run_text import SyntheticAgent
 from tests.engine.test_service import EngineCase, workflow
 
 
@@ -97,6 +101,78 @@ class ConnectionTests(EngineCase):
         self.assertEqual(repeated, saved)
         with self.workspace.transaction() as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM revision").fetchone()[0], 1)
+
+    def input_window(self):
+        agent = self.engine._desktop_agent = SyntheticAgent(self.engine, self.engine.clock)
+        credential = self.authority.authorize(
+            ConnectionPolicy({"desktop.input"}, local=True), lifetime=300
+        )
+        pair = self.connect(credential=credential)
+        selected = self.call(pair, "target.select", {"selectionGrant": "synthetic-picker"})
+        self.assertTrue(selected["ok"], selected)
+        return agent, credential, pair, submit(selected["result"]["targetToken"])
+
+    def test_framed_input_reconnect_recovers_a_dropped_acceptance(self):
+        with closing(self.engine):
+            agent, credential, (client, server), params = self.input_window()
+            request = client.request("input.submit", params, request_id="type-once")
+            server.receive(wire(request))  # Disconnect before delivering the reply.
+            server.close()
+            client.close()
+            restored = self.connect(credential=credential)
+            status = self.call(restored, "request.status", {"requestId": "type-once"})["result"]
+            job = status["result"]
+            self.assertTrue(job["accepted"])
+            self.assertEqual(job["operationId"], status["operationId"])
+            repeated = self.call(restored, "input.submit", params, request_id="type-once")
+            self.assertEqual(repeated["result"], job)
+            query = {"operationId": job["operationId"]}
+            end = time.monotonic() + 10
+            while True:
+                final = self.call(restored, "operation.get", query)["result"]
+                if final["state"] != "running":
+                    break
+                self.assertLess(time.monotonic(), end)
+                time.sleep(0.01)
+            self.assertEqual(final["state"], "succeeded", final)
+            self.assertEqual(final["result"]["intentId"], params["intentId"])
+            self.assertEqual(self.call(restored, "operation.cancel", query)["result"], final)
+            agent.acquire.assert_called_once()
+            agent.send.assert_called_once()
+            agent.release.assert_called_once()
+
+    def test_revising_a_grant_stops_only_its_inflight_input(self):
+        with closing(self.engine):
+            agent, credential, pair, params = self.input_window()
+            entered, resume = threading.Event(), threading.Event()
+
+            def hold(segment):
+                entered.set()
+                resume.wait(10)
+                return {**agent.sent(segment), "state": "running"}
+
+            agent.send.side_effect = hold
+            try:
+                job = self.call(pair, "input.submit", params)["result"]
+                self.assertTrue(entered.wait(5))
+                task = self.engine.inputs._active
+                self.engine.inputs.stop_client(credential.client_id, 2)
+                self.assertFalse(task.cancel.is_set())
+                self.authority.revise(
+                    credential,
+                    ConnectionPolicy({"desktop.input"}, local=True),
+                    expected_version=1,
+                    lifetime=300,
+                )
+                self.assertTrue(task.cancel.is_set())
+            finally:
+                resume.set()
+            self.assertTrue(task.done.wait(5))
+            agent.release.assert_called_once()
+            self.assertEqual(agent.release.call_args.args[0]["reason"], "cancelled")
+            restored = self.connect(credential=credential)
+            denied = self.call(restored, "operation.get", {"operationId": job["operationId"]})
+            self.assertEqual(denied["error"]["code"], "ACCESS_DENIED")
 
     def test_platform_identities_and_wrong_native_peer(self):
         for platform in ("windows", "macos", "linux"):

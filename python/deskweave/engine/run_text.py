@@ -8,6 +8,7 @@ import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 
 from deskweave.adapters.assets import Assets
 from deskweave.contracts import schema_issues
@@ -91,23 +92,24 @@ def _trajectory(kernel, change, frame, source):
     return params, (count, count), pinned
 
 
-def _resolve_input(kernel, change, frame, node):
+def resolve_input(node, *, evaluate, integer_value, checkpoint, guard=lambda _sensitive: None):
+    """Use the same action fields and event costs for workflow and single input."""
     action, source = node["action"], node["params"]
     params = {"target": "main"}
 
     def integer(key, minimum, maximum):
-        params[key], _ = kernel._integer(change, frame, source[key], minimum, maximum)
+        params[key], _ = integer_value(source[key], minimum, maximum)
 
     def position(key):
-        value = kernel._value(change, frame, source[key], "object")
-        kernel._guard(change, frame, value.sensitive)
+        value = evaluate(source[key], "object")
+        guard(value.sensitive)
         point = value.raw()
         # Validate the resolved branch only. A value read from a variable
         # cannot supply another expression or a second literal wrapper.
         schema = (
             f"urn:deskweave:actions:1#/$defs/{action}/properties/params/properties/{key}/oneOf/0"
         )
-        if next(schema_issues(schema, point, kernel.checkpoint), None) is not None:
+        if next(schema_issues(schema, point, checkpoint), None) is not None:
             raise DeskWeaveError("INVALID_ARGUMENT", "指针位置不符合坐标要求。")
         if point["kind"] == "location":
             raise DeskWeaveError("METHOD_UNAVAILABLE", "窗口输入暂不支持定位令牌。")
@@ -116,9 +118,9 @@ def _resolve_input(kernel, change, frame, node):
         params[key] = point
 
     if action == "keyboard.text":
-        text = kernel._value(change, frame, source["text"], "string")
+        text = evaluate(source["text"], "string")
         integer("intervalMs", 0, 1_000)
-        kernel._guard(change, frame, text.sensitive)
+        guard(text.sensitive)
         if len(text.data) > 262_144 or "\x00" in text.data:
             raise DeskWeaveError("INVALID_ARGUMENT", "文本超过长度上限或含空字符。")
         params["text"] = text.data
@@ -141,8 +143,8 @@ def _resolve_input(kernel, change, frame, node):
         count = 1
     elif action == "pointer.scroll":
         for key in ("dx", "dy"):
-            value = kernel._value(change, frame, source[key])
-            kernel._guard(change, frame, value.sensitive)
+            value = evaluate(source[key])
+            guard(value.sensitive)
             if value.kind != "number" or not -10_000 <= value.data <= 10_000:
                 error = DeskWeaveError("INVALID_ARGUMENT", "滚动量应为 -10000 至 10000 的数值。")
                 error.sensitive = value.sensitive
@@ -306,7 +308,13 @@ class TextInputs:
         if node["action"] == "input.trajectory":
             params, bounds, asset = _trajectory(kernel, change, frame, node["params"])
         else:
-            params, bounds = _resolve_input(kernel, change, frame, node)
+            params, bounds = resolve_input(
+                node,
+                evaluate=partial(kernel._value, change, frame),
+                integer_value=partial(kernel._integer, change, frame),
+                checkpoint=kernel.checkpoint,
+                guard=partial(kernel._guard, change, frame),
+            )
         kernel._guard(change, frame, frame.sensitive)
         self._charge(kernel, change, frame, bounds[1])
         operation = {

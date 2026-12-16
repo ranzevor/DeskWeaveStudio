@@ -165,6 +165,16 @@ class RunEmergency:
         self._inputs = {}
         self._text_requests = {}
         self._latest = None
+        self._pending_input_jobs = set()
+        self.reconcile_input_jobs = None
+
+    def pending_input_job(self, identity, pending):
+        with self._condition:
+            if pending and identity not in self._pending_input_jobs:
+                self._pending_input_jobs.add(identity)
+                self._recovery += 1
+            elif not pending:
+                self._pending_input_jobs.discard(identity)
 
     def capture(self, *, timeout=10):
         from deskweave.transport.native._common import Budget
@@ -193,8 +203,12 @@ class RunEmergency:
 
     def _settling(self):
         # A captured ticket may predate another run entering cleanup.
-        return self._leases is not None and any(
-            run_id in self._ending and entry.needs_cleanup for run_id, entry in self._inputs.items()
+        return bool(self._pending_input_jobs) or (
+            self._leases is not None
+            and any(
+                run_id in self._ending and entry.needs_cleanup
+                for run_id, entry in self._inputs.items()
+            )
         )
 
     def check(self, ticket, *, accepting=False):
@@ -508,6 +522,12 @@ class RunEmergency:
         from deskweave.process.control import remaining
 
         with self._condition:
+            jobs = tuple(self._pending_input_jobs)
+        if jobs and self.reconcile_input_jobs is not None:
+            self.reconcile_input_jobs(jobs, connection.agent, budget)
+        with self._condition:
+            if self._pending_input_jobs:
+                raise unresolved()
             version = self._recovery
         if self._leases is None:
             return version

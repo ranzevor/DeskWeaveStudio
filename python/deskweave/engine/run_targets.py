@@ -113,7 +113,7 @@ class _AuthorizedTargets:
                 raise DeskWeaveError("TARGET_LOST", "运行所需的原目标已失效。")
             return item.result["targetToken"]
 
-    def remaining(self):
+    def remaining(self, *, after_probe=None):
         registry = self.registry
         engine = registry.engine
         with registry._lock:
@@ -124,6 +124,8 @@ class _AuthorizedTargets:
         # lock for it. All slots must still name that single Agent afterwards.
         if not first.agent.running:
             raise DeskWeaveError("TARGET_LOST", "原窗口的桌面连接已结束。")
+        if after_probe is not None:
+            after_probe()
         with registry._lock:
             remaining = float("inf")
             wall, mono = engine.clock(), engine.monotonic()
