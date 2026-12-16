@@ -181,6 +181,14 @@ class Dependencies:
         self._finish()
         return result
 
+    def byte_length(self, identity, revision):
+        version = self.captured[identity, revision]
+        return version.definition_length + version.dependencies_length
+
+    def bindings_for(self, identity, revision):
+        """Expose the current version's fixed resource bindings to the graph visitor."""
+        return MappingProxyType(self.records[identity, revision]["dependencies"])
+
     def resolve(self, identity, revision, *, visitor=lambda *_args: None):
         with self.workspace.budget(None):
             self._reset(visitor)
