@@ -9,7 +9,7 @@ from deskweave.json import loads
 from tests.engine import test_effect_agent as effects
 from tests.engine import test_lease_control_agent as lease_control
 from tests.engine import test_run_emergency_agent as emergency
-from tests.engine.test_lease_control_agent import control, dispatches
+from tests.engine.test_lease_control_agent import control
 from tests.engine.test_run_text import RIGHTS, TEXT, launch, text_flow
 from tests.engine.test_service import EngineCase
 from tests.engine.test_text_actions import assert_closing_blocks_input, timed_text
@@ -114,7 +114,7 @@ class TextRunAgentTests(EngineCase):
         self.assert_released(client, segment, "finished")
 
     def test_prepare_then_start_evaluates_once_and_returns_a_sent_receipt(self):
-        with self._desktop() as (client, _), dispatches(client) as writes:
+        with self._desktop() as (client, _), transmitted_inputs(client) as writes:
             params = self.select()
             plan = self.success("run.prepare", params)
             self.assertTrue(plan["valid"])
@@ -148,15 +148,55 @@ class TextRunAgentTests(EngineCase):
             self.assert_sent(client, run, segment)
 
     def test_empty_text_still_returns_a_receipt(self):
-        with self._desktop() as (client, _), dispatches(client) as writes:
+        with self._desktop() as (client, _), transmitted_inputs(client) as writes:
             run = self.success("run.start", self.select(text=""))["runId"]
             self._wait_for_state(run, "succeeded")
             (segment,) = [params for method, params in writes if method == "segment.submit"]
             self.assertEqual(segment["operation"]["params"]["text"], "")
             self.assert_sent(client, run, segment)
 
+    def test_delayed_lease_and_segment_are_rebuilt_before_their_first_write(self):
+        with self._desktop() as (client, _), transmitted_inputs(client) as writes:
+            exchange = client._exchange_frame
+            attempts = {"lease.acquire": [], "segment.submit": []}
+
+            def delay_first_write(key, request, **options):
+                frames = attempts.get(request.get("method"))
+                if frames is not None:
+                    guard = options["guarded_write"]
+                    frames.append((request["params"], guard))
+                    if len(frames) == 1:
+                        # Let the encoded deadline go stale before the native write.
+                        check = guard.before_write
+
+                        def delayed_check():
+                            time.sleep(0.085)
+                            check()
+
+                        with patch.object(guard, "before_write", delayed_check):
+                            return exchange(key, request, **options)
+                return exchange(key, request, **options)
+
+            with patch.object(client, "_exchange_frame", delay_first_write):
+                run = self.success("run.start", self.select(text=""))["runId"]
+                self._wait_for_state(run, "succeeded")
+            for frames in attempts.values():
+                self.assertGreaterEqual(len(frames), 2)
+                _, first = frames[0]
+                self.assertTrue(first.refused)
+                self.assertFalse(first.submitted)
+            self.assertEqual(
+                [method for method, _ in writes],
+                ["lease.acquire", "segment.submit", "lease.release"],
+            )
+            segment = writes[1][1]
+            self.assertEqual(segment["operation"]["params"]["text"], "")
+            for params, _ in attempts["segment.submit"]:
+                self.assertEqual(params, segment)
+            self.assert_sent(client, run, segment)
+
     def test_window_actions_share_one_signed_lease_and_persist_each_receipt(self):
-        with self._desktop() as (client, _), dispatches(client) as writes:
+        with self._desktop() as (client, _), transmitted_inputs(client) as writes:
             target = self.success("target.select", {"selectionGrant": "test-grant-win-a"})
             params = drawing(self, target["targetToken"])
             run = self.success("run.start", params)["runId"]
@@ -181,7 +221,7 @@ class TextRunAgentTests(EngineCase):
             self.assert_released(client, segments[-1], "finished")
 
     def test_pause_between_clicks_restores_the_original_point_only_after_local_confirmation(self):
-        with self._desktop() as (client, _), dispatches(client) as writes:
+        with self._desktop() as (client, _), transmitted_inputs(client) as writes:
             target = self.success("target.select", {"selectionGrant": "test-grant-win-a"})
             click = {
                 "position": point(120, 75),
@@ -303,7 +343,7 @@ class TextRunAgentTests(EngineCase):
                 try:
                     status = client.segment_status(segment["segmentId"], segment["payloadHash"])
                 except DeskWeaveError as error:
-                    # The observer can see the call before the Agent receives its first byte.
+                    # A status query can arrive before the Agent admits the segment.
                     if error.code not in {"INVALID_ARGUMENT", "EFFECT_UNCERTAIN"}:
                         raise
                 else:
@@ -313,7 +353,7 @@ class TextRunAgentTests(EngineCase):
         self.fail("No running window input segment")
 
     def test_pause_resume_keeps_the_same_segment_and_unicode_cursor(self):
-        with self._desktop() as (client, _), dispatches(client) as writes:
+        with self._desktop() as (client, _), transmitted_inputs(client) as writes:
             current, segment, _ = self.active(client, writes, TEXT)
             run = current["runId"]
             self.success("run.pause", control(current))
@@ -334,7 +374,7 @@ class TextRunAgentTests(EngineCase):
             self.assert_sent(client, run, segment)
 
     def test_partial_text_stops_at_the_child_deadline_and_requires_takeover(self):
-        with self._desktop() as (client, _), dispatches(client) as writes:
+        with self._desktop() as (client, _), transmitted_inputs(client) as writes:
             token = self.success("target.select", {"selectionGrant": "test-grant-win-a"})[
                 "targetToken"
             ]
@@ -410,7 +450,7 @@ class TextRunAgentTests(EngineCase):
             )
 
     def test_stop_during_text_cancels_and_leaves_the_partial_effect_uncertain(self):
-        with self._desktop() as (client, _), dispatches(client) as writes:
+        with self._desktop() as (client, _), transmitted_inputs(client) as writes:
             current, segment, _ = self.active(client, writes, TEXT * 3)
             self.success("run.stop", control(current))
             self._wait_for_state(current["runId"], "cancelled")
@@ -419,7 +459,7 @@ class TextRunAgentTests(EngineCase):
             self.assertEqual([p for method, p in writes if method == "segment.submit"], [segment])
 
     def test_emergency_from_a_second_workspace_interrupts_text_on_the_original_lease(self):
-        with self._desktop() as (client, other), dispatches(client) as writes:
+        with self._desktop() as (client, other), transmitted_inputs(client) as writes:
             current, segment, _ = self.active(client, writes, TEXT * 3)
             other.call("emergency.stop", {})
             self._wait_for_state(current["runId"], "cancelled")
@@ -428,7 +468,7 @@ class TextRunAgentTests(EngineCase):
             self.assertEqual([p for method, p in writes if method == "segment.submit"], [segment])
 
     def test_disconnect_mid_text_keeps_the_original_receipt_and_never_replays_input(self):
-        with self._desktop() as (client, _), dispatches(client) as writes:
+        with self._desktop() as (client, _), transmitted_inputs(client) as writes:
             current, segment, params = self.active(client, writes, TEXT * 3)
             run = current["runId"]
             client.close()
@@ -439,7 +479,7 @@ class TextRunAgentTests(EngineCase):
             )
             self.assertEqual(fresh.epoch, client.epoch)
             self.assertNotEqual(fresh.session, client.session)
-            with dispatches(fresh) as new_writes:
+            with transmitted_inputs(fresh) as new_writes:
                 self.assert_released(fresh, segment, "SESSION_CLOSED")
                 state = fresh.segment_status(segment["segmentId"], segment["payloadHash"])
                 self.assertEqual(state["state"], "uncertain")
