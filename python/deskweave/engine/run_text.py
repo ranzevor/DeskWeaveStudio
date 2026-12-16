@@ -523,17 +523,28 @@ class TextInputs:
             def check_request(deadline_ms):
                 permit(lambda: authorize_request(deadline_ms))
 
-            with monitor.text_request(run.id, agent, check_request):
+            with monitor.text_request(run.id, agent, check_request) as request:
                 permit()
                 _, left = self._check(runtime, task)
-                result = agent.lease_acquire(
-                    run.id,
-                    list(targets),
-                    wait_ms=min(60_000, max(0, int(left * 1000) - 2000)),
-                    interrupt_policy=run.plan["interruptPolicy"],
-                    timeout=left,
-                    cancel=task.cancel,
-                )
+                try:
+                    result = agent.lease_acquire(
+                        run.id,
+                        list(targets),
+                        wait_ms=min(60_000, max(0, int(left * 1000) - 2000)),
+                        interrupt_policy=run.plan["interruptPolicy"],
+                        timeout=left,
+                        cancel=task.cancel,
+                    )
+                except DeskWeaveError as error:
+                    # The local write guard rejected the encoded deadline. A
+                    # refusal code alone cannot rule out a grant on the Agent.
+                    if (
+                        task.shorter_deadline
+                        and request.grant_excluded
+                        and error.code == "RESOURCE_DENIED"
+                    ):
+                        return None
+                    raise
             slot.lease = result["leaseId"], result["generation"]
         permit()
         monitor.check_agent(agent, slot.epoch, slot.session)
@@ -543,6 +554,9 @@ class TextInputs:
         while not task.checking:
             task.shorter_deadline = False
             slot = self._reservation(runtime, task)
+            if slot is None:
+                # Recheck the original selection, permissions and remaining budget.
+                continue
             task.payload_hash = compute_segment_payload_hash(task.token, task.operation)
             _, left = self._check(runtime, task)
             try:
