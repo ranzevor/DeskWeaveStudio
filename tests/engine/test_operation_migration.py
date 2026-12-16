@@ -45,7 +45,7 @@ class OperationMigrationTests(unittest.TestCase):
         case = self.case
         with Workspace(case.directory) as workspace:
             version, _, rows = case.contents()
-            self.assertEqual(version, 12)
+            self.assertEqual(version, 13)
             self.assertEqual(
                 rows,
                 original[2]
@@ -81,7 +81,7 @@ class OperationMigrationTests(unittest.TestCase):
                 return cursor
 
             def commit(self):
-                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 12:
+                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 13:
                     raise sqlite3.OperationalError("migration interrupted")
                 super().commit()
 
@@ -89,7 +89,7 @@ class OperationMigrationTests(unittest.TestCase):
             "CREATE TABLE operation",
             "CREATE INDEX operation_state",
             "CREATE TABLE object_event",
-            "PRAGMA user_version=12",
+            "PRAGMA user_version=13",
             "commit",
         ):
             with self.subTest(stage=stage):

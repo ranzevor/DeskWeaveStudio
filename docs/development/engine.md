@@ -9,6 +9,7 @@ Python 包位于 `python/deskweave`。`Engine` 统一分发方法、权限校验
 ```bash
 uv sync --frozen
 uv run --frozen python examples/engine/workspace.py
+uv run --frozen python examples/engine/start_node.py
 uv run --frozen python examples/engine/content_transfer.py
 uv run --frozen python examples/engine/connection.py
 uv run --frozen python examples/engine/native_connection.py
@@ -17,7 +18,7 @@ uv run --frozen python examples/engine/coordination.py
 uv run --frozen python examples/engine/restore.py
 ```
 
-示例均使用临时工作空间。`workspace.py` 完成流程保存、读取、校验和表达式预览；`content_transfer.py` 上传超过 1MiB 的合成模型，通过引用保存，再分块读取并校验完整模型。`connection.py` 使用合成对端身份，完成字节帧握手、流程保存和重连后的原请求查询。`native_connection.py` 使用实际本机端点，完成认证、保存和重连查询。`process.py` 在独立 Engine 进程中完成相同业务链路，接口见[独立进程](engine-process.md)。`coordination.py` 通过启动器兑换临时目录授权，打开同一工作空间的两个宿主会话，关闭发起会话后继续查询，并在空闲后回收共享进程，接口见[工作空间启动协调](workspace-coordination.md)。[恢复示例](../../examples/engine/restore.py)将含问候流程的备份恢复到临时新目录，查询作业结果并核对副本身份。原生接口、安装策略及登录会话要求见[原生本机通道](../interfaces/native-transport.md)。示例退出时关闭资源并删除临时数据。
+示例均使用临时工作空间。`workspace.py` 完成流程保存、读取、校验和表达式预览；[指定节点示例](../../examples/engine/start_node.py)跳过赋值和等待，查询缺失的变量并补齐后重新准备运行。`content_transfer.py` 上传超过 1MiB 的合成模型，通过引用保存，再分块读取并校验完整模型。`connection.py` 使用合成对端身份，完成字节帧握手、流程保存和重连后的原请求查询。`native_connection.py` 使用实际本机端点，完成认证、保存和重连查询。`process.py` 在独立 Engine 进程中完成相同业务链路，接口见[独立进程](engine-process.md)。`coordination.py` 通过启动器兑换临时目录授权，打开同一工作空间的两个宿主会话，关闭发起会话后继续查询，并在空闲后回收共享进程，接口见[工作空间启动协调](workspace-coordination.md)。[恢复示例](../../examples/engine/restore.py)将含问候流程的备份恢复到临时新目录，查询作业结果并核对副本身份。原生接口、安装策略及登录会话要求见[原生本机通道](../interfaces/native-transport.md)。示例退出时关闭资源并删除临时数据。
 
 ```bash
 uv run --frozen ruff check python tests examples/engine
@@ -299,7 +300,7 @@ restored = restore_workspace(
 
 备份需要 Python 的 [SQLite 序列化接口](https://docs.python.org/3.12/library/sqlite3.html#sqlite3.Connection.serialize)。页数乘以页大小超过 [SQLite 单次分配上限](https://www.sqlite.org/compile.html#max_allocation_size) 2,147,483,391 字节时返回 `LIMIT_EXCEEDED`。峰值内存随数据库快照大小线性增长，序列化时 SQLite 的连续缓冲区和 Python 字节串可能同时占用内存。临时库也可能使用磁盘空间。运行库不支持序列化或分配内存失败时返回 `STORAGE_ERROR`。独立存放的资产和文档按摘要分块复制，不计入数据库序列化上限。
 
-`restore_workspace` 支持格式 8～12 的完整备份。恢复到新目录时保留原数据库版本，成功时 `opened` 为 `false`，注册位置和现有连接不变。首次显式打开格式 8～11 的恢复副本时，Engine 将它升级到格式 12。两个结果中的 `manifestResource` 都相对于所选备份目录，指向同一份 `manifest.json`。提供 `expected_manifest_sha256` 可将恢复绑定到指定清单。省略时仍逐项核对[完整备份格式](../design/storage.md#完整备份格式)及内容一致性。
+`restore_workspace` 支持格式 8～13 的完整备份。恢复到新目录时保留原数据库版本，成功时 `opened` 为 `false`，注册位置和现有连接不变。首次显式打开格式 8～12 的恢复副本时，Engine 将它升级到格式 13。两个结果中的 `manifestResource` 都相对于所选备份目录，指向同一份 `manifest.json`。提供 `expected_manifest_sha256` 可将恢复绑定到指定清单。省略时仍逐项核对[完整备份格式](../design/storage.md#完整备份格式)及内容一致性。
 
 两个入口都可传入无参 `checkpoint`，在等待工作空间、复制、校验和目录同步期间检查取消或期限。SQLite 单次序列化在调用前后检查取消。回调抛出 `DeskWeaveError("CANCELLED", ...)` 时中止。完成标记暂存并刷新后再检查一次取消，随后重新核对目录和已校验文件，独占发布备份清单或恢复目录的 `workspace.json`。
 
@@ -363,7 +364,7 @@ print(result["snapshot"]["sources"]["runtime.maxQueuedRuns"])
 | asset.delete | 核对当前版本和全部使用关系，删除整个资产、释放名称并返回已删除的版本数 |
 | resource.read | 按偏移读取最多 192KiB；返回整段资源摘要与实际块长度 |
 | target.select | Engine 代表可信本地会话向 Agent 兑换[窗口选择能力](../interfaces/local-protocol.md#本地目标选择)，返回受控令牌和期限 |
-| run.prepare | 校验流程与依赖解析并生成限时运行计划，返回需求与诊断查询集合 |
+| run.prepare | 校验流程与依赖，可从[指定节点](run-plans.md#指定节点启动)检查初值、目标和可达动作，返回限时计划、需求与诊断查询集合 |
 | run.start | 核验计划时效、版本漂移与未完成运行配额后排队或启动运行并记录请求回执 |
 | run.pause / run.resume / run.stop | 使用控制版本和请求回执暂停、继续或停止运行，有桌面租约时核对原 Agent |
 | run.resume.prepare / run.resume.discard | 本地控制会话准备或取消[继续计划](execution-core.md#原租约暂停与继续) |
@@ -418,7 +419,7 @@ with engine.open_document(session, workflow_id) as document:
 2. 调用 `run.prepare` 查看前置要求和诊断，确认 `valid=true` 后，向 `run.start` 传入原参数和 `planId`。也可省略准备，直接从流程入口启动。两种方式都检查流程范围、`workflow.read`、`run.execute`、`desktop.input` 及依赖所需权限。
 3. 按接收结果中的 `runId` 查询 `run.snapshot`。使用 `effectsQuery.collectionId` 调用 `query.read`，查询种类为 `runEffects`。段状态 `sent` 表示 Agent 已完成发送，目标应用的结果需另行核实。
 
-具备 `desktop.input` 的本地会话持有有效窗口绑定且 Agent 连接可用时，`system.capabilities.actions` 才列出键盘动作 `keyboard.text`、`keyboard.chord`、`keyboard.down`、`keyboard.up` 和指针动作 `pointer.click`、`pointer.move`、`pointer.drag`、`pointer.delta`、`pointer.scroll`、`pointer.button`。实际启动还要通过[桌面急停检查](execution-core.md#桌面急停)。单次 `input.submit`、其他桌面动作和指定节点启动尚未接入运行服务。
+具备 `desktop.input` 的本地会话持有有效窗口绑定且 Agent 连接可用时，`system.capabilities.actions` 才列出键盘动作 `keyboard.text`、`keyboard.chord`、`keyboard.down`、`keyboard.up` 和指针动作 `pointer.click`、`pointer.move`、`pointer.drag`、`pointer.delta`、`pointer.scroll`、`pointer.button`。实际启动还要通过[桌面急停检查](execution-core.md#桌面急停)。单次 `input.submit` 和其他桌面动作尚未接入运行服务。
 
 关闭 Engine 时，调度器和桌面租约同时停止接收输入，备份作业收到取消通知。Engine 先关闭 Agent 连接并结束运行，再等待备份线程退出。即使文件复制仍在等待，已排队的窗口动作也不会开始。运行与备份收尾期间工作空间保持打开。
 
@@ -454,7 +455,7 @@ with engine.open_document(session, workflow_id) as document:
 
 表达式预览的完整参数和结果各限 256KiB，目录、版本和诊断查询的完整结果也限 256KiB。预算从方法 Schema 的 `x-maxUtf8Bytes` 读取，保留 `$ref` 同层注解。分页在达到字节上限前结束本页，游标从最后返回项之后继续；单项放不入页面时返回 `QUERY_ITEM_TOO_LARGE`。实际游标位置合计最多一百万条。
 
-工作空间数据库使用格式 12。首次打开格式 1～11 时，Engine 独占工作空间，在同一事务中补齐各版的表和索引，包括草稿、丢弃记录及资产与流程版本引用。已有版本、内容与回执保持不变。升级失败会回滚，排除故障后可以重新打开。升级成功后，最高支持格式 11 的 Engine 会以 `SCHEMA_UNSUPPORTED` 拒绝打开该库。
+工作空间数据库使用格式 13。首次打开格式 1～12 时，Engine 独占工作空间，在同一事务中补齐各版的表和索引，包括草稿、丢弃记录及资产与流程版本引用。升级核对旧运行计划并保留已有内容与回执。升级失败会回滚，排除故障后可以重新打开。升级成功后，最高支持格式 12 的 Engine 会以 `SCHEMA_UNSUPPORTED` 拒绝打开该库。
 
 Engine 启动时把未完成的运行标为 `interrupted`，取消未完成帧，保留已提交的结果和原请求回执。目标绑定、临时计划、查询、变量快照与事件订阅失效。旧租约的释放结果尚未确认时，新输入受到限制，纯逻辑流程仍可启动。重连条件见[运行服务的桌面急停处理](execution-core.md#桌面急停)。
 

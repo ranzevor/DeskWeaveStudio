@@ -84,7 +84,7 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(raw).hexdigest(), result["manifestSha256"])
         manifest = loads(raw)
         self.assertEqual(manifest["backupId"], result["backupId"])
-        self.assertEqual(manifest["storageVersion"], 12)
+        self.assertEqual(manifest["storageVersion"], 13)
         self.assertEqual(
             result["totalBytes"],
             sum(
@@ -104,7 +104,7 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.assertIs(restored["opened"], False)
         for root in (self.backup, self.restored):
             with self.read_snapshot(root) as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 12)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 13)
         self.assertFalse((self.restored / ".engine.lock").exists())
         self.assertFalse((self.backup / "workspace.json").exists())
         self.assertEqual(
@@ -1009,13 +1009,13 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.roundtrip()
         database = self.restored / "data/workspace.db"
         before = database.read_bytes()
-        for version in (7, 8, 9, 10, 11):
+        for version in (7, 8, 9, 10, 11, 12):
             with (
                 self.subTest(version=version),
                 patch("deskweave.adapters.workspace._STORAGE_VERSION", version),
             ):
                 with self.assertRaises(DeskWeaveError) as error, Workspace(self.restored):
-                    self.fail("An older engine opened a format 12 database")
+                    self.fail("An older engine opened a format 13 database")
                 self.assertEqual(error.exception.code, "SCHEMA_UNSUPPORTED")
                 self.assertEqual(database.read_bytes(), before)
         with Workspace(self.restored) as copy:
@@ -1026,7 +1026,8 @@ class WorkspaceBackupTests(unittest.TestCase):
         backup_workspace(self.workspace, self.backup)
         database = self.backup / "data/workspace.db"
         with closing(sqlite3.connect(database)) as db, db:
-            drop_draft_tables(db)
+            if version < 12:
+                drop_draft_tables(db)
             if version < 11:
                 db.execute("DROP TABLE asset_tombstone")
             if version < 10:
@@ -1048,7 +1049,10 @@ class WorkspaceBackupTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], version)
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
             self.assertTrue({"effect_intent", "run_effect_version"} <= tables)
-            self.assertFalse(set(DRAFT_TABLES) & tables)
+            if version < 12:
+                self.assertFalse(set(DRAFT_TABLES) & tables)
+            else:
+                self.assertTrue(set(DRAFT_TABLES) <= tables)
             self.assertEqual("asset_tombstone" in tables, version >= 11)
             if version < 10:
                 self.assertFalse({"operation", "object_event"} & tables)
@@ -1063,7 +1067,7 @@ class WorkspaceBackupTests(unittest.TestCase):
         with Workspace(self.restored) as restored:
             self.assertEqual(restored.id, self.workspace.id)
             with restored.transaction() as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 12)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 13)
                 self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
                 for table in (
                     "pause_record",
@@ -1105,6 +1109,9 @@ class WorkspaceBackupTests(unittest.TestCase):
 
     def test_format_ten_restore_keeps_receipts_migrated_from_format_three(self):
         self.assert_legacy_restore(self.reopen_format_three(), 10)
+
+    def test_format_twelve_restore_preserves_old_receipts_until_open(self):
+        self.assert_legacy_restore(self.reopen_format_three(), 12)
 
     def test_large_asset_range_reads_and_chunk_verification(self):
         from PIL import Image

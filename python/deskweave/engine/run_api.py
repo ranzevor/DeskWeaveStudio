@@ -86,7 +86,7 @@ class RunAPI:
             "target_kinds": snapshot["targetKinds"] if snapshot is not None else {},
             "expires": expires,
             "deadline": self.engine.monotonic() + 60,
-            "binding": digest(self.engine.runs.planner._parameters(params)),
+            "binding": digest(self.engine.runs.planner._parameters(params, preparing=True)),
         }
         return {
             "planId": identity,
