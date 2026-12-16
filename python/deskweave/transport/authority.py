@@ -161,6 +161,10 @@ class ConnectionAuthority:
             self._closing.add(connection)
         return selected
 
+    def _stop_jobs(self, client_id: str, version: int | None = None) -> None:
+        self.engine.inputs.stop_client(client_id, version)
+        self.engine.backups.stop_client(client_id, version)
+
     def sweep(self) -> None:
         with self._lock:
             now = self.now()
@@ -183,7 +187,7 @@ class ConnectionAuthority:
                 del self._connections[connection]
                 self._closing.add(connection)
         for client_id in expired:
-            self.engine.backups.stop_client(client_id)
+            self._stop_jobs(client_id)
             self.engine.runs.revoke_client(client_id)
         self._close_all(list(set(selected) | self._closing_snapshot()))
 
@@ -249,7 +253,7 @@ class ConnectionAuthority:
                 if value.value.client_id != credential.client_id
             }
             selected = self._remove_client_connections_locked(credential.client_id)
-        self.engine.backups.stop_client(credential.client_id, expected_version)
+        self._stop_jobs(credential.client_id, expected_version)
         self.engine.runs.revoke_client(credential.client_id, expected_version)
         self._close_all(selected)
         return version
@@ -267,7 +271,7 @@ class ConnectionAuthority:
             ):
                 raise DeskWeaveError("ACCESS_DENIED", "身份恢复凭据无效。")
             selected = self._revoke_client_locked(credential.client_id)
-        self.engine.backups.stop_client(credential.client_id)
+        self._stop_jobs(credential.client_id)
         self.engine.runs.revoke_client(credential.client_id)
         self._close_all(selected)
 
@@ -298,7 +302,7 @@ class ConnectionAuthority:
                 del self._connections[connection]
                 self._closing.add(connection)
         for client_id in identities:
-            self.engine.backups.stop_client(client_id)
+            self._stop_jobs(client_id)
             self.engine.runs.revoke_client(client_id)
         self._close_all(selected)
 
@@ -470,7 +474,7 @@ class ConnectionAuthority:
             self._clients.clear()
             self._tickets.clear()
         for client_id in identities:
-            self.engine.backups.stop_client(client_id)
+            self._stop_jobs(client_id)
         self._close_all(selected)
 
     def __enter__(self):

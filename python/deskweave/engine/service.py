@@ -37,6 +37,7 @@ from deskweave.domain.values import evaluate
 from deskweave.domain.workflow import validate_workflow
 from deskweave.engine import asset_deletion, asset_references, emergency_stop
 from deskweave.engine.actions import ActionPorts, LogicActions
+from deskweave.engine.input_jobs import InputJobs, InputRequest
 from deskweave.engine.inspection import Inspection
 from deskweave.engine.pagination import Pages
 from deskweave.engine.run_api import ResumePreparation, RunAPI
@@ -150,6 +151,8 @@ class Engine:
 
         self.backups = BackupJobs(self)
         self.backups.recover()
+        self.inputs = InputJobs(self)
+        self.inputs.recover()
         self._methods: dict[str, Method] = {}
         self.register(
             "expression.preview",
@@ -188,8 +191,9 @@ class Engine:
         self.register("query.close", self._close_query, set())
         self.register("request.status", self._request_status, set())
         self.register("workspace.backup", self.backups.start, {"workspace.manage"}, local=True)
-        self.register("operation.get", self.backups.get, {"workspace.manage"}, local=True)
-        self.register("operation.cancel", self.backups.cancel, {"workspace.manage"}, local=True)
+        self.register("input.submit", self.inputs.start, {"desktop.input"}, local=True)
+        self.register("operation.get", self.inputs.get, set(), local=True)
+        self.register("operation.cancel", self.inputs.cancel, set(), local=True)
         self.register("content.begin", self._content_begin, set())
         self.register("content.write", self._content_write, set())
         self.register("content.seal", self._content_seal, set())
@@ -328,7 +332,7 @@ class Engine:
 
     @property
     def has_work(self):
-        return self.runs.busy.is_set() or self.backups.busy.is_set()
+        return self.runs.busy.is_set() or self.inputs.busy.is_set() or self.backups.busy.is_set()
 
     def begin_idle_shutdown(self):
         with self._mutex:
@@ -478,13 +482,20 @@ class Engine:
         return bind_kde_emergency_window(self, session, timeout=timeout, cancel=cancel)
 
     def close(self) -> None:
+        self.inputs.check_shutdown()
         self.backups.check_shutdown()
         with self._mutex:
             self.runs.begin_close()
             self._draining = True
             self._desktop_stopping.set()
             self.backups.closing.set()
+            self.inputs.stop_all()
         failures = []
+        # Keep the original Agent available until single-input leases are released.
+        try:
+            self.inputs.close()
+        except BaseException as error:
+            failures.append(error)
         with self._desktop_lock:
             self._desktop_caps_future = None
             self._desktop_caps_agent = None
@@ -525,6 +536,7 @@ class Engine:
         self._raise_cleanup(failures)
 
     def client_exited(self, client_id):
+        self.inputs.stop_client(client_id)
         self.backups.stop_client(client_id)
         self.runs.client_exited(client_id)
 
@@ -533,6 +545,7 @@ class Engine:
             revoked = self._revocations.pop(client_id, None)
             if revoked is not None:
                 revoked.set()
+            self.inputs.stop_client(client_id)
             self.backups.stop_client(client_id)
             self.targets.revoke(client_id)
             self.runs.revoke_client(client_id)
@@ -638,7 +651,7 @@ class Engine:
             # Desktop control cannot wait for the Engine lock. Only the stop path
             # needs a workspace writer, released before contacting the Agent.
             emergency = name in {"emergency.status", "emergency.stop"}
-            if name in {"target.select", "asset.delete", "emergency.stop"}:
+            if name in {"target.select", "asset.delete", "emergency.stop", "input.submit"}:
                 self.workspace.require_independent()
             with nullcontext() if emergency else self._mutex:
                 session = self._sessions.get(session_id)
@@ -656,7 +669,12 @@ class Engine:
                     and not session.local
                 ):
                     raise DeskWeaveError("ACCESS_DENIED", "当前客户端没有此操作权限。")
-                if self._draining and name in {"run.start", "run.prepare", "workspace.backup"}:
+                if self._draining and name in {
+                    "run.start",
+                    "run.prepare",
+                    "workspace.backup",
+                    "input.submit",
+                }:
                     raise DeskWeaveError("WORKSPACE_CLOSED", "执行服务正在关闭。")
                 if emergency:
                     return method.handler(
@@ -706,6 +724,7 @@ class Engine:
                             Future,
                             _PendingCapabilities,
                             DesktopAdmission,
+                            InputRequest,
                             ResumePreparation,
                             Selection,
                         ),
@@ -714,6 +733,13 @@ class Engine:
                         response = self._response(header, name, method, value, max_frame_bytes)
                 if isinstance(result, SelectionDelivery):
                     self.targets.check_delivery(session, result.binding, deadline)
+            if isinstance(result, InputRequest):
+                value = result.execute(deadline, current)
+                with (
+                    self._mutex,
+                    self.workspace.budget(deadline, self.monotonic, authorize=current),
+                ):
+                    return self._response(header, name, method, value, max_frame_bytes)
             if isinstance(result, Selection):
                 return self.targets.exchange(
                     result,
@@ -1510,6 +1536,7 @@ class Engine:
 
     def _request_status(self, session, params, _request_id):
         self.backups.settle_admission(session, params["requestId"])
+        self.inputs.settle_admission(session, params["requestId"])
         with self.workspace.transaction() as connection:
             row = find_receipt(connection, session.client_id, params["requestId"])
             if row is not None and row["method"] == "emergency.stop":
@@ -1544,9 +1571,10 @@ class Engine:
                     raise DeskWeaveError("ACCESS_DENIED", "当前授权不能读取此请求回执。")
             elif row["subject_kind"] == "operation" and row["method"] in {
                 "workspace.backup",
+                "input.submit",
                 "operation.cancel",
             }:
-                return self.backups.status(session, row)
+                return self.inputs.status(session, row)
             elif row["method"] == "workspace.open":
                 self._checked_open_receipt(
                     row, session, session.client_id, session.authorization_version

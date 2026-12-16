@@ -1880,6 +1880,17 @@ class AgentProcess(Resource):
                 return self._call_with_budget(method, payload, budget, validator)
         return self._call_with_budget(method, payload, budget, validator)
 
+    def _run_input(self, method, params, budget, attempt):
+        # Single-input jobs have already persisted their own admission or
+        # segment. Use the same guarded first write as workflow input.
+        if method == "lease.acquire" and params.get("waitMs") == 0:
+            validator = validate_lease_acquire_result
+        elif method == "segment.submit":
+            validator = validate_segment_result
+        else:
+            raise ValueError("未知的单次输入请求。")
+        return self._call_with_budget(method, params, budget, validator, command_attempt=attempt)
+
     def _run_lease_control(self, method, params, budget, attempt):
         # Only the run coordinator can supply the original binding and write check.
         if method not in {"lease.pause", "lease.resume"}:

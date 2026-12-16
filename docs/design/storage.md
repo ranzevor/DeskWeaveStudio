@@ -42,7 +42,7 @@ workspace.json 保存格式版本、工作空间身份和创建信息，不保�
 | run_workflow_ref / run_asset_ref | run_id 与具体流程或资产版本；唯一强引用与反向索引 |
 | run_event | run_id、seq、kind、occurred_at、payload_hash；run_id+seq 唯一 |
 | command_receipt | client_id、request_id、method、subject_kind、subject_id、authorization_ref、authorization_version、payload_hash、result、created_at、retain_until；前两项唯一，subject_kind/subject_id 绑定工作空间、流程、运行或作业 |
-| operation | id、method、owner_client_id、authorization_ref、params_hash、state、state_version、effect_stage、checkpoint_hash、result_hash、error_hash、cancel_requested_at、created_at、finished_at |
+| operation | id、method、workspace_id、owner_client_id、authorization_ref、authorization_version、params_hash、state、state_version、effect_stage、checkpoint_hash、result_hash、error_hash、cancel_requested_at、created_at、finished_at。备份使用 backup_id 和 output_ref，单次输入使用 run_id、intent_id、segment_id 和可选的 asset_version |
 | object_event | scope、object_id、seq、kind、payload_hash、occurred_at；scope+object_id+seq 唯一 |
 | effect_intent | sequence、segment_id、run_id、agent_epoch、lease_id、generation、payload_hash、node_id、attempt、target_version、state、agent_receipt。segment_id 在工作空间内唯一，Agent 未给出目标版本时 target_version 为空 |
 | run_effect_version | segment_id、version、state、valid_until。与调用帧共用运行数据版本，当前记录的 valid_until 为空 |
@@ -97,6 +97,8 @@ Engine 使用唯一写入队列和有限数据库等待，启用外键及唯一�
 
 格式 13 沿用格式 12 的表结构，支持从指定节点启动的运行计划 1.1。升级时在事务内核对旧运行计划的内容摘要与版本，保留原计划 1.0 和历史回执。核对或提交失败时回滚。升级完成后，最高支持格式 12 的 Engine 以 `SCHEMA_UNSUPPORTED` 拒绝打开该库。
 
+格式 14 将 `operation` 扩展到[单次输入作业](persistence-transactions.md#单次输入作业)。同一工作空间内，输入作业的 `run_id`、`segment_id` 各自唯一，`owner_client_id` 与 `intent_id` 的组合唯一。`asset_version` 通过外键和索引保护在途与未核定作业的轨迹版本。升级格式 10～13 的库时，Engine 检查原表结构，在同一事务内重建作业表和索引，保留备份作业、状态事件与回执，核对外键后更新版本。失败时回滚，升级成功后最高支持格式 13 的 Engine 将以 `SCHEMA_UNSUPPORTED` 拒绝打开。
+
 首次新建工作空间时，嵌入式和独立 Engine 都在写入新锁文件前检查目录内容。`workspace.json` 只在目标不存在时发布。并发出现的描述文件保留原件，调用方重新核对工作空间身份。已有工作空间的不可变内容发布与发现记录更新沿用各自的写入规则。
 
 工作空间打开沿用已有的 `command_receipt`。主题为 `workspace` 和实际工作空间 ID，权限引用与版本来自稳定业务客户端。目录能力只参与原请求摘要计算，回执不保存所选路径或能力原文。重查时核对同一工作空间、客户端、本地管理权限及授权版本。
@@ -137,11 +139,11 @@ asset.import.prepare 与 asset.import 的 image、trajectory、workflow 模式�
 
 备份暂停回收，取得数据库一致快照，枚举其中引用的不可变对象，复制并校验后写入完成清单。不能单独复制活动数据库主文件充当完整备份。
 
-恢复先到新目录，检查数据库完整性、对象摘要和工作空间身份，再切换注册位置。原件和未完成恢复目录保留到结果确认；恢复不会自动恢复 Agent 租约、已过期客户端令牌或活动输入。
+恢复只写入新目录，核对数据库完整性、对象摘要和工作空间身份后发布描述文件。原件和未完成恢复目录保留到结果确认。恢复不切换注册位置，不自动打开副本，也不恢复 Agent 租约、已过期客户端令牌或活动输入。
 
 ### 完整备份格式
 
-工作空间描述与备份清单的格式均为 1.0。新备份使用数据库格式 13。恢复支持数据库格式 8～13，清单的 `storageVersion` 必须与数据库的 `user_version` 相同，表结构和索引按对应版本检查。格式 8～12 的备份按原格式恢复，首次打开恢复副本时才执行升级。原工作空间和备份保持不变。
+工作空间描述与备份清单的格式均为 1.0。新备份使用数据库格式 14。恢复支持数据库格式 8～14，清单的 `storageVersion` 必须与数据库的 `user_version` 相同，表结构和索引按对应版本检查。格式 8～13 的备份按原格式恢复，首次打开恢复副本时才执行升级。原工作空间和备份保持不变。
 
 备份用 SQLite 在线备份接口将一个已提交的读快照复制到[连接私有的临时数据库](https://www.sqlite.org/inmemorydb.html#temporary_databases)，随后释放源库读事务。临时库随连接关闭自动清理。存储层序列化该快照，通过独占创建时取得的目标文件句柄分块写出，并按写出内容的摘要回读校验。SQLite 对源库和目标目录内的文件只建立只读连接。
 
@@ -149,7 +151,7 @@ asset.import.prepare 与 asset.import 的 image、trajectory、workflow 模式�
 |---|---|
 | `descriptor.json` | 原 `workspace.json` 字节，核对格式、身份、长度和 SHA-256。备份目录自身不能作为工作空间打开 |
 | `data/workspace.db` | SQLite 在线备份得到的独立快照。核对长度、SHA-256、格式、表结构、完整性、外键、头版本和工作空间引用 |
-| `objects/sha256/<摘要>` | 全部流程版本的定义和依赖、当前草稿的原文、模型与诊断、资产各版本的内容、运行计划、调用帧状态、事件载荷及各历史变量值和标签。每个摘要只复制一次，校验实际字节与资产分块索引 |
+| `objects/sha256/<摘要>` | 全部流程版本的定义和依赖、当前草稿的原文、模型与诊断、资产各版本的内容、运行计划、调用帧状态、作业检查点、结果与错误、事件载荷及各历史变量值和标签。每个摘要只复制一次，校验实际字节与资产分块索引 |
 | `manifest.json` | 最后独占发布的完成清单，包含备份身份、工作空间身份、版本、完成时间、数据库与描述文件的摘要及长度、对象集合摘要、对象数和总字节数 |
 
 对象清单由快照内的引用列确定。按小写十六进制 SHA-256 升序，依次拼接每个对象的 32 字节二进制摘要和 8 字节大端无符号长度，计算整个序列的 SHA-256 得到 `objectsSha256`。空集合使用空字节串摘要。`objectCount` 统计去重后的不可变对象。`totalBytes` 合计数据库、描述文件和这些对象的实际字节数。单独的 `manifestSha256` 覆盖完成清单原始字节。
@@ -164,13 +166,15 @@ asset.import.prepare 与 asset.import 的 image、trajectory、workflow 模式�
 
 从格式 12 起，备份还核对草稿的当前编辑代次、原文与模型、诊断、直接依赖以及写入与丢弃回执。历史回执中的摘要不会单独保留已替换或已丢弃的草稿内容。
 
-格式 8～12 的备份只允许以流程默认入口启动的运行计划 1.0。格式 13 的备份还支持运行计划 1.1，恢复时核对指定入口、初始状态及其依赖。此类运行必须保留版本零的排队根帧和完整初始变量。
+格式 8～12 的备份只允许以流程默认入口启动的运行计划 1.0。从格式 13 起的备份还支持运行计划 1.1，恢复时核对指定入口、初始状态及其依赖。此类运行必须保留版本零的排队根帧和完整初始变量。
+
+格式 14 还核对输入作业的待核定、接收或拒绝回执、状态事件、原租约与输入段的关联，以及在途和未核定作业所用的轨迹版本与内容摘要。终态检查点中的轨迹摘要不再占用资产版本。打开恢复副本只核定原作业，不会重新发送输入。
 
 命令参数、输出位置、输入段载荷、暂停检查点、继续计划及分块校验值的摘要不构成文件引用。未引用对象、暂存与导出目录、锁文件和发现记录均不进入备份。数据库保留请求回执、输入段历史和未核实的租约记录。恢复完成后仍需显式打开工作空间，Engine 按既有[启动恢复规则](../development/execution-core.md#桌面急停)核对未完成状态。
 
 ## 演进与删除
 
-跨版本维护先取得工作空间独占维护权，创建一致备份并登记输入版本，按可重入阶段执行，验证后提交新版本。当前 Engine 的格式 1～11 自动升级使用单个事务。要保留旧版本恢复点，应在首次打开前通过原版本单独发起备份。
+跨版本维护先取得工作空间独占维护权，创建一致备份并登记输入版本，按可重入阶段执行，验证后提交新版本。当前 Engine 将格式 1～13 自动升级至格式 14，整个升级使用单个事务。要保留旧版本恢复点，应在首次打开前通过原版本单独发起备份。
 
 程序回退与数据回退分别处理。无法向后读取时恢复到新目录，升级后新增内容保留可导出。禁止通过覆盖原数据库实现快速回滚。
 

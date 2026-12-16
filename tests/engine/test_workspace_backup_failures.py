@@ -27,6 +27,7 @@ from tests.engine.test_workspace_backup import (
     drop_operation_tables,
     drop_pause_tables,
     update_database_manifest,
+    use_legacy_operations,
 )
 
 
@@ -93,6 +94,8 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
     @staticmethod
     def change_version(db, version):
         current = db.execute("PRAGMA user_version").fetchone()[0]
+        if 10 <= version < 14 <= current:
+            use_legacy_operations(db)
         if version < 12 <= current:
             drop_draft_tables(db)
         if version < 11 <= current:
@@ -107,7 +110,7 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
         db.execute(f"PRAGMA user_version={version}")
 
     def test_backup_refuses_unsupported_storage_without_migrating_it(self):
-        for version in (14, 12, 11, 10, 9, 8, 7):
+        for version in (15, 13, 12, 11, 10, 9, 8, 7):
             with self.subTest(version=version):
                 with self.workspace.transaction() as db:
                     self.change_version(db, version)
@@ -168,7 +171,7 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
         manifest = json.loads(path.read_bytes())
         for name, field, value, code in (
             ("old", "storageVersion", 7, "SCHEMA_UNSUPPORTED"),
-            ("future", "storageVersion", 14, "SCHEMA_UNSUPPORTED"),
+            ("future", "storageVersion", 15, "SCHEMA_UNSUPPORTED"),
             ("format", "formatVersion", "2.0", "SCHEMA_UNSUPPORTED"),
             ("manifest", "manifestVersion", "2.0", "SCHEMA_UNSUPPORTED"),
             ("identity", "workspaceId", "different", "WORKSPACE_MISMATCH"),
@@ -194,12 +197,12 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
         source = self.make_backup()
         path = source / "manifest.json"
         raw = path.read_bytes()
-        self.assertEqual(json.loads(raw)["storageVersion"], 13)
-        path.write_bytes(b'{"storageVersion":13,' + raw.lstrip()[1:])
+        self.assertEqual(json.loads(raw)["storageVersion"], 14)
+        path.write_bytes(b'{"storageVersion":14,' + raw.lstrip()[1:])
         self.reject_restore(source)
 
     def test_matching_digest_cannot_hide_unsupported_or_inconsistent_sqlite_data(self):
-        for case in ("7", "14", "foreign-key", "missing-head", "corrupt"):
+        for case in ("7", "15", "foreign-key", "missing-head", "corrupt"):
             with self.subTest(case=case):
                 source = self.make_backup(case)
                 database = source / "data/workspace.db"
@@ -219,7 +222,7 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
                         else:
                             self.change_version(db, int(case))
 
-                code = "SCHEMA_UNSUPPORTED" if case in ("7", "14") else "STORAGE_CORRUPT"
+                code = "SCHEMA_UNSUPPORTED" if case in ("7", "15") else "STORAGE_CORRUPT"
                 self.reject_modified_database(source, code)
 
     def reject_modified_database(self, source, code="STORAGE_CORRUPT", *, storage_version=None):
@@ -242,7 +245,7 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
         self.reject_modified_database(source, storage_version=storage_version)
 
     def test_manifest_and_database_must_agree_even_when_both_versions_are_supported(self):
-        for declared, actual in permutations((8, 9, 10, 11, 12, 13), 2):
+        for declared, actual in permutations((8, 9, 10, 11, 12, 13, 14), 2):
             with (
                 self.subTest(declared=declared, actual=actual),
                 self.invalid_snapshot(f"db-{actual}-{declared}", storage_version=declared) as db,
@@ -280,6 +283,9 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
             (12, "no-discard", "DROP TABLE draft_tombstone"),
             (12, "bad-draft", "ALTER TABLE draft RENAME COLUMN source_hash TO other"),
             (12, "missing-draft-ref", "DROP TABLE draft_asset_ref"),
+            (13, "unexpected-input", "ALTER TABLE operation ADD COLUMN segment_id TEXT"),
+            (14, "no-input-index", "DROP INDEX operation_asset_target"),
+            (14, "bad-intent", "ALTER TABLE operation RENAME COLUMN intent_id TO other"),
         ):
             with (
                 self.subTest(version=version, name=name),

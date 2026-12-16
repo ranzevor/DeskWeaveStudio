@@ -26,7 +26,8 @@ def _event(db, identity, version):
 
 def can_read(row, session):
     return (
-        session.local
+        row["method"] == records.BACKUP
+        and session.local
         and "workspace.manage" in session.permissions
         and session.client_id == row["owner_client_id"] == row["authorization_ref"]
         and session.authorization_version == row["authorization_version"]
@@ -44,15 +45,22 @@ def request_hash(method, params):
 
 
 class OperationStore:
+    method = records.BACKUP
+    isolate_writes = False
+
     def __init__(self, workspace):
         self.workspace = workspace
+
+    def _change(self):
+        return _Change(self)
 
     @contextmanager
     def write(self, *, authorize=None, budget=None, before_commit=None):
         self.workspace.require_independent(allow_budget=True)
-        tx = _Change(self)
+        tx = self._change()
         with self.workspace.transaction(
             authorize=authorize,
+            isolated=self.isolate_writes,
             confirm_commit=tx.confirm_commit,
             before_commit=before_commit,
             deadline=None if budget is None else budget.deadline,
@@ -61,12 +69,15 @@ class OperationStore:
             tx.db = db
             yield tx
 
+    def _authorize(self, row, session):
+        _require(row, session)
+
     def read(self, db, identity, session=None):
         row = _select(db, identity)
-        if row is None:
-            raise DeskWeaveError("RESOURCE_NOT_FOUND", "没有找到此备份作业。")
+        if row is None or row["method"] != self.method:
+            raise DeskWeaveError("RESOURCE_NOT_FOUND", "没有找到此作业。")
         if session is not None:
-            _require(row, session)
+            self._authorize(row, session)
         if row["workspace_id"] != self.workspace.id:
             raise records.corrupt()
         entry = _event(db, identity, row["state_version"])
@@ -144,7 +155,9 @@ class OperationStore:
             return [
                 row[0]
                 for row in db.execute(
-                    "SELECT id FROM operation WHERE state IN ('queued','running','cancelling')"
+                    "SELECT id FROM operation WHERE method=? AND state IN "
+                    "('queued','running','cancelling')",
+                    (self.method,),
                 )
             ]
 
@@ -260,28 +273,39 @@ class _Change:
         if publication is not None:
             point.update(publication=publication, directory=directory)
         point["stage"] = stage
-        now = utc_time()
         result = point["publication"] if state == "succeeded" else None
+        return self._publish(row, state, point, result, error)
+
+    def _publish(self, row, state, point, result, error):
+        now = utc_time()
         current = dict(
             row,
             state=state,
             state_version=row["state_version"] + 1,
-            effect_stage=stage,
+            effect_stage=point["stage"],
             checkpoint_hash=self.workspace._put_object(point),
             result_hash=None if result is None else self.workspace._put_object(result),
             error_hash=None if error is None else self.workspace._put_object(error),
-            cancel_requested_at=now if state == "cancelling" else row["cancel_requested_at"],
+            cancel_requested_at=row["cancel_requested_at"]
+            or (now if state == "cancelling" else None),
             finished_at=now if state in records.TERMINAL else None,
+            asset_version=None if state in records.TERMINAL else row["asset_version"],
         )
         self.store.snapshot(current)
         changed = self.db.execute(
             "UPDATE operation SET state=:state,state_version=:state_version,"
             "effect_stage=:effect_stage,checkpoint_hash=:checkpoint_hash,result_hash=:result_hash,"
             "error_hash=:error_hash,cancel_requested_at=:cancel_requested_at,"
-            "finished_at=:finished_at WHERE id=:id AND state_version=:previous",
-            {**current, "previous": row["state_version"]},
+            "finished_at=:finished_at,asset_version=:asset_version "
+            "WHERE id=:id AND method=:method AND state_version=:previous "
+            "AND checkpoint_hash=:prior_point",
+            {
+                **current,
+                "previous": row["state_version"],
+                "prior_point": row["checkpoint_hash"],
+            },
         )
         if changed.rowcount != 1:
-            raise DeskWeaveError("REVISION_CONFLICT", "备份作业版本已变化。")
+            raise DeskWeaveError("REVISION_CONFLICT", "作业版本已变化。")
         self._event(current, now)
         return current

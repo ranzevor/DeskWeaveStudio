@@ -187,7 +187,8 @@ class BackupJobs:
                 if last is not None:
                     yield "backup", identity, last, None
         for row in db.execute(
-            "SELECT * FROM operation WHERE state IN ('queued','running','cancelling')"
+            "SELECT * FROM operation WHERE method='workspace.backup' "
+            "AND state IN ('queued','running','cancelling')"
         ):
             # An admitted job owns all prospective inputs until SQLite has
             # fixed its snapshot. Each job contributes exactly one range.

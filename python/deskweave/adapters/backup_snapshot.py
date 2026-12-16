@@ -1,4 +1,4 @@
-"""SQLite snapshots and immutable content references for workspace formats 8 to 13."""
+"""SQLite snapshots and immutable content references for workspace formats 8 to 14."""
 
 from __future__ import annotations
 
@@ -9,13 +9,13 @@ from functools import lru_cache
 from pathlib import Path
 
 from deskweave.adapters.asset_tombstones import check_deletions
-from deskweave.adapters.effect_schema import DRAFT_TABLES, check_versioned_schema
+from deskweave.adapters.effect_schema import DRAFT_TABLES, LEGACY_OPERATIONS, check_versioned_schema
 from deskweave.adapters.run_commands import read_plan_result
 from deskweave.adapters.run_leases import initialize_run_leases
 from deskweave.adapters.workspace import _STORAGE_VERSION, Workspace, register_workspace_sql
 from deskweave.errors import DeskWeaveError
 
-RESTORABLE_VERSIONS = (8, 9, 10, 11, 12, 13)
+RESTORABLE_VERSIONS = (8, 9, 10, 11, 12, 13, 14)
 
 # Request, segment, pause and resume digests and chunk checksums authenticate
 # other data. Only the following columns identify immutable workspace objects.
@@ -70,8 +70,8 @@ def _structure(db):
     }
 
 
-@lru_cache(maxsize=1)
-def _current_structure():
+@lru_cache(maxsize=2)
+def _reference_structure(legacy_operations):
     with closing(sqlite3.connect(":memory:")) as reference:
         Workspace._initialize_storage(reference)
         expected = _structure(reference)
@@ -81,11 +81,20 @@ def _current_structure():
         for name in ("subject_kind", "authorization_ref", "authorization_version"):
             reference.execute(f"ALTER TABLE command_receipt DROP COLUMN {name}")
         Workspace._initialize_storage(reference)
-        return expected, _structure(reference)[("table", "command_receipt")]
+        receipt = ("table", "command_receipt")
+        migrated = _structure(reference)[receipt]
+        if legacy_operations:
+            # Derive the original operation constraints and auto-index identities.
+            reference.execute("DROP TABLE object_event")
+            reference.execute("DROP TABLE operation")
+            for statement in LEGACY_OPERATIONS.values():
+                reference.execute(statement)
+            expected = _structure(reference) | {receipt: expected[receipt]}
+        return expected, migrated
 
 
 def _check_structure(db, version):
-    expected, migrated_receipt = _current_structure()
+    expected, migrated_receipt = _reference_structure(10 <= version < 14)
     # Formats 9 to 12 added tables and indexes. Format 13 keeps the schema of 12.
     if version < 12:
         omit = set(DRAFT_TABLES)

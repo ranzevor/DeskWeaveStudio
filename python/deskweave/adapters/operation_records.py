@@ -1,4 +1,4 @@
-"""Durable backup operation records shared by live queries and snapshot validation."""
+"""Durable operation records shared by live queries and snapshot validation."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from deskweave.json import digest, loads
 
 BACKUP = "workspace.backup"
 CANCEL = "operation.cancel"
+SUBMIT = "input.submit"
 TERMINAL = frozenset({"succeeded", "failed", "cancelled"})
 QUEUED = ("queued", "queued")
 COPYING = ("running", "copying")
@@ -45,7 +46,7 @@ def failure(code):
 
 
 def corrupt():
-    return DeskWeaveError("STORAGE_CORRUPT", "备份作业的检查点、事件或回执不一致。")
+    return DeskWeaveError("STORAGE_CORRUPT", "作业的检查点、事件或回执不一致。")
 
 
 def accepted(identity):
@@ -53,6 +54,17 @@ def accepted(identity):
 
 
 def event(row):
+    if row["method"] == SUBMIT:
+        return {
+            "operationId": row["id"],
+            "method": SUBMIT,
+            "runId": row["run_id"],
+            "segmentId": row["segment_id"],
+            "paramsHash": row["params_hash"],
+            "state": row["state"],
+            "stateVersion": row["state_version"],
+            "effectStage": row["effect_stage"],
+        }
     return {
         "operationId": row["id"],
         "method": BACKUP,
@@ -172,10 +184,9 @@ def snapshot(row, read, checkpoint):
     return value
 
 
-def validate_receipt(receipt, row, checkpoint):
-    method = receipt["method"]
+def read_receipt(receipt, row, checkpoint):
     if (
-        method not in (BACKUP, CANCEL)
+        receipt["method"] not in (row["method"], CANCEL)
         or receipt["subject_kind"] != "operation"
         or receipt["subject_id"] != row["id"]
         or receipt["client_id"] != row["owner_client_id"]
@@ -185,11 +196,16 @@ def validate_receipt(receipt, row, checkpoint):
     ):
         raise corrupt()
     try:
-        value = loads(receipt["result"], checkpoint=checkpoint)
+        return loads(receipt["result"], checkpoint=checkpoint)
     except DeskWeaveError as error:
         if error.code not in {"INVALID_ARGUMENT", "LIMIT_EXCEEDED"}:
             raise
         raise corrupt() from error
+
+
+def validate_receipt(receipt, row, checkpoint):
+    method = receipt["method"]
+    value = read_receipt(receipt, row, checkpoint)
     _validate(method_schema(method, "result"), value, checkpoint)
     if method == BACKUP:
         if value != accepted(row["id"]) or receipt["payload_hash"] != row["params_hash"]:
@@ -215,12 +231,56 @@ def rows(cursor):
         yield dict(zip(keys, values, strict=True))
 
 
+def check_events(db, row, read, checkpoint, transition):
+    previous = None
+    cancellation = None
+    last = None
+    seq = 0
+    states = set()
+    for seq, identity, when in db.execute(
+        "SELECT seq,payload_hash,occurred_at FROM object_event WHERE scope='operation' "
+        "AND object_id=? ORDER BY seq",
+        (row["id"],),
+    ):
+        checkpoint()
+        item = read(identity)
+        if type(item) is not dict or type(item.get("stateVersion")) is not int:
+            raise corrupt()
+        state, stage = item.get("state"), item.get("effectStage")
+        if type(state) is not str or type(stage) is not str:
+            raise corrupt()
+        if (
+            item != event({**row, "state": state, "effect_stage": stage, "state_version": seq})
+            or not transition(previous, (state, stage))
+            or seq != len(states) + 1
+            or (state, stage) in states
+            or (seq == 1 and when != row["created_at"])
+        ):
+            raise corrupt()
+        states.add((state, stage))
+        previous = (state, stage)
+        if state == "cancelling" and cancellation is None:
+            cancellation = when
+        last = when
+    if (
+        previous != (row["state"], row["effect_stage"])
+        or seq != row["state_version"]
+        or cancellation != row["cancel_requested_at"]
+        or (row["state"] in TERMINAL and last != row["finished_at"])
+    ):
+        raise corrupt()
+    return states
+
+
 def check_history(db, workspace_id, read, checkpoint):
-    if db.execute("PRAGMA user_version").fetchone()[0] < 10:
+    from deskweave.adapters import input_records
+
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version < 10:
         if db.execute(
             "SELECT 1 FROM command_receipt WHERE subject_kind='operation' "
-            "OR method IN (?,?) LIMIT 1",
-            (BACKUP, CANCEL),
+            "OR method IN (?,?,?) LIMIT 1",
+            (BACKUP, CANCEL, SUBMIT),
         ).fetchone():
             raise corrupt()
         return
@@ -230,8 +290,8 @@ def check_history(db, workspace_id, read, checkpoint):
     receipts = rows(
         db.execute(
             "SELECT * FROM command_receipt WHERE subject_kind='operation' "
-            "OR method IN (?,?) ORDER BY subject_id",
-            (BACKUP, CANCEL),
+            "OR method IN (?,?,?) ORDER BY subject_id",
+            (BACKUP, CANCEL, SUBMIT),
         )
     )
     current = next(receipts, None)
@@ -239,47 +299,28 @@ def check_history(db, workspace_id, read, checkpoint):
         checkpoint()
         if row["workspace_id"] != workspace_id:
             raise corrupt()
-        final = snapshot(row, read, checkpoint)
-        previous = None
-        cancellation = None
-        last = None
-        seq = 0
-        states = set()
-        for seq, identity, when in db.execute(
-            "SELECT seq,payload_hash,occurred_at FROM object_event WHERE scope='operation' "
-            "AND object_id=? ORDER BY seq",
-            (row["id"],),
-        ):
-            checkpoint()
-            item = read(identity)
-            if type(item) is not dict or type(item.get("stateVersion")) is not int:
+        is_input = row["method"] == SUBMIT
+        if is_input:
+            if version < 14:
                 raise corrupt()
-            state, stage = item.get("state"), item.get("effectStage")
-            if type(state) is not str or type(stage) is not str:
-                raise corrupt()
-            if (
-                item != event({**row, "state": state, "effect_stage": stage, "state_version": seq})
-                or not follows(previous, (state, stage))
-                or seq != len(states) + 1
-                or (seq == 1 and when != row["created_at"])
-            ):
-                raise corrupt()
-            states.add((state, stage))
-            previous = (state, stage)
-            if state == "cancelling":
-                cancellation = when
-            last = when
-        if (
-            previous != (row["state"], row["effect_stage"])
-            or seq != row["state_version"]
-            or cancellation != row["cancel_requested_at"]
-            or (row["state"] in TERMINAL and last != row["finished_at"])
-        ):
+            point = input_records.read_point(row, read, checkpoint)
+            input_records.check_asset(db, row, point)
+            final = input_records.snapshot(row, read, checkpoint, point)
+        elif row["method"] == BACKUP:
+            final = snapshot(row, read, checkpoint)
+        else:
             raise corrupt()
+        transition = input_records.follows if is_input else follows
+        states = check_events(db, row, read, checkpoint, transition)
         counts = Counter()
         while current is not None and current["subject_id"] == row["id"]:
             checkpoint()
-            value = validate_receipt(current, row, checkpoint)
+            if is_input:
+                value = input_records.validate_receipt(
+                    current, row, checkpoint, point, states, final
+                )
+            else:
+                value = validate_receipt(current, row, checkpoint)
             counts[current["method"]] += 1
             if current["method"] == CANCEL and (
                 not any(state == value["state"] for state, _ in states)
@@ -287,7 +328,7 @@ def check_history(db, workspace_id, read, checkpoint):
             ):
                 raise corrupt()
             current = next(receipts, None)
-        if counts[BACKUP] != 1:
+        if counts[row["method"]] != 1:
             raise corrupt()
     if current is not None:
         raise corrupt()

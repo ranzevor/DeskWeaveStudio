@@ -22,7 +22,7 @@ from deskweave.domain.runs import validate_snapshot
 from deskweave.errors import DeskWeaveError
 from deskweave.json import digest, dumps, loads
 
-_STORAGE_VERSION = 13
+_STORAGE_VERSION = 14
 
 
 def utc_time(timestamp: float | None = None) -> str:

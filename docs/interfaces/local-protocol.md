@@ -81,7 +81,7 @@ Engine 消息结构见 [message.schema.json](../../contracts/message.schema.json
 | operation.get/cancel | operationId | 已知状态、取消结果 |
 | request.status | 原请求 ID | 原准入和操作结果 |
 | connection.configure/test | 连接、端点、模型、密钥模式或连接身份 | 配置状态或可达性 |
-| input.submit | intentId、targetToken、operation、可选轨迹版本映射 | 输入作业 |
+| input.submit | intentId、targetToken、operation、可选轨迹版本映射 | [单次输入作业](../development/engine.md#单次窗口输入)的接收回执 |
 | event.subscribe/read/unsubscribe | 运行、游标、epoch 或订阅身份 | 一致快照、补拉事件或关闭结果 |
 | emergency.stop | 空参数 | 急停锁定状态、代次和当前清理结果 |
 | emergency.status | 空参数 | 当前急停状态、代次、清理结果与人工接管标志 |
@@ -95,7 +95,9 @@ Engine 消息结构见 [message.schema.json](../../contracts/message.schema.json
 
 connection.configure 的 keyMode 为 keep、replace 或 none。replace 才接收 writeOnly 的 apiKey，keep 复用已有凭据，none 适用于无密钥的本地服务。服务端不得把密钥回写到结果、配置查询或诊断。connection.test 只返回连接及模型可用性。
 
-input.submit 的 operation 是无出口、无 store 的单个输入节点，target 固定为 main，由 targetToken 绑定。轨迹操作还须提供一个 trajectoryVersions 映射，逻辑键与 operation.params.trajectory 对应，值为已授权资产版本。Engine 构造临时运行、固定依赖并统一登记和清理；请求结束后不跨请求保留按键。组合持有可使用完整轨迹或流程。需要跨节点按住键鼠时，使用同一窗口的[输入流程](../development/engine.md#窗口输入流程)。桌面忙时准入即拒绝；deadlineMs 到期或取消仍要核对已发生的效果。
+`input.submit` 仅供已打开工作空间中具有 `desktop.input` 权限的本地客户端使用。`operation` 为一个输入节点，`on` 为空对象，不带 `store`，`operation.params.target` 固定为 `main`。用本次请求的 `targetToken` 绑定[已选择的窗口](#本地目标选择)。轨迹操作另需 `asset.read`，`trajectoryVersions` 只能有一项，键为 `operation.params.trajectory`，值为固定资产版本。其他动作不能绑定轨迹版本。
+
+Engine 以 `waitMs=0` 申请桌面租约，忙时返回 `DESKTOP_BUSY`。取得租约后返回 `accepted=true`、`operationId` 和 `state=running`。用 `operation.get` 查询最终结果，成功时包含 `intentId`、临时 `runId` 和段回执 `receipt`。作业收尾时释放按住的键和按钮。需要跨节点保持按住状态时，使用同一窗口的[输入流程](../development/engine.md#窗口输入流程)。
 
 Agent 方法由 [Agent 契约](../../contracts/agent.schema.json)完整定义，覆盖平台能力、显示拓扑、租约、输入段、目标、截图、录制状态、资源与急停。公开客户端不直接调用 segment.submit；紧急停止入口只能撤销，不能扩大输入能力。Agent 参数与资源交接见[原生协议](desktop-agent.md)。
 
@@ -112,6 +114,10 @@ Engine 将目标绑定到工作空间、稳定客户端身份、授权代次和�
 请求摘要覆盖 method 与经过确定性契约默认值及归一化处理的 params，采用 RFC 8785 JSON Canonicalization Scheme 的 UTF-8 结果计算 SHA-256；相同请求 ID 改变方法或规范参数均为 REQUEST_CONFLICT。环境配置在首次准入时固定，查询原请求不按当前配置重算；跨语言共用编码与摘要样例。修改命令保存请求摘要与接收结果，保留至少 24 小时；活动运行的记录保留到运行和未决效果结束。容量不足时拒绝新修改，不提前删除未决去重记录。
 
 读取可有限重试。写入响应丢失时使用 request.status。workflow.save 查询返回 notReceived 时，客户端可沿用原请求 ID 与完全相同的参数恢复一次提交，按同键幂等结果处理；恢复失败保留具体原因，响应继续丢失时保持原身份。notReceived 本身不证明原提交已取消，不得创建新 ID 自动重做输入。Agent 收据记录原生输入提交状态，目标应用的结果由配置的后置检查确定。
+
+`input.submit` 用 `intentId` 标识一次输入意图。原请求已登记时，同键同参读取原接收结果或拒绝错误。登记新请求时，若同一客户端在当前工作空间已用过该 `intentId`，则返回 `REQUEST_CONFLICT`。嵌入式宿主在工作空间事务和请求预算外调用。查询原请求、读取和取消作业都要求原客户端身份、原授权版本及相应的本地输入与轨迹权限。
+
+`request.status` 的 `state` 反映当前进展，`result` 保留原请求回执。已登记但准入未核实时返回 `state=uncertain` 和 `result=null`，同键重试返回 `EFFECT_UNCERTAIN`。已登记的明确拒绝可查到 `accepted=false`、`code` 和 `retry`。接收后即使作业已经结束或效果未核实，原接收回执仍保持不变。`request.status` 可返回 `accepted`、`finished` 或 `uncertain`，实际输入结果以 `operation.get` 为准。用独立的请求 ID 调用 `operation.cancel`，只能请求停止后续输入。取消、断线或到期后按 `operationId` [核对原段与释放结果](../design/persistence-transactions.md#单次输入作业)，不重新派发。
 
 `emergency.stop` 要求 `desktop.stop` 权限。Engine 独立提交请求登记后才向原 Agent 派发，嵌入式宿主须在工作空间事务和请求预算外调用。原客户端在原版本授权仍有效时可通过 `request.status` 查询。已完成时返回原急停回执，明确拒绝时返回 `accepted=false`、`code` 和 `retry`。结果未核实或回执丢失时，查询返回 `state=uncertain` 和 `result=null`，同键重试返回 `EFFECT_UNCERTAIN`。同键重试不会再次派发。当前桌面是否仍锁定、是否需要人工接管，另用 `emergency.status` 查询。
 
@@ -203,7 +209,7 @@ source 保存本次源码原文；lastValidModel 保存其对应 source、defini
 
 asset.references 的 assetId 分支查询全部版本；assetVersion 分支保持单版本含义，不得把当前版本的零引用解释为整个资产可删除。结果包含 assetId、currentVersion、versionCount、scope（asset/version）、assetVersion（asset范围为null）、snapshotId、snapshotAt、expiresAt、references、totalReferences、hiddenReferences、nextCursor。引用按 (ownerKind, ownerId, assetVersion) 去重计数并稳定排序；不可读取引用仅计入hiddenReferences。首请求在一致事务固定成员与头版本，后续cursor必须匹配同一分支/身份；五分钟到期返回CURSOR_EXPIRED，新查不续用旧计数。删除使用本页currentVersion作为expectedCurrentVersion，并在提交时重查，不把分页快照当作删除许可。
 
-asset.delete 以逻辑 assetId 为整个删除单位，删除全部资产版本，不接收单个 assetVersion 作为目标。expectedCurrentVersion 必须等于提交时当前版本；任一版本被使用则整笔返回 ASSET_REFERENCED，不级联删除引用者。当前 Engine 覆盖流程版本、草稿、运行、调用帧、资产目录快照、有效读取资源、备份作业和在途备份。[资产接口示例](../development/assets.md#引用查询与删除)说明如何查看并释放占用。模板暂存与提交、活动观察基线、导出和恢复等引用由后续对应服务登记。判断基于逻辑版本关系，不以另一资产复用相同 blob 判定本资产仍被使用。可读取引用者分页返回名称和版本；不可读取引用只返回合计 hiddenReferences，不泄露其身份或内容。totalReferences 统计全部使用引用，空可见页不表示可删除。
+asset.delete 以逻辑 assetId 为整个删除单位，删除全部资产版本，不接收单个 assetVersion 作为目标。expectedCurrentVersion 必须等于提交时当前版本；任一版本被使用则整笔返回 ASSET_REFERENCED，不级联删除引用者。当前 Engine 覆盖流程版本、草稿、运行、调用帧、资产目录快照、有效读取资源、在途及未核定的单次轨迹输入、备份作业和在途备份。[资产接口示例](../development/assets.md#引用查询与删除)说明如何查看并释放占用。模板暂存与提交、活动观察基线、导出和恢复等引用由后续对应服务登记。判断基于逻辑版本关系，不以另一资产复用相同 blob 判定本资产仍被使用。可读取引用者分页返回名称和版本；不可读取引用只返回合计 hiddenReferences，不泄露其身份或内容。totalReferences 统计全部使用引用，空可见页不表示可删除。
 
 头版本不匹配返回 `REVISION_CONFLICT`。删除事务复查引用和访问权，移除索引、版本关系与名称占用，并保存删除墓碑与请求回执。提交前新增的引用会使删除失败。提交成功后原标识不能重新登记，已删版本不能再被绑定。名称可供新资产使用。下次打开工作空间时按[全局引用](../design/storage.md)延迟回收无引用内容，回收不改变原删除回执。原客户端持有原授权版本和删除所需权限时，可以通过 `request.status` 查询原回执，或用相同请求 ID 和参数取得原结果。对已删对象发起新的引用查询或删除请求返回 `ASSET_NOT_FOUND`。
 
