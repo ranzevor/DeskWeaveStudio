@@ -626,6 +626,9 @@ class TextRunTests(EngineCase):
         self.editor = self.engine.open_session("runner", RIGHTS, local=True)
 
     def test_lease_rebuild_cannot_extend_the_original_window_grant(self):
+        # Advance both target clocks together, independent of time spent setting up the run.
+        wall, mono = self.now[0], time.monotonic()
+        self.engine.monotonic = lambda: mono + (self.now[0] - wall)
         params = self.params()
         exchange = self.agent._exchange_frame
         attempts = []

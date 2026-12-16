@@ -43,7 +43,9 @@ Rust 工作空间位于 `rust/`，包含端口与格式模型 `platform-api`、�
 
 M1 的四类后端提供只读会话和权限探测及能力查询。Windows 和 Linux X11 `Ctrl+Alt+Pause`、macOS `Ctrl+Alt+F12` 从独立的控制路径触发急停、租约撤销和输入清理。Wayland Portal 后端使用系统确认的实际快捷键，KDE 首选 `Ctrl+Shift+F9`，其他 Wayland 桌面首选 `Ctrl+Alt+Pause`。原生快捷键与可信本地确认交互就绪后方可开放原生输入。原生输入、采集和录制驱动属于 M3。Engine 运行服务通过已连接的 Agent 同步急停状态。
 
-具有 `desktop.stop` 权限的会话可用空参数调用 `emergency.status`。返回的 `state`、`generation`、`cleanup` 和 `requiresManualTakeover` 反映当前桌面的状态。未接入 Agent 时返回 `SESSION_UNAVAILABLE`。状态读取不发起急停、解除或接管操作。可信本地解除仍使用下方各平台的窗口入口。
+具有 `desktop.stop` 权限的会话可用空参数调用 `emergency.stop`，锁定共享同一桌面 Agent 的所有工作空间的输入，撤销租约并开始释放按键和按钮。回执中的 `generation` 和 `cleanup` 是 Agent 受理时的锁定代次和清理结果。重复同一请求只读取原回执。另发新请求会推进代次并使旧的解除确认失效。连接中断时请先用 [`request.status` 核对原请求](../interfaces/local-protocol.md#幂等与外部效果)。
+
+用空参数调用 `emergency.status` 可查看当前的 `state`、`generation`、`cleanup` 和 `requiresManualTakeover`。未接入 Agent 时返回 `SESSION_UNAVAILABLE`。此查询不改变急停状态。解除锁定仍须通过下方各平台的可信本地窗口。
 
 运行服务会跟踪输入计划和通过本 Engine 申请的运行租约。受信调用方使用 `Engine.start_desktop_agent` 返回的连接，以已接收的 `runId` 调用 `lease_acquire`。在等待授予期间也会观察急停。其他工作空间的停止请求和本机快捷键走同一条同步路径，客户端不必持续调用 `emergency.status`。每个运行的清理结果见 `run.snapshot.cleanup`，详细规则见[执行内核](execution-core.md#桌面急停)。
 
@@ -369,6 +371,7 @@ print(result["snapshot"]["sources"]["runtime.maxQueuedRuns"])
 | run.pause / run.resume / run.stop | 使用控制版本和请求回执暂停、继续或停止运行，有桌面租约时核对原 Agent |
 | run.resume.prepare / run.resume.discard | 本地控制会话准备或取消[继续计划](execution-core.md#原租约暂停与继续) |
 | run.snapshot | 读取运行状态、继续条件、输入清理结果、控制与数据版本、末事件序号及调用帧和[输入效果查询集合](execution-core.md#输入段与回执) |
+| emergency.stop | 按 `desktop.stop` 权限请求当前桌面的全局急停，返回锁定代次和清理结果 |
 | emergency.status | 按 `desktop.stop` 权限读取当前桌面 Agent 的急停状态、代次、清理结果和人工接管标志 |
 | debug.variables.read | 读取运行或帧作用域的脱敏变量快照，超限明文按协商导出为私有资源 |
 | event.subscribe / event.read / event.unsubscribe | 建立事件订阅、按实例 epoch 与序号分页读取增量事件及退订关闭 |

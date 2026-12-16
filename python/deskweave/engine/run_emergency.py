@@ -11,6 +11,7 @@ from time import monotonic
 from deskweave.adapters.run_leases import unresolved
 from deskweave.domain.execution_control import (
     validate_emergency_status_result,
+    validate_emergency_stop_result,
     validate_lease_acquire_result,
     validate_lease_snapshot,
 )
@@ -374,6 +375,14 @@ class RunEmergency:
         """An unlock also advances the generation. A quick stop/unlock still revokes old work."""
         validate_emergency_status_result(status)
         check_summary(status)
+        return self._observe_generation(agent, epoch, agent_session, status)
+
+    def observe_stop(self, agent, epoch, agent_session, result):
+        # Stop acknowledgements identify the lock but do not report manual takeover.
+        validate_emergency_stop_result(result)
+        return self._observe_generation(agent, epoch, agent_session, result)
+
+    def _observe_generation(self, agent, epoch, agent_session, status):
         current = _Connection(agent, epoch, agent_session)
         with self._condition:
             if not self._current(current):
