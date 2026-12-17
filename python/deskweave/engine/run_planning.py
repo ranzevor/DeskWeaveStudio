@@ -123,7 +123,9 @@ def _invalid(message, *path):
 
 
 class RunService:
-    def __init__(self, workspace, *, ports=LOGIC_PORTS, max_unfinished=None):
+    def __init__(
+        self, workspace, *, ports=LOGIC_PORTS, max_unfinished: int | Callable[[], int] | None = None
+    ):
         self.supported_actions = ports.actions
         self.workspace = workspace
         self.store = RunStore(workspace)

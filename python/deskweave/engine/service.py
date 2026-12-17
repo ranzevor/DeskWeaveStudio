@@ -124,6 +124,7 @@ class Engine:
             clock=clock, monotonic=lambda: self.monotonic(), checkpoint=workspace.check_deadline
         )
         self._mutex = threading.RLock()
+        self._settings_lock = threading.Lock()
         self._settings: Settings | None = None
         self._desktop_lock = threading.Lock()
         self._desktop_stopping = threading.Event()
@@ -143,6 +144,7 @@ class Engine:
             wall_clock=clock,
             threaded=threaded,
             desktop_agent=lambda: self._desktop_agent,
+            read_settings=lambda scope: self.settings.read(scope),
         )
         self.runs.runtime.text_inputs = text
         self.runs.lifecycle.recover()
@@ -1481,7 +1483,9 @@ class Engine:
     @property
     def settings(self) -> Settings:
         """The embedded host and its local readers share this Engine's in-memory layers."""
-        with self._mutex:
+        # Run admission already owns the workspace lock. Do not acquire the
+        # Engine dispatch lock in the opposite order on the first read.
+        with self._settings_lock:
             if self._settings is None:
                 self._settings = Settings(current_platform_tag().partition("-")[0])
             return self._settings
