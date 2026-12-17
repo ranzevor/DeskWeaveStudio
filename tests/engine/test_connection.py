@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from deskweave import contracts
 from deskweave.adapters.framing import FrameDecoder, encode_frame
@@ -24,7 +24,7 @@ from deskweave.transport.protocol import (
 )
 from tests.engine.test_input_jobs import submit
 from tests.engine.test_run_text import SyntheticAgent
-from tests.engine.test_service import EngineCase, workflow
+from tests.engine.test_service import ROOT, EngineCase, workflow
 
 
 def peer(process_id=1, platform="windows"):
@@ -173,6 +173,49 @@ class ConnectionTests(EngineCase):
             restored = self.connect(credential=credential)
             denied = self.call(restored, "operation.get", {"operationId": job["operationId"]})
             self.assertEqual(denied["error"]["code"], "ACCESS_DENIED")
+
+    def test_local_topology_uses_the_negotiated_coordinates_on_each_connection(self):
+        with closing(self.engine):
+            agent = self.engine._desktop_agent = SyntheticAgent(self.engine, self.engine.clock)
+            topology = json.loads(
+                (ROOT / "examples/platform/macos-topology.json").read_text(encoding="utf-8")
+            )
+            topology["coverage"] = "selected"
+            topology["displays"] = [topology["displays"][1]]
+            topology["displays"][0].update(layoutBounds=None, pixelToNative=None)
+            agent.desktop_topology = Mock(return_value=topology)
+            local = self.authority.authorize(ConnectionPolicy(set(), local=True), lifetime=300)
+            current = self.connect(credential=local)
+            profile = replace(self.authority.profile, capabilities={"platform-capabilities-v1"})
+            with patch.object(self.authority, "profile", profile):
+                legacy = self.connect(credential=local)
+            remote = self.connect(
+                credential=self.authority.authorize(
+                    ConnectionPolicy({"desktop.input", "desktop.stop"}), lifetime=300
+                )
+            )
+
+            def read(pair):
+                return self.call(pair, "desktop.topology", {})
+
+            self.assertEqual(read(remote)["error"]["code"], "ACCESS_DENIED")
+            agent.desktop_topology.assert_not_called()
+            self.assertEqual(read(current)["result"], topology)
+            self.assertEqual(read(legacy)["error"]["code"], "SCHEMA_UNSUPPORTED")
+            physical = json.loads(
+                (ROOT / "examples/recording/topology.json").read_text(encoding="utf-8")
+            )
+            agent.desktop_topology.return_value = physical
+            self.assertEqual(read(legacy)["result"], physical)
+            self.assertEqual(read(current)["result"], physical)
+            self.assertEqual(agent.desktop_topology.call_count, 4)
+            small = self.connect(credential=local, max_frame_bytes=1024)
+            physical["displays"][0]["name"] = "屏" * 256
+            self.assertEqual(read(small)["error"]["code"], "LIMIT_EXCEEDED")
+            agent.desktop_topology.return_value = topology
+            self.assertEqual(read(small)["result"], topology)
+            agent.acquire.assert_not_called()
+            agent.send.assert_not_called()
 
     def test_platform_identities_and_wrong_native_peer(self):
         for platform in ("windows", "macos", "linux"):

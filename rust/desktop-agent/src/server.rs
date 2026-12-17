@@ -1651,6 +1651,7 @@ fn run_sessions<S: SessionStream + 'static, L: SessionListener + 'static>(
 mod tests {
     use super::*;
     use crate::lease::LEASE_TTL_US;
+    use crate::platform::fake_desktop;
     use crate::protocol::{read_frame_bytes, write_frame_bounded};
     use deskweave_platform_api::{
         BackendKind, CapabilitySnapshot, DisplayTopology, EmergencyConfirmationBinding,
@@ -1872,25 +1873,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    fn fake_desktop(topology: Result<DisplayTopology, PlatformError>) -> Arc<dyn DesktopSession> {
-        let caps = CapabilitySnapshot {
-            os: PlatformOs::Macos,
-            arch: PlatformArch::Arm64,
-            backend: BackendKind::MacosQuartz,
-            backend_version: "0.1.0".to_owned(),
-            generation: 1,
-            topology_version: topology.as_ref().ok().map(DisplayTopology::version),
-            topology_coverage: if topology.is_ok() {
-                TopologyCoverage::All
-            } else {
-                TopologyCoverage::Unknown
-            },
-            trajectory_versions: vec![TrajectoryVersion::V1_0, TrajectoryVersion::V1_1],
-            features: FeatureSet::all(FeatureStatus::unimplemented()),
-        };
-        Arc::new(FakeDesktopSession::new(caps, topology))
     }
 
     fn test_config(

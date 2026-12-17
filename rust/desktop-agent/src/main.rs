@@ -197,7 +197,20 @@ fn run() -> io::Result<()> {
         }
         return Err(error);
     }
+    #[cfg(not(feature = "test-authority"))]
     let desktop = platform::current_session(bootstrap.wayland_backend.as_deref());
+    #[cfg(feature = "test-authority")]
+    let desktop = if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--test-topology-desktop")
+    {
+        let topology = serde_json::from_str(include_str!(
+            "../../../examples/platform/macos-topology.json"
+        ))?;
+        platform::fake_desktop(Ok(topology))
+    } else {
+        platform::current_session(bootstrap.wayland_backend.as_deref())
+    };
     #[cfg(feature = "test-authority")]
     let desktop: std::sync::Arc<dyn deskweave_platform_api::DesktopSession> = if std::env::args_os()
         .nth(1)
