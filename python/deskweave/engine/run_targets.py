@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -25,6 +26,33 @@ def _owner(session):
 
 def _unavailable():
     return DeskWeaveError("SESSION_UNAVAILABLE", "目标选择所用的桌面 Agent 连接不可用。")
+
+
+def require_topology_capability(session, topology):
+    if (
+        isinstance(topology, dict)
+        and topology.get("coordinateSpace") == "displayLocalPixels"
+        and "display-coordinates-v1" not in session.capabilities
+    ):
+        raise DeskWeaveError(
+            "SCHEMA_UNSUPPORTED", "读取屏内像素拓扑需要协商 display-coordinates-v1。"
+        )
+
+
+def _check_scope(result):
+    kind = result["kind"]
+    if kind == "window":
+        return
+    topology = result.get("topology")
+    if kind == "region" or topology is None:
+        raise DeskWeaveError("METHOD_UNAVAILABLE", "此目标尚不支持选择。")
+    # The picker owns the scope. Never reconstruct it from a display name
+    # or substitute the current desktop for a missing selection snapshot.
+    if kind == "display":
+        if len(topology["displays"]) != 1 or topology.get("coverage", "selected") != "selected":
+            raise DeskWeaveError("RESOURCE_DENIED", "单屏授权只能包含所选显示区域。")
+    elif topology.get("coverage", "all") != "all":
+        raise DeskWeaveError("RESOURCE_DENIED", "桌面选择需要覆盖全部显示区域。")
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +107,7 @@ class _Binding:
             and self.agent.epoch == self.epoch
             and self.agent.session == self.session
             and self.agent.workspace_id == engine.workspace.id
+            and getattr(self.agent, "connection_lost", False) is not True
         )
 
 
@@ -102,6 +131,8 @@ class _AuthorizedTargets:
             item = registry._items.get(token)
             if item is None or item.owner != self.owner or item.result["kind"] != kind:
                 raise DeskWeaveError("RESOURCE_DENIED", "当前客户端没有符合目标槽的授权。")
+            if kind != "window":
+                raise DeskWeaveError("METHOD_UNAVAILABLE", "当前运行仅支持已绑定的窗口。")
         if item.agent is registry.engine._desktop_agent and not item.agent.running:
             raise _unavailable()
         with registry._lock:
@@ -244,12 +275,13 @@ class TargetBindings:
             binding = next(
                 (b for b in self._items.values() if b.identity == row["subject_id"]), None
             )
-        if binding is None or binding.owner != _owner(session) or not binding.agent.running:
+        if binding is None or binding.owner != _owner(session):
             raise DeskWeaveError("TARGET_LOST", "原目标选择已失效，请重新选择。")
         with self._lock:
-            if binding.live(self.engine):
-                return SelectionDelivery(binding, response("finished", binding.result.copy()))
-        raise DeskWeaveError("TARGET_LOST", "原目标选择已失效，请重新选择。")
+            if not binding.live(self.engine):
+                raise DeskWeaveError("TARGET_LOST", "原目标选择已失效，请重新选择。")
+        require_topology_capability(session, binding.result.get("topology"))
+        return SelectionDelivery(binding, response("finished", deepcopy(binding.result)))
 
     def _settle(self, selection, session, result, current, deadline):
         self.engine.workspace.require_independent()
@@ -303,7 +335,7 @@ class TargetBindings:
 
         def current():
             left = remaining()
-            if cancel.is_set():
+            if cancel.is_set() or getattr(agent, "connection_lost", False) is True:
                 raise _unavailable()
             return left
 
@@ -361,6 +393,7 @@ class TargetBindings:
                 "SESSION_UNAVAILABLE",
                 "TARGET_LOST",
                 "METHOD_UNAVAILABLE",
+                "SCHEMA_UNSUPPORTED",
                 "RESOURCE_DENIED",
                 "LIMIT_EXCEEDED",
                 "INVALID_ARGUMENT",
@@ -370,16 +403,19 @@ class TargetBindings:
 
         # A delivery failure cannot turn a committed binding into a refusal.
         remaining()
-        self.check_delivery(session, binding, deadline)
+        self.check_delivery(session, binding, deadline, authorize)
         return response
 
-    def check_delivery(self, session, binding, deadline):
+    def check_delivery(self, session, binding, deadline, authorize):
         # The receipt can wait for a transaction or for response encoding.
         # Neither wait extends the original binding.
         engine = self.engine
+        running = binding.agent.running
+        authorize()
         if binding.owner != _owner(session) or engine._sessions.get(session.id) is not session:
             raise DeskWeaveError("ACCESS_DENIED", "当前授权不能读取此本地选择。")
-        running = binding.agent.running
+        if engine._desktop_stopping.is_set() or engine.workspace.closed:
+            raise DeskWeaveError("WORKSPACE_CLOSED", "执行服务正在关闭。")
         reference = self.reference(binding.result["targetToken"])
         with self._lock:
             if not running or not binding.live(engine) or self._items.get(reference) is not binding:
@@ -393,8 +429,8 @@ class TargetBindings:
         agent = selection.agent
         current()
         validate_target_bind_result(result, checkpoint=current)
-        if result["kind"] != "window":
-            raise DeskWeaveError("METHOD_UNAVAILABLE", "当前仅接入窗口目标。")
+        _check_scope(result)
+        require_topology_capability(session, result.get("topology"))
         key = result["targetToken"]
         if "\x00" in key or not agent.running:
             raise _unavailable()
@@ -409,7 +445,7 @@ class TargetBindings:
             selection.epoch,
             selection.agent_session,
             selection.identity,
-            result.copy(),
+            deepcopy(result),
             expires,
             expires + min(offset, engine.monotonic() - engine.clock()),
         )

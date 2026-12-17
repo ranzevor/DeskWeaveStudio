@@ -1042,13 +1042,13 @@ class PlatformAgentIntegrationTests(unittest.TestCase):
 
         return runtime_directory(local, self.runtime)
 
-    def _call_engine(self, engine, session, method, params):
+    def _call_engine(self, engine, session, method, params, *, request_id=None):
         return engine.dispatch(
             session.id,
             {
                 "protocolVersion": "1.0",
                 "kind": "request",
-                "id": "req-" + secrets.token_hex(6),
+                "id": request_id or "req-" + secrets.token_hex(6),
                 "session": session.id,
                 "workspace": engine.workspace.id,
                 "method": method,
@@ -1116,7 +1116,8 @@ class PlatformAgentIntegrationTests(unittest.TestCase):
             if process is not None:
                 self.assertEqual(process.wait(timeout=5), 0)
 
-    def test_engine_reads_display_local_topology_after_a_legacy_session_is_refused(self):
+    @contextmanager
+    def _topology_agent(self):
         engine = Engine(Workspace(self.root / "ws", create=True))
         process = None
         try:
@@ -1126,6 +1127,14 @@ class PlatformAgentIntegrationTests(unittest.TestCase):
                 )
             process = client._process
             self.assertTrue(client.created)
+            yield engine, client
+        finally:
+            engine.close()
+            if process is not None:
+                self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_engine_reads_display_local_topology_after_a_legacy_session_is_refused(self):
+        with self._topology_agent() as (engine, client):
             legacy = engine.open_session("legacy", set(), local=True)
             refused = self._call_engine(engine, legacy, "desktop.topology", {})
             self.assertFalse(refused["ok"], refused)
@@ -1172,10 +1181,45 @@ class PlatformAgentIntegrationTests(unittest.TestCase):
             self.assertFalse(client.running)
             self.assertFalse(late["ok"])
             self.assertEqual(late["error"]["code"], "SESSION_UNAVAILABLE")
-        finally:
-            engine.close()
-            if process is not None:
-                self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_desktop_and_display_selections_keep_their_topology_after_reconnect(self):
+        with self._topology_agent() as (engine, _):
+
+            def connect():
+                return engine.open_session(
+                    "studio", set(), local=True, capabilities={"display-coordinates-v1"}
+                )
+
+            def call(method, params, request_id=None):
+                reply = self._call_engine(engine, session, method, params, request_id=request_id)
+                self.assertTrue(reply["ok"], reply)
+                return reply["result"]
+
+            session = connect()
+            topology = call("desktop.topology", {})
+            desktop = call("target.select", {"selectionGrant": "topology-grant-desktop"}, "whole")
+            self.assertEqual(desktop["kind"], "desktop")
+            self.assertEqual(desktop["topology"], topology)
+
+            grant = {"selectionGrant": "topology-grant-display-left"}
+            display = call("target.select", grant, "left")
+            self.assertEqual(display["kind"], "display")
+            self.assertNotEqual(display["targetToken"], desktop["targetToken"])
+            left = next(d for d in topology["displays"] if d["displayId"] == "left")
+            self.assertEqual(
+                display["topology"], topology | {"coverage": "selected", "displays": [left]}
+            )
+
+            engine.close_session(session.id)
+            session = connect()
+            for key, selection in (("whole", desktop), ("left", display)):
+                status = call("request.status", {"requestId": key})
+                self.assertEqual((status["state"], status["result"]), ("finished", selection))
+            self.assertEqual(call("target.select", grant, "left"), display)
+            duplicate = self._call_engine(engine, session, "target.select", grant)
+            self.assertFalse(duplicate["ok"], duplicate)
+            self.assertEqual(duplicate["error"]["code"], "RESOURCE_DENIED")
+            self.assertEqual(call("desktop.topology", {}), topology)
 
     def test_agent_rpc_errors_and_envelope_isolation_preserve_live_sessions(self):
         engine_a = Engine(Workspace(self.root / "ws-a", create=True))
@@ -1190,6 +1234,13 @@ class PlatformAgentIntegrationTests(unittest.TestCase):
             second = engine_b.start_desktop_agent(
                 self.local, self.agent_installation, authority_b, idle_grace=0.2
             )
+
+            # A client may attach to a previously started ordinary test Agent.
+            # Its synthetic window fallback must not consume topology grants.
+            for key in ("desktop", "display-main", "display-left"):
+                with self.assertRaises(DeskWeaveError) as refused:
+                    second.target_bind(f"topology-grant-{key}")
+                self.assertEqual(refused.exception.code, "CAPABILITY_NOT_IMPLEMENTED")
 
             # Local bad/oversized params MUST fail before channel I/O, keeping Agent alive.
             with self.assertRaises(DeskWeaveError) as oversized:

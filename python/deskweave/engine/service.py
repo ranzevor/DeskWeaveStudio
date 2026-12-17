@@ -46,7 +46,12 @@ from deskweave.engine.run_events import RunEvents
 from deskweave.engine.run_manager import RunManager
 from deskweave.engine.run_planning import DEFAULT_LIMITS, RunAccess
 from deskweave.engine.run_queries import RunQueries
-from deskweave.engine.run_targets import Selection, SelectionDelivery, TargetBindings
+from deskweave.engine.run_targets import (
+    Selection,
+    SelectionDelivery,
+    TargetBindings,
+    require_topology_capability,
+)
 from deskweave.engine.run_text import TextInputs
 from deskweave.errors import DeskWeaveError
 from deskweave.json import MAX_FRAME, digest, dumps, loads
@@ -738,8 +743,9 @@ class Engine:
                     ):
                         value = result.value if isinstance(result, SelectionDelivery) else result
                         response = self._response(header, name, method, value, max_frame_bytes)
-                if isinstance(result, SelectionDelivery):
-                    self.targets.check_delivery(session, result.binding, deadline)
+            if isinstance(result, SelectionDelivery):
+                self.targets.check_delivery(session, result.binding, deadline, current)
+                return response
             if isinstance(result, InputRequest):
                 value = result.execute(deadline, current)
                 with (
@@ -1364,14 +1370,7 @@ class Engine:
             raise
         check_connection()
         if name == "desktop.topology":
-            if (
-                isinstance(result, dict)
-                and result.get("coordinateSpace") == "displayLocalPixels"
-                and "display-coordinates-v1" not in session.capabilities
-            ):
-                raise DeskWeaveError(
-                    "SCHEMA_UNSUPPORTED", "读取屏内像素拓扑需要协商 display-coordinates-v1。"
-                )
+            require_topology_capability(session, result)
             # Check the full frame locally. The potentially blocking peer and
             # Agent probes belong at the boundaries, not at every coordinate.
             response = self._response(

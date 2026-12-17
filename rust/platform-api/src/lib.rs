@@ -30,10 +30,10 @@ pub use fake::{FakeClock, FakeDesktopSession};
 pub use jcs::{canonical_json_bytes, format_jcs_f64, jcs_sha256_hex, sha256_bytes, sha256_hex};
 pub use ports::{
     CancelRegistration, CaptureRoi, CaptureSource, CapturedFrame, CleanupOutcome,
-    CredentialErrorKind, CredentialStore, DesktopSession, EmergencyControl, EmergencyHotkey,
-    EmergencyHotkeyEvent, EmergencyHotkeyListener, EmergencyState, HeldInput, InputClock,
-    InputEmitter, InputRecorder, KdeWindowContext, MonotonicClock, NativeInputAction, ProbeCancel,
-    ProbeDeadline, RecordedBatch, RecordingConfig, RecordingHandle, SubmissionOutcome,
+    CredentialErrorKind, CredentialStore, DesktopSession, DisplaySelection, EmergencyControl,
+    EmergencyHotkey, EmergencyHotkeyEvent, EmergencyHotkeyListener, EmergencyState, HeldInput,
+    InputClock, InputEmitter, InputRecorder, KdeWindowContext, MonotonicClock, NativeInputAction,
+    ProbeCancel, ProbeDeadline, RecordedBatch, RecordingConfig, RecordingHandle, SubmissionOutcome,
     TargetBinding, TargetDescriptor, TargetKind, TargetStatus, TargetToken, UnimplementedPorts,
     X11WindowContext, roi_inside_bounds,
 };

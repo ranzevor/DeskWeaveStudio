@@ -11,12 +11,13 @@ from unittest.mock import Mock, patch
 
 from deskweave.engine.service import Engine
 from deskweave.errors import DeskWeaveError
+from deskweave.json import loads
 from tests.engine import test_effect_agent as effects
 from tests.engine import test_run_emergency_monitor as emergency
 from tests.engine import test_runtime as runtime
 from tests.engine.test_runs import definition
 from tests.engine.test_runtime import flow, node, path
-from tests.engine.test_service import EngineCase
+from tests.engine.test_service import ROOT, EngineCase
 
 RIGHTS = {
     "workflow.read",
@@ -201,6 +202,97 @@ class TextRunTests(EngineCase):
         self.agent.bind.assert_called_once_with(self.grant)
         self.assertEqual(WINDOW_ACTIONS.intersection(self.actions()), WINDOW_ACTIONS)
         self.assertFalse(WINDOW_ACTIONS.intersection(self.actions(remote)))
+        self.no_run()
+
+    def test_selected_display_replay_uses_the_original_snapshot_and_current_negotiation(self):
+        layout = loads((ROOT / "examples/platform/macos-topology.json").read_bytes())
+        selected = {**layout, "coverage": "selected", "displays": layout["displays"][1:]}
+        self.agent.issued.update(kind="display", topology=selected)
+        self.denied("target.select", self.grant, "SCHEMA_UNSUPPORTED", request_id="legacy")
+        self.assert_refusal("legacy", "SCHEMA_UNSUPPORTED")
+        viewer = self.engine.open_session(
+            "runner", set(), local=True, capabilities={"display-coordinates-v1"}
+        )
+        first = self.success("target.select", self.grant, session=viewer, request_id="left")
+        first["topology"]["displays"][0]["pixelToNative"][4] = 0
+        self.agent.issued["topology"] = layout
+        self.denied("target.select", self.grant, "SCHEMA_UNSUPPORTED", request_id="left")
+        query = {"requestId": "left"}
+        self.denied("request.status", query, "SCHEMA_UNSUPPORTED")
+        status = self.success("request.status", query, session=viewer)
+        self.assertEqual(status["result"]["topology"]["displays"][0]["pixelToNative"][4], -1920)
+        status["result"]["topology"]["displays"].clear()
+        again = self.success("target.select", self.grant, session=viewer, request_id="left")
+        self.assertEqual([d["displayId"] for d in again["topology"]["displays"]], ["left"])
+        self.assertEqual(self.agent.bind.call_count, 2)
+        with self.workspace.transaction() as db:
+            row = db.execute(
+                "SELECT result FROM command_receipt WHERE request_id='left'"
+            ).fetchone()
+            self.assertEqual(loads(row["result"]), {"accepted": True})
+
+    def test_selection_scope_cannot_expand_to_other_displays(self):
+        layout = loads((ROOT / "examples/platform/macos-topology.json").read_bytes())
+        self.editor = self.engine.open_session(
+            "runner", RIGHTS, local=True, capabilities={"display-coordinates-v1"}
+        )
+        for kind, coverage, count in (
+            ("display", "selected", 2),
+            ("display", "all", 1),
+            ("desktop", "selected", 1),
+        ):
+            with self.subTest(kind=kind, coverage=coverage):
+                topology = {**layout, "coverage": coverage, "displays": layout["displays"][:count]}
+                self.agent.issued.update(kind=kind, topology=topology)
+                key = f"{kind}-{coverage}"
+                self.denied("target.select", self.grant, "RESOURCE_DENIED", request_id=key)
+                self.assert_refusal(key, "RESOURCE_DENIED")
+        self.no_run()
+
+    def test_reconnecting_viewer_loses_authorization_during_the_final_agent_probe(self):
+        layout = loads((ROOT / "examples/platform/macos-topology.json").read_bytes())
+        self.agent.issued.update(kind="desktop", topology=layout)
+        negotiated = {"display-coordinates-v1"}
+        viewer = self.engine.open_session("viewer", set(), local=True, capabilities=negotiated)
+        self.success("target.select", self.grant, session=viewer, request_id="screens")
+        self.engine.close_session(viewer.id)
+        revoked = threading.Event()
+
+        def revalidate():
+            if revoked.is_set():
+                raise DeskWeaveError("ACCESS_DENIED", "本地授权已撤销。")
+
+        viewer = self.engine.open_session(
+            "viewer", set(), local=True, capabilities=negotiated, revalidate=revalidate
+        )
+
+        def probe(_agent):
+            revoked.set()
+            return True
+
+        with patch.object(SyntheticAgent, "running", property(probe)):
+            self.denied("request.status", {"requestId": "screens"}, "ACCESS_DENIED", session=viewer)
+        self.assertTrue(revoked.is_set())
+        self.agent.bind.assert_called_once()
+
+    def test_physical_desktop_selection_cannot_enable_or_lease_window_input(self):
+        physical = loads((ROOT / "examples/platform/physical-v11.json").read_bytes())
+        self.agent.issued.update(kind="desktop", topology=physical["source"]["topology"])
+        result = self.success("target.select", self.grant)
+        self.assertEqual(result, self.agent.issued)
+        self.assertFalse(WINDOW_ACTIONS.intersection(self.actions()))
+        token = result["targetToken"]
+        operation = node("input", "keyboard.text", {"target": "main", "text": "a", "intervalMs": 0})
+        self.denied(
+            "input.submit",
+            {"intentId": "type", "targetToken": token, "operation": operation},
+            "RESOURCE_DENIED",
+        )
+        value = text_flow()
+        value["targets"]["editor"]["kind"] = "desktop"
+        params = launch(value, self.save(value)["revision"], token)
+        for method in ("run.prepare", "run.start"):
+            self.denied(method, params, "METHOD_UNAVAILABLE")
         self.no_run()
 
     def test_outer_rollback_cannot_leave_a_usable_selection_or_redeem_a_grant(self):

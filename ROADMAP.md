@@ -27,7 +27,7 @@ M0 已提供设计、公共契约、原型和文档检查。M1 正在实施；�
 
 [分层设置](docs/development/engine.md#分层设置)支持在内存中读取平台默认值、合并覆盖和校验整批修改，尚未接入持久化与桌面应用。
 
-可信本地客户端可通过 Engine 的 [`desktop.topology` 查询显示拓扑](docs/development/engine.md#读取显示拓扑)。测试 Agent 提供合成显示区域，原生后端尚未接入实际显示屏枚举。
+可信本地客户端可通过 Engine 的 [`desktop.topology` 查询显示拓扑](docs/development/engine.md#读取显示拓扑)，也可用 [`target.select` 选择合成桌面或单屏](docs/development/engine.md#选择桌面或单屏)。单屏结果只包含该区域。原授权客户端重连后可查询选择时的拓扑。原生后端尚未接入实际显示屏枚举和选择。
 
 Engine 已能通过[独立资源连接](docs/interfaces/desktop-agent.md#资源连接)向 Rust Agent 分块上传轨迹。Agent 校验内容并封存，通过原控制会话管理资源。合成窗口支持[固定版本轨迹回放](docs/development/execution-core.md#合成窗口轨迹回放)，带来源显示屏布局的轨迹仍需接入拓扑核对与映射。
 

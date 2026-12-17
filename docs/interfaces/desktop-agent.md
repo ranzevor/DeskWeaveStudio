@@ -20,7 +20,7 @@ workspace 与 run 标识用于所有权核对，不替代连接授权。能力�
 | lease.pause | leaseId、generation | pausing/paused/uncertain 租约快照；完成释放后提供实时检查点 |
 | lease.status | leaseId | 当前拥有者的实时状态、检查点或失效原因 |
 | lease.resume | leaseId、generation、pauseId、resumeAttemptId、resumePlanHash、可选 confirmationGrant | 校验同一存活 Agent 的检查点，受控恢复后返回租约快照 |
-| target.bind | 原生目标选择能力 | targetToken、显示信息和有效期 |
+| target.bind | 已登记的一次性目标选择能力 | targetToken、显示信息、有效期及所选桌面或显示区域的拓扑 |
 | capture.create | targetToken、可选 roi | 帧、物理原点、尺寸、拓扑与资源 |
 | desktop.capabilities | 空参数 | 当前系统、架构、后端、能力代次、逐项状态、覆盖范围及轨迹版本 |
 | desktop.topology | 空参数 | 已协商的全局物理或屏内像素拓扑，包含实际显示集合与坐标映射 |
@@ -41,6 +41,12 @@ workspace 与 run 标识用于所有权核对，不替代连接授权。能力�
 | emergency.takeover.complete | 预期代次、人工接管确认能力、宿主签名 | 核验输入状态并终结不确定租约后的就绪代次 |
 
 结果字段以 Schema 对应方法的 result 为准；接收后状态与最终输入效果分开。record.finish 的 partial=true 表示中断或不完整分段，Engine 保存为可修复草稿，不能自动视为可回放轨迹。
+
+## 显示目标绑定
+
+`target.bind` 在选择授权的范围内返回结果。选择全部显示屏时，`kind=desktop` 的 `topology` 包含全部活动区域。选择单屏时，后端随绑定提供所选显示区域的身份。Agent 按该身份保留原有的像素尺寸、布局和坐标变换，屏内像素拓扑使用 `coverage=selected`。显示名称不用于匹配。
+
+[合成双屏测试装置](../development/engine.md#选择桌面或单屏)拒绝未登记和重复使用的授权。其桌面和单屏令牌不允许申请输入租约。
 
 ## 输入负载
 
