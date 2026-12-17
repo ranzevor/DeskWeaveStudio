@@ -1,4 +1,4 @@
-"""Versioned workspace tables for input, pause, resume, backup, assets and drafts."""
+"""Versioned tables and migrations for the workspace database."""
 
 import sqlite3
 
@@ -294,12 +294,27 @@ _DRAFTS = {
 
 DRAFT_TABLES = ("draft", "draft_tombstone", "draft_asset_ref", "draft_workflow_ref")
 
+_RUNTIME_SETTINGS = {
+    "workspace_settings": (
+        "CREATE TABLE workspace_settings ("
+        "id INTEGER PRIMARY KEY CHECK(id=1),"
+        f"version INTEGER NOT NULL CHECK({_edit_version('version')}),"
+        "max_queued_runs INTEGER CHECK(max_queued_runs IS NULL OR "
+        "(typeof(max_queued_runs)='integer' AND max_queued_runs BETWEEN 0 AND 128)),"
+        "interrupt_policy TEXT CHECK(interrupt_policy IN ('pause','ignore')),"
+        f"restart_version INTEGER NOT NULL DEFAULT 0 CHECK({_edit_version('restart_version')} "
+        "AND restart_version>=version),"
+        "CHECK(version>0 OR (max_queued_runs IS NULL AND interrupt_policy IS NULL)))"
+    ),
+}
+
 _FORMATS = (
     (8, _SCHEMA, {"effect_intent": ["u"], "run_effect_version": ["c", "pk"]}, "输入段"),
     (9, _PAUSE, {"pause_record": ["c", "pk"], "resume_plan": ["pk"]}, "暂停与继续"),
     (10, _OPERATION, _OPERATION_INDEXES, "作业与事件"),
     (11, _ASSET_DELETION, {"asset_tombstone": ["pk"]}, "资产删除"),
     (12, _DRAFTS, {table: ["pk"] for table in DRAFT_TABLES}, "草稿"),
+    (15, _RUNTIME_SETTINGS, {"workspace_settings": []}, "运行设置"),
 )
 
 
@@ -378,6 +393,8 @@ def initialize_versioned_schema(connection):
         if version < since:
             for statement in schema.values():
                 connection.execute(statement)
+            if schema is _RUNTIME_SETTINGS:
+                connection.execute("INSERT INTO workspace_settings(id,version) VALUES(1,0)")
         elif schema is _OPERATION and version < 14:
             try:
                 _upgrade_operations(connection)

@@ -15,6 +15,7 @@ from deskweave.adapters.backup import backup_workspace, restore_workspace
 from deskweave.adapters.blobs import BLOCK
 from deskweave.adapters.effect_schema import LEGACY_OPERATIONS
 from deskweave.adapters.runs import RunStore
+from deskweave.adapters.runtime_settings import read_runtime_settings
 from deskweave.adapters.workspace import Workspace, register_workspace_sql
 from deskweave.contracts import validate
 from deskweave.domain.frozen import Value
@@ -29,6 +30,7 @@ from tests.engine.test_draft_migration import DRAFT_TABLES, drop_draft_tables
 from tests.engine.test_runs import definition
 from tests.engine.test_runtime import node
 from tests.engine.test_runtime import path as value_path
+from tests.engine.test_service import EngineCase
 
 
 def _save(workspace, request, value, dependencies=None, base=None):
@@ -98,7 +100,7 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(raw).hexdigest(), result["manifestSha256"])
         manifest = loads(raw)
         self.assertEqual(manifest["backupId"], result["backupId"])
-        self.assertEqual(manifest["storageVersion"], 14)
+        self.assertEqual(manifest["storageVersion"], 15)
         self.assertEqual(
             result["totalBytes"],
             sum(
@@ -118,7 +120,7 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.assertIs(restored["opened"], False)
         for root in (self.backup, self.restored):
             with self.read_snapshot(root) as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 14)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 15)
         self.assertFalse((self.restored / ".engine.lock").exists())
         self.assertFalse((self.backup / "workspace.json").exists())
         self.assertEqual(
@@ -146,6 +148,45 @@ class WorkspaceBackupTests(unittest.TestCase):
         restore_workspace(self.backup, other)
         with Workspace(other) as workspace, workspace.transaction() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM workflow").fetchone()[0], 0)
+
+    def test_runtime_settings_and_older_update_receipts_survive_restore(self):
+        from tests.engine.test_settings import batch, change, reset
+
+        def client(workspace, engine):
+            case = EngineCase()
+            case.workspace, case.engine = workspace, engine
+            case.editor = engine.open_session(
+                "editor",
+                {"settings.read", "settings.write"},
+                local=True,
+                capabilities={"platform-settings-v1"},
+            )
+            return case
+
+        scope = {"scope": "workspace"}
+        queue, policy = "runtime.maxQueuedRuns", "runtime.interruptPolicy"
+        with closing(Engine(self.workspace, threaded=False)) as engine:
+            source = client(self.workspace, engine)
+            initial = source.success("settings.read", scope)
+            self.assertEqual((initial["version"], initial["baseVersion"]), (0, 0))
+            params = batch(initial, change(queue, 0), change(policy, "ignore"))
+            original = source.success("settings.update", params, request_id="first")
+            latest = source.success("settings.update", batch(original["snapshot"], reset(policy)))
+            self.assertEqual(latest["snapshot"]["overrides"], {queue: 0})
+            self.roundtrip()
+
+        with (
+            Workspace(self.restored) as workspace,
+            closing(Engine(workspace, threaded=False)) as engine,
+        ):
+            restored = client(workspace, engine)
+            self.assertEqual(restored.success("settings.read", scope), latest["snapshot"])
+            status = restored.success("request.status", {"requestId": "first"})
+            self.assertEqual((status["state"], status["result"]), ("finished", original))
+            self.assertEqual(
+                restored.success("settings.update", params, request_id="first"), original
+            )
+            self.assertEqual(restored.success("settings.read", scope), latest["snapshot"])
 
     def test_historical_versions_runs_values_and_receipts_survive_without_replay(self):
         raw = dumps(
@@ -702,6 +743,7 @@ class WorkspaceBackupTests(unittest.TestCase):
             self.assertEqual(
                 db.execute("SELECT min(version) FROM execution_value").fetchone()[0], 1
             )
+            db.execute("DROP TABLE workspace_settings")
             drop_draft_tables(db)
             db.execute("DROP TABLE asset_tombstone")
             drop_operation_tables(db)
@@ -1006,6 +1048,7 @@ class WorkspaceBackupTests(unittest.TestCase):
             for name in ("subject_kind", "authorization_ref", "authorization_version"):
                 db.execute(f"ALTER TABLE command_receipt DROP COLUMN {name}")
             db.execute("ALTER TABLE command_receipt RENAME COLUMN subject_id TO workflow_id")
+            db.execute("DROP TABLE workspace_settings")
             drop_draft_tables(db)
             db.execute("DROP TABLE asset_tombstone")
             drop_operation_tables(db)
@@ -1023,13 +1066,13 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.roundtrip()
         database = self.restored / "data/workspace.db"
         before = database.read_bytes()
-        for version in (7, 8, 9, 10, 11, 12, 13):
+        for version in (7, 8, 9, 10, 11, 12, 13, 14):
             with (
                 self.subTest(version=version),
                 patch("deskweave.adapters.workspace._STORAGE_VERSION", version),
             ):
                 with self.assertRaises(DeskWeaveError) as error, Workspace(self.restored):
-                    self.fail("An older engine opened a format 14 database")
+                    self.fail("An older engine opened a format 15 database")
                 self.assertEqual(error.exception.code, "SCHEMA_UNSUPPORTED")
                 self.assertEqual(database.read_bytes(), before)
         with Workspace(self.restored) as copy:
@@ -1040,13 +1083,14 @@ class WorkspaceBackupTests(unittest.TestCase):
         backup_workspace(self.workspace, self.backup)
         database = self.backup / "data/workspace.db"
         with closing(sqlite3.connect(database)) as db, db:
+            db.execute("DROP TABLE workspace_settings")
             if version < 12:
                 drop_draft_tables(db)
             if version < 11:
                 db.execute("DROP TABLE asset_tombstone")
             if version < 10:
                 drop_operation_tables(db)
-            else:
+            elif version < 14:
                 use_legacy_operations(db)
             if version == 8:
                 drop_pause_tables(db)
@@ -1064,6 +1108,7 @@ class WorkspaceBackupTests(unittest.TestCase):
         with self.read_snapshot(self.restored) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], version)
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+            self.assertNotIn("workspace_settings", tables)
             self.assertTrue({"effect_intent", "run_effect_version"} <= tables)
             if version < 12:
                 self.assertFalse(set(DRAFT_TABLES) & tables)
@@ -1083,7 +1128,8 @@ class WorkspaceBackupTests(unittest.TestCase):
         with Workspace(self.restored) as restored:
             self.assertEqual(restored.id, self.workspace.id)
             with restored.transaction() as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 14)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 15)
+                self.assertEqual(read_runtime_settings(db), (0, {}))
                 self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
                 for table in (
                     "pause_record",
@@ -1131,6 +1177,9 @@ class WorkspaceBackupTests(unittest.TestCase):
 
     def test_format_thirteen_restore_migrates_backup_only_jobs_at_open(self):
         self.assert_legacy_restore(self.reopen_format_three(), 13)
+
+    def test_format_fourteen_restore_adds_settings_only_at_open(self):
+        self.assert_legacy_restore(_save(self.workspace, "one", definition()), 14)
 
     def test_large_asset_range_reads_and_chunk_verification(self):
         from PIL import Image

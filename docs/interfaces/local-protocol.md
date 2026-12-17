@@ -113,7 +113,22 @@ Agent 方法由 [Agent 契约](../../contracts/agent.schema.json)完整定义，
 
 `overrides` 仅列出本层显式设置。`sources` 给出每个有效值的来源，即 `default`、`user` 或 `workspace`。`pending` 中的 `agent.previewHz` 等待 Agent 重启，`savedVersion` 对应用户层版本。
 
-协商 `platform-settings-v1` 后，快照的 `platform` 为 `windows`、`macos` 或 `linux`。未协商时，Windows 兼容省略 `platform` 的旧格式，macOS 和 Linux 返回 `SCHEMA_UNSUPPORTED`。读取返回当前 Engine 的内存快照，见[使用示例](../development/engine.md#读取设置)。`settings.update` 服务尚未接入。
+协商 `platform-settings-v1` 后，快照的 `platform` 为 `windows`、`macos` 或 `linux`。未协商时，Windows 快照兼容省略 `platform` 的旧格式，macOS 和 Linux 快照返回 `SCHEMA_UNSUPPORTED`。写入结果和原请求查询也按当前连接的协商能力返回快照。未能协商出可用快照的新写入不会提交。见[读取示例](../development/engine.md#读取设置)。
+
+## 写入工作空间运行设置
+
+`settings.update` 只接受可信本地会话，要求 `settings.write` 权限。此权限与 `settings.read` 分开授予。读取当前配置需要读取权限，提交修改和核对原写入回执需要写入权限。
+
+将 `scope` 设为 `workspace`，用所读快照的 `version` 和 `baseVersion` 分别填写 `expectedVersion` 和 `expectedBaseVersion`。重启后临时修改失效时，工作空间版本可能向前跳。客户端应重新读取快照，不能根据旧回执推算当前版本。`updates` 至少包含一个操作，每个键只能出现一次。`set` 带 `value`，`reset` 删除覆盖并恢复继承。
+
+- `runtime.maxQueuedRuns` 取 0～128 的整数。默认允许 16 个运行排队，下调不取消已接收的运行。
+- `runtime.interruptPolicy` 取 `pause` 或 `ignore`，默认为 `pause`。已准备的计划和已接收的运行保留原策略。
+
+批次整体提交或整体拒绝。参数无效返回 `INVALID_ARGUMENT`。契约允许但服务尚未接入的用户层修改或其他设置键返回 `METHOD_UNAVAILABLE`。请求的任一版本与当前快照不匹配时返回 `SETTINGS_CONFLICT`，可用错误详情中的 `currentVersion` 和 `currentBaseVersion` 核对。若 Engine 检测到数据库中的设置已由其他实例修改，需重新打开工作空间后再核对。
+
+成功结果包含 `snapshot`、按请求顺序排列的 `changes` 和汇总 `activation`。每个键的 `set` 或 `reset` 同时核对内存覆盖和已保存的覆盖，任一侧有变化即为 `changed=true`。只要有一项变化，整批工作空间版本增加 1，汇总为 `nextRun`。全部未变时版本保持不变，汇总为 `immediate`。见[批量写入示例](../development/engine.md#保存工作空间运行设置)和[配置规则](../operations/configuration.md#读取重置与整批提交)。
+
+应答丢失时，原客户端可在相同工作空间通过 `request.status` 核对原请求。已提交的请求返回 `state=finished`、`operationId=null` 和原结果。重连或重启后仍核对本地身份、写权限和授权代次。[同键同参重试](#幂等与外部效果)返回原回执，不再次修改设置。改用其他参数返回 `REQUEST_CONFLICT`。回执中的完整快照保留提交时继承的用户值，随[工作空间备份](../design/storage.md#完整备份格式)保存，仅供核对。
 
 ## 本地显示拓扑
 
@@ -230,7 +245,7 @@ source 保存本次源码原文；lastValidModel 保存其对应 source、defini
 
 业务方法在完成连接层认证后按 service Schema 派发。启动锁、选择审批和本地确认属于受信本地控制路径，不增设可供外部客户端任意调用的授权方法。参数能力由登记方验证，字符串格式通过不能替代授权。
 
-图形工作台、Bridge 和[命令客户端](command-line.md)共用本机方法及请求去重。进程排空时保留停止、急停、必要收尾和原请求查询；新运行与新作业不再准入。完整关闭与恢复顺序见[组件生命周期](../architecture/lifecycle.md)。
+图形工作台、Bridge 和[命令客户端](command-line.md)共用本机方法及请求去重。进程排空时保留停止、急停、必要收尾和原请求查询，停止接收新运行、新作业和设置写入。完整关闭与恢复顺序见[组件生命周期](../architecture/lifecycle.md)。
 
 ## 资产删除、设置与接入管理
 
@@ -239,7 +254,7 @@ source 保存本次源码原文；lastValidModel 保存其对应 source、defini
 | asset.references | `assetId` 与 `assetVersion` 二选一，可选 `cursor` 和 `pageSize`，缺省为 `null` 和 50 | 需要 `asset.read`。返回固定头版本、查询范围、快照与分页引用。查看使用者详情还需对应读取权限 |
 | asset.delete | assetId、expectedCurrentVersion | deleted、removedVersionCount、contentCleanup=deferred；asset.read+asset.write，全部版本与强使用引用重查 |
 | settings.read | scope | 类型化 snapshot；settings.read，可信本地 |
-| settings.update | scope、expectedVersion、expectedBaseVersion、set/reset 批次 | snapshot、逐键 changes 和 activation；settings.write，可信本地 |
+| settings.update | scope、expectedVersion、expectedBaseVersion 和 [set/reset 批次](#写入工作空间运行设置) | snapshot、逐键 changes 和 activation，需 settings.write 和可信本地会话 |
 | bridge.read | 空对象 | 已保存/活动公开配置与版本、requiresRestart、state；workspace.manage，可信本地 |
 | bridge.token.list | cursor、pageSize、states | 元数据 items、nextCursor、snapshotAt；workspace.manage，可信本地 |
 | bridge.token.impact | tokenId、cursor、pageSize | 逐令牌计数、受限运行详情与分页快照；workspace.manage，可信本地 |

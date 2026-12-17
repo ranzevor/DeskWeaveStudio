@@ -17,12 +17,13 @@ from weakref import WeakSet
 from deskweave.adapters.draft_storage import check_drafts
 from deskweave.adapters.effect_schema import check_versioned_schema, initialize_versioned_schema
 from deskweave.adapters.receipts import find_receipt, replay_receipt, write_receipt
+from deskweave.adapters.runtime_settings import read_runtime_settings
 from deskweave.adapters.workspace_files import only_engine_locks, publish_new
 from deskweave.domain.runs import validate_snapshot
 from deskweave.errors import DeskWeaveError
 from deskweave.json import digest, dumps, loads
 
-_STORAGE_VERSION = 14
+_STORAGE_VERSION = 15
 
 
 def utc_time(timestamp: float | None = None) -> str:
@@ -226,7 +227,9 @@ class Workspace:
             if not 0 <= version <= _STORAGE_VERSION:
                 raise DeskWeaveError("SCHEMA_UNSUPPORTED", "工作空间数据库版本不受支持。")
             connection.execute("PRAGMA synchronous=FULL")
-            self._initialize_storage(self.transaction(), self._read_bytes, self.check_deadline)
+            self._initialize_storage(
+                self.transaction(), self._read_bytes, self.check_deadline, workspace_id=self.id
+            )
             if (
                 version >= 11
                 and connection.execute("SELECT 1 FROM asset_tombstone LIMIT 1").fetchone()
@@ -240,7 +243,9 @@ class Workspace:
             raise
 
     @staticmethod
-    def _initialize_storage(transaction, read_bytes=None, checkpoint=lambda: None) -> None:
+    def _initialize_storage(
+        transaction, read_bytes=None, checkpoint=lambda: None, *, workspace_id=None
+    ) -> None:
         with transaction as connection:
             check_versioned_schema(connection)
             register_workspace_sql(connection)
@@ -357,7 +362,11 @@ class Workspace:
 
             initialize_run_leases(connection)
             initialize_versioned_schema(connection)
+            read_runtime_settings(connection)
             if read_bytes is not None:
+                from deskweave.adapters.settings_receipts import check_settings_receipts
+
+                check_settings_receipts(connection, checkpoint, workspace_id)
                 check_drafts(connection, read_bytes, checkpoint)
                 _check_legacy_plans(connection, read_bytes, checkpoint)
             connection.execute(f"PRAGMA user_version={_STORAGE_VERSION}")
