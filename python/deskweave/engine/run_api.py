@@ -36,12 +36,12 @@ class RunAPI:
             def finish(ticket):
                 access.check_snapshot(snapshot)
                 self.engine.runs.emergency.check(ticket)
-                return self._remember(session, params, plan, report, snapshot, ticket)
+                return self._remember(session, plan, report, snapshot, ticket, access)
 
             return DesktopAdmission(finish)
-        return self._remember(session, params, plan, report, snapshot, None)
+        return self._remember(session, plan, report, snapshot, None, access)
 
-    def _remember(self, session, params, plan, report, snapshot, ticket):
+    def _remember(self, session, plan, report, snapshot, ticket, original_access):
         self.plans = {
             k: v
             for k, v in self.plans.items()
@@ -60,7 +60,7 @@ class RunAPI:
         source = {
             "plan": snapshot,
             "workflows": report["workflows"],
-            "version": plan.sha256 if plan is not None else digest(params),
+            "version": plan.sha256 if plan is not None else report["binding"],
         }
         queries = self.engine.run_queries
         required = queries.collection(
@@ -82,9 +82,12 @@ class RunAPI:
             "owner": session.id,
             "plan": plan,
             "desktop": ticket,
+            "original_access": original_access,
+            "target_kinds": snapshot["targetKinds"] if snapshot is not None else {},
             "expires": expires,
             "deadline": self.engine.monotonic() + 60,
-            "binding": digest(self.engine.runs.planner._parameters(params)),
+            "binding": report["binding"],
+            "interrupt_policy": report["interruptPolicy"],
         }
         return {
             "planId": identity,
@@ -98,7 +101,15 @@ class RunAPI:
         }
 
     def start(self, session, params, request_id):
+        if session.id in request_id or self.engine.targets.contains_token(
+            session, params["targets"].values(), request_id
+        ):
+            raise DeskWeaveError("INVALID_ARGUMENT", "请求标识不能包含会话或目标授权。")
+
+        validated = None
+
         def resolve(identity, normalized):
+            nonlocal validated
             item = self.plans.get(identity)
             if (
                 item is None
@@ -107,12 +118,33 @@ class RunAPI:
                 or item["expires"] <= self.engine.clock()
             ):
                 raise DeskWeaveError("RUN_PLAN_EXPIRED", "运行准备计划已过期，请重新准备。")
-            if item["binding"] != digest({k: v for k, v in normalized.items() if k != "planId"}):
-                raise DeskWeaveError("RUN_PLAN_STALE", "启动参数已变化，请重新准备。")
+            # The normalized request is private to this admission. Rechecking
+            # the same plan after SQLite contention need not hash it again.
+            if validated is not normalized:
+                bound = {k: v for k, v in normalized.items() if k != "planId"}
+                bound.setdefault("interruptPolicy", item["interrupt_policy"])
+                if item["binding"] != digest(bound, checkpoint=self.workspace.check_deadline):
+                    raise DeskWeaveError("RUN_PLAN_STALE", "启动参数已变化，请重新准备。")
+                validated = normalized
             if item["plan"] is None:
                 raise DeskWeaveError("INVALID_WORKFLOW", "运行准备存在未满足的前置要求。")
             if item["desktop"] is not None:
                 self.engine.runs.emergency.check(item["desktop"])
+            if normalized["targets"]:
+                # A later exchange can reuse the same token string. It cannot
+                # replace the original selection under a prepared plan.
+                original = item["original_access"]
+                try:
+                    for slot, token in normalized["targets"].items():
+                        original.target(
+                            slot, original.reference_target(token), item["target_kinds"][slot]
+                        )
+                except DeskWeaveError as error:
+                    if error.code not in {"RESOURCE_DENIED", "TARGET_LOST"}:
+                        raise
+                    raise DeskWeaveError(
+                        "RUN_PLAN_STALE", "原目标绑定已变化，请重新准备。"
+                    ) from error
             return item["plan"]
 
         return self.engine.runs.start(

@@ -11,6 +11,7 @@ from time import monotonic
 from deskweave.adapters.run_leases import unresolved
 from deskweave.domain.execution_control import (
     validate_emergency_status_result,
+    validate_emergency_stop_result,
     validate_lease_acquire_result,
     validate_lease_snapshot,
 )
@@ -53,7 +54,7 @@ class DesktopAdmission:
 
 @dataclass(slots=True)
 class _LeaseAttempt:
-    before_submit: Callable[[], None]
+    before_submit: Callable[[int], None]
     previous: _Input | None = None
     may_be_granted: bool = False
     owner: tuple[str, str] | None = None
@@ -65,6 +66,15 @@ class _LeaseAttempt:
         # Publish the checked identity on the existing attempt. Shutdown can
         # already see that object, even if it owns the observer lock.
         self.receipt = ((result["leaseId"], result["generation"]), monotonic())
+
+
+@dataclass(slots=True)
+class _TextRequest:
+    agent: object
+    registration: _Registration
+    worker: threading.Thread
+    check: Callable[[int], None]
+    grant_excluded: bool = False
 
 
 @dataclass(slots=True)
@@ -153,7 +163,18 @@ class RunEmergency:
         self._writes = {}
         self._ending = set()
         self._inputs = {}
+        self._text_requests = {}
         self._latest = None
+        self._pending_input_jobs = set()
+        self.reconcile_input_jobs = None
+
+    def pending_input_job(self, identity, pending):
+        with self._condition:
+            if pending and identity not in self._pending_input_jobs:
+                self._pending_input_jobs.add(identity)
+                self._recovery += 1
+            elif not pending:
+                self._pending_input_jobs.discard(identity)
 
     def capture(self, *, timeout=10):
         from deskweave.transport.native._common import Budget
@@ -180,10 +201,22 @@ class RunEmergency:
             and self._latest[1:] == (ticket.generation, False)
         )
 
+    def _settling(self):
+        # A captured ticket may predate another run entering cleanup.
+        return bool(self._pending_input_jobs) or (
+            self._leases is not None
+            and any(
+                run_id in self._ending and entry.needs_cleanup
+                for run_id, entry in self._inputs.items()
+            )
+        )
+
     def check(self, ticket, *, accepting=False):
         with self._condition:
             if not self._valid(ticket):
                 raise DeskWeaveError("RUN_PLAN_STALE", "桌面连接或急停代次已变化，请重新准备。")
+            if self._settling():
+                raise unresolved()
             if accepting and self._worker is None:
                 # An unavailable worker must not strand a committed input plan.
                 self._start()
@@ -198,7 +231,7 @@ class RunEmergency:
                     ticket.connection, ticket.generation, registration, planned=True, ready=False
                 )
                 self._inputs[run_id] = entry
-                if not self._valid(ticket):
+                if not self._valid(ticket) or self._settling():
                     self._stop(run_id, entry)
                 else:
                     self._start()
@@ -356,6 +389,14 @@ class RunEmergency:
         """An unlock also advances the generation. A quick stop/unlock still revokes old work."""
         validate_emergency_status_result(status)
         check_summary(status)
+        return self._observe_generation(agent, epoch, agent_session, status)
+
+    def observe_stop(self, agent, epoch, agent_session, result):
+        # Stop acknowledgements identify the lock but do not report manual takeover.
+        validate_emergency_stop_result(result)
+        return self._observe_generation(agent, epoch, agent_session, result)
+
+    def _observe_generation(self, agent, epoch, agent_session, status):
         current = _Connection(agent, epoch, agent_session)
         with self._condition:
             if not self._current(current):
@@ -399,13 +440,13 @@ class RunEmergency:
                 raise _locked()
             return status["generation"]
 
-    def _check_recovery(self, connection, version):
+    def _check_recovery(self, connection, version, *, acquiring=False):
         with self._condition:
             if self._draining.is_set():
                 raise DeskWeaveError("WORKSPACE_CLOSED", "运行服务正在关闭。")
             if not self._current(connection):
                 raise _unavailable()
-            if self._writes or self._recovery != version:
+            if self._writes or self._recovery != version or (acquiring and self._settling()):
                 raise unresolved()
 
     def _save_reply(self, run_id, entry, grant, prior, budget):
@@ -467,6 +508,8 @@ class RunEmergency:
             entry = self._inputs.get(record.run_id)
             return (
                 entry is not None
+                and record.run_id not in self._ending
+                and entry.goal is None
                 and not (entry.finished or entry.stopping or entry.undelivered or entry.checking)
                 and entry.connection.same(connection)
                 and record.epoch == connection.epoch
@@ -479,6 +522,12 @@ class RunEmergency:
         from deskweave.process.control import remaining
 
         with self._condition:
+            jobs = tuple(self._pending_input_jobs)
+        if jobs and self.reconcile_input_jobs is not None:
+            self.reconcile_input_jobs(jobs, connection.agent, budget)
+        with self._condition:
+            if self._pending_input_jobs:
+                raise unresolved()
             version = self._recovery
         if self._leases is None:
             return version
@@ -626,7 +675,9 @@ class RunEmergency:
         if self._leases is None:
             return request()
         version = self._reconcile(connection, budget, external_id=run_id)
-        result = request(_LeaseAttempt(lambda: self._check_recovery(connection, version)))
+        result = request(
+            _LeaseAttempt(lambda _: self._check_recovery(connection, version, acquiring=True))
+        )
         validate_lease_acquire_result(result)
         if result["runId"] != run_id or result["agentEpoch"] != connection.epoch:
             raise DeskWeaveError("AUTHENTICATION_FAILED", "租约回执与申请或 Agent 不符。")
@@ -656,6 +707,34 @@ class RunEmergency:
             # request alone never settles a tracked grant.
             pass
 
+    @contextmanager
+    def text_request(self, run_id, agent, check):
+        # Associate the write check with this exact synchronous acquisition.
+        # Logical runs borrowing a lease do not install an input selection.
+        with self._condition:
+            self._admit_acquire(run_id)
+            if run_id in self._text_requests:
+                raise DeskWeaveError("RESOURCE_DENIED", "此运行正在申请输入租约。")
+            request = _TextRequest(
+                agent, self._registered[run_id], threading.current_thread(), check
+            )
+            self._text_requests[run_id] = request
+        try:
+            yield request
+        finally:
+            with self._condition:
+                del self._text_requests[run_id]
+
+    def _submission(self, budget, application, deadline_ms):
+        if application is None or deadline_ms is None:
+            return self._condition
+
+        def verify():
+            budget.check_time()
+            application.check(deadline_ms)
+
+        return self._runtime.checked_input(verify, condition=self._condition)
+
     def acquire(self, agent, run_id, budget, request):
         """Reserve the local association before waiting in the Agent's FIFO."""
         from deskweave.process.control import remaining
@@ -664,6 +743,13 @@ class RunEmergency:
             self._leases.require_independent()
         with self._condition:
             registration = self._registered.get(run_id) if type(run_id) is str else None
+            application = self._text_requests.get(run_id) if type(run_id) is str else None
+            if application is not None and (
+                registration is not application.registration
+                or application.agent is not agent
+                or application.worker is not threading.current_thread()
+            ):
+                raise DeskWeaveError("RESOURCE_DENIED", "此申请与原文本运行不符。")
             if registration is not None:
                 self._admit_acquire(run_id)
         connection = _Connection(agent, agent.epoch, agent.session)
@@ -687,7 +773,7 @@ class RunEmergency:
             if self._latest[1:] != (generation, False):
                 raise _locked()
             attempt = _LeaseAttempt(
-                lambda: before_submit(writing=True),
+                lambda deadline_ms: before_submit(deadline_ms),
                 previous=previous if previous is not None and previous.lease is not None else None,
                 owner=(run_id, connection.epoch),
             )
@@ -701,10 +787,14 @@ class RunEmergency:
             self._start()
             self._inputs[run_id] = entry
 
-        def before_submit(*, writing=False):
-            with self._condition:
-                self._check_recovery(connection, version)
-                if self._inputs.get(run_id) is not entry:
+        def before_submit(deadline_ms=None):
+            writing = deadline_ms is not None
+            with self._submission(budget, application, deadline_ms):
+                self._check_recovery(connection, version, acquiring=writing)
+                if (
+                    self._inputs.get(run_id) is not entry
+                    or self._registered.get(run_id) is not registration
+                ):
                     raise _unavailable()
                 self._admit_acquire(run_id)
                 if entry.stopping or entry.checking:
@@ -749,6 +839,8 @@ class RunEmergency:
             if reserved and not attempt.may_be_granted:
                 self._save_reply(run_id, entry, None, prior_record, budget)
             self._refused(run_id, entry, previous, error, attempt, budget)
+            if application is not None:
+                application.grant_excluded = not attempt.may_be_granted and attempt.receipt is None
             raise
 
         try:

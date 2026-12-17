@@ -211,7 +211,7 @@ class EffectAgentTests(EngineCase):
             self.assertIsNone(self.stored()["agent_receipt"])
             self.assert_effects(run, ("typed", "uncertain"))
 
-    def test_unsupported_trajectory_is_refused_before_dispatch(self):
+    def test_missing_trajectory_resource_is_refused_before_dispatch(self):
         with self._desktop() as (client, _other):
             accepted, _ = self._start_waiting_runs()
             run = accepted["runId"]
@@ -234,7 +234,7 @@ class EffectAgentTests(EngineCase):
                     operation,
                     trajectory_ref=reference,
                 )
-            self.assertEqual(refusal.exception.code, "CAPABILITY_NOT_IMPLEMENTED")
+            self.assertEqual(refusal.exception.code, "RESOURCE_NOT_FOUND")
             self.assertIs(refusal.exception.details["segmentAdmitted"], False)
             validate(
                 "urn:deskweave:message:1",

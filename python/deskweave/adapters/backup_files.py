@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -61,7 +62,7 @@ class Layout:
         ):
             directory.check()
 
-    def verify(self, count, *, writing=False, checkpoint=None, pending=None):
+    def verify(self, count, *, writing=False, checkpoint=None, pending=None, recheck=False):
         self.check()
         if writing and pending is None:
             for directory in (
@@ -74,12 +75,14 @@ class Layout:
             ):
                 directory.sync()
                 checkpoint()
-        if writing:
+        if writing or recheck:
             self._recheck(self.data, _DATABASE)
         names = {"data", "objects"}
         if pending is not None:
             names.add(pending)
         if self.empty:
+            if not writing:
+                names.add("workspace.json")
             for directory in self.empty:
                 names.add(directory.path.name)
                 _expect(directory, (), writing=writing)
@@ -94,7 +97,7 @@ class Layout:
         for name in self.content.entries():
             if checkpoint is not None:
                 checkpoint()
-            if writing:
+            if writing or recheck:
                 self._recheck(self.content, name)
             actual += 1
         if actual != count:
@@ -107,22 +110,37 @@ class Layout:
             if _version(stream) != self.verified[name]:
                 raise DeskWeaveError("RESOURCE_DENIED", "已校验的目标文件被替换或改变。")
 
-    def document(self, identity, checkpoint):
+    def document_bytes(self, identity):
         with bound_file(self.content, identity) as stream:
             raw = stream.read(_DOCUMENT_LIMIT + 1)
         if len(raw) > _DOCUMENT_LIMIT or hashlib.sha256(raw).hexdigest() != identity:
             raise DeskWeaveError("STORAGE_CORRUPT", "备份文档摘要不匹配。")
-        return loads(raw, max_bytes=_DOCUMENT_LIMIT, checkpoint=checkpoint)
+        return raw
+
+    def document(self, identity, checkpoint):
+        return loads(
+            self.document_bytes(identity), max_bytes=_DOCUMENT_LIMIT, checkpoint=checkpoint
+        )
 
 
 @contextmanager
-def layout(path: Path, *, source=None, restore=False):
+def layout(path: Path, *, source=None, restore=False, selected_parent=None, selected_root=None):
     path = Path(path).absolute()
     if not path.name or path.name == "..":
         raise DeskWeaveError("INVALID_ARGUMENT", "需要独立的工作空间或备份目录。")
     mode = "existing" if source is None else "exclusive"
+    if selected_root is not None:
+        selected_root.check()
+        if source is not None or path != selected_root.path:
+            raise DeskWeaveError("RESOURCE_DENIED", "备份来源与原授权不符。")
     with ExitStack() as stack:
-        parent = stack.enter_context(Directory(path.parent))
+        if selected_parent is None:
+            parent = stack.enter_context(Directory(path.parent))
+        else:
+            parent = selected_parent
+            parent.check()
+            if parent.path != path.parent:
+                raise DeskWeaveError("RESOURCE_DENIED", "备份位置与原授权不符。")
         if source is not None:
             # A short Windows name or an extended path can denote the very same
             # directory despite having no common lexical prefix with the source.
@@ -138,7 +156,7 @@ def layout(path: Path, *, source=None, restore=False):
         def child(owner, name):
             return stack.enter_context(owner.subdirectory(name, mode=mode))
 
-        root = child(parent, path.name)
+        root = child(parent, path.name) if selected_root is None else selected_root
         data = child(root, "data")
         objects = child(root, "objects")
         content = child(objects, "sha256")
@@ -181,8 +199,14 @@ def _write(stream, data, checkpoint):
         view = view[written:]
 
 
-def copy_snapshot(source, destination, checkpoint):
-    raw = memoryview(snapshot_content(source, checkpoint))
+@dataclass(frozen=True)
+class SnapshotSource:
+    path: Path
+    on_snapshot: Callable[[int], None]
+
+
+def copy_snapshot(source: SnapshotSource, destination, checkpoint):
+    raw = memoryview(snapshot_content(source.path, checkpoint, on_snapshot=source.on_snapshot))
     digest = hashlib.sha256()
     for offset in range(0, len(raw), BLOCK):
         block = raw[offset : offset + BLOCK]
@@ -245,7 +269,7 @@ def transfer(
         return digest.hexdigest(), size
 
 
-def transfer_objects(db, source, target, checkpoint):
+def transfer_objects(db, source, target, checkpoint, *, copy):
     count, total = 0, 0
     digest = hashlib.sha256()
     for identity, length, document in references(db):
@@ -254,7 +278,9 @@ def transfer_objects(db, source, target, checkpoint):
             source.content,
             identity,
             checkpoint,
-            destination=target.content,
+            destination=target.content if copy else None,
+            # A restore binds both ends of the transfer through publication.
+            verified=source.verified if target.empty else None,
             expected=identity,
             length=length,
             maximum=_DOCUMENT_LIMIT if document else MAX_BLOB,

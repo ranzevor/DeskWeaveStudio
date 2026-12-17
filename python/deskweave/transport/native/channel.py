@@ -18,11 +18,49 @@ if sys.platform == "win32":
 else:
     from . import _unix as backend
 
+MAX_RESOURCE_CHUNK_BYTES = 4 * 1024 * 1024
+
 
 def local_binding(binding, checkpoint=lambda: None):
     if type(binding) is not ProcessBinding or binding.identity.process_id != os.getpid():
         raise rejected()
     binding.check(checkpoint)
+
+
+def _write_payload(channel: NativeChannel, value, budget, *, framed):
+    acquired = False
+    try:
+        budget.acquire(channel._write_lock)
+        acquired = True
+        channel.check(budget.check_time)
+        if framed:
+            if isinstance(budget, GuardedFrameWrite):
+                budget.before_encode()
+            payload = dumps(value, max_bytes=channel.max_frame_bytes, checkpoint=budget.check)
+            data = struct.pack("<I", len(payload)) + payload
+        else:
+            data = value
+        offset = 0
+        while offset < len(data):
+            count = channel._raw.write(data[offset:], budget)
+            if not count:
+                raise closed()
+            offset += count
+        budget.check()
+    except BaseException as error:
+        if isinstance(budget, GuardedFrameWrite) and budget.refused:
+            # No part of this frame entered the stream.
+            raise
+        if isinstance(error, ConnectionError):
+            failure = closed()
+            failure.__cause__ = error
+            channel._abort(failure)
+            raise failure from error
+        channel._abort(error)
+        raise
+    finally:
+        if acquired:
+            channel._write_lock.release()
 
 
 class NativeChannel(Resource):
@@ -123,35 +161,13 @@ class NativeChannel(Resource):
                 self._read_lock.release()
 
     def send(self, value, *, timeout=30.0, cancel=None, budget=None):
-        budget = budget or Budget(timeout, cancel)
-        acquired = False
-        try:
-            budget.acquire(self._write_lock)
-            acquired = True
-            self.check(budget.check_time)
-            payload = dumps(value, max_bytes=self.max_frame_bytes, checkpoint=budget.check)
-            data = struct.pack("<I", len(payload)) + payload
-            offset = 0
-            while offset < len(data):
-                count = self._raw.write(data[offset:], budget)
-                if not count:
-                    raise closed()
-                offset += count
-            budget.check()
-        except BaseException as error:
-            if isinstance(budget, GuardedFrameWrite) and budget.refused:
-                # No part of this frame entered the stream.
-                raise
-            if isinstance(error, ConnectionError):
-                failure = closed()
-                failure.__cause__ = error
-                self._abort(failure)
-                raise failure from error
-            self._abort(error)
-            raise
-        finally:
-            if acquired:
-                self._write_lock.release()
+        _write_payload(self, value, budget or Budget(timeout, cancel), framed=True)
+
+    def _send_resource_chunk(self, data: bytes, *, budget: Budget):
+        """Only for a dedicated stream whose signed registration declared this byte count."""
+        if type(data) is not bytes or not 1 <= len(data) <= MAX_RESOURCE_CHUNK_BYTES:
+            raise DeskWeaveError("INVALID_ARGUMENT", "资源分块的字节数无效。")
+        _write_payload(self, data, budget, framed=False)
 
     def close(self):
         with self._close_lock:

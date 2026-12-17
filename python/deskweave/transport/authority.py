@@ -6,10 +6,10 @@ import math
 import secrets
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from deskweave.engine.service import Engine
+from deskweave.engine.service import Engine, Session
 from deskweave.errors import DeskWeaveError
 from deskweave.json import MAX_FRAME
 from deskweave.transport.protocol import (
@@ -50,6 +50,7 @@ class _Ticket:
 class _Registration:
     client_id: str | None
     deadline: float | None
+    session: Session | None = field(default=None, repr=False)
 
 
 class ConnectionAuthority:
@@ -160,6 +161,10 @@ class ConnectionAuthority:
             self._closing.add(connection)
         return selected
 
+    def _stop_jobs(self, client_id: str, version: int | None = None) -> None:
+        self.engine.inputs.stop_client(client_id, version)
+        self.engine.backups.stop_client(client_id, version)
+
     def sweep(self) -> None:
         with self._lock:
             now = self.now()
@@ -182,6 +187,7 @@ class ConnectionAuthority:
                 del self._connections[connection]
                 self._closing.add(connection)
         for client_id in expired:
+            self._stop_jobs(client_id)
             self.engine.runs.revoke_client(client_id)
         self._close_all(list(set(selected) | self._closing_snapshot()))
 
@@ -247,6 +253,7 @@ class ConnectionAuthority:
                 if value.value.client_id != credential.client_id
             }
             selected = self._remove_client_connections_locked(credential.client_id)
+        self._stop_jobs(credential.client_id, expected_version)
         self.engine.runs.revoke_client(credential.client_id, expected_version)
         self._close_all(selected)
         return version
@@ -264,6 +271,7 @@ class ConnectionAuthority:
             ):
                 raise DeskWeaveError("ACCESS_DENIED", "身份恢复凭据无效。")
             selected = self._revoke_client_locked(credential.client_id)
+        self._stop_jobs(credential.client_id)
         self.engine.runs.revoke_client(credential.client_id)
         self._close_all(selected)
 
@@ -294,6 +302,7 @@ class ConnectionAuthority:
                 del self._connections[connection]
                 self._closing.add(connection)
         for client_id in identities:
+            self._stop_jobs(client_id)
             self.engine.runs.revoke_client(client_id)
         self._close_all(selected)
 
@@ -418,9 +427,29 @@ class ConnectionAuthority:
                 raise DeskWeaveError("ACCESS_DENIED", "连接授权已失效。")
 
     def activate(self, connection: ServerConnection, client_id: str, version: int) -> None:
+        # Session access takes the connection lock. Keep it outside the registry lock.
+        session = connection.session
         with self._lock:
             self.check(connection, client_id, version)
-            self._connections[connection].deadline = None
+            registration = self._connections[connection]
+            registration.session = session
+            registration.deadline = None
+
+    def active_connection(self, grant: GrantSnapshot, peer: PeerIdentity, session_id: str):
+        """Find an authenticated session of the selected client on this peer."""
+        with self._lock:
+            for connection, registration in self._connections.items():
+                session = registration.session
+                if (
+                    session is not None
+                    and session.id == session_id
+                    and session.client_id == grant.client_id
+                    and session.authorization_version == grant.version
+                    and connection.peer == peer
+                ):
+                    self.check(connection, grant.client_id, grant.version)
+                    return connection, session
+        raise DeskWeaveError("ACCESS_DENIED", "当前业务会话与宿主授权不一致。")
 
     def release(self, connection: ServerConnection) -> None:
         with self._lock:
@@ -441,8 +470,11 @@ class ConnectionAuthority:
             selected = list(set(self._connections) | self._closing)
             self._connections.clear()
             self._closing.update(selected)
+            identities = tuple(self._clients)
             self._clients.clear()
             self._tickets.clear()
+        for client_id in identities:
+            self._stop_jobs(client_id)
         self._close_all(selected)
 
     def __enter__(self):

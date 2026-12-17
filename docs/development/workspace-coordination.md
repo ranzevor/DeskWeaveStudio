@@ -1,6 +1,6 @@
 # 工作空间发现与启动协调
 
-`deskweave.coordination` 为本地宿主提供工作空间实例发现、并发启动、宿主委托和空闲退出。每个工作空间由一个 Engine 持有写锁；宿主控制连接和业务连接分别登记，共用现有应用服务与原生身份核验。
+`deskweave.coordination` 为本地宿主提供工作空间实例发现、并发启动、宿主委托、空闲退出和恢复到新目录的入口。每个工作空间由一个 Engine 持有写锁；宿主控制连接和业务连接分别登记，共用现有应用服务与原生身份核验。
 
 ## 目录与发现
 
@@ -52,6 +52,57 @@ X11 宿主只在本地选择鼠标设备。在绑定原窗口前后，宿主通�
 工作空间打开回执与原请求共用期限。SQLite 开始写事务或提交时若遇到锁竞争，Engine 在剩余期限内短暂等待并重新核对连接与授权。只重试未取得锁的事务控制语句，回执写入只执行一次。若提交已成功但响应未送达，可用原业务客户端查询结果。
 
 [合成示例](../../examples/engine/coordination.py)用临时目录代表原生选择结果，演示从启动器打开到业务查询及空闲退出的完整流程。
+
+## 备份目录授权与结果核定
+
+工作空间打开后，受信宿主通过 `client = host.connect()` 建立当前 `HostSession` 的默认业务连接。宿主和业务客户端都须具备 `local=True` 和 `workspace.manage` 权限。独立 Engine 通过宿主控制连接核对进程、工作空间和业务会话。另行委托的客户端不能代办目录选择或结果核定。
+
+宿主调用 `host.grant_backup_output(client, destination, *, lifetime=300, timeout=30, cancel=None)` 取得一次性授权字符串 `outputGrant`。`destination` 是用户选定的绝对路径，父目录须已存在，目标目录须尚未创建。授权绑定实际父目录对象、末级目录名、原控制连接、业务会话及授权版本。准入前关闭任一连接都会使选择失效。
+
+`lifetime` 是从发起选择授权时起计算的正数秒，最迟到宿主或业务授权中较早的截止时间。作业获准后仍受原选择期限和撤权约束。两个宿主方法的 `timeout`（秒）和 `cancel` 只控制本次调用。
+
+目录路径只经宿主控制连接传递。普通业务连接用授权引用提交备份，再用回执中的 `operationId` 查询作业。
+
+```python
+grant = host.grant_backup_output(client, destination)
+reply = client.call("workspace.backup", {"outputGrant": grant}, request_id=backup_request_id)
+if reply["ok"]:
+    operation_id = reply["result"]["operationId"]
+    snapshot = client.call("operation.get", {"operationId": operation_id}, request_id=query_id)
+```
+
+提交响应丢失时，先用 `request.status` 和原 `requestId` 查询回执。回执中的 `operationId` 用于查询实际进度或通过 `operation.cancel` 请求取消。在同一 Engine 实例内，原宿主登记和授权仍有效时可用 `host.connect()` 重连，沿用稳定客户端身份。Engine 重启后，当前宿主接口会取得新的默认业务身份，不能凭重新打开同一工作空间查询、取消或核定旧身份的作业。
+
+仅当作业状态为 `uncertain` 时，原稳定客户端所属宿主可请用户重新选择原备份目录，调用 `host.verify_backup_output(client, operation_id, destination, *, timeout=30, cancel=None)`。Engine 核对原父目录对象和末级目录名，按作业检查点只读校验已发布的清单和备份内容。匹配后在工作空间内将作业记为 `succeeded`，直接返回与 `operation.get` 的 `result` 同构的字典。核定不会重做备份或改写目标目录。详见[工作空间备份与恢复](engine.md#工作空间备份与恢复)。
+
+## 恢复作业与目录授权
+
+受信本地启动器使用 `deskweave.coordination.RestoreBootstrap`，为已确认身份的客户端建立恢复连接。完整调用见[恢复示例](../../examples/engine/restore.py)。
+
+`RestoreBootstrap(coordinator, state_directory, *, client_id, policy, authorization_version=1, revalidate=None, timeout=30, cancel=None)` 使用当前进程的 `WorkspaceCoordinator`。启动器提供稳定的 `client_id`、授权版本和具有 `local=True`、`workspace.manage` 的 `ConnectionPolicy`。可提供无参回调 `revalidate`，在授权失效时抛出异常。身份、权限和路径均由启动器提供，不能从业务请求中取得。
+
+`state_directory` 是启动器保管的私有作业状态目录，使用稳定的绝对路径，与备份和恢复目标分开。Windows 新建状态目录时向当前用户授予访问权，重新登录后仍可核对原作业。临时协调目录继续按登录会话创建。同一状态目录、同一客户端同时只持有一条恢复连接。重连时沿用状态目录、客户端身份和有效的原授权版本，才能读取原作业与回执。
+
+### 选择和提交
+
+启动器分别确认两个绝对路径。返回的授权仅在当前连接使用，成功受理时一起消费。
+
+| 受信接口 | 业务参数 | 选择内容 |
+|---|---|---|
+| `select_source(backup_directory, lifetime=300)` | `sourceGrant` | 选择完整备份，固定目录对象和 `manifest.json` 摘要。[命令行契约](../../contracts/cli-catalog.json)的 `file.import` 在此指选定的 `manifest.json` 及其引用的备份内容，不能用于任意单个文件 |
+| `select_destination(new_path, lifetime=300)` | `destinationGrant` | 选择独立的新目录，固定已存在的父目录对象和末级名称。目标必须尚未创建，且不能置于备份内 |
+
+两项选择各自计时，`lifetime` 以秒为单位。准入、复制和最终发布时都要有有效授权。目标在选择后被其他操作占用时，恢复不会覆盖该目录。
+
+用 `call(method, params, request_id=..., deadline_ms=30000, cancel=None)` 发起请求，或向 `dispatch(request, cancel=...)` 提交完整信封。使用连接的 `session` 和 `workspace=bootstrap`。恢复连接只接受 `workspace.restore`、`operation.get`、`operation.cancel` 和 `request.status`，查询与取消限本客户端的恢复作业。受理回执包含 `operationId`，作业结果和错误通过[本机协议](../interfaces/local-protocol.md#应用命令)查询。
+
+### 取消和重连
+
+调用超时或响应丢失时，先用原请求 ID 查询 `request.status`。同一请求 ID、方法和参数的重试返回首次应答，不重复复制。取消作业用新的请求 ID 调用 `operation.cancel`。已接受取消时会进入 `cancelling`，释放资源后转为 `cancelled`。已经确认发布的作业保持成功。
+
+退出上下文或调用 `close()` 时，连接使未使用的选择失效，通知尚未发布的作业停止，并等待工作线程收尾。关闭协调器也会关闭恢复连接。已受理的作业和回执保留在状态目录中。在当前恢复连接处理请求或执行作业的授权回调中重入该连接、同步关闭自身会返回 `RESOURCE_DENIED`。
+
+若原作业为 `uncertain`，请用户重新选择原备份和原恢复目录，在受信连接上调用 `verify(operation_id, source, destination, timeout=30, cancel=None)`。此处的目标应为上次创建的目录。核对期间只读两侧文件。核对成功后更新原作业，直接返回与 `operation.get` 的 `result` 同构的作业快照。位置或内容不符时保留未核定状态。核定不会重做恢复，也不会打开副本。详见[工作空间恢复作业](../design/persistence-transactions.md#工作空间恢复作业)。
 
 ## 启动与共享发布
 

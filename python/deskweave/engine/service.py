@@ -30,11 +30,15 @@ from deskweave.adapters.run_commands import (
     read_control_result,
     read_plan_result,
 )
+from deskweave.adapters.runtime_settings import read_settings_state
 from deskweave.adapters.workspace import Workspace, utc_time
 from deskweave.contracts import method_schema, schema_contents, validate
-from deskweave.domain.platform import current_platform_tag
+from deskweave.domain.platform import current_platform_tag, topology_errors
 from deskweave.domain.values import evaluate
 from deskweave.domain.workflow import validate_workflow
+from deskweave.engine import asset_deletion, asset_references, emergency_stop, settings_service
+from deskweave.engine.actions import ActionPorts, LogicActions
+from deskweave.engine.input_jobs import InputJobs, InputRequest
 from deskweave.engine.inspection import Inspection
 from deskweave.engine.pagination import Pages
 from deskweave.engine.run_api import ResumePreparation, RunAPI
@@ -43,6 +47,13 @@ from deskweave.engine.run_events import RunEvents
 from deskweave.engine.run_manager import RunManager
 from deskweave.engine.run_planning import DEFAULT_LIMITS, RunAccess
 from deskweave.engine.run_queries import RunQueries
+from deskweave.engine.run_targets import (
+    Selection,
+    SelectionDelivery,
+    TargetBindings,
+    require_topology_capability,
+)
+from deskweave.engine.run_text import TextInputs
 from deskweave.errors import DeskWeaveError
 from deskweave.json import MAX_FRAME, digest, dumps, loads
 
@@ -69,6 +80,7 @@ class Session:
     authorization_version: int = 1
     capabilities: frozenset[str] = frozenset()
     revalidate: Callable = field(default=lambda: None, repr=False, compare=False)
+    _is_revoked: Callable = field(default=lambda: False, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +124,10 @@ class Engine:
             clock=clock, monotonic=lambda: self.monotonic(), checkpoint=workspace.check_deadline
         )
         self._mutex = threading.RLock()
+        self._settings_lock = threading.Lock()
+        self._settings: settings_service.WorkspaceSettings | None = None
+        with workspace.transaction() as db:
+            self._initial_settings = read_settings_state(db)
         self._desktop_lock = threading.Lock()
         self._desktop_stopping = threading.Event()
         self._desktop_agent = None
@@ -121,21 +137,33 @@ class Engine:
         self._draining = False
         self._frame_limit = MAX_FRAME
         self._response_overhead = 256
+        self.targets = TargetBindings(self)
+        text = TextInputs()
         self.runs = RunManager(
             workspace,
+            ports=ActionPorts(LogicActions(), text),
             clock=monotonic,
             wall_clock=clock,
             threaded=threaded,
             desktop_agent=lambda: self._desktop_agent,
+            read_settings=lambda scope: self.settings.read(scope),
         )
+        self.runs.runtime.text_inputs = text
         self.runs.lifecycle.recover()
         self.run_api = RunAPI(self)
         self.run_queries = RunQueries(self)
         self.inspection = Inspection(self)
         self.events = RunEvents(self)
+        self._documents = set()
         self._sessions: dict[str, Session] = {}
         self._closing_sessions: dict[str, Session] = {}
         self._collections: dict[str, dict] = {}
+        from deskweave.engine.backup_jobs import BackupJobs
+
+        self.backups = BackupJobs(self)
+        self.backups.recover()
+        self.inputs = InputJobs(self)
+        self.inputs.recover()
         self._methods: dict[str, Method] = {}
         self.register(
             "expression.preview",
@@ -173,12 +201,24 @@ class Engine:
         )
         self.register("query.close", self._close_query, set())
         self.register("request.status", self._request_status, set())
+        self.register("workspace.backup", self.backups.start, {"workspace.manage"}, local=True)
+        self.register("input.submit", self.inputs.start, {"desktop.input"}, local=True)
+        self.register("operation.get", self.inputs.get, set(), local=True)
+        self.register("operation.cancel", self.inputs.cancel, set(), local=True)
         self.register("content.begin", self._content_begin, set())
         self.register("content.write", self._content_write, set())
         self.register("content.seal", self._content_seal, set())
         self.register("content.discard", self._content_discard, set())
         self.register("resource.read", self._resource_read, set())
         self.register("asset.read", self._asset_read, {"asset.read"})
+        self.register(
+            "asset.references",
+            self._asset_references,
+            {"asset.read"},
+            {"cursor": None, "pageSize": 50},
+        )
+        self.register("asset.delete", self._asset_delete, {"asset.read", "asset.write"})
+        self.register("target.select", self.targets.select, set(), local=True)
         self.register("run.prepare", self.run_api.prepare, {"run.execute"})
         self.register("run.start", self.run_api.start, {"run.execute"})
         self.register(
@@ -204,7 +244,11 @@ class Engine:
         self.register("event.read", self.events.read, {"run.read"})
         self.register("event.unsubscribe", self.events.unsubscribe, set())
         self.register("system.capabilities", self._system_capabilities, set())
-        self.register("emergency.status", self._emergency_status, {"desktop.stop"})
+        self.register("settings.read", self._read_settings, {"settings.read"}, local=True)
+        self.register("settings.update", self._update_settings, {"settings.write"}, local=True)
+        self.register("desktop.topology", self._desktop_request, set(), local=True)
+        self.register("emergency.status", self._desktop_request, {"desktop.stop"})
+        self.register("emergency.stop", self._desktop_request, {"desktop.stop"})
 
     @property
     def methods(self) -> tuple[str, ...]:
@@ -278,11 +322,13 @@ class Engine:
                 authorization_version=authorization_version,
                 capabilities=frozenset(capabilities or ()),
                 revalidate=current,
+                _is_revoked=revoked.is_set,
             )
             self._sessions[session.id] = session
             return session
 
     def run_access(self, session):
+        targets = self.targets.authorizer(session)
         return RunAccess(
             session.client_id,
             session.client_id,
@@ -290,6 +336,9 @@ class Engine:
             session.permissions,
             session.workflow_ids,
             revalidate=session.revalidate,
+            authorize_target=targets,
+            target_remaining=targets.remaining,
+            reference_target=self.targets.reference,
         )
 
     def result_limit(self, method):
@@ -297,7 +346,7 @@ class Engine:
 
     @property
     def has_work(self):
-        return self.runs.busy.is_set()
+        return self.runs.busy.is_set() or self.inputs.busy.is_set() or self.backups.busy.is_set()
 
     def begin_idle_shutdown(self):
         with self._mutex:
@@ -306,6 +355,69 @@ class Engine:
             self._draining = True
             self._desktop_stopping.set()
             return True
+
+    def open_document(
+        self, session, workflow_id, *, editor_id=None, read_only=False, revalidate=None
+    ):
+        """Register one local Host window without exposing draft methods to generic clients."""
+        from deskweave.engine.drafts import open_document
+
+        return open_document(
+            self,
+            session,
+            workflow_id,
+            editor_id=editor_id,
+            read_only=read_only,
+            revalidate=revalidate,
+        )
+
+    def grant_backup_output(
+        self,
+        session: Session,
+        destination,
+        *,
+        lifetime=300,
+        timeout=30,
+        cancel=None,
+        authorize=None,
+        expected_parent=None,
+        revalidate=None,
+        not_after=None,
+    ) -> str:
+        """Register a local selection for one backup in this session."""
+        return self.backups.grant(
+            session,
+            destination,
+            lifetime=lifetime,
+            timeout=timeout,
+            cancel=cancel,
+            authorize=authorize,
+            expected_parent=expected_parent,
+            revalidate=revalidate,
+            not_after=not_after,
+        )
+
+    def verify_backup_output(
+        self,
+        session: Session,
+        operation_id,
+        destination,
+        *,
+        timeout=30,
+        cancel=None,
+        authorize=None,
+        expected_parent=None,
+    ) -> dict:
+        """Reconcile an interrupted manifest publication using the original output."""
+        return self.backups.verify(
+            session,
+            operation_id,
+            destination,
+            timeout=timeout,
+            cancel=cancel,
+            authorize=authorize,
+            expected_parent=expected_parent,
+        )
 
     def start_desktop_agent(
         self,
@@ -384,10 +496,20 @@ class Engine:
         return bind_kde_emergency_window(self, session, timeout=timeout, cancel=cancel)
 
     def close(self) -> None:
+        self.inputs.check_shutdown()
+        self.backups.check_shutdown()
         with self._mutex:
+            self.runs.begin_close()
             self._draining = True
             self._desktop_stopping.set()
+            self.backups.closing.set()
+            self.inputs.stop_all()
         failures = []
+        # Keep the original Agent available until single-input leases are released.
+        try:
+            self.inputs.close()
+        except BaseException as error:
+            failures.append(error)
         with self._desktop_lock:
             self._desktop_caps_future = None
             self._desktop_caps_agent = None
@@ -402,6 +524,12 @@ class Engine:
             self.runs.close()
         except BaseException as error:
             failures.append(error)
+        # A backup may be blocked in filesystem I/O. Stop input first and
+        # keep the database available for both kinds of terminal receipts.
+        try:
+            self.backups.close()
+        except BaseException as error:
+            failures.append(error)
         with self._mutex:
             for owner in tuple(self._sessions):
                 try:
@@ -410,6 +538,7 @@ class Engine:
                     failures.append(error)
             self._collections.clear()
             self.run_api.plans.clear()
+            self.targets.clear()
             self.run_queries.collections.clear()
             try:
                 self.contents.close()
@@ -421,6 +550,8 @@ class Engine:
         self._raise_cleanup(failures)
 
     def client_exited(self, client_id):
+        self.inputs.stop_client(client_id)
+        self.backups.stop_client(client_id)
         self.runs.client_exited(client_id)
 
     def revoke_client(self, client_id: str) -> None:
@@ -428,6 +559,9 @@ class Engine:
             revoked = self._revocations.pop(client_id, None)
             if revoked is not None:
                 revoked.set()
+            self.inputs.stop_client(client_id)
+            self.backups.stop_client(client_id)
+            self.targets.revoke(client_id)
             self.runs.revoke_client(client_id)
             failures = []
             for session in tuple({**self._sessions, **self._closing_sessions}.values()):
@@ -448,10 +582,14 @@ class Engine:
     def close_session(self, session_id: str) -> None:
         with self._mutex:
             session = self._sessions.pop(session_id, None)
+            for document in tuple(self._documents):
+                if document.session.id == session_id:
+                    document.close()
             if session is not None:
                 self._closing_sessions[session.id] = session
             failures = []
             releases = [
+                self.backups.release,
                 self.inspection.release,
                 self.run_api.release,
                 self.run_queries.release,
@@ -507,6 +645,7 @@ class Engine:
                 "query.read",
                 "workspace.catalog",
                 "workflow.revisions",
+                "asset.references",
                 "run.snapshot",
                 "event.subscribe",
                 "event.read",
@@ -523,9 +662,19 @@ class Engine:
                     raise DeskWeaveError("ACCESS_DENIED", "客户端会话已关闭。")
                 session.revalidate()
 
-            # This read has no workspace state. A busy SQLite transaction must not delay it.
-            desktop_status = name == "emergency.status"
-            with nullcontext() if desktop_status else self._mutex:
+            # Desktop reads and emergency control make their own bounded calls
+            # without holding the Engine lock or a workspace transaction.
+            desktop_request = name in {"desktop.topology", "emergency.status", "emergency.stop"}
+            if name in {
+                "target.select",
+                "asset.delete",
+                "emergency.stop",
+                "input.submit",
+                "settings.update",
+                "desktop.topology",
+            }:
+                self.workspace.require_independent()
+            with nullcontext() if desktop_request else self._mutex:
                 session = self._sessions.get(session_id)
                 if session is None or request["session"] != session_id:
                     raise DeskWeaveError("ACCESS_DENIED", "客户端会话无效。")
@@ -541,11 +690,18 @@ class Engine:
                     and not session.local
                 ):
                     raise DeskWeaveError("ACCESS_DENIED", "当前客户端没有此操作权限。")
-                if self._draining and name in {"run.start", "run.prepare"}:
+                if self._draining and name in {
+                    "run.start",
+                    "run.prepare",
+                    "workspace.backup",
+                    "input.submit",
+                    "settings.update",
+                }:
                     raise DeskWeaveError("WORKSPACE_CLOSED", "执行服务正在关闭。")
-                if desktop_status:
+                if desktop_request:
                     return method.handler(
                         session,
+                        name,
                         request["params"],
                         deadline,
                         current,
@@ -585,9 +741,38 @@ class Engine:
                     else:
                         result = method.handler(session, params, request["id"])
                     if not isinstance(
-                        result, (Future, _PendingCapabilities, DesktopAdmission, ResumePreparation)
+                        result,
+                        (
+                            Future,
+                            _PendingCapabilities,
+                            DesktopAdmission,
+                            InputRequest,
+                            ResumePreparation,
+                            Selection,
+                        ),
                     ):
-                        response = self._response(header, name, method, result, max_frame_bytes)
+                        value = result.value if isinstance(result, SelectionDelivery) else result
+                        response = self._response(header, name, method, value, max_frame_bytes)
+            if isinstance(result, SelectionDelivery):
+                self.targets.check_delivery(session, result.binding, deadline, current)
+                return response
+            if isinstance(result, InputRequest):
+                value = result.execute(deadline, current)
+                with (
+                    self._mutex,
+                    self.workspace.budget(deadline, self.monotonic, authorize=current),
+                ):
+                    return self._response(header, name, method, value, max_frame_bytes)
+            if isinstance(result, Selection):
+                return self.targets.exchange(
+                    result,
+                    session,
+                    deadline,
+                    current,
+                    lambda value, check: self._response(
+                        header, name, method, value, max_frame_bytes, checkpoint=check
+                    ),
+                )
             if isinstance(result, DesktopAdmission):
 
                 def admission_remaining():
@@ -629,6 +814,7 @@ class Engine:
                 budget = Budget(max(1e-9, deadline - self.monotonic()), self._desktop_stopping)
 
                 def live():
+                    budget.check_time()
                     current()
                     if self.monotonic() >= deadline:
                         raise DeskWeaveError("DEADLINE_EXCEEDED", "继续计划准备已超时。")
@@ -645,11 +831,18 @@ class Engine:
                         result.receipt,
                         budget,
                         live,
-                        lambda value: self._response(header, name, method, value, max_frame_bytes),
+                        # Validate the caller and deadline during encoding.
+                        # The plan checks the live Agent at both boundaries.
+                        lambda value: self._response(
+                            header, name, method, value, max_frame_bytes, checkpoint=live
+                        ),
                     )
             elif isinstance(result, _PendingCapabilities):
                 payload = result.base
-                desktop = self._query_desktop_capabilities(deadline, current)
+                desktop = None
+                if "platform-capabilities-v1" in session.capabilities:
+                    desktop = self._query_desktop_capabilities(deadline, current)
+                self._drop_unavailable_inputs(session, payload)
                 if desktop is not None:
                     versions = dict(payload["componentVersions"])
                     if 1 <= len(desktop["backendVersion"]) <= 64:
@@ -664,6 +857,8 @@ class Engine:
                     self.workspace.budget(deadline, self.monotonic, authorize=current),
                 ):
                     response = self._response(header, name, method, payload, max_frame_bytes)
+                    if self._drop_unavailable_inputs(session, payload):
+                        response = self._response(header, name, method, payload, max_frame_bytes)
             elif isinstance(result, Future):
                 try:
                     result = result.result(timeout=max(0, deadline - self.monotonic()))
@@ -787,8 +982,37 @@ class Engine:
         if "asset.read" not in session.permissions:
             raise DeskWeaveError("ACCESS_DENIED", "当前客户端没有资产读取权限。")
 
+    def _asset_references(self, session, params, _request_id):
+        return asset_references.read(self, session, params)
+
+    def _asset_live_uses(self, db, session, asset_id, asset_version):
+        for reader in tuple(self.workspace.asset_readers):
+            for item in reader.asset_handles():
+                self.workspace.check_deadline()
+                if asset_version is not None and asset_version != item.asset_version:
+                    continue
+                if db.execute(
+                    "SELECT 1 FROM asset_version WHERE asset_id=? AND id=?",
+                    (asset_id, item.asset_version),
+                ).fetchone():
+                    # Reference metadata must not contain a usable resource ID.
+                    visible = item.owner == session.id and reader is self.contents
+                    yield (
+                        "resourceHandle",
+                        digest(["resourceHandle", item.resource_id]),
+                        item.asset_version,
+                        "资产读取" if visible else None,
+                    )
+
+    def _asset_usage_ranges(self, db, session, asset_id, asset_version):
+        return self.backups.asset_usage_ranges(db, session, asset_id, asset_version)
+
+    def _asset_delete(self, session, params, request_id):
+        return asset_deletion.delete(self, session, params, request_id)
+
     def _asset_read(self, session, params, _request_id):
         self._require_content(session)
+        self.workspace.asset_readers.add(self.contents)
         row, data = Assets(self.workspace).read_range(
             params["assetVersion"], int(params["offset"]), int(params["length"])
         )
@@ -1091,21 +1315,30 @@ class Engine:
             del self._collections[identity]
         return {"closed": True}
 
-    def _emergency_status(
-        self, session, params, deadline, authorize, header, method, max_frame_bytes
+    def _desktop_request(
+        self, session, name, params, deadline, authorize, header, method, max_frame_bytes
     ):
-        def remaining():
-            authorize()
+        def check_budget():
             if self._sessions.get(session.id) is not session:
                 raise DeskWeaveError("ACCESS_DENIED", "客户端会话已关闭。")
             if self._desktop_stopping.is_set() or self.workspace.closed:
                 raise DeskWeaveError("WORKSPACE_CLOSED", "执行服务正在关闭。")
             left = deadline - self.monotonic()
             if left <= 0:
+                if name == "emergency.stop":
+                    raise DeskWeaveError(
+                        "DEADLINE_EXCEEDED", "急停请求已超时。", retry="afterQuery"
+                    )
+                if name == "desktop.topology":
+                    raise DeskWeaveError("DEADLINE_EXCEEDED", "显示拓扑查询已超时。")
                 raise DeskWeaveError("DEADLINE_EXCEEDED", "急停状态查询已超时。")
             return left
 
-        validate(method_schema("emergency.status", "params"), params, checkpoint=remaining)
+        def remaining():
+            authorize()
+            return check_budget()
+
+        validate(method_schema(name, "params"), params, checkpoint=remaining)
         while not self._desktop_lock.acquire(timeout=min(remaining(), 0.05)):
             pass
         try:
@@ -1114,22 +1347,31 @@ class Engine:
             agent_session = getattr(agent, "session", None)
         finally:
             self._desktop_lock.release()
+        cancel = _StatusCancellation(self, session, agent, epoch, agent_session)
+        if name == "emergency.stop":
+            result = emergency_stop.execute(
+                self, session, header["replyTo"], deadline, remaining, cancel
+            )
+            return self._response(
+                header, name, method, result, max_frame_bytes, checkpoint=remaining
+            )
         if not epoch or not agent_session:
             remaining()
             raise DeskWeaveError("SESSION_UNAVAILABLE", "桌面 Agent 尚未连接。")
-        cancel = _StatusCancellation(self, session, agent, epoch, agent_session)
 
         def check_connection():
             # The liveness probe checks the native process and consumes the caller's budget.
             running = agent.running
             left = remaining()
-            if not running or cancel.is_set():
+            # Revalidation can close the channel without changing its identity.
+            if not running or cancel.is_set() or getattr(agent, "connection_lost", False) is True:
                 raise DeskWeaveError("SESSION_UNAVAILABLE", "桌面 Agent 连接已变化。")
             return left
 
         timeout = check_connection()
         try:
-            status = agent.emergency_status(timeout=timeout, cancel=cancel)
+            query = agent.desktop_topology if name == "desktop.topology" else agent.emergency_status
+            result = query(timeout=timeout, cancel=cancel)
         except (DeskWeaveError, OSError, ExceptionGroup) as error:
             # Resolve a concurrent close or revocation before reporting a transport failure.
             check_connection()
@@ -1137,12 +1379,24 @@ class Engine:
                 raise DeskWeaveError("SESSION_UNAVAILABLE", "桌面 Agent 连接不可用。") from error
             raise
         check_connection()
+        if name == "desktop.topology":
+            require_topology_capability(session, result)
+            # Check the full frame locally. The potentially blocking peer and
+            # Agent probes belong at the boundaries, not at every coordinate.
+            response = self._response(
+                header, name, method, result, max_frame_bytes, checkpoint=check_budget
+            )
+            if topology_errors(result):
+                raise DeskWeaveError("INTERNAL_ERROR", "桌面 Agent 返回的显示拓扑不一致。")
+            check_connection()
+            return response
+
         response = self._response(
-            header, "emergency.status", method, status, max_frame_bytes, checkpoint=remaining
+            header, name, method, result, max_frame_bytes, checkpoint=remaining
         )
-        check_summary(status)
+        check_summary(result)
         check_connection()
-        accepted = self.runs.emergency.observe(agent, epoch, agent_session, status.copy())
+        accepted = self.runs.emergency.observe(agent, epoch, agent_session, result.copy())
         check_connection()
         if accepted is False:
             raise DeskWeaveError("SESSION_UNAVAILABLE", "急停状态已变化，请重新查询。")
@@ -1224,18 +1478,54 @@ class Engine:
                     raise DeskWeaveError("WORKSPACE_CLOSED", "执行服务正在关闭。") from None
                 raise
 
+    def _drop_unavailable_inputs(self, session, payload):
+        actions = payload["actions"]
+        if TextInputs.actions.isdisjoint(actions) or self.targets.usable_window(session):
+            return False
+        payload["actions"] = [action for action in actions if action not in TextInputs.actions]
+        return True
+
+    @property
+    def settings(self) -> settings_service.WorkspaceSettings:
+        """The embedded host and run admission share the last published settings."""
+        # Run admission already owns the workspace lock. Do not acquire the
+        # Engine dispatch lock in the opposite order on the first read.
+        with self._settings_lock:
+            if self._settings is None:
+                self._settings = settings_service.WorkspaceSettings(
+                    self.workspace, current_platform_tag().partition("-")[0], self._initial_settings
+                )
+            return self._settings
+
+    def _read_settings(self, session, params, _request_id):
+        return settings_service.snapshot_for(session, self.settings.read(params["scope"]))
+
+    def _update_settings(self, session, params, request_id):
+        return self.settings._save(
+            session,
+            params,
+            request_id,
+            limit=self.result_limit("settings.update"),
+            clock=self.clock,
+        )
+
     def _system_capabilities(self, session, _params, _request_id):
+        actions = self.runs.ports.actions
+        if not self.targets.has_window(session):
+            actions = actions - TextInputs.actions
+        elif "asset.read" not in session.permissions:
+            actions = actions - {"input.trajectory"}
         base = {
             "platform": current_platform_tag(),
             "componentVersions": {"engine": _engine_version()},
-            "actions": sorted(self.runs.ports.actions),
+            "actions": sorted(actions),
             "limits": {
                 **DEFAULT_LIMITS,
                 "maxFrameBytes": self._frame_limit,
                 "maxContentBytes": MAX_CONTENT,
             },
         }
-        if "platform-capabilities-v1" in session.capabilities:
+        if "platform-capabilities-v1" in session.capabilities or actions & TextInputs.actions:
             return _PendingCapabilities(base)
         return base
 
@@ -1311,8 +1601,30 @@ class Engine:
         return result
 
     def _request_status(self, session, params, _request_id):
+        self.backups.settle_admission(session, params["requestId"])
+        self.inputs.settle_admission(session, params["requestId"])
         with self.workspace.transaction() as connection:
             row = find_receipt(connection, session.client_id, params["requestId"])
+            if row is not None and row["method"] == "settings.update":
+                return {
+                    "requestId": params["requestId"],
+                    "state": "finished",
+                    "operationId": None,
+                    "result": self.settings._recover(session, row),
+                }
+            if row is not None and row["method"] == "emergency.stop":
+                return emergency_stop.recover(self.workspace, session, row, status=True)
+            if row is not None and row["method"] == "asset.delete":
+                return {
+                    "requestId": params["requestId"],
+                    "state": "finished",
+                    "operationId": None,
+                    "result": asset_deletion.receipt(
+                        connection, row, session, self.workspace.check_deadline
+                    ),
+                }
+        if row is not None and row["method"] == "target.select":
+            return self.targets.recover(session, row, status=True)
         if row is not None:
             if row["subject_kind"] == "run" and row["method"] in {
                 "run.start",
@@ -1330,6 +1642,12 @@ class Engine:
                     access.authorization_version,
                 ):
                     raise DeskWeaveError("ACCESS_DENIED", "当前授权不能读取此请求回执。")
+            elif row["subject_kind"] == "operation" and row["method"] in {
+                "workspace.backup",
+                "input.submit",
+                "operation.cancel",
+            }:
+                return self.inputs.status(session, row)
             elif row["method"] == "workspace.open":
                 self._checked_open_receipt(
                     row, session, session.client_id, session.authorization_version

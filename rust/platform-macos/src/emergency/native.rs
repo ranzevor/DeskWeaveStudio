@@ -6,16 +6,16 @@ use std::time::{Duration, Instant};
 
 use deskweave_platform_api::{ProbeCancel, ProbeDeadline};
 
-use super::{Availability, DesktopEvents, HotkeySource};
+use super::{
+    Availability, DesktopEvents, HotkeySource, PROBE_TIMEOUT, SESSION_EVIDENCE_MAX_AGE,
+    session_probe_delay,
+};
 use crate::NativeProbeExecutor;
 
 const SESSION_AVAILABLE: u32 = 1 << 0;
 const SESSION_INTERRUPTED: u32 = 1 << 1;
 const HOTKEY_PRESSED: u32 = 1 << 2;
 const GRAPHICAL_SESSION: u32 = 1 << 3;
-const PROBE_TIMEOUT: Duration = Duration::from_millis(100);
-const PROBE_PERIOD: Duration = Duration::from_millis(75);
-const SESSION_EVIDENCE_MAX_AGE: Duration = Duration::from_millis(250);
 
 unsafe extern "C" {
     fn dw_macos_hotkey_probe_session() -> u32;
@@ -91,7 +91,10 @@ impl SessionWatch {
                     }
                     observation.evidence = evidence;
                     drop(observation);
-                    thread::park_timeout(PROBE_PERIOD);
+                    let delay = session_probe_delay(started.elapsed());
+                    if !delay.is_zero() {
+                        thread::park_timeout(delay);
+                    }
                 }
             })
             .map_err(|_| Availability::ListenerFailed)?;

@@ -2,6 +2,8 @@ mod lease;
 mod native;
 mod platform;
 mod protocol;
+mod resource_channel;
+mod resources;
 mod server;
 
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -195,7 +197,20 @@ fn run() -> io::Result<()> {
         }
         return Err(error);
     }
+    #[cfg(not(feature = "test-authority"))]
     let desktop = platform::current_session(bootstrap.wayland_backend.as_deref());
+    #[cfg(feature = "test-authority")]
+    let desktop = if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--test-topology-desktop")
+    {
+        let topology = serde_json::from_str(include_str!(
+            "../../../examples/platform/macos-topology.json"
+        ))?;
+        platform::fake_desktop(Ok(topology))
+    } else {
+        platform::current_session(bootstrap.wayland_backend.as_deref())
+    };
     #[cfg(feature = "test-authority")]
     let desktop: std::sync::Arc<dyn deskweave_platform_api::DesktopSession> = if std::env::args_os()
         .nth(1)
@@ -210,6 +225,7 @@ fn run() -> io::Result<()> {
                 "合成急停桌面不提供显示拓扑。",
             )),
         );
+        fixture.disable_input_history();
         fixture.register_grant(
             "test-grant-win-a",
             TargetDescriptor {
@@ -254,6 +270,7 @@ fn run() -> io::Result<()> {
                         | deskweave_platform_api::BackendKind::LinuxWaylandPortal
                 ));
     let config = ServerConfig {
+        initial_engine_pid: bootstrap.engine_pid,
         agent_epoch: bootstrap.agent_epoch.clone(),
         scope: registration.scope,
         owner_identity,

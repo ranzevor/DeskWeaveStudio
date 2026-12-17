@@ -54,6 +54,8 @@ Engine 在持久操作账中登记输入段，再向 Agent 提交同一 segmentI
 
 ## 连续运动与时序超限
 
+每个 `input.trajectory` 节点产生一个输入段。每条原始事件计入一次 `inputEvents`，文本事件中的多个字符保持在该事件中。回放固定资产版本和内容摘要，保留起始等待、相同时间的事件顺序和原始间隔。当前可执行范围见[合成窗口轨迹回放](../development/execution-core.md#合成窗口轨迹回放)。
+
 轨迹资源整段准入，原生输入逐事件发送；完整事件、按钮生命周期与时间间隔共同决定绘制结果。Windows 发送端使用阻止鼠标移动消息合并的系统标志，其他后端按各自原生队列及时提交；不能将不同期限的整条轨迹一次注入，也不能把录制轨迹改写成首尾拖拽。
 
 初始时序预算为单次迟到 20ms、累计后缀顺延不超过 max(50ms, 原始段时长的 2%)；超限以 INPUT_TIMING_OVERRUN 进入正常暂停和释放，保留精确下一事件游标。未发送后缀只允许按预算整体顺延，不能丢点或瞬时追发；原 atUs 保持不变。累计顺延与在途段实时状态一同冻结，remainingDelayUs 取顺延后的下一期限；同 Agent 继续沿用该状态。lease.status.reason 返回 INPUT_TIMING_OVERRUN，Engine 查询同一 pauseSnapshot 后更新运行暂停原因。原生接口、生成运动和目标画布验收见[连续指针与笔画](pointer-motion.md)。
@@ -93,6 +95,8 @@ Engine 失联时 Agent 撤销其租约并释放；UI 失联时交互运行默认
 
 ## 输入细节与接管选择
 
+`keyboard.text` 将已求值的文本作为一个输入段。每个 Unicode 标量计一个输入事件，`intervalMs` 指相邻事件之间的间隔。整段使用同一窗口绑定。暂停时保留下一事件的位置和剩余间隔，继续时只发送剩余部分。空串也有段回执。节点可用 `store` 保存含 `segmentId`、`state` 和 `cleanup` 的回执，其中 `sent` 只确认发送。执行细节见[窗口输入动作](../development/execution-core.md#窗口输入动作)。
+
 pointer.click 的 pressDurationMs 控制每次按下到释放的主动等待，默认 50ms，范围 0～10,000ms；intervalMs 表示本次释放到下一次按下的间隔。定位、按下、等待与释放处于同一输入段，取消与异常始终进入释放。
 
 keyboard.chord 支持 1～8 个互不重复的已登记按键，按数组顺序按下、等待 pressDurationMs，再逆序释放。单键也使用同一规则。多个调用不能在其中插入输入；部分按下失败时只释放实际登记的按键。
@@ -101,7 +105,9 @@ interruptPolicy 的 pause 默认在物理用户输入后暂停；ignore 只关�
 
 run.prepare 和 run.start 的入口与初始值规则见[流程设计](workflow.md)。循环控制信号处理前完成本轮清理；运行共享变量提交与控制事件在同一事务登记，进程恢复后不从旧节点重做已提交写入。
 
-keyboard.down、keyboard.up 和 pointer.button 的显式按下/释放可跨同一运行的多个节点，按下节点的正常完成不自动发送释放；暂停、停止、异常与运行收尾按租约台账释放。直接 input.submit 的临时运行仍在请求收尾清理，不跨独立请求保持输入。
+显式按下和松开可以跨同一调用的多个节点。`keyboard.down` 或 `pointer.button` 按下后，由该调用在原窗口继续操作，直到对应的 `keyboard.up` 或按钮松开。独立的后台调用可以同时计算，输入须等待持有者松开最后一个键或按钮。若持有者正在等待该调用，后者的输入返回 `DESKTOP_BUSY`。暂停、停止、异常与运行收尾按租约台账释放。
+
+[`input.submit`](../development/engine.md#单次窗口输入) 每次只执行一个节点，独立申请租约。作业收尾时释放按住的键和按钮。已接收的作业可按 `operationId` 查询或取消，不支持跨请求按住键鼠或通过流程控制接口继续执行。
 
 ## 正常暂停检查点
 
@@ -143,6 +149,6 @@ planHash 对 runId、controlVersion、pauseId、agentEpoch、generation、checkp
 
 暂停位置和恢复位置保留原来的全局物理或 displayId 屏内表达；恢复时使用当前已核对的逐屏变换。不同后端、相对量单位或权限状态不能通过继续计划自动替换。跨平台资源可以打开和编辑，原生执行仍使用当前目标、实际能力和明确的显示映射。
 
-## 纯逻辑执行
+## 执行内核
 
-固定计划、显式调用帧、协作调度、敏感标签与格式 5 增量存储见[纯逻辑执行内核](../development/execution-core.md)。
+固定计划、调用帧、协作调度、敏感标签和增量存储见[执行内核](../development/execution-core.md)。

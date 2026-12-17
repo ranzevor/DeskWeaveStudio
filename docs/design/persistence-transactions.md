@@ -35,7 +35,7 @@
 | draft.write | workflowId/editorId、expectedEditVersion、editVersion、baseRevision、source、lastValidModel、modelEditVersion；返回实际提交的 DraftSnapshot |
 | draft.discard | workflowId/editorId、expectedEditVersion；返回 discarded 和确认的 editVersion，未存在时为 false/null |
 
-字段见[草稿契约](../../contracts/draft.schema.json)。source 为原文，允许 JSON 语法或流程结构不合法。lastValidModel 的内容包含历史有效 source、definition 及 dependencies；Engine 重新解析该历史 source、拒绝重复键与非有限数，校验 definition 的流程结构，并比较两者的 JSON 值和 workflowId。不能仅凭客户端声明模型有效。这里的有效结构用于恢复编辑；图可达性、资源闭包和执行预算仍由正式保存与运行检查。
+字段见[草稿契约](../../contracts/draft.schema.json)。source 为原文，允许 JSON 语法或流程结构不合法。lastValidModel 的内容包含历史有效 source、definition 及 dependencies；Engine 重新解析该历史 source、拒绝重复键与非有限数，校验 definition 的流程结构，并比较两者的 JSON 值和 workflowId。不能仅凭客户端声明模型有效。Engine 核对模型的依赖闭包，按分支登记直接引用的资产版本和子流程版本。草稿允许保留未连通节点。正式保存和运行时仍要检查可达性、依赖和执行预算。
 
 当前 source 能形成结构有效的定义时，lastValidModel 必须等于本次解析定义，modelEditVersion 等于 editVersion；当前 source 非法时，保留独立验证过的历史模型且 modelEditVersion 小于 editVersion。此前尚无有效模型时可为 null，此时 modelEditVersion 也为 null。已有有效模型不能被一次非法源码写入静默清空。validationState 和 diagnostics 由 Engine 计算，不接收客户端传入的 valid 字段。
 
@@ -76,18 +76,65 @@ operation.cancel 只登记取消意图并触发收尾。作业先进入 cancelli
 
 succeeded、failed、cancelled 是已核定终态。uncertain 表示实际效果尚未核定，保留查询与清理信息。已结束作业及请求去重记录至少保留 24 小时；活动作业、未决效果和仍被引用的正式结果不因达到该时限删除。容量不足时拒绝新的修改请求，不提前清除未决记录。
 
+### 单次输入作业
+
+`input.submit` 在申请租约前，用同一事务写入作业、首个事件、待核定的请求回执和所需的轨迹版本引用。作业的 `runId` 和 `segmentId` 只关联本次输入，无需创建流程、版本或调用帧。检查点记录动作类型、标识、摘要和原 Agent 实例，不保存输入正文、窗口令牌或临时轨迹句柄。
+
+| effect_stage | 已登记的事实 | 中断后的处理 |
+|---|---|---|
+| `queued` | 尚未申请租约 | 按 `PROCESS_INTERRUPTED` 结束，已登记取消则完成取消 |
+| `acquiring` | 已登记申请，尚未确认授予 | 无法确认原租约时保留 `uncertain`，不重新申请 |
+| `leased` | 已记录原租约及代次，尚未登记派发 | 核实释放后按中断或取消结束 |
+| `dispatching` | 已记录段参数摘要。若在首次写入前停止或 Agent 明确拒绝接收，收尾时另记 `notSent` | 已确认未派发时只核对租约，否则向原 Agent 核对原段和租约 |
+| `settled` | 已保存段回执 | 结合段结果与租约释放状态核定作业 |
+
+正常取得租约后，Engine 在登记 `leased` 的事务中确认接收回执。桌面忙时直接记录拒绝。作业进入 `cancelling` 后仍可登记迟到的授予或段结果。Agent 通信在工作空间事务外完成，取消和期限到达后仍须清理。
+
+重启后，除 `queued` 外的未完成作业先转为 `uncertain`。原租约释放未确认时，Engine 在接受新输入前尝试核对，无法确认则阻止新租约。确认释放后先保存释放结果，再查询尚未核定的原段。仍无法判定输入效果时，作业继续保留 `uncertain`，可用 [`operation.get` 查询原作业](../development/engine.md#单次窗口输入)。已确认发送且段和租约均完成清理时，作业成功。已确认未发送或被拒绝且清理完成时，按失败或取消结束。三种终态都在提交时解除轨迹版本占用。
+
+### 工作空间备份作业
+
+`workspace.backup` 在准入时分配 `operationId` 和 `backupId`。同一事务提交作业、原请求回执和首个作业事件。任务只有在准入提交后才可创建目标目录并写入备份。队列中的作业计入活动工作，持久化失败不会触发第二次复制。作业每次更新按当前状态版本比较并递增，同时写入对应的 `operation.state.changed` 事件。
+
+| effect_stage | 已知事实 | 异常退出后 |
+|---|---|---|
+| queued | 已受理，尚未开始复制 | 按中断结束 |
+| copying | 已开始创建副本，尚未开放完成清单发布 | 按中断结束，保留未完成目录 |
+| publishing | 已持久化原目录身份摘要、备份身份及预期清单结果 | 若取消已经提交，完成取消。否则保持 `uncertain`，等原身份重新授权核对 |
+| published | 已保存成功结果 | 返回原结果 |
+
+取消与清单发布按同一作业串行裁决。先登记的取消使作业进入 `cancelling`，收尾后为 `cancelled`，重启也不补写清单。清单已确认发布时，取消返回成功快照。发布结果未核实时，取消保留 `uncertain`。提交回包丢失时先核对作业行、事件与回执。准入暂时无法核实时保留原任务和目录授权，核实原准入后才能开始复制。取消暂时无法核实时阻止发布，按已提交的状态收尾。重试收尾不会再次复制。
+
+调用方须具有原客户端身份和有效的同版本授权。核定时重新选择原备份目录，匹配父目录和末级名称，核对实际备份目录身份、完成清单、描述文件、数据库和全部引用对象。首次提交和每次等待数据库锁后的提交重试，都在宿主授权回调结束后复核目录、清单、描述文件和已读取文件的版本。最终复核期间不再调用宿主授权函数，提交前仍检查会话、撤权、取消和期限。核对成功只更新工作空间中的原作业和事件。请求回执保留首次应答，`request.status` 的状态反映当前作业进展。无法核定的目录不作为已完成结果，Engine 不会自动重新复制。
+
+### 工作空间恢复作业
+
+恢复连接在启动器的私有状态目录中按稳定客户端独占登记。每个作业使用一份原子更新的记录，保存作业和恢复编号、授权版本、请求与选择摘要、状态事件、取消回执和发布检查点。实际路径和一次性目录授权不写入记录。回执与原工作空间、恢复副本各自独立，恢复不改变备份的数据库格式。
+
+准入时一起登记 `operationId`、`restoreId`、原请求回执和 `queued` 事件。工作线程取得准入确认后才能复制。发布前保存目标目录身份摘要和预期恢复结果。发布与取消串行裁决，最终复核目录和已校验文件后检查关闭、取消和选择期限，最后独占发布目标目录中的 `workspace.json`。
+
+| 启动器异常退出时的登记阶段 | 原身份及授权版本重连后的处理 |
+|---|---|
+| `queued`、`copying` | 尚未登记发布，按 `PROCESS_INTERRUPTED` 结束。保留已创建的未完成目录 |
+| `publishing` | 无法确定描述文件是否已发布，转为 `uncertain`。若已登记取消则完成取消 |
+| `published` | 返回原成功结果，不再次复制 |
+
+已登记的 `cancelling` 在中断后按 `cancelled` 收尾。提交确认丢失时，先回读原作业记录。重放请求取得首次回执，作业最新状态通过 `operation.get` 查询。
+
+仅对 `uncertain` 作业执行[重新选择与核定](../development/workspace-coordination.md#取消和重连)。原备份目录身份和清单摘要、目标父目录身份和末级名称、实际恢复目录身份都须匹配。只读核验清单、工作空间描述、数据库和引用对象，提交前再核对文件版本。成功后只更新启动器中的原作业。缺少原目录、备份不符或副本已改变时不能确认成功。
+
 ### 中断核定
 
-| 作业类型 | Engine 重启后的核定 |
+| 作业类型 | 重启后的核定 |
 |---|---|
 | template.extract、vision.match、本地采集 | 核对已提交候选集或帧清单。已有完整结果则读取原结果；仅有计算中间状态则以 PROCESS_INTERRUPTED 结束，不自动重新采集 |
 | template.commit | 按 proposal_id 查询唯一批次并核对对象摘要；已登记则返回原批次，未登记则保留有效暂存并报告中断，不自动补做一次提交 |
 | template.export、observation.export | 在原输出授权仍有效时核对 exportId、全部文件及完成清单。完整匹配才确认成功；缺完成清单报告未完成；位置无法核查则保留 uncertain，不换目录重写 |
 | vision.observe | 已提交记录读取原结果；仅有已派发标记时保留 uncertain，禁止自动重发模型请求。取消或迟到结果只能结束原操作，不推进新会话基线 |
-| input.submit | 按原 segment 与 Agent 台账核对段收据及释放状态；不能把请求断开当作已释放，也不能自动发送新的输入段 |
+| input.submit | [按登记阶段](#单次输入作业)核对原租约和段回执，断开连接不证明已经释放，重启不重发输入 |
 | 备份与恢复 | 核对原操作检查点、数据库一致性、对象摘要和完成清单。仅完成已登记的本地阶段收尾，不把未完成目录当成可用副本 |
 
-能够确认未派发、未提交的操作可以明确失败；已有外部派发且结果未知的操作使用 uncertain。核定完成后更新原 operation、原回执和对应事件，沿用原 operationId。
+能够确认未派发、未提交的操作可以明确失败；已有外部派发且结果未知的操作使用 uncertain。核定完成后更新原 operation 的状态、回执查询状态和对应事件，沿用原 operationId。备份和恢复的首次应答保持不变。
 
 ## 模板候选与名称提交
 

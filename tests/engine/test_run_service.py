@@ -8,8 +8,12 @@ from deskweave.adapters.workspace import Workspace
 from deskweave.engine.run_manager import RunManager
 from deskweave.engine.run_planning import RunAccess, RunService
 from deskweave.engine.scheduler import Runtime
+from tests.engine.test_draft_migration import DRAFT_TABLES, drop_draft_tables
 from tests.engine.test_runs import definition
+from tests.engine.test_runtime import flow, node
 from tests.engine.test_service import EngineCase
+from tests.engine.test_settings import batch, change, reset
+from tests.engine.test_workspace_backup import use_legacy_operations
 
 
 class RunStorageTests(EngineCase):
@@ -124,6 +128,11 @@ class RunStorageTests(EngineCase):
             connection,
         ):
             for table in (
+                "workspace_settings",
+                *DRAFT_TABLES,
+                "asset_tombstone",
+                "object_event",
+                "operation",
                 "resume_plan",
                 "pause_record",
                 "run_effect_version",
@@ -149,7 +158,7 @@ class RunStorageTests(EngineCase):
         self.assertEqual(self.rows("command_receipt"), receipts)
         self.assertEqual(len(self.rows("run_frame_version")), 1)
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
             self.assertEqual(
                 connection.execute(
                     "SELECT frame_count FROM run_metrics WHERE run_id=?", (run,)
@@ -176,6 +185,11 @@ class RunStorageTests(EngineCase):
         ):
             self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 5)
             for table in (
+                "workspace_settings",
+                *DRAFT_TABLES,
+                "asset_tombstone",
+                "object_event",
+                "operation",
                 "resume_plan",
                 "pause_record",
                 "run_effect_version",
@@ -221,6 +235,11 @@ class RunStorageTests(EngineCase):
         self.assertEqual(self.runtime.read_state(run, access=self.access)["state"], "succeeded")
         self.runtime.close()
         with self.workspace.transaction() as connection:
+            connection.execute("DROP TABLE workspace_settings")
+            drop_draft_tables(connection)
+            connection.execute("DROP TABLE asset_tombstone")
+            connection.execute("DROP TABLE object_event")
+            connection.execute("DROP TABLE operation")
             connection.execute("DROP TABLE resume_plan")
             connection.execute("DROP TABLE pause_record")
             connection.execute("DROP TABLE run_effect_version")
@@ -237,7 +256,9 @@ class RunStorageTests(EngineCase):
             self.assertIsNone(
                 connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE name IN "
-                    "('run_input_lease','effect_intent','run_effect_version','pause_record','resume_plan')"
+                    "('run_input_lease','effect_intent','run_effect_version',"
+                    "'pause_record','resume_plan','operation','object_event','asset_tombstone',"
+                    "'draft','draft_asset_ref','draft_workflow_ref','draft_tombstone')"
                 ).fetchone()
             )
             self.assertEqual(self.business_rows(connection), original)
@@ -246,7 +267,7 @@ class RunStorageTests(EngineCase):
         run, original = self.format_six()
         self.workspace = Workspace(self.directory)
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
             self.assertEqual(
                 [row[1] for row in connection.execute("PRAGMA table_info(run_input_lease)")],
                 ["run_id", "agent_epoch", "lease_id", "generation", "cleanup"],
@@ -262,7 +283,7 @@ class RunStorageTests(EngineCase):
 
         class FailingConnection(sqlite3.Connection):
             def commit(self):
-                if self.execute("PRAGMA user_version").fetchone()[0] == 9:
+                if self.execute("PRAGMA user_version").fetchone()[0] == 15:
                     self.execute("SELECT run_id FROM run_input_lease")
                     raise sqlite3.OperationalError("format nine commit failed")
                 super().commit()
@@ -280,25 +301,90 @@ class RunStorageTests(EngineCase):
         self.assert_original_database(6, original)
         self.workspace = Workspace(self.directory)
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
             self.assertIsNone(connection.execute("SELECT 1 FROM run_input_lease").fetchone())
             self.assertEqual(self.business_rows(connection), original)
         self.assertEqual(RunStore(self.workspace).read(run)["state"], "succeeded")
+
+    def test_format_twelve_upgrade_preserves_plan_and_receipts_after_commit_failure(self):
+        run = self.accepted()
+        saved = RunStore(self.workspace).read(run)
+        self.assertEqual(saved["snapshot"]["formatVersion"], "1.0")
+        self.runtime.close()
+        with self.workspace.transaction() as db:
+            db.execute("DROP TABLE workspace_settings")
+            use_legacy_operations(db)
+            db.execute("PRAGMA user_version=12")
+            original = self.business_rows(db)
+        self.workspace.close()
+        database = self.directory / "data/workspace.db"
+        before = database.read_bytes()
+        connect = sqlite3.connect
+
+        class Interrupted(sqlite3.Connection):
+            def commit(self):
+                if self.execute("PRAGMA user_version").fetchone()[0] == 15:
+                    raise sqlite3.OperationalError("format 15 commit interrupted")
+                super().commit()
+
+        with (
+            patch(
+                "deskweave.adapters.workspace.sqlite3.connect",
+                side_effect=lambda *args, **kwargs: connect(*args, factory=Interrupted, **kwargs),
+            ),
+            self.assertRaisesRegex(sqlite3.OperationalError, "format 15 commit interrupted"),
+        ):
+            Workspace(self.directory)
+        self.assertEqual(database.read_bytes(), before)
+        self.workspace = Workspace(self.directory)
+        with self.workspace.transaction() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 15)
+            self.assertEqual(self.business_rows(db), original)
+        self.assertEqual(RunStore(self.workspace).read(run), saved)
+
+    def test_format_twelve_does_not_adopt_newer_or_incomplete_run_plans(self):
+        from deskweave.errors import DeskWeaveError
+
+        run = self.accepted()
+        plan = RunStore(self.workspace).read(run)["snapshot"]
+        self.runtime.close()
+        newer = self.workspace._put_object({**plan, "formatVersion": "1.1"})
+        incomplete = self.workspace._put_object({"formatVersion": "1.0"})
+        self.workspace.close()
+        database = self.directory / "data/workspace.db"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("DROP TABLE workspace_settings")
+            use_legacy_operations(db)
+            db.execute("PRAGMA user_version=12")
+        for identity in (newer, incomplete):
+            with self.subTest(identity=identity):
+                with closing(sqlite3.connect(database)) as db, db:
+                    db.execute("UPDATE run SET snapshot_hash=? WHERE id=?", (identity, run))
+                before = database.read_bytes()
+                with self.assertRaises(DeskWeaveError) as caught, Workspace(self.directory):
+                    self.fail("Upgraded an old workspace containing an incompatible plan")
+                self.assertEqual(caught.exception.code, "STORAGE_CORRUPT")
+                self.assertEqual(database.read_bytes(), before)
 
     def test_future_format_rejected_without_initializing_storage(self):
         from deskweave.errors import DeskWeaveError
 
         _, original = self.format_six()
         with closing(sqlite3.connect(self.directory / "data/workspace.db")) as connection:
-            connection.execute("PRAGMA user_version=10")
+            connection.execute("PRAGMA user_version=16")
         with self.assertRaises(DeskWeaveError) as caught:
             Workspace(self.directory)
         self.assertEqual(caught.exception.code, "SCHEMA_UNSUPPORTED")
-        self.assert_original_database(10, original)
+        self.assert_original_database(16, original)
 
     def lease_database(self):
         run = self.accepted()
         with self.workspace.transaction() as db:
+            db.execute("DROP TABLE workspace_settings")
+            drop_draft_tables(db)
+            db.execute("DROP TABLE asset_tombstone")
+            db.execute("DROP TABLE object_event")
+            db.execute("DROP TABLE operation")
             db.execute("DROP TABLE resume_plan")
             db.execute("DROP TABLE pause_record")
             db.execute("DROP TABLE run_effect_version")
@@ -669,6 +755,163 @@ class RunPublicTests(EngineCase):
         result = self.raw_control(run, command, expected, **options)
         self.assertTrue(result["ok"], result)
         return result["result"]
+
+    def test_new_runs_use_explicit_workspace_then_user_interrupt_policy(self):
+        settings = self.engine.settings
+        key = "runtime.interruptPolicy"
+        settings.update(batch(settings.read("user"), change(key, "ignore")))
+        inherited = self.start()
+
+        def policy(run):
+            return RunStore(self.workspace).read(run)["snapshot"]["interruptPolicy"]
+
+        self.assertEqual(policy(inherited), "ignore")
+        override = self.success("run.start", self.params | {"interruptPolicy": "pause"})
+        self.assertEqual(policy(override["runId"]), "pause")
+        settings.update(batch(settings.read("workspace"), change(key, "pause")))
+        queued = self.success("run.start", self.params)
+        self.assertEqual(policy(queued["runId"]), "pause")
+        explicit = self.params | {"interruptPolicy": "ignore"}
+        plan = self.success("run.prepare", explicit)
+        prepared = self.params | {"planId": plan["planId"]}
+        wrong = self.request("run.start", prepared | {"interruptPolicy": "pause"})
+        self.assertEqual(wrong["error"]["code"], "RUN_PLAN_STALE")
+        self.assertEqual(policy(self.success("run.start", prepared)["runId"]), "ignore")
+        settings.update(batch(settings.read("workspace"), reset(key)))
+        self.assertEqual(policy(self.success("run.start", self.params)["runId"]), "ignore")
+        self.assertEqual(policy(queued["runId"]), "pause")
+        self.assertEqual(policy(inherited), "ignore")
+
+    def test_start_replay_uses_stored_policy_after_plan_expiry_and_restart(self):
+        settings = self.engine.settings
+        settings.update(
+            batch(settings.read("workspace"), change("runtime.interruptPolicy", "ignore"))
+        )
+        direct = self.start()
+        plan = self.success("run.prepare", self.params)
+        prepared = self.params | {"planId": plan["planId"]}
+        planned = self.success("run.start", prepared, request_id="planned")
+        self.elapsed[0] += 61
+        self.engine.close()
+        self.workspace = Workspace(self.directory)
+        self.engine = self.make_engine()
+        self.editor = self.engine.open_session("runner", self.editor.permissions)
+        self.assertEqual(
+            self.engine.settings.read("workspace")["values"]["runtime.interruptPolicy"], "pause"
+        )
+        with patch.object(
+            self.engine.settings, "read", side_effect=AssertionError("reloaded settings")
+        ):
+            for key, params, run in (
+                ("start", self.params, direct),
+                ("planned", prepared, planned["runId"]),
+            ):
+                original = self.success("run.start", params, request_id=key)
+                self.assertEqual(original["runId"], run)
+                same = self.success(
+                    "run.start", params | {"interruptPolicy": "ignore"}, request_id=key
+                )
+                self.assertEqual(same, original)
+                changed = self.request(
+                    "run.start", params | {"interruptPolicy": "pause"}, request_id=key
+                )
+                self.assertEqual(changed["error"]["code"], "REQUEST_CONFLICT")
+        self.assertFalse(self.engine.has_work)
+        with self.workspace.transaction() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM run").fetchone()[0], 2)
+
+    def test_committed_settings_gate_new_admission_and_keep_the_original_plan_policy(self):
+        first = self.start()
+        plan = self.success("run.prepare", self.params)
+        prepared = self.params | {"planId": plan["planId"]}
+        host = self.engine.open_session(
+            "settings",
+            {"settings.read", "settings.write"},
+            local=True,
+            capabilities={"platform-settings-v1"},
+        )
+        before = self.success("settings.read", {"scope": "workspace"}, session=host)
+        self.success(
+            "settings.update",
+            batch(
+                before,
+                change("runtime.maxQueuedRuns", 0),
+                change("runtime.interruptPolicy", "ignore"),
+            ),
+            session=host,
+        )
+        self.assertEqual(self.request("run.start", prepared)["error"]["code"], "LIMIT_EXCEEDED")
+        self.assertEqual(self.success("run.start", self.params, request_id="start")["runId"], first)
+        self.engine.runs.runtime.pump()
+        planned = self.success("run.start", prepared)["runId"]
+        self.engine.runs.runtime.pump()
+        new = self.success("run.start", self.params)["runId"]
+        store = RunStore(self.workspace)
+        self.assertEqual(
+            [store.read(run)["snapshot"]["interruptPolicy"] for run in (first, planned, new)],
+            ["pause", "pause", "ignore"],
+        )
+
+    def test_prepared_start_checks_the_queue_limit_at_admission(self):
+        first = self.start()
+        plan = self.success("run.prepare", self.params)
+        prepared = self.params | {"planId": plan["planId"]}
+        settings = self.engine.settings
+        settings.update(batch(settings.read("user"), change("runtime.maxQueuedRuns", 0)))
+
+        refused = self.request("run.start", prepared, request_id="planned")
+        self.assertEqual(refused["error"]["code"], "LIMIT_EXCEEDED")
+        status = self.success("request.status", {"requestId": "planned"})
+        self.assertEqual(status["state"], "notReceived")
+        with self.workspace.transaction() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM run").fetchone()[0], 1)
+
+        self.engine.runs.runtime.pump()
+        self.assertEqual(self.snapshot(first)["state"], "succeeded")
+        accepted = self.success("run.start", prepared, request_id="planned")
+        self.assertNotEqual(accepted["runId"], first)
+
+    def test_new_limit_is_checked_again_in_the_run_write_transaction(self):
+        first = self.start()
+        settings = self.engine.settings
+        store = self.engine.runs.planner.store
+        verify = store._verify_content
+
+        def reduce_limit(snapshot):
+            verify(snapshot)
+            settings.update(batch(settings.read("workspace"), change("runtime.maxQueuedRuns", 0.0)))
+
+        with patch.object(store, "_verify_content", reduce_limit):
+            reply = self.request("run.start", self.params, request_id="during")
+        self.assertEqual(reply["error"]["code"], "LIMIT_EXCEEDED")
+        self.assertEqual(
+            self.success("request.status", {"requestId": "during"})["state"], "notReceived"
+        )
+        self.assertEqual(self.snapshot(first)["state"], "queued")
+
+    def test_lowering_the_queue_limit_preserves_accepted_runs_and_receipts(self):
+        settings = self.engine.settings
+        key = "runtime.maxQueuedRuns"
+        settings.update(batch(settings.read("user"), change(key, 0)))
+        settings.update(batch(settings.read("workspace"), change(key, 1)))
+        first = self.start(flow("wait", [node("wait", "time.wait", {"durationMs": 1000})]))
+        self.engine.runs.runtime.pump()
+        self.assertTrue(self.success("run.prepare", self.params)["valid"])
+        queued = self.success("run.start", self.params, request_id="second")
+
+        settings.update(batch(settings.read("workspace"), reset(key)))
+        self.assertEqual(self.snapshot(first)["state"], "running")
+        self.assertEqual(self.snapshot(queued["runId"])["state"], "queued")
+        self.assertEqual(self.success("run.start", self.params, request_id="second"), queued)
+        self.elapsed[0] += 1
+        self.engine.runs.runtime.pump()
+        self.assertEqual(self.snapshot(first)["state"], "succeeded")
+        self.assertEqual(self.snapshot(queued["runId"])["state"], "running")
+
+        refused = self.request("run.start", self.params, request_id="third")
+        self.assertEqual(refused["error"]["code"], "LIMIT_EXCEEDED")
+        settings.update(batch(settings.read("user"), change(key, 1)))
+        self.assertTrue(self.success("run.start", self.params, request_id="third")["accepted"])
 
     def test_prepare_start_control_replay_and_cross_client_snapshot(self):
         value = definition("prepared")
@@ -1235,16 +1478,13 @@ class RunPublicTests(EngineCase):
             runtime.close()
         self.assertTrue(authority._closed)
 
-    def test_serve_connection_subscribe_concurrent_revoke_does_not_fail(self):
+    def _connection_fixture(self):
         from types import SimpleNamespace
 
-        from deskweave.errors import DeskWeaveError
         from deskweave.transport.authority import ConnectionAuthority
         from deskweave.transport.connection import ClientConnection
-        from deskweave.transport.native.service import serve_connection
         from deskweave.transport.protocol import ConnectionPolicy, PeerIdentity
 
-        run = self.start()
         identity = PeerIdentity(
             "windows",
             "fixture-user",
@@ -1258,7 +1498,34 @@ class RunPublicTests(EngineCase):
         credential = authority.authorize(ConnectionPolicy(frozenset({"run.read"})), lifetime=60.0)
         ticket = authority.issue(credential, identity)
         client = ClientConnection(ticket, identity, identity)
+        channel = SimpleNamespace(
+            local=identity,
+            peer=identity,
+            max_frame_bytes=16384,
+            check=lambda _check_time=None: None,
+            _check_identity=lambda _check_time=None: None,
+            close=lambda: None,
+        )
+        return authority, credential, client, channel
+
+    def test_serve_connection_subscribe_concurrent_revoke_does_not_fail(self):
+        from threading import Event, current_thread
+
+        from deskweave.errors import DeskWeaveError
+        from deskweave.transport.native.service import serve_connection
+
+        run = self.start()
+        authority, credential, client, channel = self._connection_fixture()
         queued = [client.start()]
+        receiver, revoked = current_thread(), Event()
+        sweep = authority.sweep
+
+        def sweep_after_revocation():
+            # Isolate revocation during the subscription reply. The concurrent
+            # maintenance rejection is exercised by _serve_during_revocation.
+            if current_thread() is not receiver:
+                self.assertTrue(revoked.wait(5))
+            sweep()
 
         def receive(*, budget):
             budget.check()
@@ -1274,28 +1541,90 @@ class RunPublicTests(EngineCase):
             elif payload.get("kind") == "connection.ready":
                 client.receive(payload)
                 queued.append(
-                    {
-                        "protocolVersion": "1.0",
-                        "kind": "request",
-                        "id": "sub-race",
-                        "method": "event.subscribe",
-                        "params": {"runId": run},
-                    }
+                    client.request("event.subscribe", {"runId": run}, request_id="sub-race")
                 )
             elif payload.get("replyTo") == "sub-race":
+                self.assertTrue(payload["ok"], payload)
+                self.assertIn(payload["result"]["subscriptionId"], self.engine.events.subscriptions)
                 authority.revoke(credential)
+                revoked.set()
 
-        channel = SimpleNamespace(
-            local=identity,
-            peer=identity,
-            max_frame_bytes=16384,
-            check=lambda _check_time=None: None,
-            _check_identity=lambda _check_time=None: None,
-            receive=receive,
-            send=send,
-            close=lambda: None,
-        )
-        with self.assertRaises(DeskWeaveError) as ctx:
+        channel.receive, channel.send = receive, send
+        with (
+            patch.object(authority, "sweep", sweep_after_revocation),
+            self.assertRaises(DeskWeaveError) as ctx,
+        ):
             serve_connection(channel, authority)
         self.assertEqual(ctx.exception.code, "TRANSPORT_CLOSED")
         self.assertEqual(self.engine.events.subscriptions, {})
+
+    def _serve_during_revocation(self, cleanup_error=None, *, revoke_at_send=False):
+        from threading import Event
+
+        from deskweave.transport.native._common import Budget
+        from deskweave.transport.native.service import serve_connection
+
+        authority, credential, client, channel = self._connection_fixture()
+        waiting, sending, closed = Event(), Event(), Event()
+        queued = [client.start()]
+
+        def receive(*, budget):
+            if queued:
+                return queued.pop()
+            waiting.set()
+            if revoke_at_send:
+                self.assertTrue(sending.wait(5))
+                authority.revoke(credential)
+            else:
+                self.assertTrue(closed.wait(5))
+            budget.check()
+            self.fail("revoked connection still reading")
+
+        def send(payload, *, cancel=None, **_options):
+            if cancel is not None:
+                sending.set()
+                self.assertTrue(cancel.wait(5))
+                Budget(2, cancel=cancel).check()
+                self.fail("event delivered after revocation")
+            answer = client.receive(payload)
+            if answer is not None:
+                queued.append(answer)
+
+        def pending(_session):
+            self.assertTrue(waiting.wait(5))
+            if revoke_at_send:
+                return "subscription", [{"seq": 1}]
+            # Invalidate the grant between the two checks of the maintenance
+            # budget, before the revoking thread closes the transport.
+            with authority._lock:
+                authority._revoke_client_locked(credential.client_id)
+
+        def close():
+            if not closed.is_set():
+                closed.set()
+                if cleanup_error is not None:
+                    raise cleanup_error
+
+        channel.receive, channel.send, channel.close = receive, send, close
+        with patch.object(self.engine.events, "pending", pending):
+            serve_connection(channel, authority)
+
+    def test_maintenance_revocation_interrupts_receive_once(self):
+        from deskweave.errors import DeskWeaveError
+
+        with self.assertRaises(DeskWeaveError) as caught:
+            self._serve_during_revocation()
+        self.assertEqual(caught.exception.code, "ACCESS_DENIED")
+
+    def test_revocation_cancels_a_pending_send_without_another_failure(self):
+        from deskweave.errors import DeskWeaveError
+
+        with self.assertRaises(DeskWeaveError) as caught:
+            self._serve_during_revocation(revoke_at_send=True)
+        self.assertEqual(caught.exception.code, "TRANSPORT_CLOSED")
+
+    def test_maintenance_revocation_preserves_channel_close_failure(self):
+        failure = OSError("channel cleanup")
+        with self.assertRaises(BaseExceptionGroup) as caught:
+            self._serve_during_revocation(failure)
+        self.assertIn(failure, caught.exception.exceptions)

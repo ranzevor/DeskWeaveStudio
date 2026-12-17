@@ -177,8 +177,16 @@ class ResumePlans:
         return _Plan(value, point, owner, lifetime)
 
     def _ensure(self, item, *, resuming=False):
-        self._remaining(item)
-        self.controls.check_pause(item.checkpoint, resuming=resuming)
+        if not resuming:
+            self._remaining(item)
+        try:
+            self.controls.check_pause(item.checkpoint, resuming=resuming)
+        except DeskWeaveError as error:
+            # The original target clock can expire before the Agent's lease.
+            # Preserve TARGET_LOST on a fenced write but retire an existing plan.
+            if not resuming and error.code == "TARGET_LOST":
+                self._remaining(item)
+            raise
         self._remaining(item)
 
     @contextmanager
@@ -272,7 +280,9 @@ class ResumePlans:
             if replay is not None:
                 return render(self.recover(db, item.owner, point.run_id, replay))
             # Validate the exact envelope and negotiated size before consuming a slot.
+            authorize()
             response = render(deepcopy(item.value))
+            authorize()
             expired = self._sweep(db)
             with self._guard:
                 live = [v for k, v in self._pending.items() if k not in expired]

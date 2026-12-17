@@ -12,19 +12,43 @@ from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from weakref import WeakSet
 
-from deskweave.adapters.effect_schema import check_input_schema, initialize_input_schema
+from deskweave.adapters.draft_storage import check_drafts
+from deskweave.adapters.effect_schema import check_versioned_schema, initialize_versioned_schema
 from deskweave.adapters.receipts import find_receipt, replay_receipt, write_receipt
+from deskweave.adapters.runtime_settings import read_runtime_settings
 from deskweave.adapters.workspace_files import only_engine_locks, publish_new
+from deskweave.domain.runs import validate_snapshot
 from deskweave.errors import DeskWeaveError
 from deskweave.json import digest, dumps, loads
 
-_STORAGE_VERSION = 9
+_STORAGE_VERSION = 15
 
 
 def utc_time(timestamp: float | None = None) -> str:
     value = datetime.now(UTC) if timestamp is None else datetime.fromtimestamp(timestamp, UTC)
     return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _check_legacy_plans(connection, read_bytes, checkpoint):
+    # Format 13 is the first workspace format that allows a non-default entry.
+    # Validate the old plan format before advancing the version in this transaction.
+    if connection.execute("PRAGMA user_version").fetchone()[0] >= 13:
+        return
+    for (identity,) in connection.execute("SELECT snapshot_hash FROM run"):
+        checkpoint()
+        if type(identity) is not str:
+            raise DeskWeaveError("STORAGE_CORRUPT", "旧运行的计划引用无效。")
+        try:
+            plan = loads(read_bytes(identity), max_bytes=33_554_432, checkpoint=checkpoint)
+            validate_snapshot(plan, checkpoint=checkpoint)
+        except DeskWeaveError as error:
+            if error.code not in {"INVALID_ARGUMENT", "LIMIT_EXCEEDED"}:
+                raise
+            raise DeskWeaveError("STORAGE_CORRUPT", "旧运行的计划内容损坏。") from error
+        if plan["formatVersion"] != "1.0":
+            raise DeskWeaveError("STORAGE_CORRUPT", "运行计划格式与旧工作空间版本不符。")
 
 
 def register_workspace_sql(connection):
@@ -52,6 +76,7 @@ class Workspace:
         name: str = "工作空间",
         _identity: str | None = None,
         _directory=None,
+        _open_deadline: float | None = None,
     ):
         if _identity is not None and (type(_identity) is not str or not 1 <= len(_identity) <= 128):
             raise ValueError("工作空间身份无效。")
@@ -60,11 +85,14 @@ class Workspace:
         self._backup_lock = threading.Lock()
         self._ownership_lock = threading.Lock()
         self._backup_pins = 0
+        self.asset_readers = WeakSet()
+        self._backup_ranges: dict[str, tuple[bool, int | None]] = {}
         self._closed = False
         self._deadline: float | None = None
         self._clock = time.monotonic
         self._authorize: Callable[[], None] | None = None
         self._progress = None
+        self._isolated_write = False
         self._lock_deadlines = ()
         self._connection: sqlite3.Connection | None = None
         self._lock_file = None
@@ -199,15 +227,27 @@ class Workspace:
             if not 0 <= version <= _STORAGE_VERSION:
                 raise DeskWeaveError("SCHEMA_UNSUPPORTED", "工作空间数据库版本不受支持。")
             connection.execute("PRAGMA synchronous=FULL")
-            self._initialize_storage(self.transaction())
+            self._initialize_storage(
+                self.transaction(), self._read_bytes, self.check_deadline, workspace_id=self.id
+            )
+            if (
+                version >= 11
+                and connection.execute("SELECT 1 FROM asset_tombstone LIMIT 1").fetchone()
+            ):
+                from deskweave.adapters.asset_reclamation import reclaim_on_open
+
+                check_directory()
+                reclaim_on_open(self, _open_deadline)
         except BaseException:
             self.close()
             raise
 
     @staticmethod
-    def _initialize_storage(transaction) -> None:
+    def _initialize_storage(
+        transaction, read_bytes=None, checkpoint=lambda: None, *, workspace_id=None
+    ) -> None:
         with transaction as connection:
-            check_input_schema(connection)
+            check_versioned_schema(connection)
             register_workspace_sql(connection)
             statements = [
                 "CREATE TABLE IF NOT EXISTS workflow (id TEXT PRIMARY KEY, name"
@@ -321,7 +361,14 @@ class Workspace:
             from deskweave.adapters.run_leases import initialize_run_leases
 
             initialize_run_leases(connection)
-            initialize_input_schema(connection)
+            initialize_versioned_schema(connection)
+            read_runtime_settings(connection)
+            if read_bytes is not None:
+                from deskweave.adapters.settings_receipts import check_settings_receipts
+
+                check_settings_receipts(connection, checkpoint, workspace_id)
+                check_drafts(connection, read_bytes, checkpoint)
+                _check_legacy_plans(connection, read_bytes, checkpoint)
             connection.execute(f"PRAGMA user_version={_STORAGE_VERSION}")
 
     @staticmethod
@@ -439,9 +486,16 @@ class Workspace:
         remaining = min(2.0, self._remaining_wait(self._lock_deadlines))
         connection.execute(f"PRAGMA busy_timeout={max(0, int(remaining * 1000))}")
 
+    def _check_reentry(self):
+        # The mutex is reentrant. An authorization callback on this same
+        # thread must not publish a new handle or observe a pending receipt.
+        if self._isolated_write:
+            raise DeskWeaveError("RESOURCE_DENIED", "不能在独立写入期间重入工作空间。")
+
     @contextmanager
     def budget(self, deadline: float | None, clock=time.monotonic, *, authorize=None):
         with self._mutex:
+            self._check_reentry()
             if self._closed or self._connection is None:
                 raise DeskWeaveError("WORKSPACE_CLOSED", "工作空间已关闭。")
             previous = self._deadline, self._clock, self._authorize, self._progress
@@ -490,14 +544,14 @@ class Workspace:
                 self._set_lock_wait(connection)
                 connection.set_progress_handler(outer_progress, 1000 if outer_progress else 0)
 
-    def _begin_or_commit(self, connection, limits, check_wait, *, commit):
+    def _begin_or_commit(self, connection, limits, check_wait, *, commit, before_commit=None):
         def execute():
             if commit:
                 connection.commit()
             else:
                 connection.execute("BEGIN IMMEDIATE")
 
-        if not limits:
+        if not limits and before_commit is None:
             execute()
             return
         # SQLite can oversleep a busy timeout. Bound lock retries by the
@@ -510,6 +564,10 @@ class Workspace:
             while True:
                 if remaining <= 0:
                     raise DeskWeaveError("DEADLINE_EXCEEDED", "请求处理超时。", retry="afterQuery")
+                # This check must follow the last authorization callback,
+                # including the one after each rejected COMMIT.
+                if before_commit is not None:
+                    before_commit()
                 try:
                     execute()
                     return
@@ -537,6 +595,20 @@ class Workspace:
         finally:
             self._set_lock_wait(connection)
 
+    def require_independent(self, *, allow_budget=False):
+        # A reentrant write would only release a savepoint. External work
+        # must wait for an independent commit, not an outer caller's decision.
+        if not self._mutex.acquire(blocking=False):
+            return
+        try:
+            db = self._connection
+            if db is not None and (
+                db.in_transaction or (not allow_budget and self._progress is not None)
+            ):
+                raise DeskWeaveError("RESOURCE_DENIED", "此操作需要在工作空间事务以外独立执行。")
+        finally:
+            self._mutex.release()
+
     @contextmanager
     def serialized(self):
         """Order a local state transition with request admission, without a SQL transaction."""
@@ -560,9 +632,14 @@ class Workspace:
         authorize=None,
         acquire=None,
         check_wait=None,
+        before_commit: Callable[[], None] | None = None,
         confirm_commit: Callable[[sqlite3.Connection], bool] | None = None,
+        isolated=False,
     ):
         with self._mutex if acquire is None else self._bounded_lock(acquire):
+            self._check_reentry()
+            if isolated:
+                self.require_independent(allow_budget=True)
             if self._closed or self._connection is None:
                 raise DeskWeaveError("WORKSPACE_CLOSED", "工作空间已关闭。")
             connection = self._connection
@@ -590,6 +667,7 @@ class Workspace:
                     else:
                         self._begin_or_commit(connection, limits, check, commit=False)
                     started = True
+                    self._isolated_write = isolated
                     yield connection
                     self.check_deadline()
                 # 完成提交检查后，事务收尾不再被 SQLite 进度回调中断。
@@ -598,7 +676,9 @@ class Workspace:
                     connection.execute(f"RELEASE SAVEPOINT {savepoint}")
                 else:
                     try:
-                        self._begin_or_commit(connection, limits, check, commit=True)
+                        self._begin_or_commit(
+                            connection, limits, check, commit=True, before_commit=before_commit
+                        )
                     except sqlite3.Error:
                         # A failed acknowledgement can follow either COMMIT or rollback.
                         # Read back under the same writer lock, never repeat the transaction.
@@ -618,11 +698,18 @@ class Workspace:
                         connection.rollback()
                 raise
             finally:
+                self._isolated_write = False
                 connection.set_progress_handler(self._progress, 1000 if self._progress else 0)
 
     def _put_object(self, value: object) -> str:
         self.check_deadline()
         data = dumps(value, max_bytes=33_554_432, checkpoint=self.check_deadline)
+        return self._put_bytes(data)
+
+    def _put_bytes(self, data: bytes) -> str:
+        self.check_deadline()
+        if len(data) > 33_554_432:
+            raise DeskWeaveError("LIMIT_EXCEEDED", "工作空间对象超过大小限制。")
         identity = hashlib.sha256(data).hexdigest()
         path = self.path / "objects/sha256" / identity
         if path.is_symlink() or not path.resolve().is_relative_to(self.path):
@@ -635,6 +722,11 @@ class Workspace:
         return identity
 
     def _read_object(self, identity: str):
+        return loads(
+            self._read_bytes(identity), max_bytes=33_554_432, checkpoint=self.check_deadline
+        )
+
+    def _read_bytes(self, identity: str) -> bytes:
         if len(identity) != 64 or any(char not in "0123456789abcdef" for char in identity):
             raise DeskWeaveError("STORAGE_CORRUPT", "工作空间对象引用无效。")
         path = self.path / "objects/sha256" / identity
@@ -645,10 +737,10 @@ class Workspace:
                 raise DeskWeaveError("STORAGE_CORRUPT", "工作空间对象超过大小限制。")
             data = path.read_bytes()
         except FileNotFoundError as error:
-            raise DeskWeaveError("STORAGE_CORRUPT", "流程引用的内容缺失。") from error
+            raise DeskWeaveError("STORAGE_CORRUPT", "工作空间引用的内容缺失。") from error
         if hashlib.sha256(data).hexdigest() != identity:
-            raise DeskWeaveError("STORAGE_CORRUPT", "流程引用的内容损坏。")
-        return loads(data, max_bytes=33_554_432, checkpoint=self.check_deadline)
+            raise DeskWeaveError("STORAGE_CORRUPT", "工作空间引用的内容损坏。")
+        return data
 
     def save_receipt(self, client: str, request_id: str, params: dict) -> dict | None:
         payload_hash = digest(
@@ -784,14 +876,15 @@ class Workspace:
         }
 
     @contextmanager
-    def _backup_gate(self, checkpoint, *, register=False):
+    def _backup_gate(self, checkpoint, *, register=False, publication=None):
         # Never wait for publication while holding the writer mutex. Cancellation
         # callbacks can themselves need the workspace and run outside both locks.
+        second = self._mutex if register else publication
         end = time.monotonic() + 2
         while True:
             checkpoint()
             if self._backup_lock.acquire(blocking=False):
-                if not register or self._mutex.acquire(blocking=False):
+                if second is None or second.acquire(blocking=False):
                     break
                 self._backup_lock.release()
             remaining = end - time.monotonic()
@@ -803,12 +896,12 @@ class Workspace:
                 raise DeskWeaveError("WORKSPACE_CLOSED", "工作空间已关闭。")
             yield
         finally:
-            if register:
-                self._mutex.release()
+            if second is not None:
+                second.release()
             self._backup_lock.release()
 
     @contextmanager
-    def _pin_backup(self, checkpoint):
+    def _pin_backup(self, checkpoint, backup_id, *, job):
         # Retain engine ownership and immutable objects across the snapshot. Pin
         # release never waits for another backup's publication or a writer.
         with self._backup_gate(checkpoint, register=True):
@@ -816,14 +909,34 @@ class Workspace:
                 raise DeskWeaveError("RESOURCE_DENIED", "不能在工作空间事务内备份。")
             with self._ownership_lock:
                 self._backup_pins += 1
+                self._backup_ranges[backup_id] = job, None
+
+        def captured(upper):
+            # Called from the snapshot's read transaction, never wait for a
+            # writer while retaining the SQLite reader.
+            with self._ownership_lock:
+                self._backup_ranges[backup_id] = job, upper
+
         try:
             checkpoint()
-            yield
+            yield captured
         finally:
             with self._ownership_lock:
+                if not job:
+                    del self._backup_ranges[backup_id]
                 self._backup_pins -= 1
                 if not self._backup_pins and self._closed:
                     self._lock_file.close()
+
+    def backup_ranges(self):
+        with self._ownership_lock:
+            return self._backup_ranges.copy()
+
+    def forget_backup(self, backup_id):
+        # Service jobs keep their captured boundary through output cleanup
+        # and the transaction recording the terminal state.
+        with self._ownership_lock:
+            self._backup_ranges.pop(backup_id, None)
 
     def close(self) -> None:
         with self._mutex, self._backup_lock, self._ownership_lock:

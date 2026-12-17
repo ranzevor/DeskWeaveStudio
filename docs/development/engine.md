@@ -9,14 +9,16 @@ Python 包位于 `python/deskweave`。`Engine` 统一分发方法、权限校验
 ```bash
 uv sync --frozen
 uv run --frozen python examples/engine/workspace.py
+uv run --frozen python examples/engine/start_node.py
 uv run --frozen python examples/engine/content_transfer.py
 uv run --frozen python examples/engine/connection.py
 uv run --frozen python examples/engine/native_connection.py
 uv run --frozen python examples/engine/process.py
 uv run --frozen python examples/engine/coordination.py
+uv run --frozen python examples/engine/restore.py
 ```
 
-示例均使用临时工作空间。`workspace.py` 完成流程保存、读取、校验和表达式预览；`content_transfer.py` 上传超过 1MiB 的合成模型，通过引用保存，再分块读取并校验完整模型。`connection.py` 使用合成对端身份，完成字节帧握手、流程保存和重连后的原请求查询。`native_connection.py` 使用实际本机端点，完成认证、保存和重连查询。`process.py` 在独立 Engine 进程中完成相同业务链路，接口见[独立进程](engine-process.md)。`coordination.py` 通过启动器兑换临时目录授权，打开同一工作空间的两个宿主会话，关闭发起会话后继续查询，并在空闲后回收共享进程，接口见[工作空间启动协调](workspace-coordination.md)。原生接口、安装策略及登录会话要求见[原生本机通道](../interfaces/native-transport.md)。示例退出时关闭资源并删除临时数据。
+示例均使用临时工作空间。`workspace.py` 完成流程保存、读取、校验和表达式预览；[指定节点示例](../../examples/engine/start_node.py)跳过赋值和等待，查询缺失的变量并补齐后重新准备运行。`content_transfer.py` 上传超过 1MiB 的合成模型，通过引用保存，再分块读取并校验完整模型。`connection.py` 使用合成对端身份，完成字节帧握手、流程保存和重连后的原请求查询。`native_connection.py` 使用实际本机端点，完成认证、保存和重连查询。`process.py` 在独立 Engine 进程中完成相同业务链路，接口见[独立进程](engine-process.md)。`coordination.py` 通过启动器兑换临时目录授权，打开同一工作空间的两个宿主会话，关闭发起会话后继续查询，并在空闲后回收共享进程，接口见[工作空间启动协调](workspace-coordination.md)。[恢复示例](../../examples/engine/restore.py)将含问候流程的备份恢复到临时新目录，查询作业结果并核对副本身份。原生接口、安装策略及登录会话要求见[原生本机通道](../interfaces/native-transport.md)。示例退出时关闭资源并删除临时数据。
 
 ```bash
 uv run --frozen ruff check python tests examples/engine
@@ -35,11 +37,15 @@ uv build
 
 Rust 工作空间位于 `rust/`，包含端口与格式模型 `platform-api`、四类桌面后端边界（`platform-windows`、`platform-macos`、`platform-linux-x11`、`platform-linux-wayland`）以及原生进程 `desktop-agent`。共享核心不暴露 `HWND`、`CGEventRef`、`XID`、`PipeWire` 或 `EIS` 句柄。
 
-启动竞争与共享发现按原生用户和登录会话分组，不用工作空间、显示后端或安装版本分组。Windows 运行目录使用与 ACL 一致的登录 SID；Windows（命名 Mutex）、Linux（抽象域套接字）和 macOS（登录会话 Mach bootstrap 端口）均持有生命周期内不随文件或目录替换而分裂的非文件会话级所有权对象。Linux 准入要求 Engine 与 Agent 使用受信控制面的挂载和网络命名空间，且会话后端按真实登录会话与原生套接字选择，不单凭 `DISPLAY` 环境变量判定。受信控制面在同一桌面授权周期内固定所有权文件身份，不为被替换的文件签发启动或接入登记。后续 Engine 优先读取 `agent.json` 并通过 `ProcessBinding`、原生端点核验以及 Ed25519 `deskweave/agent-attach/v1` + 每次连接随机密钥 HMAC 双向认证共享接入同一 Agent（最多 32 个并发连接，未认证握手限时 10 秒）；就绪帧由服务端签发并认证绑定每次连接的 `session`，认证完成后控制帧预算提升为 1MiB 并接收标准 `requestEnvelope`（现已接入 `desktop.capabilities`、`desktop.topology`、`target.bind`、`lease.acquire`、`lease.renew`、`lease.release`、`lease.pause`、`lease.status`、`lease.resume`、`segment.submit`、`segment.status`、`emergency.stop`、`emergency.xorg.context`、`emergency.kde.context`、`emergency.status`、`emergency.rearm` 与 `emergency.takeover.complete`，其余未实现方法返回 `METHOD_UNAVAILABLE`）。非法或未共享的第二个候选仍由会话级所有权对象以 `DESKTOP_BUSY` 阻断。父 Engine 在发布就绪后关闭继承的锁句柄，单个 Engine 退出不终止仍在为其他工作空间服务的共享 Agent；拥有活动租约的会话断开或心跳过期（2 秒单调时钟 TTL）时自动撤销该租约、释放其已登记按住输入并唤醒 FIFO 等待队列中的下一请求；最后一个已认证连接断开且经过空闲宽限（`idle_grace` 默认 2 秒，范围 0.05～300 秒）后，Agent 原子转入排空并正常退出，宽限期内的新接入取消退出。重启分配新 `epoch`，旧连接在失联、旧代次请求或所有权对象变化时关闭。
+启动竞争与共享发现按原生用户和登录会话分组，不用工作空间、显示后端或安装版本分组。Windows 运行目录使用与 ACL 一致的登录 SID；Windows（命名 Mutex）、Linux（抽象域套接字）和 macOS（登录会话 Mach bootstrap 端口）均持有生命周期内不随文件或目录替换而分裂的非文件会话级所有权对象。Linux 准入要求 Engine 与 Agent 使用受信控制面的挂载和网络命名空间，且会话后端按真实登录会话与原生套接字选择，不单凭 `DISPLAY` 环境变量判定。受信控制面在同一桌面授权周期内固定所有权文件身份，不为被替换的文件签发启动或接入登记。后续 Engine 优先读取 `agent.json` 并通过 `ProcessBinding`、原生端点核验以及 Ed25519 `deskweave/agent-attach/v1` + 每次连接随机密钥 HMAC 双向认证共享接入同一 Agent（最多 32 个并发连接，未认证握手限时 10 秒）；就绪帧由服务端签发并认证绑定每次连接的 `session`，认证完成后控制帧预算提升为 1MiB 并接收标准 `requestEnvelope`（现已接入 `desktop.capabilities`、`desktop.topology`、`target.bind`、`lease.acquire`、`lease.renew`、`lease.release`、`lease.pause`、`lease.status`、`lease.resume`、`segment.submit`、`segment.status`、`resource.prepare`、`resource.seal`、`emergency.stop`、`emergency.xorg.context`、`emergency.kde.context`、`emergency.status`、`emergency.rearm` 与 `emergency.takeover.complete`，其余未实现方法返回 `METHOD_UNAVAILABLE`）。非法或未共享的第二个候选仍由会话级所有权对象以 `DESKTOP_BUSY` 阻断。父 Engine 在发布就绪后关闭继承的锁句柄，单个 Engine 退出不终止仍在为其他工作空间服务的共享 Agent；拥有活动租约的会话断开或心跳过期（2 秒单调时钟 TTL）时自动撤销该租约、释放其已登记按住输入并唤醒 FIFO 等待队列中的下一请求；最后一个已认证连接断开且经过空闲宽限（`idle_grace` 默认 2 秒，范围 0.05～300 秒）后，Agent 原子转入排空并正常退出，宽限期内的新接入取消退出。重启分配新 `epoch`，旧连接在失联、旧代次请求或所有权对象变化时关闭。
+
+受信 Engine 可用 `AgentProcess.upload_trajectory(data)` 把完整的轨迹 JSON 字节串交给当前 Agent。方法在同一个请求期限内计算摘要、申请暂存、分块写入并核对封存结果。也可以依次调用 `resource_prepare(length, sha256)`、`resource_write(upload_id, offset, data)`、`resource_seal(upload_id)`。偏移取上一次写入返回的字节数位置。分块只走[独立资源连接](../interfaces/desktop-agent.md#资源连接)。[签名联测](../../tests/engine/test_agent.py)覆盖首个 Engine 和后续接入的 Engine。窗口流程可用 `input.trajectory` [回放固定版本](execution-core.md#合成窗口轨迹回放)。`resource.open` 读取尚未接入。
 
 M1 的四类后端提供只读会话和权限探测及能力查询。Windows 和 Linux X11 `Ctrl+Alt+Pause`、macOS `Ctrl+Alt+F12` 从独立的控制路径触发急停、租约撤销和输入清理。Wayland Portal 后端使用系统确认的实际快捷键，KDE 首选 `Ctrl+Shift+F9`，其他 Wayland 桌面首选 `Ctrl+Alt+Pause`。原生快捷键与可信本地确认交互就绪后方可开放原生输入。原生输入、采集和录制驱动属于 M3。Engine 运行服务通过已连接的 Agent 同步急停状态。
 
-具有 `desktop.stop` 权限的会话可用空参数调用 `emergency.status`。返回的 `state`、`generation`、`cleanup` 和 `requiresManualTakeover` 反映当前桌面的状态。未接入 Agent 时返回 `SESSION_UNAVAILABLE`。状态读取不发起急停、解除或接管操作。可信本地解除仍使用下方各平台的窗口入口。
+具有 `desktop.stop` 权限的会话可用空参数调用 `emergency.stop`，锁定共享同一桌面 Agent 的所有工作空间的输入，撤销租约并开始释放按键和按钮。回执中的 `generation` 和 `cleanup` 是 Agent 受理时的锁定代次和清理结果。重复同一请求只读取原回执。另发新请求会推进代次并使旧的解除确认失效。连接中断时请先用 [`request.status` 核对原请求](../interfaces/local-protocol.md#幂等与外部效果)。
+
+用空参数调用 `emergency.status` 可查看当前的 `state`、`generation`、`cleanup` 和 `requiresManualTakeover`。未接入 Agent 时返回 `SESSION_UNAVAILABLE`。此查询不改变急停状态。解除锁定仍须通过下方各平台的可信本地窗口。
 
 运行服务会跟踪输入计划和通过本 Engine 申请的运行租约。受信调用方使用 `Engine.start_desktop_agent` 返回的连接，以已接收的 `runId` 调用 `lease_acquire`。在等待授予期间也会观察急停。其他工作空间的停止请求和本机快捷键走同一条同步路径，客户端不必持续调用 `emergency.status`。每个运行的清理结果见 `run.snapshot.cleanup`，详细规则见[执行内核](execution-core.md#桌面急停)。
 
@@ -259,7 +265,29 @@ DESKWEAVE_MACOS_HOTKEY_TEST=manual DESKWEAVE_AGENT_TEST_REQUIRED=1 \
 
 ## 工作空间备份与恢复
 
-存储层内部入口位于 `deskweave.adapters.backup`。调用方传入已选定的本地目录。目标的父目录须存在，目标自身须尚未创建，且不能位于来源目录内。两个入口都不注册公开方法或创建外部作业。
+### 启动和查询备份作业
+
+对已打开的工作空间，本地宿主先选择一个不存在的目标目录。父目录必须存在，目标不能位于源工作空间内。嵌入宿主在具有 `workspace.manage` 权限的本地会话上调用 `engine.grant_backup_output(session, destination, lifetime=300)`，`destination` 为绝对路径。独立进程使用[备份目录授权与结果核定](workspace-coordination.md#备份目录授权与结果核定)。目录授权只在原会话可用，期限以秒计，作业复制期间仍须有效。登记前会再次确认原会话没有结束。关闭会话会逐个释放未使用的位置，某个目录关闭失败不会阻止其他目录收尾。关闭失败的目录不再接受兑换，宿主可再次关闭会话或 Engine 来重试释放。
+
+作业准入、取消和结果核定都需要独立提交。嵌入宿主应在工作空间事务外调用这些接口。备份准入事务和备份工作线程中的授权回调不能同步关闭自身依赖的 Engine。此时 `Engine.close()` 返回 `RESOURCE_DENIED`，宿主可在回调结束后从外部关闭。
+
+嵌入宿主通过 `engine.revoke_client(client_id)` 通知 Engine 撤权。`Engine.open_session` 的 `revalidate` 回调在复制期间、等待发布锁时和进入最终提交前检查授权。持锁核对文件期间不会回调宿主，此时仅改变回调的内部条件无法通知 Engine。发布清单前仍检查目录授权期限、显式撤权和关闭信号。
+
+业务连接以 `{"outputGrant": grant}` 调用 `workspace.backup`，得到 `operationId` 后，用 `operation.get` 查询或 `operation.cancel` 请求取消。两个方法的参数都是 `{"operationId": operation_id}`。同一工作空间的备份逐项执行，最多保留 16 个待处理或正在收尾的作业。每个 Engine 最多同时保留 128 个未使用的目录选择。超过上限返回 `LIMIT_EXCEEDED`。准入失败时没有派发复制，已受理的作业和请求回执不会因业务连接断开而删除。
+
+重连后先以原身份查询 `request.status`。已受理的备份和取消各自保留第一次应答。作业成功后在 `operation.get` 的 `result` 中取得清单摘要、备份编号、对象数和总字节数。收到 `cancelling` 后继续查询至收尾完成。发布已经完成时，取消返回原成功结果。
+
+异常退出时，尚未进入清单发布阶段的作业按 `PROCESS_INTERRUPTED` 结束。已接受的取消完成收尾。无法判断清单是否发布时，作业保持 `uncertain`。原授权仍有效时，嵌入宿主可通过 `engine.verify_backup_output(session, operation_id, destination)` 在原位置只读核对备份。核对成功返回更新后的作业快照，位置或内容不符时保留未核定状态。若已受理的作业因目录句柄关闭失败而未能结算，工作空间关闭后重试清理只释放原句柄，作业记录由下次打开工作空间时的恢复流程处理。授权、还原和回执的关系见[工作空间备份作业](../design/persistence-transactions.md#工作空间备份作业)。
+
+### 从启动器恢复工作空间
+
+恢复前无需打开工作空间。受信本地启动器通过 [`RestoreBootstrap`](workspace-coordination.md#恢复作业与目录授权) 取得原备份与新目录的两项授权，向该连接提交 `workspace.restore`。用 `operation.get` 跟进到终态。中断后用原身份查询，遇到 `uncertain` 先核定原位置。
+
+成功快照中的 `result` 包含恢复编号、原备份及工作空间身份和清单摘要。`integrity=verified` 表示副本已核验，`opened=false` 表示副本尚未打开。需要使用副本时，再为它[单独申请打开授权](workspace-coordination.md#本地目录授权与工作空间打开)。
+
+### 使用存储接口恢复到新目录
+
+存储层内部入口位于 `deskweave.adapters.backup`。调用方传入已选定的本地目录。直接调用这两个函数不创建服务作业。
 
 ```python
 from deskweave.adapters.backup import backup_workspace, restore_workspace
@@ -274,13 +302,139 @@ restored = restore_workspace(
 
 备份需要 Python 的 [SQLite 序列化接口](https://docs.python.org/3.12/library/sqlite3.html#sqlite3.Connection.serialize)。页数乘以页大小超过 [SQLite 单次分配上限](https://www.sqlite.org/compile.html#max_allocation_size) 2,147,483,391 字节时返回 `LIMIT_EXCEEDED`。峰值内存随数据库快照大小线性增长，序列化时 SQLite 的连续缓冲区和 Python 字节串可能同时占用内存。临时库也可能使用磁盘空间。运行库不支持序列化或分配内存失败时返回 `STORAGE_ERROR`。独立存放的资产和文档按摘要分块复制，不计入数据库序列化上限。
 
-`restore_workspace` 支持格式 8 和 9 的完整备份。恢复到新目录时保留原数据库版本，成功时 `opened` 为 `false`，注册位置和现有连接不变。首次显式打开格式 8 的恢复副本时，Engine 将它升级到格式 9。两个结果中的 `manifestResource` 都相对于所选备份目录，指向同一份 `manifest.json`。提供 `expected_manifest_sha256` 可将恢复绑定到指定清单。省略时仍逐项核对[完整备份格式](../design/storage.md#完整备份格式)及内容一致性。
+`restore_workspace` 支持格式 8～15 的完整备份。恢复到新目录时保留原数据库版本，成功时 `opened` 为 `false`，注册位置和现有连接不变。首次显式打开格式 8～14 的恢复副本时，Engine 将它升级到格式 15。两个结果中的 `manifestResource` 都相对于所选备份目录，指向同一份 `manifest.json`。提供 `expected_manifest_sha256` 可将恢复绑定到指定清单。省略时仍逐项核对[完整备份格式](../design/storage.md#完整备份格式)及内容一致性。
 
 两个入口都可传入无参 `checkpoint`，在等待工作空间、复制、校验和目录同步期间检查取消或期限。SQLite 单次序列化在调用前后检查取消。回调抛出 `DeskWeaveError("CANCELLED", ...)` 时中止。完成标记暂存并刷新后再检查一次取消，随后重新核对目录和已校验文件，独占发布备份清单或恢复目录的 `workspace.json`。
 
 提交前失败或取消时保留未完成目录，重试另选新目录。标记重命名后若目录同步、身份核验或收尾失败，可能已经存在完整结果。收到 `STORAGE_ERROR` 且 `retry=afterQuery` 时先核对原目标目录、完成标记和内容完整性，再决定是否需要重新执行。
 
-在临时合成工作空间运行 `uv run --frozen python -m unittest tests.engine.test_workspace_backup tests.engine.test_workspace_backup_failures tests.engine.test_pause_backup -q`，覆盖并发保存、历史版本、恢复后编辑、引用缺失、版本不兼容、目录替换和取消。
+在临时合成工作空间运行 `uv run --frozen python -m unittest tests.engine.test_workspace_backup tests.engine.test_workspace_backup_failures tests.engine.test_pause_backup tests.engine.test_operation_migration tests.engine.test_backup_jobs tests.engine.test_backup_job_recovery tests.engine.test_backup_host tests.engine.test_workspace_restore tests.engine.test_restore_ledger tests.engine.test_restore_restart tests.engine.test_restore_storage -q`，覆盖并发保存、历史版本、恢复后编辑、引用缺失、格式升级、目录替换、取消、回执丢失和进程中断。
+
+## 分层设置
+
+[设置示例](../../examples/engine/settings.py)演示用户修改排队上限、工作空间覆盖和恢复继承。可以在仓库根目录运行 `uv run --frozen python examples/engine/settings.py`。
+
+```python
+from deskweave.domain.settings import Settings
+
+settings = Settings("windows")
+current = settings.read("workspace")
+result = settings.update({
+    "scope": "workspace",
+    "expectedVersion": current["version"],
+    "expectedBaseVersion": current["baseVersion"],
+    "updates": [{"op": "set", "key": "runtime.maxQueuedRuns", "value": 4}],
+})
+print(result["snapshot"]["sources"]["runtime.maxQueuedRuns"])
+```
+
+每个 `Settings` 实例在内存中管理一个用户和一个工作空间。平台可选 `windows`、`macos` 或 `linux`。读取 `user` 得到平台默认值和用户覆盖，读取 `workspace` 再叠加工作空间覆盖。上例中新建的两个作用域版本均为 0。
+
+提交前核对本层版本和继承来源的版本。用户层的 `expectedBaseVersion` 为 `None`。工作空间层填写所读快照的 `baseVersion`，即使本层未变，用户层被修改也会返回 `SETTINGS_CONFLICT`。此时重新读取并核对修改。批次中有任一项不合法，整批保留原值。
+
+`{"op": "reset", "key": "runtime.maxQueuedRuns"}` 删除覆盖，恢复继承。设置为与继承值相同的值仍会建立覆盖。上例的独立内存实例重复写入同一覆盖或重置不存在的覆盖时，版本不变。结果按请求顺序列出每一项是否改变和生效方式。修改预览刷新率后，`pending` 指向对应的用户设置版本。
+
+快照列出[设置目录](../../contracts/settings-catalog.json)中的 23 项。内存接口按[批量更新契约](../../contracts/settings.schema.json)可设置或重置其中的 21 项，`storage.runRetentionEnabled` 和 `storage.observationRetentionEnabled` 保持关闭。快捷键按平台检查保留组合与冲突。嵌入式宿主调用 `engine.settings.update(...)` 临时修改设置时，Engine 只在需要时为下次打开[预留版本号](../design/storage.md#提交顺序)，不把临时值写入当前设置表。要跨重启保留排队上限和接管策略，使用[工作空间写入服务](#保存工作空间运行设置)。
+
+## 读取设置
+
+在已打开的工作空间中，用具备 `settings.read` 权限并协商 `platform-settings-v1` 的可信本地连接 `client`（`NativeClient`）查看当前排队上限和来源。
+
+```python
+from uuid import uuid4
+
+reply = client.call("settings.read", {"scope": "workspace"}, request_id=uuid4().hex)
+if reply["ok"]:
+    snapshot = reply["result"]
+    key = "runtime.maxQueuedRuns"
+    print(snapshot["platform"], snapshot["values"][key], snapshot["sources"][key])
+else:
+    print(reply["error"]["code"])
+```
+
+将 `scope` 换成 `user` 可查看应用工作空间覆盖前的值。两种快照的版本含义和旧客户端兼容方式见[读取设置协议](../interfaces/local-protocol.md#读取设置)。
+
+读取反映当前 Engine 中已经生效的覆盖，包括嵌入式宿主所做的临时修改。重新打开时，Engine 按当前平台默认值、用户层和工作空间中已保存的覆盖计算有效值。若重启会丢失临时修改，工作空间版本可能向前跳。提交新修改前请重新读取两个版本。
+
+## 保存工作空间运行设置
+
+以下示例使用已打开临时工作空间的可信本地 `NativeClient` 连接 `client`。连接已协商 `platform-settings-v1`，并分别具备 `settings.read` 和 `settings.write` 权限。示例先读取两个版本，再用一个批次把排队上限设为 8，并让接管策略恢复继承。
+
+```python
+from uuid import uuid4
+
+before = client.call("settings.read", {"scope": "workspace"}, request_id=uuid4().hex)
+if not before["ok"]:
+    raise RuntimeError(before["error"]["code"])
+
+snapshot = before["result"]
+params = {
+    "scope": "workspace",
+    "expectedVersion": snapshot["version"],
+    "expectedBaseVersion": snapshot["baseVersion"],
+    "updates": [
+        {"op": "set", "key": "runtime.maxQueuedRuns", "value": 8},
+        {"op": "reset", "key": "runtime.interruptPolicy"},
+    ],
+}
+update_id = uuid4().hex
+reply = client.call("settings.update", params, request_id=update_id)
+if reply["ok"]:
+    result = reply["result"]
+    print(result["snapshot"]["version"], result["activation"])
+else:
+    print(reply["error"]["code"])
+```
+
+服务只接受上述两个键的 `set` 和 `reset`，可以单独修改任一键。每项同时比较内存和已保存的覆盖。例如，宿主已临时将排队上限设为 8，若库中尚未保存该值，上例仍会将它保存并返回 `changed=true`。未指定的临时覆盖不会一并保存。版本冲突时，重新读取并核对差异，再用新请求提交。排队上限在接收新运行时检查，接管策略在准备或无计划直接启动时确定。
+
+应答丢失时，原客户端重连后用 `client.call("request.status", {"requestId": update_id}, request_id=uuid4().hex)` [核对写入回执](../interfaces/local-protocol.md#写入工作空间运行设置)。回执包含提交当时的完整快照和逐键变化，可能与当前设置不同。查看最新值请重新读取。
+
+## 运行排队上限
+
+Engine 同时执行一个根运行，默认允许另外 16 个根运行排队。嵌入式宿主可以在当前 `engine` 实例中把排队上限设为 0。此时已有未完成的运行就不能再接收新运行。
+
+```python
+settings = engine.settings
+before = settings.read("workspace")
+result = settings.update({
+    "scope": "workspace",
+    "expectedVersion": before["version"],
+    "expectedBaseVersion": before["baseVersion"],
+    "updates": [{"op": "set", "key": "runtime.maxQueuedRuns", "value": 0}],
+})
+print(result["snapshot"]["values"]["runtime.maxQueuedRuns"])
+```
+
+可用范围是 0～128。重置工作空间覆盖后，新请求继承用户设置。下调上限时保留正在执行和已经排队的运行，直到未完成数低于新容量才接收下一项。容量已满时，`run.start` 返回 `LIMIT_EXCEEDED`。详见[运行准入与重放](run-plans.md#原子接收与重放)。
+
+## 运行接管策略
+
+未指定 `interruptPolicy` 时，`run.prepare` 和不带计划的 `run.start` 使用当前工作空间的 `runtime.interruptPolicy`。工作空间未覆盖时继承用户值，两层都未设置时为 `pause`。可通过[工作空间运行设置](#保存工作空间运行设置)保存此项，也可以由嵌入式宿主临时修改。
+
+Engine 将策略写入运行快照并随 `lease.acquire` 传给 Agent。当前[测试后端](../../rust/platform-api/src/fake.rs)提供合成的普通操作信号。原生后端尚未接入普通物理输入监听。
+
+| 策略 | Agent 收到合成的普通操作信号时 |
+|---|---|
+| `pause` | 在输入事件边界暂停，段间也会检查并释放已登记的按住输入 |
+| `ignore` | 不因该操作暂停 |
+
+两种策略都保留[失焦、按住冲突、锁屏、权限变化、停止和急停](../design/execution.md)处理。单次 `input.submit` 始终使用 `pause`。
+
+要让某次运行始终采用 `pause`，在准备时明确指定。以下 `params` 为已保存的逻辑流程启动参数，`client` 为具备该流程运行权限的 `NativeClient`。
+
+```python
+from uuid import uuid4
+
+request = {**params, "interruptPolicy": "pause"}
+prepared = client.call("run.prepare", request, request_id=uuid4().hex)
+if prepared["ok"] and prepared["result"]["valid"]:
+    start = {**request, "planId": prepared["result"]["planId"]}
+    start_id = uuid4().hex
+    accepted = client.call("run.start", start, request_id=start_id)
+```
+
+准备计划固定接管策略。用 `planId` 启动时可以省略策略，显式指定时必须与计划相同。若想改用另一策略，须重新准备。排队上限仍在实际接收时核对。断线后用 `start_id` [核对原请求](../interfaces/local-protocol.md#幂等与外部效果)。
 
 ## 测试时钟
 
@@ -297,25 +451,185 @@ restored = restore_workspace(
 | workflow.read | 读取指定版本；支持 auto、inline 和 resource，协商后大于 256KiB 的模型默认资源化 |
 | workflow.validate | 校验格式、节点、出口、入口、可达性、图环、目标槽、资源类型和参数默认值 |
 | workflow.revisions | 固定快照中的历史版本分页 |
+| draft.read / draft.write / draft.discard | 在[本地文档会话](#本地编辑草稿)中分页读取、按编辑代次保存或丢弃草稿 |
 | workspace.open | [启动器连接](workspace-coordination.md#本地目录授权与工作空间打开)兑换一次性目录授权，返回工作空间身份、描述文件格式与业务权限 |
 | workspace.catalog | 流程、资产与运行目录的名称、状态筛选，以及排序和分页 |
 | query.read / query.close | 诊断、运行准备需求、运行帧与副作用集合筛选、稳定序号、总数、快照和释放 |
-| request.status | 按当前权限查询本客户端的工作空间打开、保存或运行请求 |
+| workspace.backup | 用原会话的一次性目录授权登记备份作业，返回作业编号 |
+| workspace.restore | [启动器恢复连接](workspace-coordination.md#恢复作业与目录授权)消费两项独立选择，登记恢复到新目录的作业 |
+| operation.get / operation.cancel | 以原客户端及授权版本在工作空间中查询或取消备份和单次输入，在启动器恢复连接中查询或取消恢复 |
+| request.status | 工作空间内查询本客户端的打开、备份、取消、保存、资产删除、目标选择、单次输入或运行请求。恢复连接只查询原恢复和取消请求 |
 | content.begin / content.write / content.seal | 预留容量、顺序分块上传、校验编码与摘要、按用途封存 JSON |
 | content.discard | 按 uploadId 或 resourceId 释放当前会话的临时内容；参数互斥、重复释放幂等 |
 | asset.read | 固定资产版本的范围读取，返回带摘要和期限的私有资源 |
+| asset.references | 按资产或版本分页[查询引用](assets.md#引用查询与删除)，返回头版本、全部使用关系数与不可见关系数 |
+| asset.delete | 核对当前版本和全部使用关系，删除整个资产、释放名称并返回已删除的版本数 |
 | resource.read | 按偏移读取最多 192KiB；返回整段资源摘要与实际块长度 |
-| run.prepare | 校验流程与依赖解析并生成限时运行计划，返回需求与诊断查询集合 |
+| target.select | Engine 为可信本地会话兑换[目标选择能力](../interfaces/local-protocol.md#本地目标选择)，返回目标令牌、名称、类型和期限，桌面与单屏选择还返回拓扑 |
+| input.submit | 向已授权的合成窗口提交[单次键鼠动作或固定版本轨迹](#单次窗口输入)，取得桌面租约后返回作业编号 |
+| run.prepare | 校验流程与依赖，可从[指定节点](run-plans.md#指定节点启动)检查初值、目标和可达动作，返回限时计划、需求与诊断查询集合 |
 | run.start | 核验计划时效、版本漂移与未完成运行配额后排队或启动运行并记录请求回执 |
 | run.pause / run.resume / run.stop | 使用控制版本和请求回执暂停、继续或停止运行，有桌面租约时核对原 Agent |
 | run.resume.prepare / run.resume.discard | 本地控制会话准备或取消[继续计划](execution-core.md#原租约暂停与继续) |
 | run.snapshot | 读取运行状态、继续条件、输入清理结果、控制与数据版本、末事件序号及调用帧和[输入效果查询集合](execution-core.md#输入段与回执) |
+| emergency.stop | 按 `desktop.stop` 权限请求当前桌面的全局急停，返回锁定代次和清理结果 |
 | emergency.status | 按 `desktop.stop` 权限读取当前桌面 Agent 的急停状态、代次、清理结果和人工接管标志 |
 | debug.variables.read | 读取运行或帧作用域的脱敏变量快照，超限明文按协商导出为私有资源 |
 | event.subscribe / event.read / event.unsubscribe | 建立事件订阅、按实例 epoch 与序号分页读取增量事件及退订关闭 |
 | system.capabilities | 返回平台标识、组件版本、已实现动作、有界容量；会话协商 `platform-capabilities-v1` 且已连接 Agent 时透传并复验 `desktop` 能力摘要 |
+| settings.read | 具备读取权限的可信本地会话[查看用户或工作空间设置](#读取设置)，取得有效值、来源、覆盖项、版本和待生效项 |
+| settings.update | 具备写入权限的可信本地会话[保存或重置工作空间的排队上限和接管策略](#保存工作空间运行设置)，取得提交时的快照、逐键变化和生效方式 |
+| desktop.topology | 可信本地会话[读取显示拓扑](#读取显示拓扑)，取得当前版本、坐标空间和显示区域 |
 
 `workflow.save` 固定图像、轨迹和子流程的正式版本，核对依赖内容与完整授权范围；存储接口、复制规则和容量见[资产版本与流程依赖](assets.md)。`trajectoryEdit` 封存完整轨迹 JSON，由资产编辑应用服务进行时长与正式版本提交。方法与参数见[本机协议](../interfaces/local-protocol.md)。
+
+## 本地编辑草稿
+
+M1 的嵌入式宿主通过 `engine.open_document(session, workflow_id, *, editor_id=None, read_only=False, revalidate=None)` 取得文档会话。宿主先核验窗口身份，传入具有 `workflow.write` 且覆盖该流程的本地会话。可用无参回调 `revalidate` 在窗口授权失效时抛出异常。草稿方法只通过文档会话调用，通用 `Engine.dispatch` 不提供 `draft.*`。
+
+新窗口省略 `editor_id`，从 `document.editor_id` 取得新分支标识。下例把尚未输入完整的源码保存为第一份草稿，此时还没有有效模型。
+
+```python
+from uuid import uuid4
+
+with engine.open_document(session, workflow_id) as document:
+    request_id = uuid4().hex
+    params = {
+        "workflowId": workflow_id,
+        "editorId": document.editor_id,
+        "expectedEditVersion": None,
+        "editVersion": 1,
+        "baseRevision": None,
+        "source": {"kind": "inline", "text": '{"name":'},
+        "lastValidModel": None,
+        "modelEditVersion": None,
+    }
+    reply = document.call("draft.write", params, request_id=request_id)
+    if reply["ok"]:
+        snapshot = reply["result"]
+        original = document.read(snapshot["sourceResource"]["resourceId"])
+```
+
+后续写入用已确认代次作为 `expectedEditVersion`，提交更大的 `editVersion`。源码有效时，`lastValidModel` 的内嵌值采用 `{"kind":"inline","value":model}`，`model` 包含 `source`、`definition` 和 `dependencies`，`modelEditVersion` 等于本次代次。源码无效时保留最后有效模型及其原代次。旧代次写入返回 `REVISION_CONFLICT`。放弃分支用 `draft.discard` 核对已确认代次，迟到的写入不能重建该分支。字段和诊断见[草稿协议](../interfaces/local-protocol.md#编辑草稿的持久化)。
+
+恢复时沿用原客户端身份和授权版本。通过 `draft.read` 传 `editorId=null` 分页列出分支，选定后以原 `editor_id` 重新打开。同一分支只能有一个写入窗口，其他窗口可用 `read_only=True` 查看。调用 `document.call(method, params, request_id=..., deadline_ms=30000)` 后若未收到应答，先用 `request.status` 查询原请求。相同请求 ID 和参数重试会返回原应答。旧句柄失效后，用 `draft.read` 重新取得资源。
+
+大内容按[私有分块规则](../design/persistence-transactions.md#内容通道与字节校验)上传。用 `document.begin(role, length, sha256)` 为 `source` 或 `model` 取得上传编号，再用 `document.write(upload_id, offset, data)` 依次写入 UTF-8 字节。单块最多 4 MiB，原文和模型合计最多 32 MiB。把 `document.seal(upload_id)` 返回的引用放入对应字段。闲置上传 60 秒后过期，主动释放用 `document.discard_upload(upload_id)`。读取快照用 `document.read(resource_id, offset=0, length=4194304)`，返回指定区间的字节。快照资源只在原文档会话内读取，不能通过通用 `resource.read` 获取。
+
+[草稿用例](../../tests/engine/test_drafts.py)演示原文和模型恢复、分支冲突、资源读取与[资产删除保护](assets.md#引用查询与删除)。
+
+## 读取显示拓扑
+
+在已打开的工作空间中，用可信本地连接 `client`（`NativeClient`）查询 Agent 当前可见的显示区域。嵌入式宿主须在工作空间事务和请求预算外调用。查询只读，不授予输入、采集或录制权限。
+
+```python
+from uuid import uuid4
+
+reply = client.call("desktop.topology", {}, request_id=uuid4().hex)
+if reply["ok"]:
+    topology = reply["result"]
+    print(topology["version"], topology["coordinateSpace"])
+    for display in topology["displays"]:
+        size = display.get("pixelSize") or display["bounds"]
+        print(display["displayId"], size["width"], size["height"])
+else:
+    print(reply["error"]["code"])
+```
+
+当前原生后端尚未提供实际显示屏枚举。带 `test-authority` 的 Agent 仅在显式指定 `--test-topology-desktop` 时启用[合成双屏拓扑](../../examples/platform/macos-topology.json)。该示例使用屏内像素，会话需协商 `display-coordinates-v1`。两种坐标格式及查询错误见[本地显示拓扑](../interfaces/local-protocol.md#本地显示拓扑)。
+
+## 选择桌面或单屏
+
+使用上述合成双屏测试 Agent 和已协商 `display-coordinates-v1` 的本地连接。每项选择授权只能兑换一次。
+
+| 测试授权 | 目标 | 返回的显示区域 |
+|---|---|---|
+| `topology-grant-desktop` | `desktop` | `main` 和 `left` |
+| `topology-grant-display-main` | `display` | `main`，3024 × 1964 像素 |
+| `topology-grant-display-left` | `display` | `left`，1920 × 1080 像素 |
+
+```python
+from uuid import uuid4
+
+selection_id = uuid4().hex
+reply = client.call(
+    "target.select", {"selectionGrant": "topology-grant-display-left"}, request_id=selection_id
+)
+if reply["ok"]:
+    target = reply["result"]
+    screen = target["topology"]["displays"][0]
+    print(target["kind"], screen["displayId"], screen["layoutBounds"]["x"])
+else:
+    print(reply["error"]["code"])
+```
+
+示例输出 `display left -1920`。单屏保留原有布局坐标和像素变换。若选择后断线，原客户端用同一授权重连并重新协商坐标能力，按原请求 ID [查询选择结果](../interfaces/local-protocol.md#幂等与外部效果)。
+
+```python
+status = client.call("request.status", {"requestId": selection_id}, request_id=uuid4().hex)
+if status["ok"]:
+    receipt = status["result"]
+    print(receipt["state"])
+    if receipt["state"] == "finished" and "targetToken" in receipt["result"]:
+        target = receipt["result"]
+else:
+    print(status["error"]["code"])
+```
+
+该装置只提供选择和拓扑查询。键鼠与轨迹回放使用下方的合成窗口。
+
+## 窗口输入流程
+
+当前实现通过带 `test-authority` 的测试 Agent 和 `--test-emergency-desktop` 合成桌面运行窗口输入流程。[端到端测试](../../tests/engine/test_run_text_agent.py)使用预登记的合成窗口。生产桌面的原生窗口选择器和键鼠输入后端尚未接入这条路径。
+
+1. 受信宿主连接 Agent，以已认证的本地会话调用 `target.select`。用返回的 `targetToken` 填入 `targets` 中与流程定义同名的窗口槽，例如 `editor`。
+2. 调用 `run.prepare` 查看前置要求和诊断，确认 `valid=true` 后，向 `run.start` 传入原参数和 `planId`。也可省略准备，直接从流程入口启动。两种方式都检查流程范围、`workflow.read`、`run.execute`、`desktop.input` 及依赖所需权限。
+3. 按接收结果中的 `runId` 查询 `run.snapshot`。使用 `effectsQuery.collectionId` 调用 `query.read`，查询种类为 `runEffects`。段状态 `sent` 表示 Agent 已完成发送，目标应用的结果需另行核实。
+
+具备 `desktop.input` 的本地会话持有有效窗口绑定且 Agent 连接可用时，`system.capabilities.actions` 才列出键盘动作 `keyboard.text`、`keyboard.chord`、`keyboard.down`、`keyboard.up` 和指针动作 `pointer.click`、`pointer.move`、`pointer.drag`、`pointer.delta`、`pointer.scroll`、`pointer.button`。同时具有 `asset.read` 权限的会话还会看到 `input.trajectory`。实际启动还要通过[桌面急停检查](execution-core.md#桌面急停)。
+
+关闭 Engine 时，调度器和单次输入服务停止接收输入，备份作业收到取消通知。Engine 先用原 Agent 连接处理单次输入的租约释放，再关闭连接、结束运行并等待备份线程退出。即使文件复制仍在等待，已排队的窗口动作也不会开始。各项收尾期间工作空间保持打开。
+
+[合成窗口示例](../../tests/engine/test_window_actions.py)按顺序执行四个节点。组合键按下 Shift 和 A 后逆序松开，指针移至 (120, 75)，在该点双击，再用 32 毫秒向右拖拽 48 个物理像素。四个节点共用一个窗口槽和一份桌面租约，分别产生可查询的输入段回执。流程共有 19 个输入事件。若上限为 18，前三个节点仍会完成，拖拽在按下按钮之前被拒绝。
+
+如果需要按住修饰键拖动，可在同一窗口依次执行 `keyboard.down`（ShiftLeft）、`pointer.button`（left、down）、`pointer.delta`（dx 为 -12、dy 为 8、durationMs 为 0）、`pointer.button`（left、up）和 `keyboard.up`（ShiftLeft）。随后可用 `pointer.scroll` 发送水平和垂直滚动量。按住期间暂停会释放实际按键和按钮，继续前需在本地确认[恢复计划](execution-core.md#原租约暂停与继续)。
+
+双击间隔中暂停时，首次点击已经完成。继续计划列出需要恢复的指针位置。用户在本地确认后，Agent 恢复原窗口和坐标，只执行余下的一次点击。
+
+## 单次窗口输入
+
+可直接向合成窗口发送一次输入，无需保存或启动流程。使用上方的测试 Agent，在已打开的工作空间中以具有 `desktop.input` 的可信本地客户端调用 [`target.select`](../interfaces/local-protocol.md#本地目标选择)。下面的 `client` 是该业务连接，`selected` 是选择成功后返回的 `result`。为这次操作保留请求 ID 和 `intentId`。
+
+```python
+from uuid import uuid4
+
+request_id = uuid4().hex
+params = {
+    "intentId": uuid4().hex,
+    "targetToken": selected["targetToken"],
+    "operation": {
+        "id": "greet",
+        "title": "输入问候",
+        "action": "keyboard.text",
+        "params": {"target": "main", "text": "你好", "intervalMs": 0},
+        "on": {},
+    },
+}
+reply = client.call("input.submit", params, request_id=request_id)
+if reply["ok"]:
+    job = {"operationId": reply["result"]["operationId"]}
+    query = client.call("operation.get", job, request_id=uuid4().hex)
+    if query["ok"]:
+        snapshot = query["result"]
+```
+
+- 选择[窗口输入流程](#窗口输入流程)支持的一个动作。表达式在空上下文求值，输入事件数按流程动作的规则计算，上限为 100,000。作业受原请求的 `deadlineMs` 和窗口授权期限约束，续租不会延长这两个期限。`NativeClient.call` 发出的请求最长为 30,000 毫秒。桌面忙时直接返回 `DESKTOP_BUSY`，不排队。
+- 回放 `input.trajectory` 另需 `asset.read`。例如 `operation.params.trajectory` 为 `line` 时，设置 `params["trajectoryVersions"] = {"line": asset_version}`，其中 `asset_version` 是已授权的固定版本。只接受不带 `source` 的轨迹，省略 `displayMapping` 或使用 `{"mode":"original"}`。详见[合成窗口轨迹回放](execution-core.md#合成窗口轨迹回放)。
+- 首次查询的 `snapshot["state"]` 可能仍为 `running`，可用新的查询 ID 继续查询同一作业。状态为 `succeeded` 时，从 `snapshot["result"]` 取得 `intentId`、临时 `runId` 和输入段 `receipt`。`failed`、`cancelled` 和 `uncertain` 的原因见 `snapshot["error"]`。临时运行不进入运行目录，不使用 `run.snapshot`。回执中的 `sent` 表示 Agent 已完成发送，目标应用是否接受输入仍需单独核对。
+- 需要取消时，用新的请求 ID 调用 `operation.cancel`，参数与 `operation.get` 相同。收到 `cancelling` 后继续查询。已发送的输入不能撤回，发送完成且清理已确认时作业仍可成功。若中途只发出部分事件，即使租约已释放，作业也可能保持 `uncertain`。
+- 断线后用原客户端身份、授权版本和权限重连，以 `{"requestId": request_id}` 调用 `request.status`，再按 `operationId` 核对原作业。不要换请求 ID 重发动作。原窗口授权过期不影响已登记作业的查询。[原请求回执](../interfaces/local-protocol.md#幂等与外部效果)与[中断核定](../design/persistence-transactions.md#单次输入作业)分别说明准入和最终效果。
+
+单次输入收尾时释放按住的键和按钮。组合键可用 `keyboard.chord`，需要跨节点保持按住状态时使用同一窗口的流程或完整轨迹。[合成窗口用例](../../tests/engine/test_input_agent.py)演示释放、忙碌拒绝、固定版本与回包丢失后的核对。
 
 ## 服务调用
 
@@ -323,7 +637,7 @@ restored = restore_workspace(
 
 `Engine.open_session` 由受信启动器或适配器调用，传入已认证的稳定客户端身份、权限、流程范围和已协商的 `capabilities`。使用内容传输时传入 `capabilities={"contentRefsV1"}`；能力选择独立于用途权限。`ConnectionAuthority` 与 `ClientConnection` 实现[连接认证](../interfaces/connection.md)，验证票据和双向应答后调用此入口，并传入 `authorization_version`；原生适配器提供已核验对端身份。网络消息不能创建会话或覆盖这些字段。`dispatch` 使用会话身份和公共消息信封；连接的 `authorize` 回调覆盖解析、处理、提交检查和响应编码。返回值符合公共响应契约。
 
-`local=True` 仅用于已经完成本地窗口身份核验的调用方。表达式预览、继续计划准备与取消保持本地准入限制；其他入口对相同业务参数调用相同方法处理器。`revoke_client` 关闭该客户端全部会话、查询与临时内容，`close` 释放 Engine 与工作空间。单个临时文件关闭失败时仍清理其余资源及会话，随后向调用方报告存储异常。
+`local=True` 仅用于已经完成本地窗口身份核验的调用方。表达式预览、显示拓扑查询、目标选择、单次输入、继续计划准备与取消均限本地会话调用。其他入口对相同业务参数调用相同方法处理器。`revoke_client` 关闭该客户端全部会话、查询与临时内容并撤销目标绑定，`close` 释放 Engine 与工作空间。单个临时文件关闭失败时仍清理其余资源及会话，随后向调用方报告存储异常。
 
 内容上传与读取结果分别使用每工作空间 16 项、64MiB 的容量池，单项原始字节和规范编码各不超过 32MiB；流程保存按完整模型计数，命令字段单独计入 1MiB 控制帧。暂存与封存各有最多 60 秒的期限。同一会话重复读取相同流程内容复用原资源和期限，读取完成或取消后调用 `content.discard({resourceId})`。会话关闭与撤权释放全部临时内容；过期内容不可访问，在后续资源准入或访问时回收。完整的权限、重传、期限和摘要规则见[内容传输](../interfaces/content-transfer.md)。
 
@@ -343,14 +657,14 @@ restored = restore_workspace(
 
 表达式预览的完整参数和结果各限 256KiB，目录、版本和诊断查询的完整结果也限 256KiB。预算从方法 Schema 的 `x-maxUtf8Bytes` 读取，保留 `$ref` 同层注解。分页在达到字节上限前结束本页，游标从最后返回项之后继续；单项放不入页面时返回 `QUERY_ITEM_TOO_LARGE`。实际游标位置合计最多一百万条。
 
-工作空间数据库使用格式 9。打开格式 1～8 时，Engine 在独占工作空间的同一事务中补齐目录索引、版本引用、回执归属、执行状态、运行视图、输入租约、输入段、效果历史、暂停记录和继续计划。已有版本、内容与保存回执保持不变。升级失败会回滚，排除故障后可以重新打开。升级成功后，最高支持格式 8 的 Engine 会以 `SCHEMA_UNSUPPORTED` 拒绝打开该库。
+工作空间数据库使用格式 15。首次打开格式 1～14 时，Engine 独占工作空间，在同一事务中升级表和索引，保留已有流程、运行、作业及回执。新增的工作空间设置初始版本为 0，没有显式覆盖。升级失败会回滚，排除故障后可以重新打开。升级成功后，最高支持格式 14 的 Engine 会以 `SCHEMA_UNSUPPORTED` 拒绝打开该库。详见[存储设计](../design/storage.md#提交顺序)。
 
-Engine 启动时把未完成的运行标为 `interrupted`，取消未完成帧，保留已提交的结果和原请求回执。临时计划、查询、变量快照与事件订阅失效。旧租约的释放结果尚未确认时，新输入受到限制，纯逻辑流程仍可启动。重连条件见[运行服务的桌面急停处理](execution-core.md#桌面急停)。
+Engine 启动时把未完成的运行标为 `interrupted`，取消未完成帧，保留已提交的结果和原请求回执。目标绑定、临时计划、查询、变量快照与事件订阅失效。旧租约的释放结果尚未确认时，新输入受到限制，纯逻辑流程仍可启动。重连条件见[运行服务的桌面急停处理](execution-core.md#桌面急停)。
 
 表达式计算错误统一为 `INVALID_ARGUMENT`，具体原因与相对 Value AST 的路径段分别位于 `details.reason`、`details.expressionPath`；容量错误为 `LIMIT_EXCEEDED`，时间耗尽为 `DEADLINE_EXCEEDED`。位置字段保留含斜线、波浪线和 Unicode 的对象键；客户端不按错误消息文本识别类型。
 
-表达式相等按 JSON 类型和值比较，对象键顺序不影响结果；数值 `1` 与 `1.0` 相等，布尔值与数值分别比较。文本长度使用 UTF-16 代码单元，数组长度使用成员数量。路径读取与 `$literal` 返回的数据不会再次作为表达式执行。
+表达式相等按 JSON 类型和值比较，对象键顺序不影响结果；数值 `1` 与 `1.0` 相等，布尔值与数值分别比较。表达式按 UTF-16 代码单元计算文本长度，按成员数计算数组长度。`keyboard.text` 的输入事件预算单独按 Unicode 标量计算。路径读取与 `$literal` 返回的数据不会再次作为表达式执行。
 
 运行计划准备、原子接收和内部持久化接口见[运行计划与持久化基础](run-plans.md)。
 
-内部纯逻辑动作、协作调度、变量版本和错误恢复见[执行内核](execution-core.md)。
+纯逻辑动作、[窗口输入动作](execution-core.md#窗口输入动作)、协作调度、变量版本和错误恢复见[执行内核](execution-core.md)。

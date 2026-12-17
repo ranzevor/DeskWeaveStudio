@@ -190,6 +190,52 @@ class RunEmergencyAgentTests(EngineCase):
             self.assertEqual(client.lease_status(lease["leaseId"]), released)
             self.assertEqual(client.segment_status("hold", payload_hash), receipt)
 
+    def test_public_stop_releases_the_held_key_and_replays_only_the_original_receipt(self):
+        self.editor = self.engine.open_session(
+            "runner", {"workflow.read", "workflow.write", "run.execute", "run.read"}, local=True
+        )
+        caller = self.engine.open_session("stopper", {"desktop.stop"})
+        with self._desktop() as (client, other):
+            accepted, unbound = self._start_waiting_runs()
+            run = accepted["runId"]
+            _, lease, _, _ = self._hold(client, run)
+            reply = self.success("emergency.stop", {}, session=caller, request_id="stop")
+            self.assertEqual(reply["state"], "locked")
+            self.assertEqual(self._wait_for_state(run, "cancelled")["cleanup"], "succeeded")
+            self.assertEqual(client.lease_status(lease["leaseId"])["reason"], "EMERGENCY_LOCKED")
+            self._wait_for_state(unbound, "running")
+            self.engine.close_session(caller.id)
+            reconnected = self.engine.open_session("stopper", {"desktop.stop"})
+            status = self.success("request.status", {"requestId": "stop"}, session=reconnected)
+            self.assertEqual(status["result"], reply)
+            self.assertEqual(
+                self.success("emergency.stop", {}, session=reconnected, request_id="stop"), reply
+            )
+            self.assertEqual(other.emergency_status()["generation"], reply["generation"])
+
+    def test_lost_public_stop_reply_never_advances_another_generation(self):
+        caller = self.engine.open_session("stopper", {"desktop.stop"})
+        with self._desktop() as (client, other):
+            exchange = client._exchange_frame
+            original = other.emergency_status()["generation"]
+
+            def lost(key, request, **kwargs):
+                reply = exchange(key, request, **kwargs)
+                if request.get("method") == "emergency.stop":
+                    raise DeskWeaveError("TRANSPORT_CLOSED", "模拟急停回执丢失。")
+                return reply
+
+            with patch.object(client, "_exchange_frame", lost):
+                first = self.request("emergency.stop", {}, session=caller, request_id="stop")
+            self.assertEqual(first["error"]["code"], "EFFECT_UNCERTAIN")
+            status = self.success("request.status", {"requestId": "stop"}, session=caller)
+            self.assertEqual(status["state"], "uncertain")
+            self.assertIsNone(status["result"])
+            retry = self.request("emergency.stop", {}, session=caller, request_id="stop")
+            self.assertEqual(retry, first)
+            desktop = other.emergency_status()
+            self.assertEqual((desktop["state"], desktop["generation"]), ("locked", original + 1))
+
     def test_ordinary_stop_checks_actual_release_after_a_stale_request(self):
         self.editor = self.engine.open_session(
             "runner",

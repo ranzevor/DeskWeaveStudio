@@ -10,6 +10,7 @@ from deskweave.contracts import validate, validator
 from deskweave.errors import DeskWeaveError
 from deskweave.json import MAX_FRAME, dumps
 from deskweave.transport.protocol import ConnectionPolicy
+from tests.engine.test_draft_migration import drop_draft_tables
 from tests.engine.test_service import EngineCase, workflow
 from tests.engine.test_values import expr, path
 
@@ -725,7 +726,12 @@ class BoundaryTests(EngineCase):
         second = self.save(workflow(name="Second"), first["revision"])
         self.engine.close()
         with closing(sqlite3.connect(self.directory / "data/workspace.db")) as connection:
+            connection.execute("DROP TABLE workspace_settings")
+            drop_draft_tables(connection)
             connection.executescript("""
+                DROP TABLE asset_tombstone;
+                DROP TABLE object_event;
+                DROP TABLE operation;
                 DROP TABLE resume_plan;
                 DROP TABLE pause_record;
                 DROP TABLE run_effect_version;
@@ -773,7 +779,7 @@ class BoundaryTests(EngineCase):
             self.success("request.status", {"requestId": "first-save"})["result"], first
         )
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
             rows = connection.execute(
                 "SELECT sequence,name_key,valid_until FROM revision ORDER BY sequence"
             ).fetchall()

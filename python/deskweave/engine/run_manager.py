@@ -4,10 +4,13 @@ import sqlite3
 import threading
 import time
 from dataclasses import dataclass
+from functools import cache
 
 from deskweave.adapters.run_leases import RunLeaseStore
 from deskweave.adapters.run_lifecycle import RunLifecycleStore
 from deskweave.domain.execution import TERMINAL
+from deskweave.domain.platform import current_platform_tag
+from deskweave.domain.settings import Settings
 from deskweave.engine.actions import LOGIC_PORTS
 from deskweave.engine.lease_control import LeaseControl
 from deskweave.engine.run_effects import RunEffects
@@ -39,11 +42,11 @@ class RunManager:
         ports=LOGIC_PORTS,
         desktop_agent=lambda: None,
         wall_clock=time.time,
+        read_settings=None,
     ):
         self.workspace, self.clock, self.threaded = workspace, clock, threaded
         self.ports = ports
         self.lifecycle = RunLifecycleStore(workspace)
-        self.planner = RunService(workspace, ports=ports, max_unfinished=17)
         self._guard = threading.RLock()
         self._closed, self.busy = threading.Event(), threading.Event()
         self._known, self._pending = {}, {}
@@ -61,6 +64,23 @@ class RunManager:
             terminal_guard=lambda run, state: self.emergency.terminal_guard(run, state),
             terminal_cleanup=lambda run: self.emergency.confirmed_cleanup(run),
             draining=self._closed,
+        )
+        if read_settings is None:
+            read_settings = Settings(current_platform_tag().partition("-")[0]).read
+
+        def capacity():
+            places = read_settings("workspace")["values"]["runtime.maxQueuedRuns"]
+            # JSON Schema integers include values such as 2.0. SQLite's
+            # capacity check uses an integer even for in-memory host edits.
+            return self.runtime.max_runs + int(places)
+
+        self.planner = RunService(
+            workspace,
+            ports=ports,
+            max_unfinished=capacity,
+            read_interrupt_policy=lambda: read_settings("workspace")["values"][
+                "runtime.interruptPolicy"
+            ],
         )
         self.emergency = RunEmergency(
             workspace.id,
@@ -80,6 +100,10 @@ class RunManager:
             raise DeskWeaveError("WORKSPACE_CLOSED", "运行服务已关闭。")
 
     def start(self, access, request_id, params, *, plan_provider=None, defer_input=False):
+        # Input admission can leave the workspace and try again after an Agent
+        # probe. Only a new, unplanned run needs to sample the setting.
+        policy = cache(self.planner.read_interrupt_policy)
+
         def accept(ticket=None):
             def check_input():
                 if ticket is None:
@@ -97,6 +121,7 @@ class RunManager:
                     request_id,
                     params,
                     plan_provider=plan_provider,
+                    default_policy=policy,
                     check_input=check_input,
                     on_accept=lambda result: self._register(
                         result["runId"], access, params["detached"], ticket
@@ -340,8 +365,12 @@ class RunManager:
         for run_id in selected:
             self.runtime.signal(run_id, "stop")
 
-    def close(self):
+    def begin_close(self):
+        """Stop scheduler and lease admission before any blocking cleanup."""
         self._closed.set()
+
+    def close(self):
+        self.begin_close()
         errors = []
         try:
             self.runtime.close(stop_observer=self.emergency.close)

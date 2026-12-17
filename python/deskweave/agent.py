@@ -12,13 +12,17 @@ import threading
 import time
 from collections import deque
 from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
+from deskweave.contracts import validate
 from deskweave.coordination.directory import Directory, StartupLock, backend, runtime_directory
 from deskweave.coordination.startup import InvalidDiscovery, check_idle
 from deskweave.domain.execution_control import (
     compute_segment_payload_hash,
     validate_emergency_status_result,
+    validate_emergency_stop_result,
     validate_emergency_unlock_result,
     validate_lease_acquire_result,
     validate_lease_release_result,
@@ -44,7 +48,7 @@ from deskweave.transport.native._common import (
     closed,
     rejected,
 )
-from deskweave.transport.native.channel import local_binding
+from deskweave.transport.native.channel import MAX_RESOURCE_CHUNK_BYTES, local_binding
 from deskweave.transport.native.identity import digest_file, stamp
 
 _OWNER = ".agent-owner.lock"
@@ -54,6 +58,34 @@ _MAX_FRAME = 4096
 _DISCOVERY_LIMIT = 16384
 _MAX_SAFE_INT = 9_007_199_254_740_991
 _MAX_IGNORED_IDS = 256
+_MAX_TRAJECTORY_BYTES = 32 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class _ResourceChunk:
+    session: str
+    upload_id: str
+    offset: int
+    length: int
+
+    def __post_init__(self):
+        if (
+            not _is_session_id(self.session)
+            or not _is_session_id(self.upload_id)
+            or type(self.offset) is not int
+            or type(self.length) is not int
+            or not 1 <= self.length <= MAX_RESOURCE_CHUNK_BYTES
+            or not 0 <= self.offset <= _MAX_TRAJECTORY_BYTES - self.length
+        ):
+            raise DeskWeaveError("INVALID_ARGUMENT", "轨迹上传标识或分块范围无效。")
+
+    def fields(self):
+        return {
+            "session": self.session,
+            "uploadId": self.upload_id,
+            "offset": self.offset,
+            "length": self.length,
+        }
 
 
 class _PendingWaiter:
@@ -553,7 +585,17 @@ class AgentAuthority:
             self._lock.release()
 
     def attach_registration(
-        self, engine, peer, owner, runtime, workspace_id, nonce, proof_key_hash, budget
+        self,
+        engine,
+        peer,
+        owner,
+        runtime,
+        workspace_id,
+        nonce,
+        proof_key_hash,
+        budget,
+        *,
+        resource_chunk: _ResourceChunk | None = None,
     ):
         registered = self.check_engine(engine, budget)
         peer.check(budget.check_time)
@@ -571,6 +613,8 @@ class AgentAuthority:
         workspace_id = _check_workspace_id(workspace_id)
         if not _is_hex(proof_key_hash):
             raise ValueError("接入证明摘要无效。")
+        if resource_chunk is not None and type(resource_chunk) is not _ResourceChunk:
+            raise ValueError("轨迹分块登记无效。")
         scope = _scope(registered)
         owner_identity = backend.file_identity(owner)
         budget.acquire(self._lock)
@@ -588,6 +632,7 @@ class AgentAuthority:
                     "scope": scope,
                     "nonce": list(nonce),
                     "proofKeyHash": proof_key_hash,
+                    **({"resourceChunk": resource_chunk.fields()} if resource_chunk else {}),
                 }
             )
             budget.check()
@@ -770,6 +815,10 @@ def _watch_process(process):
         pass
 
 
+class UnconfirmedTargetBinding(DeskWeaveError):
+    """The target exchange stopped before a complete reply could be validated."""
+
+
 class AgentProcess(Resource):
     def __init__(
         self,
@@ -871,6 +920,7 @@ class AgentProcess(Resource):
                             discovery.publish(
                                 self.epoch, address, self._peer.identity, self._owner_identity
                             )
+                            self._address = address
                             self._published = True
                             self.created = True
                             threading.Thread(
@@ -943,8 +993,23 @@ class AgentProcess(Resource):
             timeout=remaining(budget),
             cancel=budget.cancel,
         )
-        self._channel.max_frame_bytes = _MAX_FRAME
-        challenge = self._channel.receive(budget=budget)
+        session = self._attach_handshake(self._channel, self._peer, self._owner, scope, budget)
+        _check_owner(self._runtime_dir, owner_identity)
+        self._close_resource("_owner")
+        self._owner_identity = owner_identity
+        self._channel.max_frame_bytes = _MAX_CONTROL_FRAME
+        self._address = record["address"]
+        self.epoch = record["agentEpoch"]
+        self.session = session
+        self.created = False
+        return True
+
+    def _attach_handshake(
+        self, channel, peer, owner, scope, budget, *, resource_chunk=None, runtime=None
+    ):
+        epoch = peer.identity.instance_epoch
+        channel.max_frame_bytes = _MAX_FRAME
+        challenge = channel.receive(budget=budget)
         if (
             challenge.get("kind") == "agent.attach.challenge"
             and type(challenge.get("version")) is int
@@ -958,29 +1023,36 @@ class AgentProcess(Resource):
             or challenge["version"] != 1
         ):
             raise rejected()
-        if challenge["agentEpoch"] != record["agentEpoch"] or challenge["scope"] != scope:
+        if challenge["agentEpoch"] != epoch or challenge["scope"] != scope:
             raise rejected()
         nonce = _bytes(challenge["nonce"], 32)
         proof_key = secrets.token_bytes(32)
         proof_key_hash = hashlib.sha256(proof_key).hexdigest()
-        self._initialize_resource(
-            "_registration_dir", self.authority.open_runtime, self.local, budget
-        )
+        if resource_chunk is None:
+            self._initialize_resource(
+                "_registration_dir", self.authority.open_runtime, self.local, budget
+            )
+            runtime = self._registration_dir
         claim = self.authority.attach_registration(
             self.local,
-            self._peer,
-            self._owner,
-            self._registration_dir,
+            peer,
+            owner,
+            runtime,
             self.workspace_id,
             nonce,
             proof_key_hash,
             budget,
+            **({"resource_chunk": resource_chunk} if resource_chunk is not None else {}),
         )
-        self._close_resource("_registration_dir")
-        self._initialize_resource("_signature", self.authority.submit_signature, claim, budget)
-        signature = _signature_result(self._signature, budget)
-        self._close_resource("_signature")
-        self._channel.send(
+        if resource_chunk is None:
+            self._close_resource("_registration_dir")
+            self._initialize_resource("_signature", self.authority.submit_signature, claim, budget)
+            signature = _signature_result(self._signature, budget)
+            self._close_resource("_signature")
+        else:
+            # Chunk connections run independently of the control channel and one another.
+            _, signature = self._sign_confirmation(self.authority.submit_signature, claim, budget)
+        channel.send(
             {
                 "kind": "agent.attach.hello",
                 "version": 1,
@@ -990,34 +1062,28 @@ class AgentProcess(Resource):
             },
             budget=budget,
         )
-        ready = self._channel.receive(budget=budget)
+        ready = channel.receive(budget=budget)
         if (
             ready.keys() != {"kind", "agentEpoch", "workspaceId", "session", "proof"}
             or ready["kind"] != "agent.attach.ready"
-            or ready["agentEpoch"] != record["agentEpoch"]
+            or ready["agentEpoch"] != epoch
             or ready["workspaceId"] != self.workspace_id
             or not _is_session_id(ready["session"])
+            or (resource_chunk is not None and ready["session"] == resource_chunk.session)
         ):
             raise rejected()
         expected = _attach_ready_proof(
             proof_key,
             self.local.identity.process_id,
-            self._peer.identity.process_id,
+            peer.identity.process_id,
             self.workspace_id,
-            record["agentEpoch"],
+            epoch,
             nonce,
             ready["session"],
         )
         if not hmac.compare_digest(_bytes(ready["proof"], 32), expected):
             raise rejected()
-        _check_owner(self._runtime_dir, owner_identity)
-        self._close_resource("_owner")
-        self._owner_identity = owner_identity
-        self._channel.max_frame_bytes = _MAX_CONTROL_FRAME
-        self.epoch = record["agentEpoch"]
-        self.session = ready["session"]
-        self.created = False
-        return True
+        return ready["session"]
 
     def _launch(self, budget):
         executable = self.installation.executable
@@ -1172,13 +1238,13 @@ class AgentProcess(Resource):
         return self._peer.identity.process_id if self._peer is not None else None
 
     @property
+    def connection_lost(self) -> bool:
+        """Check close and transport failure signals without probing the peer."""
+        return self._stopping.is_set() or getattr(self, "_fatal_error", None) is not None
+
+    @property
     def running(self):
-        if (
-            self._stopping.is_set()
-            or getattr(self, "_fatal_error", None) is not None
-            or self._channel is None
-            or self._peer is None
-        ):
+        if self.connection_lost or self._channel is None or self._peer is None:
             return False
         if self._process is not None and self._process.poll() is not None:
             return False
@@ -1492,13 +1558,14 @@ class AgentProcess(Resource):
         raise fatal_to_abort
 
     @staticmethod
-    def _validate_confirmation_error(frame: dict) -> DeskWeaveError | None:
+    def _validate_control_error(frame: dict) -> DeskWeaveError | None:
         if (
             frame.keys() != {"kind", "code", "message", "retry"}
             or type(frame["code"]) is not str
             or not 1 <= len(frame["code"]) <= 80
             or type(frame["message"]) is not str
             or not 1 <= len(frame["message"]) <= 1000
+            or type(frame["retry"]) is not str
             or frame["retry"] not in {"never", "sameRequest", "afterQuery"}
         ):
             return None
@@ -1596,7 +1663,7 @@ class AgentProcess(Resource):
                 self._abort(err)
                 raise err
             if challenge.get("kind") == "agent.confirmation.error":
-                parsed_err = self._validate_confirmation_error(challenge)
+                parsed_err = self._validate_control_error(challenge)
                 if parsed_err is None:
                     err = rejected()
                     self._abort(err)
@@ -1651,7 +1718,7 @@ class AgentProcess(Resource):
                     raise err
                 return grant
             if kind == "agent.confirmation.error":
-                parsed_err = self._validate_confirmation_error(reply)
+                parsed_err = self._validate_control_error(reply)
                 if parsed_err is None:
                     err = rejected()
                     self._abort(err)
@@ -1813,6 +1880,17 @@ class AgentProcess(Resource):
                 return self._call_with_budget(method, payload, budget, validator)
         return self._call_with_budget(method, payload, budget, validator)
 
+    def _run_input(self, method, params, budget, attempt):
+        # Single-input jobs have already persisted their own admission or
+        # segment. Use the same guarded first write as workflow input.
+        if method == "lease.acquire" and params.get("waitMs") == 0:
+            validator = validate_lease_acquire_result
+        elif method == "segment.submit":
+            validator = validate_segment_result
+        else:
+            raise ValueError("未知的单次输入请求。")
+        return self._call_with_budget(method, params, budget, validator, command_attempt=attempt)
+
     def _run_lease_control(self, method, params, budget, attempt):
         # Only the run coordinator can supply the original binding and write check.
         if method not in {"lease.pause", "lease.resume"}:
@@ -1853,13 +1931,18 @@ class AgentProcess(Resource):
             raise DeskWeaveError("INVALID_ARGUMENT", "Agent 请求参数无法编码。") from error
 
         guarded = None
-        if lease_attempt is not None:
+        attempt = lease_attempt if lease_attempt is not None else command_attempt
+        if attempt is not None:
+            # Verifying both installations under the channel lock may take
+            # longer than encoding itself. Only shorten this unsent frame.
+            def refresh():
+                request["deadlineMs"] = min(request["deadlineMs"], self._deadline_ms(budget))
+
             guarded = GuardedFrameWrite(
-                budget, self._stopping, before_submit=lease_attempt.before_submit
-            )
-        elif command_attempt is not None:
-            guarded = GuardedFrameWrite(
-                budget, self._stopping, before_submit=command_attempt.before_submit
+                budget,
+                self._stopping,
+                before_encode=refresh,
+                before_submit=lambda: attempt.before_submit(request["deadlineMs"]),
             )
         elif method in {"emergency.rearm", "emergency.takeover.complete"}:
             guarded = GuardedFrameWrite(budget, self._stopping, before_submit=before_submit)
@@ -1871,6 +1954,12 @@ class AgentProcess(Resource):
                 response, request_id, validator, budget, lease_attempt=lease_attempt
             )
         except Exception as error:
+            if method == "target.bind" and isinstance(error, DeskWeaveError):
+                # Only a validated error reply below establishes a refusal.
+                # A decoder can produce the same code as the remote endpoint.
+                raise UnconfirmedTargetBinding(
+                    error.code, error.message, retry=error.retry, details=error.details
+                ) from error
             if (
                 lease_attempt is None
                 and command_attempt is None
@@ -1893,7 +1982,7 @@ class AgentProcess(Resource):
         if remote_error is not None:
             if command_attempt is not None:
                 command_attempt.refusal = remote_error.code
-                if method in {"lease.pause", "lease.resume"}:
+                if method in {"lease.pause", "lease.resume", "emergency.stop"}:
                     command_attempt.refusal_retry = remote_error.retry
                 else:
                     command_attempt.not_admitted = (
@@ -1949,6 +2038,7 @@ class AgentProcess(Resource):
                 or not 1 <= len(body["code"]) <= 80
                 or type(body["message"]) is not str
                 or not 1 <= len(body["message"]) <= 1000
+                or type(body["retry"]) is not str
                 or body["retry"] not in {"never", "sameRequest", "afterQuery"}
             ):
                 raise rejected()
@@ -1968,6 +2058,181 @@ class AgentProcess(Resource):
         return None, DeskWeaveError(
             body["code"], body["message"], retry=body["retry"], details=details
         )
+
+    def _resource_budget(self, timeout, cancel):
+        if self._stopping.is_set() or self.session is None:
+            raise closed()
+        return Budget(timeout, Cancellation(cancel, self._stopping))
+
+    def resource_prepare(
+        self, length: int | float, sha256: str, *, timeout=10, cancel=None
+    ) -> dict:
+        return self._resource_prepare(length, sha256, self._resource_budget(timeout, cancel))
+
+    def _resource_prepare(self, length, sha256, budget):
+        if type(length) is float and length.is_integer():
+            length = int(length)
+        params = {
+            "mediaType": "application/json",
+            "purpose": "trajectory",
+            "length": length,
+            "sha256": sha256,
+        }
+        if type(length) is not int or not _is_hex(sha256):
+            raise DeskWeaveError("INVALID_ARGUMENT", "轨迹长度或摘要无效。")
+        schema = "urn:deskweave:agent:1#/$defs/resource.prepare/properties/"
+        validate(schema + "params", params, checkpoint=budget.check_time)
+
+        def prepared(result, *, checkpoint):
+            validate(schema + "result", result, checkpoint=checkpoint)
+            if not _is_session_id(result["uploadId"]) or type(result["maxChunkBytes"]) is not int:
+                raise DeskWeaveError("INVALID_ARGUMENT", "轨迹上传标识或分块上限无效。")
+            return result
+
+        return self._call_with_budget("resource.prepare", params, budget, prepared)
+
+    def resource_write(
+        self, upload_id: str, offset: int, data: bytes, *, timeout=10, cancel=None
+    ) -> int:
+        return self._resource_write(upload_id, offset, data, self._resource_budget(timeout, cancel))
+
+    def _resource_write(self, upload_id, offset, data, budget, *, checkpoint=None):
+        if type(data) is not bytes:
+            raise DeskWeaveError("INVALID_ARGUMENT", "轨迹分块必须是字节串。")
+        chunk = _ResourceChunk(self.session, upload_id, offset, len(data))
+        control = self._channel
+        self._check_upload_session(control)
+        # A run may pause while this block's connection is authenticating.
+        # Guard only the raw block, outside the shared control channel locks.
+        guarded = (
+            GuardedFrameWrite(budget, self._stopping, before_submit=checkpoint)
+            if checkpoint is not None
+            else None
+        )
+        try:
+            reply = self._transfer_block(control, chunk, data, budget, guarded or budget)
+        except Exception as error:
+            # A local run refusal and a changed Agent owner can both report
+            # RESOURCE_DENIED. Only the latter invalidates the control session.
+            if (
+                isinstance(error, DeskWeaveError)
+                and error.code == "RESOURCE_DENIED"
+                and not (guarded is not None and guarded.refused)
+            ):
+                self._abort(error)
+            elif not self._stopping.is_set():
+                self._check_upload_session(control)
+            raise
+        self._check_upload_session(control)
+        budget.check()
+        if reply.get("kind") == "agent.resource.error":
+            raise self._validate_control_error(reply) or rejected()
+        if (
+            reply.keys() != {"kind", "uploadId", "offset"}
+            or reply["kind"] != "agent.resource.written"
+            or reply["uploadId"] != upload_id
+            or type(reply["offset"]) is not int
+            or reply["offset"] != offset + len(data)
+        ):
+            raise rejected()
+        return reply["offset"]
+
+    def _check_upload_session(self, control):
+        try:
+            with self._io:
+                if self._stopping.is_set() or control is None or self._channel is not control:
+                    raise closed()
+                _check_owner(self._runtime_dir, self._owner_identity)
+                control.check_connected()
+        except Exception as error:
+            if not self._stopping.is_set():
+                self._abort(error)
+            raise
+
+    def _transfer_block(self, control, chunk, data, budget, write_budget):
+        current = self._peer
+        if current is None:
+            raise closed()
+        # Keep this stream's handles local. Closing it must not close the control session.
+        with (
+            self.authority.open_runtime(self.local, budget) as runtime,
+            runtime.open(_OWNER) as owner,
+            ProcessBinding(
+                current.identity.process_id,
+                self.installation,
+                instance_epoch=self.epoch,
+                timeout=remaining(budget),
+                cancel=budget.cancel,
+            ) as peer,
+        ):
+            if backend.file_identity(owner) != self._owner_identity:
+                raise DeskWeaveError("RESOURCE_DENIED", "桌面 Agent 所有权对象已改变。")
+            if peer.identity != current.identity:
+                raise rejected()
+            with connect(
+                self._address, self.local, peer, timeout=remaining(budget), cancel=budget.cancel
+            ) as channel:
+                self._attach_handshake(
+                    channel,
+                    peer,
+                    owner,
+                    _scope(self.local),
+                    budget,
+                    resource_chunk=chunk,
+                    runtime=runtime,
+                )
+                self._check_upload_session(control)
+                channel._send_resource_chunk(data, budget=write_budget)
+                return channel.receive(budget=budget)
+
+    def resource_seal(self, upload_id: str, *, timeout=10, cancel=None) -> dict:
+        return self._resource_seal(upload_id, self._resource_budget(timeout, cancel))
+
+    def _resource_seal(self, upload_id, budget, *, expected=None):
+        params = {"uploadId": upload_id}
+        schema = "urn:deskweave:agent:1#/$defs/resource.seal/properties/"
+        validate(schema + "params", params, checkpoint=budget.check_time)
+
+        def sealed(result, *, checkpoint):
+            validate(schema + "result", result, checkpoint=checkpoint)
+            try:
+                datetime.fromisoformat(result["expiresAt"])
+            except ValueError as error:
+                raise DeskWeaveError("INVALID_ARGUMENT", "轨迹资源过期时间无效。") from error
+            if (
+                result["mediaType"] != "application/json"
+                or result["resourceId"] == upload_id
+                or type(result["length"]) is not int
+                or not 1 <= result["length"] <= _MAX_TRAJECTORY_BYTES
+                or not _is_hex(result["sha256"])
+                or (expected is not None and (result["length"], result["sha256"]) != expected)
+            ):
+                raise DeskWeaveError("INVALID_ARGUMENT", "封存结果与上传轨迹不符。")
+            return result
+
+        return self._call_with_budget("resource.seal", params, budget, sealed)
+
+    def upload_trajectory(self, data: bytes, *, timeout=30, cancel=None, checkpoint=None) -> dict:
+        """Upload one immutable trajectory using a shared deadline for all exchanges."""
+        budget = self._resource_budget(timeout, cancel)
+        if type(data) is not bytes or not 1 <= len(data) <= _MAX_TRAJECTORY_BYTES:
+            raise DeskWeaveError("INVALID_ARGUMENT", "轨迹必须是非空字节串，最大为 32 MiB。")
+        budget.check()
+        digest = hashlib.sha256(data).hexdigest()
+        if checkpoint is not None:
+            checkpoint()
+        prepared = self._resource_prepare(len(data), digest, budget)
+        upload_id = prepared["uploadId"]
+        offset = 0
+        while offset < len(data):
+            budget.check()
+            if checkpoint is not None:
+                checkpoint()
+            block = data[offset : offset + prepared["maxChunkBytes"]]
+            offset = self._resource_write(upload_id, offset, block, budget, checkpoint=checkpoint)
+        if checkpoint is not None:
+            checkpoint()
+        return self._resource_seal(upload_id, budget, expected=(len(data), digest))
 
     def desktop_capabilities(self, *, timeout=10, cancel=None) -> dict:
         return self.call(
@@ -2054,6 +2319,15 @@ class AgentProcess(Resource):
             timeout=timeout,
             cancel=cancel,
             validator=validate_lease_snapshot,
+        )
+
+    def _run_emergency_stop(self, attempt, *, timeout, cancel) -> dict:
+        return self._call_with_budget(
+            "emergency.stop",
+            {},
+            Budget(timeout, Cancellation(cancel, self._stopping)),
+            validate_emergency_stop_result,
+            command_attempt=attempt,
         )
 
     def emergency_status(self, *, timeout=10, cancel=None) -> dict:

@@ -249,6 +249,36 @@ pub(crate) struct AttachRegistration {
     pub(crate) scope: String,
     pub(crate) nonce: [u8; 32],
     pub(crate) proof_key_hash: String,
+    #[serde(default, deserialize_with = "resource_chunk")]
+    pub(crate) resource_chunk: Option<ResourceChunk>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ResourceChunk {
+    pub(crate) session: String,
+    pub(crate) upload_id: String,
+    pub(crate) offset: usize,
+    pub(crate) length: usize,
+}
+
+// Only omission selects a control connection. A present claim must name a single block.
+fn resource_chunk<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ResourceChunk>, D::Error> {
+    struct ChunkVisitor;
+
+    impl<'de> Visitor<'de> for ChunkVisitor {
+        type Value = ResourceChunk;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a resource chunk object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, fields: A) -> Result<ResourceChunk, A::Error> {
+            ResourceChunk::deserialize(de::value::MapAccessDeserializer::new(fields))
+        }
+    }
+
+    d.deserialize_map(ChunkVisitor).map(Some)
 }
 
 #[derive(Serialize)]
@@ -418,15 +448,24 @@ pub(crate) struct ErrorResponse<'a> {
     pub(crate) error: ErrorBody<'a>,
 }
 
-struct StrictValueSeed {
+// A 1 MiB control frame cannot reach this many values. A trajectory has at most
+// 100,000 events of six values each, plus source metadata for up to 64 displays.
+const MAX_JSON_NODES: usize = 655_360;
+
+struct StrictValueSeed<'a> {
     depth: usize,
+    remaining: &'a mut usize,
 }
 
-impl<'de> DeserializeSeed<'de> for StrictValueSeed {
+impl<'de> DeserializeSeed<'de> for StrictValueSeed<'_> {
     type Value = Value;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
-        deserializer.deserialize_any(StrictValueVisitor { depth: self.depth })
+        if *self.remaining == 0 {
+            return Err(de::Error::custom("JSON value count exceeded"));
+        }
+        *self.remaining -= 1;
+        deserializer.deserialize_any(self)
     }
 }
 
@@ -434,11 +473,7 @@ const MAX_SAFE_JSON_INT: i64 = 9_007_199_254_740_991;
 const MIN_SAFE_JSON_INT: i64 = -9_007_199_254_740_991;
 const MAX_SAFE_JSON_FLOAT: f64 = 9_007_199_254_740_991.0;
 
-struct StrictValueVisitor {
-    depth: usize,
-}
-
-impl<'de> Visitor<'de> for StrictValueVisitor {
+impl<'de> Visitor<'de> for StrictValueSeed<'_> {
     type Value = Value;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -494,7 +529,10 @@ impl<'de> Visitor<'de> for StrictValueVisitor {
             return Err(de::Error::custom("JSON nesting depth exceeded"));
         }
         let mut items = Vec::new();
-        while let Some(item) = seq.next_element_seed(StrictValueSeed { depth: next_depth })? {
+        while let Some(item) = seq.next_element_seed(StrictValueSeed {
+            depth: next_depth,
+            remaining: self.remaining,
+        })? {
             items.push(item);
         }
         Ok(Value::Array(items))
@@ -510,7 +548,10 @@ impl<'de> Visitor<'de> for StrictValueVisitor {
             if out.contains_key(&key) {
                 return Err(de::Error::custom("duplicate JSON object key"));
             }
-            let value = map.next_value_seed(StrictValueSeed { depth: next_depth })?;
+            let value = map.next_value_seed(StrictValueSeed {
+                depth: next_depth,
+                remaining: self.remaining,
+            })?;
             out.insert(key, value);
         }
         Ok(Value::Object(out))
@@ -522,9 +563,13 @@ pub(crate) fn parse_strict_object(payload: &[u8]) -> io::Result<Map<String, Valu
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut deserializer = serde_json::Deserializer::from_slice(payload);
-    let value = StrictValueSeed { depth: 0 }
-        .deserialize(&mut deserializer)
-        .map_err(|_| io::ErrorKind::InvalidData)?;
+    let mut remaining = MAX_JSON_NODES;
+    let value = StrictValueSeed {
+        depth: 0,
+        remaining: &mut remaining,
+    }
+    .deserialize(&mut deserializer)
+    .map_err(|_| io::ErrorKind::InvalidData)?;
     deserializer.end().map_err(|_| io::ErrorKind::InvalidData)?;
     match value {
         Value::Object(map) => Ok(map),
@@ -599,6 +644,20 @@ mod tests {
         assert!(valid_workspace_id(&"工".repeat(128)));
         assert!(!valid_workspace_id(&"工".repeat(129)));
         assert!(!valid_workspace_id("ws\0bad"));
+    }
+
+    #[test]
+    fn chunk_registration_requires_named_fields_once() {
+        let decode = |s: &str| super::resource_chunk(&mut serde_json::Deserializer::from_str(s));
+        assert!(decode(r#"{"session":"s","uploadId":"u","offset":0,"length":1}"#).is_ok());
+        for invalid in [
+            "null",
+            r#"["s","u",0,1]"#,
+            r#"{"session":"s","uploadId":"u","offset":0,"offset":1,"length":1}"#,
+            r#"{"session":"s","uploadId":"u","offset":0,"length":1,"extra":1}"#,
+        ] {
+            assert!(decode(invalid).is_err());
+        }
     }
 
     #[test]

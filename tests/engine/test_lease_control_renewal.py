@@ -269,6 +269,7 @@ class LeaseRenewalTests(unittest.TestCase):
         self.assertEqual(lease.state()["state"], "paused")
 
     def refuse_restore(self, lease, *, second_plan=False):
+        lease.use_lease_clock()
         lease.hold(held=[{"kind": "key", "key": key} for key in ("ControlLeft", "ShiftLeft")])
         original = lease.agent.lease_status.return_value
         first = lease.confirmed(lease.prepare())

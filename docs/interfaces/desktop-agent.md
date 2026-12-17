@@ -20,7 +20,7 @@ workspace 与 run 标识用于所有权核对，不替代连接授权。能力�
 | lease.pause | leaseId、generation | pausing/paused/uncertain 租约快照；完成释放后提供实时检查点 |
 | lease.status | leaseId | 当前拥有者的实时状态、检查点或失效原因 |
 | lease.resume | leaseId、generation、pauseId、resumeAttemptId、resumePlanHash、可选 confirmationGrant | 校验同一存活 Agent 的检查点，受控恢复后返回租约快照 |
-| target.bind | 原生目标选择能力 | targetToken、显示信息和有效期 |
+| target.bind | 已登记的一次性目标选择能力 | targetToken、显示信息、有效期及所选桌面或显示区域的拓扑 |
 | capture.create | targetToken、可选 roi | 帧、物理原点、尺寸、拓扑与资源 |
 | desktop.capabilities | 空参数 | 当前系统、架构、后端、能力代次、逐项状态、覆盖范围及轨迹版本 |
 | desktop.topology | 空参数 | 已协商的全局物理或屏内像素拓扑，包含实际显示集合与坐标映射 |
@@ -42,6 +42,12 @@ workspace 与 run 标识用于所有权核对，不替代连接授权。能力�
 
 结果字段以 Schema 对应方法的 result 为准；接收后状态与最终输入效果分开。record.finish 的 partial=true 表示中断或不完整分段，Engine 保存为可修复草稿，不能自动视为可回放轨迹。
 
+## 显示目标绑定
+
+`target.bind` 在选择授权的范围内返回结果。选择全部显示屏时，`kind=desktop` 的 `topology` 包含全部活动区域。选择单屏时，后端随绑定提供所选显示区域的身份。Agent 按该身份保留原有的像素尺寸、布局和坐标变换，屏内像素拓扑使用 `coverage=selected`。显示名称不用于匹配。
+
+[合成双屏测试装置](../development/engine.md#选择桌面或单屏)拒绝未登记和重复使用的授权。其桌面和单屏令牌不允许申请输入租约。
+
 ## 输入负载
 
 kind=desktop 的目标覆盖授权显示区域并集；全显示屏录制不因跨屏焦点变化而切分会话。录制与回放分别获取用途授权，拓扑变化结束原录制分段。来源与映射见[全显示屏录制](../design/recording.md)。
@@ -49,6 +55,8 @@ kind=desktop 的目标覆盖授权显示区域并集；全显示屏录制不因�
 Engine 完成表达式求值、类型与预算校验后，提交单个输入操作。节点 target 固定 main、on 为空且没有 store。Agent 参数中禁止残留 $expr 或 $literal，也不接受工作流、模型连接、脚本和任意文件路径。
 
 轨迹通过 trajectoryRef 指向 Agent 已封存资源，逻辑键仍与原运行快照关联。Agent 在封存和播放前验证轨迹结构、时间、配对、事件数量与内容摘要，不读取 Engine 任意路径。
+
+每个新的轨迹输入段使用独立封存的资源。Agent 先核对当前控制会话、工作空间、摘要、目标和原租约。接纳输入段时，封存项转交该段，后续暂停和继续沿用已固定的事件。相同段号和载荷摘要的重放返回原回执。其他新段不能复用已消费的资源标识。未接纳的请求不消耗有效资源。
 
 payloadHash 覆盖含 targetToken、operation 以及可选 trajectorySha256 的对象，采用 RFC 8785 的 UTF-8 确定编码后计算 SHA-256。资源句柄只用于传输，同一轨迹换用新句柄不改变内容身份；摘要与实际资源不符则拒绝。收据另外绑定经认证拥有者、运行、租约和代次。
 
@@ -68,9 +76,14 @@ record.start 的 includePointerMotion=false 只省略未按住时的普通运动
 
 ## 资源连接
 
-大轨迹先 prepare，经独立二进制连接按 uploadId、偏移和长度上传，全部块在允许范围内接收后 seal。每块最多 4MiB，每个对象最多 32MiB；密封前不可输入，摘要、Schema 或配对失败则销毁该上传暂存。
+1. Engine 在已认证控制连接上调用 `resource.prepare`。指定 `purpose=trajectory`、`mediaType=application/json`、完整 UTF-8 字节数和这些字节的 SHA-256 小写十六进制摘要。单个对象为 1 字节至 32 MiB。Agent 返回 `uploadId` 与 `maxChunkBytes=4194304`。
+2. 每块通过独立的本机连接传输。沿用共享接入挑战、对端核验和就绪证明，在签名的 `deskweave/agent-attach/v1` 登记中增加 `resourceChunk` 对象。字段为原控制会话 `session`、`uploadId`、从零开始的字节偏移 `offset` 和块字节数 `length`。该连接只写一块，不接收控制请求。就绪后写入指定数量的原始字节，无 JSON 包装或额外长度前缀。每块至少 1 字节，最多 4 MiB。
+3. Agent 收齐整块后按原会话、工作空间、Engine 进程和上传标识核对。按序追加成功时返回小帧 `agent.resource.written`，带 `uploadId` 和下一字节偏移 `offset`。错误帧 `agent.resource.error` 带 `code`、`message` 和 `retry`。偏移不连续或超出声明长度返回 `CONTENT_OFFSET_CONFLICT`，该块不计入进度。短连接随后关闭。
+4. 在原控制连接调用 `resource.seal`，只传 `uploadId`。内容不足返回 `CONTENT_INCOMPLETE`，可继续上传。Agent 核对摘要、严格 JSON、轨迹结构、时间、事件数量与按下释放配对。不支持的轨迹版本或该版本不具备的坐标能力返回 `SCHEMA_UNSUPPORTED`，事件结构或配对错误返回 `INVALID_CONTENT`。校验失败销毁暂存。成功返回不可变资源的 `resourceId`、`mediaType`、`length`、`sha256` 和 `expiresAt`。有效期内再次封存返回相同描述，不延长期限。
 
-上传会话只允许写入 Agent 自有暂存，不接受目录参数；闲置上传默认 60 秒过期。已封存资源按调用者和用途授权，运行使用期间固定引用，退出或撤权后释放；不能把写入句柄转成采集或输入权限。读取同样使用受限范围连接，退出时关闭句柄。
+上传只使用 Agent 内存，不接受文件路径。每个控制会话最多 8 项，整个 Agent 最多 32 项，按声明长度合计最多 128 MiB，包含校验中和已封存的资源。最多同时校验两项，校验和收块独立于心跳与急停。上传闲置 60 秒过期，未使用的资源封存后保留 60 秒。期限按单调时钟判定。原控制连接断开或授权撤销后，停止其分块接收并释放对应资源。更换控制会话或 Agent 实例后须重新上传。
+
+资源只供原调用者按用途使用。运行使用期间应固定引用，上传和封存本身不授予采集或输入权限。资源读取使用受限范围连接，退出时关闭句柄。
 
 采集和录制产生的资源由 Engine 验证并转存工作空间对象。原始录制片段、规范化轨迹和编辑调整分别保留必要关联；未配对事件不伪造为原始捕获结果。
 
@@ -133,6 +146,10 @@ Agent 在解除生效前判定请求已超时时返回 `DEADLINE_EXCEEDED`，保
 在 Windows 上，嵌入 Engine 的受信宿主和通过工作空间控制连接接入独立 Engine 的指定窗口宿主，都在自己的原生窗口显示待解除的急停代次。跨进程时，Engine 核对启动授权和稳定客户端版本，向同一宿主发起窗口核验。用户确认后，Engine 在原 Agent 认证连接上登记并兑换 `emergency.rearm` 确认。兑换提交前，窗口、稳定客户端、连接或代次失效，或用户取消，急停保持锁定。提交后若失去回执，宿主返回 `EFFECT_UNCERTAIN`，应先读取 `emergency.status` 核对实际状态和代次。需要人工接管的租约继续保持锁定。宿主接入方式见[Engine 开发](../development/engine.md#desktop-agent-连接基础)。
 
 ## 暂停与继续协议
+
+Agent 从 `lease.acquire` 读取本次租约的[接管策略](../development/engine.md#运行接管策略)。测试后端用独立的计数器表示普通操作，不记录键值或指针位置。租约开始时记录当前计数。`pause` 在输入事件边界和段间检查新的操作，沿用原暂停、检查点和清理流程。`ignore` 仅忽略普通操作，不改变显式暂停、目标核验、停止或急停。原生后端尚未提供普通操作信号。
+
+继续时以本次恢复开始前的计数为准，暂停期间的操作不会再次触发暂停。继续执行原段的最后一个事件时，若普通操作触发暂停且该事件已确认发送，检查点保留原段游标，`nextEventIndex` 等于 `eventCount`。再次继续只完成该段的回执，不重复执行末尾事件。
 
 检查点、租约快照与继续计划结构见 [execution-control.schema.json](../../contracts/execution-control.schema.json)。`lease.pause` 是正常控制路径，不能通过 lease.release 再申请租约代替；释放会使实时游标失效。Agent 在可确认的原生事件边界冻结源游标和剩余主动等待，再释放实际登记输入。单个 Unicode 标量的原生批次不拆分；系统调用部分接受、精确位置不明时进入 uncertain，不创建推测检查点。
 

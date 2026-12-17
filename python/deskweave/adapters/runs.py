@@ -100,6 +100,21 @@ class RunStore:
             ):
                 raise DeskWeaveError("DEPENDENCY_MISMATCH", "运行计划的资产版本已不匹配。")
 
+    @staticmethod
+    def _check_capacity(connection, max_unfinished):
+        if max_unfinished is None:
+            return
+        limit = max_unfinished() if callable(max_unfinished) else max_unfinished
+        if type(limit) is not int or limit < 1:
+            raise ValueError("运行容量必须为正整数。")
+        full = connection.execute(
+            "SELECT 1 FROM run WHERE state IN "
+            "('queued','preparing','running','pausing','paused','stopping') LIMIT 1 OFFSET ?",
+            (limit - 1,),
+        ).fetchone()
+        if full is not None:
+            raise DeskWeaveError("LIMIT_EXCEEDED", "运行队列已满，请等待已有运行结束。")
+
     def create(
         self, plan: RunPlan, request_id: str, *, authorize, max_unfinished=None, on_accept=None
     ):
@@ -121,17 +136,8 @@ class RunStore:
                     ):
                         raise DeskWeaveError("ACCESS_DENIED", "当前授权不能读取此运行回执。")
                     return replay
-            if max_unfinished is not None:
-                if type(max_unfinished) is not int or max_unfinished < 1:
-                    raise ValueError("运行容量必须为正整数。")
-                with self.workspace.transaction() as connection:
-                    pending = connection.execute(
-                        "SELECT id FROM run WHERE state IN "
-                        "('queued','preparing','running','pausing','paused','stopping') LIMIT ?",
-                        (max_unfinished,),
-                    ).fetchall()
-                    if len(pending) >= max_unfinished:
-                        raise DeskWeaveError("LIMIT_EXCEEDED", "运行队列已满，请等待已有运行结束。")
+                # Avoid materializing a new plan when the queue is already full.
+                self._check_capacity(connection, max_unfinished)
             self._verify_content(snapshot)
             snapshot_hash, _ = self.blobs.put(io.BytesIO(plan.content), maximum=33_554_432)
             state_hash = self.workspace._put_object(snapshot["initialState"])
@@ -161,9 +167,12 @@ class RunStore:
                             self.workspace._put_object(value.labels()),
                         )
                     )
-            with self.workspace.transaction() as connection:
+            with self.workspace.transaction(check_wait=lambda: authorize(snapshot)) as connection:
                 authorize(snapshot)
                 self._verify_versions(connection, snapshot)
+                # A prepared plan reserves no space. Settings can change while
+                # checking the content or waiting for the workspace writer.
+                self._check_capacity(connection, max_unfinished)
                 connection.execute(
                     "INSERT INTO run(id,workflow_id,revision_id,snapshot_hash,owner_client_id,"
                     "authorization_ref,authorization_version,state,control_version,data_version,"

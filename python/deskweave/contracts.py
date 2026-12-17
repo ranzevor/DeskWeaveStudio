@@ -5,6 +5,7 @@ import json
 import re
 from collections.abc import Callable
 from contextvars import ContextVar
+from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
 
@@ -34,13 +35,17 @@ BudgetValidator = validators.extend(
 )
 
 
-@lru_cache(maxsize=1)
-def contract_registry() -> tuple[dict, Registry]:
+def _contract_directory() -> Path:
     directory = Path(__file__).with_name("contracts")
     if not directory.is_dir():
         directory = Path(__file__).resolve().parents[2] / "contracts"
+    return directory
+
+
+@lru_cache(maxsize=1)
+def contract_registry() -> tuple[dict, Registry]:
     schemas = {}
-    for path in directory.glob("*.schema.json"):
+    for path in _contract_directory().glob("*.schema.json"):
         schema = json.loads(path.read_text(encoding="utf-8"))
         schemas[schema["$id"]] = schema
     if "urn:deskweave:service:1" not in schemas:
@@ -59,15 +64,23 @@ def contract_registry() -> tuple[dict, Registry]:
 
 
 @lru_cache(maxsize=1)
+def _catalogs() -> dict:
+    return {
+        path.name: json.loads(path.read_text(encoding="utf-8"))
+        for path in _contract_directory().glob("*.json")
+        if not path.name.endswith(".schema.json")
+    }
+
+
+def settings_catalog() -> dict:
+    return deepcopy(_catalogs()["settings-catalog.json"])
+
+
+@lru_cache(maxsize=1)
 def contract_digest() -> str:
     schemas, _ = contract_registry()
     documents = {"schema:" + identity: contents for identity, contents in schemas.items()}
-    directory = Path(__file__).with_name("contracts")
-    if not directory.is_dir():
-        directory = Path(__file__).resolve().parents[2] / "contracts"
-    for path in directory.glob("*.json"):
-        if not path.name.endswith(".schema.json"):
-            documents["catalog:" + path.name] = json.loads(path.read_text(encoding="utf-8"))
+    documents.update({"catalog:" + name: data for name, data in _catalogs().items()})
     return hashlib.sha256(dumps(documents, max_bytes=32 * 1024 * 1024)).hexdigest()
 
 

@@ -36,6 +36,14 @@ pub struct TargetDescriptor {
     pub expires_at: String,
 }
 
+/// The picker pins the active display set and layout when it issues a grant.
+/// A whole-desktop selection omits the individual display ID.
+#[derive(Debug, Clone)]
+pub struct DisplaySelection {
+    pub topology: Arc<DisplayTopology>,
+    pub display_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetStatus {
     Active,
@@ -436,6 +444,17 @@ pub trait TargetBinding: Send + Sync {
         Ok(desc)
     }
 
+    /// Keep the picker's original scope alongside its opaque descriptor.
+    /// Never derive display identity from a token or display name.
+    fn bind_selection_with_display(
+        &self,
+        selection_grant: &str,
+        probe: &ProbeDeadline,
+    ) -> Result<(TargetDescriptor, Option<DisplaySelection>), PlatformError> {
+        self.bind_selection_with_deadline(selection_grant, probe)
+            .map(|descriptor| (descriptor, None))
+    }
+
     fn verify_target_with_deadline(
         &self,
         token: &TargetToken,
@@ -572,6 +591,11 @@ pub enum CleanupOutcome {
 
 /// Port 7: Native single-event input emitter & held-input release boundary.
 pub trait InputEmitter: Send + Sync {
+    /// Opt in only when the emitter can submit isolated window recordings as stored.
+    fn supports_window_trajectory(&self) -> bool {
+        false
+    }
+
     fn submit_event(
         &self,
         token: &TargetToken,
@@ -814,6 +838,12 @@ pub trait DesktopSession: Send + Sync {
         Ok(snapshot)
     }
     fn topology(&self) -> Result<DisplayTopology, PlatformError>;
+    /// Nonblocking session counter for ordinary physical input only. Do not
+    /// include injected events or use this signal for mandatory interruptions.
+    /// Backends without an activity source keep the counter at zero.
+    fn ordinary_input_generation(&self) -> u64 {
+        0
+    }
     fn pointer_position(&self) -> Result<PausePoint, PlatformError> {
         Err(PlatformError::capability_not_implemented(
             "当前平台适配器尚未实现原生指针位置查询。",

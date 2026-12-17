@@ -146,6 +146,7 @@ def serve_connection(channel, authority, *, timeout=30.0, cancel=None):
     connection = None
     stopped = threading.Event()
     failures = queue.Queue()
+    exchange_error = maintenance_error = None
     maintenance = None
     maintenance_started = False
 
@@ -169,12 +170,16 @@ def serve_connection(channel, authority, *, timeout=30.0, cancel=None):
             raise closed()
 
     def maintain():
+        nonlocal maintenance_error
+        serving_session = False
         try:
             while not stopped.wait(0.1):
+                serving_session = False
                 authority.sweep()
                 session = None if connection is None else connection.session
                 if session is None or connection.closed:
                     continue
+                serving_session = True
                 engine = authority.engine
                 with state_lock:
                     frame_limit = channel.max_frame_bytes
@@ -198,10 +203,18 @@ def serve_connection(channel, authority, *, timeout=30.0, cancel=None):
                         authority.check(
                             connection, session.client_id, session.authorization_version
                         )
-                        channel.send(message, timeout=2, cancel=stopped)
+                        try:
+                            channel.send(message, timeout=2, cancel=stopped)
+                        except DeskWeaveError as error:
+                            # Only this connection's exchange can set this cancel event.
+                            if error.code == "CANCELLED" and stopped.is_set():
+                                return
+                            raise
                         with engine._mutex:
                             engine.events.acknowledge(session.id, identity, message["seq"])
         except BaseException as error:
+            if serving_session:
+                maintenance_error = error
             failures.put(error)
             try:
                 channel.close()
@@ -244,10 +257,14 @@ def serve_connection(channel, authority, *, timeout=30.0, cancel=None):
         with connection:
             maintenance.start()
             maintenance_started = True
-            for _ in range(2):
-                exchange()
-            while True:
-                exchange(timeout)
+            try:
+                for _ in range(2):
+                    exchange()
+                while True:
+                    exchange(timeout)
+            except DeskWeaveError as error:
+                exchange_error = error
+                raise
     except BaseException as error:
         errors.append(error)
     finally:
@@ -260,6 +277,18 @@ def serve_connection(channel, authority, *, timeout=30.0, cancel=None):
             maintenance.join()
         while not failures.empty():
             errors.append(failures.get_nowait())
+    # Revocation can close the same connection from both threads. Only combine
+    # their direct terminal errors, never a sweep, teardown failure or nested group.
+    if (
+        len(errors) == 2
+        and errors[0] is exchange_error
+        and errors[1] is maintenance_error
+        and all(
+            isinstance(exc, DeskWeaveError) and exc.code in {"TRANSPORT_CLOSED", "ACCESS_DENIED"}
+            for exc in errors
+        )
+    ):
+        raise maintenance_error if maintenance_error.code == "ACCESS_DENIED" else exchange_error
     if len(errors) == 1:
         raise errors[0]
     if errors:

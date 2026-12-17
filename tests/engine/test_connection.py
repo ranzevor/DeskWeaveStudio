@@ -1,11 +1,14 @@
 import copy
 import hashlib
 import json
+import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from deskweave import contracts
 from deskweave.adapters.framing import FrameDecoder, encode_frame
@@ -20,7 +23,9 @@ from deskweave.transport.protocol import (
     PeerIdentity,
     negotiate,
 )
-from tests.engine.test_service import EngineCase, workflow
+from tests.engine.test_input_jobs import submit
+from tests.engine.test_run_text import SyntheticAgent
+from tests.engine.test_service import ROOT, EngineCase, workflow
 
 
 def peer(process_id=1, platform="windows"):
@@ -50,9 +55,11 @@ class ConnectionTests(EngineCase):
             ConnectionPolicy({"workflow.read", "workflow.write"}, local=True), lifetime=300
         )
 
-    def connect(self, *, credential=None, ticket=None, max_frame_bytes=1048576):
+    def connect(self, *, credential=None, ticket=None, max_frame_bytes=1048576, capabilities=None):
         ticket = ticket or self.authority.issue(credential or self.credential, peer(2))
         client = ClientConnection(ticket, peer(2), peer(), max_frame_bytes=max_frame_bytes)
+        if capabilities is not None:
+            client.profile = replace(client.profile, capabilities=capabilities)
         server = self.authority.accept(peer(2))
         self.addCleanup(server.close)
         self.addCleanup(client.close)
@@ -97,6 +104,180 @@ class ConnectionTests(EngineCase):
         self.assertEqual(repeated, saved)
         with self.workspace.transaction() as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM revision").fetchone()[0], 1)
+
+    def input_window(self):
+        agent = self.engine._desktop_agent = SyntheticAgent(self.engine, self.engine.clock)
+        credential = self.authority.authorize(
+            ConnectionPolicy({"desktop.input"}, local=True), lifetime=300
+        )
+        pair = self.connect(credential=credential)
+        selected = self.call(pair, "target.select", {"selectionGrant": "synthetic-picker"})
+        self.assertTrue(selected["ok"], selected)
+        return agent, credential, pair, submit(selected["result"]["targetToken"])
+
+    def test_framed_input_reconnect_recovers_a_dropped_acceptance(self):
+        with closing(self.engine):
+            agent, credential, (client, server), params = self.input_window()
+            request = client.request("input.submit", params, request_id="type-once")
+            server.receive(wire(request))  # Disconnect before delivering the reply.
+            server.close()
+            client.close()
+            restored = self.connect(credential=credential)
+            status = self.call(restored, "request.status", {"requestId": "type-once"})["result"]
+            job = status["result"]
+            self.assertTrue(job["accepted"])
+            self.assertEqual(job["operationId"], status["operationId"])
+            repeated = self.call(restored, "input.submit", params, request_id="type-once")
+            self.assertEqual(repeated["result"], job)
+            query = {"operationId": job["operationId"]}
+            end = time.monotonic() + 10
+            while True:
+                final = self.call(restored, "operation.get", query)["result"]
+                if final["state"] != "running":
+                    break
+                self.assertLess(time.monotonic(), end)
+                time.sleep(0.01)
+            self.assertEqual(final["state"], "succeeded", final)
+            self.assertEqual(final["result"]["intentId"], params["intentId"])
+            self.assertEqual(self.call(restored, "operation.cancel", query)["result"], final)
+            agent.acquire.assert_called_once()
+            agent.send.assert_called_once()
+            agent.release.assert_called_once()
+
+    def test_revising_a_grant_stops_only_its_inflight_input(self):
+        with closing(self.engine):
+            agent, credential, pair, params = self.input_window()
+            entered, resume = threading.Event(), threading.Event()
+
+            def hold(segment):
+                entered.set()
+                resume.wait(10)
+                return {**agent.sent(segment), "state": "running"}
+
+            agent.send.side_effect = hold
+            try:
+                job = self.call(pair, "input.submit", params)["result"]
+                self.assertTrue(entered.wait(5))
+                task = self.engine.inputs._active
+                self.engine.inputs.stop_client(credential.client_id, 2)
+                self.assertFalse(task.cancel.is_set())
+                self.authority.revise(
+                    credential,
+                    ConnectionPolicy({"desktop.input"}, local=True),
+                    expected_version=1,
+                    lifetime=300,
+                )
+                self.assertTrue(task.cancel.is_set())
+            finally:
+                resume.set()
+            self.assertTrue(task.done.wait(5))
+            agent.release.assert_called_once()
+            self.assertEqual(agent.release.call_args.args[0]["reason"], "cancelled")
+            restored = self.connect(credential=credential)
+            denied = self.call(restored, "operation.get", {"operationId": job["operationId"]})
+            self.assertEqual(denied["error"]["code"], "ACCESS_DENIED")
+
+    def test_framed_settings_read_uses_the_platform_negotiated_by_each_client(self):
+        def read(pair):
+            return self.call(pair, "settings.read", {"scope": "workspace"})
+
+        local = self.authority.authorize(
+            ConnectionPolicy({"settings.read"}, local=True), lifetime=300
+        )
+        remote = self.authority.authorize(ConnectionPolicy({"settings.read"}), lifetime=300)
+        self.assertEqual(read(self.connect())["error"]["code"], "ACCESS_DENIED")
+        self.assertEqual(read(self.connect(credential=remote))["error"]["code"], "ACCESS_DENIED")
+
+        current = self.connect(credential=local)
+        legacy = self.connect(credential=local, capabilities={"platform-capabilities-v1"})
+        snapshot = read(current)["result"]
+        platform = {"win32": "windows", "darwin": "macos", "linux": "linux"}[sys.platform]
+        self.assertEqual(snapshot["platform"], platform)
+        self.assertEqual(snapshot["scope"], "workspace")
+        if platform == "windows":
+            self.assertEqual(
+                read(legacy)["result"], {k: v for k, v in snapshot.items() if k != "platform"}
+            )
+        else:
+            self.assertEqual(read(legacy)["error"]["code"], "SCHEMA_UNSUPPORTED")
+
+        small = self.connect(credential=local, max_frame_bytes=1024)
+        self.assertEqual(read(small)["error"]["code"], "LIMIT_EXCEEDED")
+        self.assertEqual(read(current)["result"], snapshot)
+
+    def test_workspace_settings_check_frame_capacity_then_recover_a_lost_reply(self):
+        credential = self.authority.authorize(
+            ConnectionPolicy({"settings.read", "settings.write"}, local=True), lifetime=300
+        )
+        small = self.connect(credential=credential, max_frame_bytes=1024)
+        params = {
+            "scope": "workspace",
+            "expectedVersion": 0,
+            "expectedBaseVersion": 0,
+            "updates": [{"op": "set", "key": "runtime.maxQueuedRuns", "value": 4}],
+        }
+        failed = self.call(small, "settings.update", params, request_id="edit")
+        self.assertEqual(failed["error"]["code"], "LIMIT_EXCEEDED")
+        query = {"requestId": "edit"}
+        self.assertEqual(
+            self.call(small, "request.status", query)["result"]["state"], "notReceived"
+        )
+        current = self.connect(credential=credential)
+        client, server = current
+        request = client.request("settings.update", params, request_id="edit")
+        server.receive(wire(request))
+        server.close()
+        client.close()
+        restored = self.connect(credential=credential)
+        status = self.call(restored, "request.status", query)["result"]
+        self.assertEqual(status["state"], "finished")
+        replay = self.call(restored, "settings.update", params, request_id="edit")
+        self.assertEqual(replay["result"], status["result"])
+        self.assertEqual(replay["result"]["snapshot"]["version"], 1)
+        self.assertEqual(replay["result"]["snapshot"]["values"]["runtime.maxQueuedRuns"], 4)
+
+    def test_local_topology_uses_the_negotiated_coordinates_on_each_connection(self):
+        with closing(self.engine):
+            agent = self.engine._desktop_agent = SyntheticAgent(self.engine, self.engine.clock)
+            topology = json.loads(
+                (ROOT / "examples/platform/macos-topology.json").read_text(encoding="utf-8")
+            )
+            topology["coverage"] = "selected"
+            topology["displays"] = [topology["displays"][1]]
+            topology["displays"][0].update(layoutBounds=None, pixelToNative=None)
+            agent.desktop_topology = Mock(return_value=topology)
+            local = self.authority.authorize(ConnectionPolicy(set(), local=True), lifetime=300)
+            current = self.connect(credential=local)
+            profile = replace(self.authority.profile, capabilities={"platform-capabilities-v1"})
+            with patch.object(self.authority, "profile", profile):
+                legacy = self.connect(credential=local)
+            remote = self.connect(
+                credential=self.authority.authorize(
+                    ConnectionPolicy({"desktop.input", "desktop.stop"}), lifetime=300
+                )
+            )
+
+            def read(pair):
+                return self.call(pair, "desktop.topology", {})
+
+            self.assertEqual(read(remote)["error"]["code"], "ACCESS_DENIED")
+            agent.desktop_topology.assert_not_called()
+            self.assertEqual(read(current)["result"], topology)
+            self.assertEqual(read(legacy)["error"]["code"], "SCHEMA_UNSUPPORTED")
+            physical = json.loads(
+                (ROOT / "examples/recording/topology.json").read_text(encoding="utf-8")
+            )
+            agent.desktop_topology.return_value = physical
+            self.assertEqual(read(legacy)["result"], physical)
+            self.assertEqual(read(current)["result"], physical)
+            self.assertEqual(agent.desktop_topology.call_count, 4)
+            small = self.connect(credential=local, max_frame_bytes=1024)
+            physical["displays"][0]["name"] = "屏" * 256
+            self.assertEqual(read(small)["error"]["code"], "LIMIT_EXCEEDED")
+            agent.desktop_topology.return_value = topology
+            self.assertEqual(read(small)["result"], topology)
+            agent.acquire.assert_not_called()
+            agent.send.assert_not_called()
 
     def test_platform_identities_and_wrong_native_peer(self):
         for platform in ("windows", "macos", "linux"):

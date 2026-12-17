@@ -186,6 +186,175 @@ class DesktopAgentTests(unittest.TestCase):
             function()
         self.assertEqual(caught.exception.code, code)
 
+    def test_trajectory_upload_crosses_chunk_boundary_on_independent_connections(self):
+        claims = []
+
+        def sign(claim, budget):
+            if chunk := loads(claim).get("resourceChunk"):
+                claims.append(chunk)
+            return _SignatureRequest(claim, budget)
+
+        authority = agent.AgentAuthority((self.local,), sign)
+        # Saved assets retain JSON integer-valued floats byte for byte.
+        raw = (
+            b'{"formatVersion":"1.1","coordinateMode":"event","events":['
+            b'{"kind":"text","text":"a","atUs":-0.0},'
+            b'{"kind":"text","text":"b","atUs":2.0},'
+            b'{"kind":"text","text":"c","atUs":1e3}]}'
+        )
+        boundary = 4 * 1024 * 1024
+        data = b" " * (boundary - 1) + raw
+        with _agent_fixture_mode(self.agent_installation, "--test-emergency-desktop"):
+            first = self._start(authority=authority)
+        with first, self._start(authority=authority) as attached:
+            send = NativeChannel._send_resource_chunk
+
+            def send_block(channel, block, *, budget):
+                # While the block stream is waiting for bytes, the control session stays usable.
+                self.assertIsNot(channel, attached._channel)
+                self.assertEqual(attached.probe(), attached.epoch)
+                send(channel, block, budget=budget)
+
+            with patch.object(NativeChannel, "_send_resource_chunk", send_block):
+                result = attached.upload_trajectory(data)
+            self.assertEqual(result["sha256"], hashlib.sha256(data).hexdigest())
+            self.assertEqual(result["length"], len(data))
+            self.assertEqual(result["mediaType"], "application/json")
+            self.assertEqual(len(claims), 2)
+            upload = claims[0]["uploadId"]
+            for chunk, offset in zip(claims, (0, boundary), strict=True):
+                self.assertEqual(
+                    chunk,
+                    {
+                        "session": attached.session,
+                        "uploadId": upload,
+                        "offset": offset,
+                        "length": min(boundary, len(data) - offset),
+                    },
+                )
+            self.assertNotEqual(upload, result["resourceId"])
+            self.assertEqual(attached.resource_seal(upload), result)
+            self._read_error("RESOURCE_DENIED", lambda: attached.resource_write(upload, 0, raw))
+            self.assertEqual(first.probe(), attached.probe())
+
+    def test_trajectory_pause_before_chunk_write_keeps_control_session(self):
+        data = (
+            b'{"formatVersion":"1.1","coordinateMode":"event",'
+            b'"events":[{"kind":"text","text":"a","atUs":0}]}'
+        )
+        uploads = []
+        paused = False
+        send = NativeChannel._send_resource_chunk
+
+        def sign(claim, budget):
+            if chunk := loads(claim).get("resourceChunk"):
+                uploads.append(chunk["uploadId"])
+            return _SignatureRequest(claim, budget)
+
+        def pause_before_write(channel, block, *, budget):
+            nonlocal paused
+            paused = True
+            send(channel, block, budget=budget)
+
+        def check():
+            if paused:
+                raise DeskWeaveError("RESOURCE_DENIED", "合成运行已经暂停。")
+
+        authority = agent.AgentAuthority((self.local,), sign)
+        with _agent_fixture_mode(self.agent_installation, "--test-emergency-desktop"):
+            instance = self._start(authority=authority)
+        with instance:
+            with patch.object(NativeChannel, "_send_resource_chunk", pause_before_write):
+                self._read_error(
+                    "RESOURCE_DENIED", lambda: instance.upload_trajectory(data, checkpoint=check)
+                )
+            self.assertTrue(paused)
+            self.assertEqual(instance.probe(), instance.epoch)
+            # Accepting offset zero proves the paused transfer did not advance the upload.
+            (upload,) = uploads
+            self.assertEqual(instance.resource_write(upload, 0, data), len(data))
+            self.assertEqual(instance.resource_seal(upload)["length"], len(data))
+
+    def test_trajectory_upload_is_owned_by_the_preparing_control_session(self):
+        data = (_ROOT / "examples" / "authoring" / "edited-trajectory.json").read_bytes()
+        with _agent_fixture_mode(self.agent_installation, "--test-emergency-desktop"):
+            first = self._start()
+        with first, self._start() as other:
+            prepared = first.resource_prepare(len(data), hashlib.sha256(data).hexdigest())
+            upload = prepared["uploadId"]
+            self._read_error("RESOURCE_DENIED", lambda: other.resource_write(upload, 0, data))
+            self._read_error("RESOURCE_DENIED", lambda: other.resource_seal(upload))
+            self.assertEqual(first.resource_write(upload, 0, data[:7]), 7)
+            self._read_error("CONTENT_INCOMPLETE", lambda: first.resource_seal(upload))
+            self._read_error(
+                "CONTENT_OFFSET_CONFLICT", lambda: first.resource_write(upload, 0, data)
+            )
+            self.assertEqual(first.resource_write(upload, 7, data[7:]), len(data))
+            self.assertEqual(first.resource_seal(upload)["length"], len(data))
+            first.close()
+            with self._start() as reconnected:
+                self.assertEqual(reconnected.epoch, other.epoch)
+                self._read_error("RESOURCE_DENIED", lambda: reconnected.resource_seal(upload))
+                self.assertEqual(reconnected.probe(), other.probe())
+
+    def test_trajectory_owner_change_during_transfer_revokes_original_connection(self):
+        with _agent_fixture_mode(self.agent_installation, "--test-emergency-desktop"):
+            first = self._start()
+        with first, self._start() as other:
+            data = b"{}"
+            upload = first.resource_prepare(len(data), hashlib.sha256(data).hexdigest())["uploadId"]
+            send = NativeChannel._send_resource_chunk
+            check = agent._check_owner
+            transferred = False
+
+            def send_last_block(channel, block, *, budget):
+                nonlocal transferred
+                send(channel, block, budget=budget)
+                transferred = True
+
+            def check_owner(runtime, expected):
+                if transferred:
+                    raise DeskWeaveError("RESOURCE_DENIED", "合成所有权变更。")
+                check(runtime, expected)
+
+            with (
+                patch.object(NativeChannel, "_send_resource_chunk", send_last_block),
+                patch.object(agent, "_check_owner", check_owner),
+            ):
+                self._read_error("RESOURCE_DENIED", lambda: first.resource_write(upload, 0, data))
+            self.assertTrue(transferred)
+            self.assertFalse(first.running)
+            self.assertEqual(other.probe(), other.epoch)
+
+    def test_trajectory_bad_digest_and_unpaired_events_discard_the_upload(self):
+        unpaired = (_ROOT / "examples" / "invalid" / "unpaired-trajectory.json").read_bytes()
+        with _agent_fixture_mode(self.agent_installation, "--test-emergency-desktop"):
+            instance = self._start()
+        with instance:
+            fractional = (
+                _ROOT / "examples" / "platform" / "invalid-v10-fractional.json"
+            ).read_bytes()
+            future = dumps(
+                {
+                    "formatVersion": "2.0",
+                    "coordinateMode": "event",
+                    "events": [{"kind": "text", "text": "ok", "atUs": 0}],
+                }
+            )
+            for data, digest, code in (
+                (unpaired, "0" * 64, "CONTENT_HASH_MISMATCH"),
+                (unpaired, hashlib.sha256(unpaired).hexdigest(), "INVALID_CONTENT"),
+                (future, hashlib.sha256(future).hexdigest(), "SCHEMA_UNSUPPORTED"),
+                (fractional, hashlib.sha256(fractional).hexdigest(), "SCHEMA_UNSUPPORTED"),
+            ):
+                upload = instance.resource_prepare(float(len(data)), digest)["uploadId"]
+                instance.resource_write(upload, 0, data)
+                for expected in (code, "RESOURCE_DENIED"):
+                    with self.assertRaises(DeskWeaveError) as caught:
+                        instance.resource_seal(upload)
+                    self.assertEqual(caught.exception.code, expected)
+            self.assertEqual(instance.probe(), instance.epoch)
+
     def test_local_emergency_confirmation_round_trips_with_signed_origin(self):
         claims = []
 
