@@ -1,10 +1,12 @@
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from unittest.mock import patch
 
 from deskweave.contracts import validate
 from deskweave.domain.settings import Settings
 from deskweave.errors import DeskWeaveError
+from tests.engine.test_service import EngineCase
 
 
 def change(key, value):
@@ -22,6 +24,68 @@ def batch(snapshot, *updates):
         "expectedBaseVersion": snapshot["baseVersion"],
         "updates": list(updates),
     }
+
+
+class SettingsReadTests(EngineCase):
+    def setUp(self):
+        super().setUp()
+        self.editor = self.engine.open_session(
+            "reader", {"settings.read"}, local=True, capabilities={"platform-settings-v1"}
+        )
+
+    def tearDown(self):
+        self.engine.close()
+        super().tearDown()
+
+    def test_read_lists_current_overrides_sources_and_pending_user_version(self):
+        settings = self.engine.settings
+        key = "runtime.maxQueuedRuns"
+        settings.update(batch(settings.read("user"), change(key, 5), change("ui.theme", "dark")))
+        settings.update(batch(settings.read("workspace"), change(key, 3)))
+        settings.update(batch(settings.read("user"), change("agent.previewHz", 10)))
+
+        user = self.success("settings.read", {"scope": "user"})
+        self.assertEqual(user, settings.read("user"))
+        self.assertEqual((user["version"], user["baseVersion"], user["values"][key]), (2, None, 5))
+        params = {"scope": "workspace"}
+        workspace = self.success("settings.read", params, request_id="snapshot")
+        self.assertEqual((workspace["version"], workspace["baseVersion"]), (1, 2))
+        self.assertEqual(workspace["overrides"], {key: 3})
+        self.assertEqual(workspace["sources"][key], "workspace")
+        self.assertEqual(workspace["sources"]["ui.theme"], "user")
+        self.assertEqual(workspace["sources"]["input.hotkeys"], "default")
+        self.assertEqual(
+            workspace["pending"],
+            [{"key": "agent.previewHz", "activation": "restartAgent", "savedVersion": 2}],
+        )
+        workspace["values"]["input.hotkeys"].clear()
+        workspace["pending"].clear()
+        settings.update(batch(settings.read("workspace"), reset(key)))
+        inherited = self.success("settings.read", params, request_id="snapshot")
+        self.assertEqual(inherited, settings.read("workspace"))
+        self.assertEqual((inherited["values"][key], inherited["sources"][key]), (5, "user"))
+        self.assertEqual(inherited["pending"], user["pending"])
+        self.assertEqual(inherited["values"]["input.hotkeys"], user["values"]["input.hotkeys"])
+
+    def test_read_rejects_extra_fields_and_does_not_register_writes(self):
+        for params in ({}, {"scope": "default"}, {"scope": "user", "platform": "windows"}):
+            reply = self.request("settings.read", params)
+            self.assertEqual(reply["error"]["code"], "INVALID_ARGUMENT")
+        self.assertNotIn("settings.update", self.engine.methods)
+        self.assertEqual(self.engine.settings.read("user")["version"], 0)
+
+    def test_viewer_must_still_be_authorized_after_reading_the_snapshot(self):
+        read = self.engine.settings.read
+
+        def close_reader(scope):
+            result = read(scope)
+            self.engine.close_session(self.editor.id)
+            return result
+
+        with patch.object(self.engine.settings, "read", side_effect=close_reader):
+            reply = self.request("settings.read", {"scope": "user"})
+        self.assertEqual(reply["error"]["code"], "ACCESS_DENIED")
+        self.assertNotIn("result", reply)
 
 
 class SettingsTests(unittest.TestCase):

@@ -102,6 +102,19 @@ Engine 以 `waitMs=0` 申请桌面租约，忙时返回 `DESKTOP_BUSY`。取得�
 
 Agent 方法由 [Agent 契约](../../contracts/agent.schema.json)完整定义，覆盖平台能力、显示拓扑、租约、输入段、目标、截图、录制状态、资源与急停。公开客户端不直接调用 segment.submit；紧急停止入口只能撤销，不能扩大输入能力。Agent 参数与资源交接见[原生协议](desktop-agent.md)。
 
+## 读取设置
+
+可信本地会话在已打开的工作空间中调用 `settings.read`，须具备同名读取权限。缺少权限或会话不是本地会话时返回 `ACCESS_DENIED`。参数只接受 `scope`，平台由 Engine 确定。
+
+| `scope` | `values` 合并顺序 | `version` | `baseVersion` |
+|---|---|---|---|
+| `user` | 平台默认值、用户覆盖 | 用户版本 | `null` |
+| `workspace` | 平台默认值、用户覆盖、工作空间覆盖 | 工作空间版本 | 所依据的用户版本 |
+
+`overrides` 仅列出本层显式设置。`sources` 给出每个有效值的来源，即 `default`、`user` 或 `workspace`。`pending` 中的 `agent.previewHz` 等待 Agent 重启，`savedVersion` 对应用户层版本。
+
+协商 `platform-settings-v1` 后，快照的 `platform` 为 `windows`、`macos` 或 `linux`。未协商时，Windows 兼容省略 `platform` 的旧格式，macOS 和 Linux 返回 `SCHEMA_UNSUPPORTED`。读取返回当前 Engine 的内存快照，见[使用示例](../development/engine.md#读取设置)。`settings.update` 服务尚未接入。
+
 ## 本地显示拓扑
 
 `desktop.topology` 只接受空对象 `{}`。非本地会话调用返回 `ACCESS_DENIED`，MCP 不公开该方法。成功时 `result` 直接包含拓扑版本 `version`、坐标空间 `coordinateSpace` 和显示区域列表 `displays`。按坐标空间读取其余字段。

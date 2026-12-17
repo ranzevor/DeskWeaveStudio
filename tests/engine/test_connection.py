@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import json
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -54,9 +55,11 @@ class ConnectionTests(EngineCase):
             ConnectionPolicy({"workflow.read", "workflow.write"}, local=True), lifetime=300
         )
 
-    def connect(self, *, credential=None, ticket=None, max_frame_bytes=1048576):
+    def connect(self, *, credential=None, ticket=None, max_frame_bytes=1048576, capabilities=None):
         ticket = ticket or self.authority.issue(credential or self.credential, peer(2))
         client = ClientConnection(ticket, peer(2), peer(), max_frame_bytes=max_frame_bytes)
+        if capabilities is not None:
+            client.profile = replace(client.profile, capabilities=capabilities)
         server = self.authority.accept(peer(2))
         self.addCleanup(server.close)
         self.addCleanup(client.close)
@@ -173,6 +176,34 @@ class ConnectionTests(EngineCase):
             restored = self.connect(credential=credential)
             denied = self.call(restored, "operation.get", {"operationId": job["operationId"]})
             self.assertEqual(denied["error"]["code"], "ACCESS_DENIED")
+
+    def test_framed_settings_read_uses_the_platform_negotiated_by_each_client(self):
+        def read(pair):
+            return self.call(pair, "settings.read", {"scope": "workspace"})
+
+        local = self.authority.authorize(
+            ConnectionPolicy({"settings.read"}, local=True), lifetime=300
+        )
+        remote = self.authority.authorize(ConnectionPolicy({"settings.read"}), lifetime=300)
+        self.assertEqual(read(self.connect())["error"]["code"], "ACCESS_DENIED")
+        self.assertEqual(read(self.connect(credential=remote))["error"]["code"], "ACCESS_DENIED")
+
+        current = self.connect(credential=local)
+        legacy = self.connect(credential=local, capabilities={"platform-capabilities-v1"})
+        snapshot = read(current)["result"]
+        platform = {"win32": "windows", "darwin": "macos", "linux": "linux"}[sys.platform]
+        self.assertEqual(snapshot["platform"], platform)
+        self.assertEqual(snapshot["scope"], "workspace")
+        if platform == "windows":
+            self.assertEqual(
+                read(legacy)["result"], {k: v for k, v in snapshot.items() if k != "platform"}
+            )
+        else:
+            self.assertEqual(read(legacy)["error"]["code"], "SCHEMA_UNSUPPORTED")
+
+        small = self.connect(credential=local, max_frame_bytes=1024)
+        self.assertEqual(read(small)["error"]["code"], "LIMIT_EXCEEDED")
+        self.assertEqual(read(current)["result"], snapshot)
 
     def test_local_topology_uses_the_negotiated_coordinates_on_each_connection(self):
         with closing(self.engine):
