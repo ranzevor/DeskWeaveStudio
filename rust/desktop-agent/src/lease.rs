@@ -5,16 +5,16 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deskweave_platform_api::{
-    AtomicInputEvent, CapabilitySnapshot, CleanupOutcome, DesktopSession, DisplayTopology,
-    EmergencyConfirmationBinding, EmergencyConfirmationOrigin, EmergencyConfirmationScope,
-    EmergencyState, HeldInput, InterruptPolicy, LeaseAcquireResult, LeaseReleaseReason,
-    LeaseReleaseResult, LeaseSnapshot, LeaseState, MAX_COORD_F64, MAX_COORD_I64,
-    MAX_SEGMENT_EVENTS, MIN_COORD_I64, NativeInputAction, PausePoint, PauseSnapshot, PhysicalPoint,
-    PlatformError, PlatformOs, ProbeCancel, ProbeDeadline, SegmentCursor, SegmentResult,
-    SegmentState, SubmissionOutcome, TargetBindResult, TargetDescriptor, TargetKind, TargetState,
-    TargetStatus, TargetToken, TrajectoryRef, compute_segment_payload_hash, expand_input_operation,
-    expand_window_trajectory, format_utc_timestamp, parse_utc_timestamp_nanos, sha256_bytes,
-    sort_target_states,
+    AtomicInputEvent, CapabilitySnapshot, CleanupOutcome, DesktopSession, DisplaySelection,
+    DisplayTopology, EmergencyConfirmationBinding, EmergencyConfirmationOrigin,
+    EmergencyConfirmationScope, EmergencyState, HeldInput, InterruptPolicy, LeaseAcquireResult,
+    LeaseReleaseReason, LeaseReleaseResult, LeaseSnapshot, LeaseState, LocalTopologyCoverage,
+    MAX_COORD_F64, MAX_COORD_I64, MAX_SEGMENT_EVENTS, MIN_COORD_I64, NativeInputAction, PausePoint,
+    PauseSnapshot, PhysicalPoint, PlatformError, PlatformOs, ProbeCancel, ProbeDeadline,
+    SegmentCursor, SegmentResult, SegmentState, SubmissionOutcome, TargetBindResult,
+    TargetDescriptor, TargetKind, TargetState, TargetStatus, TargetToken, TrajectoryRef,
+    compute_segment_payload_hash, expand_input_operation, expand_window_trajectory,
+    format_utc_timestamp, parse_utc_timestamp_nanos, sha256_bytes, sort_target_states,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -2006,7 +2006,7 @@ impl LeaseCoordinator {
         let grant_for_probe = selection_grant.clone();
         let (descriptor, expires_at_ns, topology, synthetic) =
             self.run_native_probe(desktop, probe_ctx, move |d, p| {
-                let (descriptor, synthetic) = bind_target_selection(d, &grant_for_probe, p)?;
+                let (descriptor, scope, synthetic) = bind_target_selection(d, &grant_for_probe, p)?;
                 let expires_at_ns = parse_utc_timestamp_nanos(&descriptor.expires_at)?;
                 if expires_at_ns <= current_utc_nanos() {
                     return Err(PlatformError::new(
@@ -2014,13 +2014,7 @@ impl LeaseCoordinator {
                         "目标选择授权已超过有效期。",
                     ));
                 }
-                let topology = if descriptor.kind == TargetKind::Desktop {
-                    let topo = d.topology_with_deadline(p)?;
-                    topo.validate()?;
-                    Some(topo)
-                } else {
-                    None
-                };
+                let topology = selection_topology(d, descriptor.kind, scope.as_ref(), p)?;
                 Ok((descriptor, expires_at_ns, topology, synthetic))
             })??;
 
@@ -9563,16 +9557,58 @@ fn probe_resume_targets_unlocked(
     Ok(current_targets)
 }
 
+fn selection_topology(
+    desktop: &dyn DesktopSession,
+    kind: TargetKind,
+    scope: Option<&DisplaySelection>,
+    probe: &ProbeDeadline,
+) -> Result<Option<DisplayTopology>, PlatformError> {
+    if kind != TargetKind::Desktop && scope.is_none() {
+        // Older pickers can bind a display without reporting its topology.
+        return Ok(None);
+    }
+    let mut topology = desktop.topology_with_deadline(probe)?;
+    topology.validate()?;
+    if let Some(original) = scope
+        && original.topology.as_ref() != &topology
+    {
+        return Err(PlatformError::new(
+            "DISPLAY_TOPOLOGY_CHANGED",
+            "显示拓扑在选择后发生了变化，请重新选择。",
+        ));
+    }
+    let display_id = scope.and_then(|s| s.display_id.as_deref());
+    match (kind, display_id, &mut topology) {
+        (TargetKind::Desktop, None, DisplayTopology::Physical(_)) => {}
+        (TargetKind::Desktop, None, DisplayTopology::DisplayLocal(t))
+            if t.coverage == LocalTopologyCoverage::All => {}
+        (TargetKind::Display, Some(id), DisplayTopology::DisplayLocal(t)) => {
+            t.displays.retain(|display| display.display_id == id);
+            if t.displays.is_empty() {
+                return Err(PlatformError::target_lost("所选显示区域已不可用。"));
+            }
+            t.coverage = LocalTopologyCoverage::Selected;
+        }
+        _ => {
+            return Err(PlatformError::new(
+                "RESOURCE_DENIED",
+                "显示拓扑与所选范围不符。",
+            ));
+        }
+    }
+    Ok(Some(topology))
+}
+
 fn bind_target_selection(
     desktop: &dyn DesktopSession,
     selection_grant: &str,
     probe: &ProbeDeadline,
-) -> Result<(TargetDescriptor, bool), PlatformError> {
+) -> Result<(TargetDescriptor, Option<DisplaySelection>, bool), PlatformError> {
     match desktop
         .targets()
-        .bind_selection_with_deadline(selection_grant, probe)
+        .bind_selection_with_display(selection_grant, probe)
     {
-        Ok(desc) => Ok((desc, false)),
+        Ok((desc, scope)) => Ok((desc, scope, false)),
         #[cfg(feature = "test-authority")]
         Err(err)
             if err.code == "CAPABILITY_NOT_IMPLEMENTED"
@@ -9607,6 +9643,7 @@ fn bind_target_selection(
                     target_version: "1".to_owned(),
                     expires_at: "2099-01-01T00:00:00Z".to_owned(),
                 },
+                None,
                 true,
             ))
         }
@@ -9819,6 +9856,91 @@ mod tests {
             features: FeatureSet::all(FeatureStatus::available()),
         };
         Arc::new(FakeDesktopSession::new(caps, Ok(topology)))
+    }
+
+    #[test]
+    fn selection_only_picker_rejects_unknown_grants_reuse_and_input() {
+        let topology = fake_desktop().topology().unwrap();
+        let picker = crate::platform::fake_desktop(Ok(topology.clone()));
+        let leases = LeaseCoordinator::new();
+        let ctx = SessionContext {
+            agent_epoch: "a".repeat(64),
+            session_id: "1".repeat(32),
+            workspace_id: "ws-1".to_owned(),
+        };
+        let bind = |grant: &str| {
+            leases.handle_target_bind(
+                &to_obj(json!({"selectionGrant": grant})),
+                &ctx,
+                picker.as_ref(),
+            )
+        };
+        for grant in [
+            "unknown",
+            "test-grant-win-a",
+            "topology-grant-display-other",
+        ] {
+            assert_eq!(bind(grant).unwrap_err().code, "RESOURCE_DENIED");
+        }
+        let result = bind("topology-grant-display-left").unwrap();
+        assert_eq!(result.kind, TargetKind::Display);
+        assert_eq!(
+            bind("topology-grant-display-left").unwrap_err().code,
+            "RESOURCE_DENIED"
+        );
+        let desktop = bind("topology-grant-desktop").unwrap();
+        assert_eq!(desktop.topology, Some(topology));
+        for token in [result.target_token, desktop.target_token] {
+            let error = leases
+                .handle_lease_acquire(
+                    &to_obj(json!({"runId":"run-1","targets":[token],"waitMs":0})),
+                    &ctx,
+                    picker.as_ref(),
+                    || false,
+                    5000,
+                )
+                .unwrap_err();
+            assert_eq!(error.code, "RESOURCE_DENIED");
+        }
+    }
+
+    #[test]
+    fn selection_topology_restricts_the_picker_to_its_original_display() {
+        let desktop = fake_desktop();
+        let probe = ProbeDeadline::new(None, None);
+        let original = desktop.topology().unwrap();
+        let picker = crate::platform::fake_desktop(Ok(original.clone()));
+        let (_, scope) = picker
+            .targets()
+            .bind_selection_with_display("topology-grant-display-left", &probe)
+            .unwrap();
+        let DisplayTopology::DisplayLocal(mut local) = original else {
+            panic!("expected a local topology");
+        };
+        let read = || {
+            selection_topology(
+                desktop.as_ref(),
+                TargetKind::Display,
+                scope.as_ref(),
+                &probe,
+            )
+        };
+        let mut changed = local.clone();
+        changed.version += 1;
+        local.displays.retain(|d| d.display_id == "left");
+        local.coverage = LocalTopologyCoverage::Selected;
+        let subset = DisplayTopology::DisplayLocal(local);
+        assert_eq!(read().unwrap(), Some(subset.clone()));
+        desktop.set_topology(Ok(DisplayTopology::DisplayLocal(changed)));
+        assert_eq!(read().unwrap_err().code, "DISPLAY_TOPOLOGY_CHANGED");
+        desktop.set_topology(Ok(subset));
+        assert_eq!(read().unwrap_err().code, "DISPLAY_TOPOLOGY_CHANGED");
+        assert_eq!(
+            selection_topology(desktop.as_ref(), TargetKind::Desktop, None, &probe)
+                .unwrap_err()
+                .code,
+            "RESOURCE_DENIED"
+        );
     }
 
     fn assert_probe_publication_order(panic_in_probe: bool) {

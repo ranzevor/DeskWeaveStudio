@@ -36,6 +36,14 @@ pub struct TargetDescriptor {
     pub expires_at: String,
 }
 
+/// The picker pins the active display set and layout when it issues a grant.
+/// A whole-desktop selection omits the individual display ID.
+#[derive(Debug, Clone)]
+pub struct DisplaySelection {
+    pub topology: Arc<DisplayTopology>,
+    pub display_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetStatus {
     Active,
@@ -434,6 +442,17 @@ pub trait TargetBinding: Send + Sync {
         let desc = self.bind_selection(selection_grant)?;
         probe.check()?;
         Ok(desc)
+    }
+
+    /// Keep the picker's original scope alongside its opaque descriptor.
+    /// Never derive display identity from a token or display name.
+    fn bind_selection_with_display(
+        &self,
+        selection_grant: &str,
+        probe: &ProbeDeadline,
+    ) -> Result<(TargetDescriptor, Option<DisplaySelection>), PlatformError> {
+        self.bind_selection_with_deadline(selection_grant, probe)
+            .map(|descriptor| (descriptor, None))
     }
 
     fn verify_target_with_deadline(

@@ -73,7 +73,7 @@ Engine 消息结构见 [message.schema.json](../../contracts/message.schema.json
 | debug.step | runId、frameId、控制版本 | 一步完成或具体失败 |
 | record.start/pause/resume/finish | 目标、配置、录制身份 | 录制状态或轨迹资产 |
 | desktop.topology | 可信本地会话传入空对象 `{}` | [显示拓扑](#本地显示拓扑) |
-| target.select | 可信本地会话提供 `selectionGrant` | [目标令牌、类型、显示名称和有效期](#本地目标选择) |
+| target.select | 可信本地会话提供 `selectionGrant` | [目标令牌、类型、显示名称、有效期及适用的显示拓扑](#本地目标选择) |
 | capture.create | 目标令牌、区域 | 帧资源 |
 | vision.match/observe | 资产/连接、帧/目标、参数 | 可取消作业 |
 | asset.read/import | 对象身份、范围或导入能力 | 资源或作业 |
@@ -113,9 +113,19 @@ Agent 未连接时返回 `SESSION_UNAVAILABLE`。Agent 报告没有活动显示�
 
 ## 本地目标选择
 
-在已打开的工作空间中，可信本地会话用一次性 `selectionGrant` 调用 `target.select`。Engine 在请求的剩余期限内调用 Agent 的 `target.bind`。Agent 连接不可用时返回 `SESSION_UNAVAILABLE`。兑换成功后，Engine 返回 `targetToken`、`displayName`、`kind` 和 UTC 时间 `expiresAt`。当前 Engine 接受 `kind=window`，见[窗口输入流程](../development/engine.md#窗口输入流程)。选择时无需 `desktop.input`，执行窗口输入时单独核对该权限。非本地会话调用选择方法返回 `ACCESS_DENIED`。窗口标题和原生句柄不能替代选择能力。
+在已打开的工作空间中，可信本地会话用一次性 `selectionGrant` 调用 `target.select`。Engine 在请求的剩余期限内调用 Agent 的 `target.bind`。Agent 连接不可用时返回 `SESSION_UNAVAILABLE`。兑换成功后，Engine 返回 `targetToken`、`displayName`、`kind` 和 UTC 时间 `expiresAt`。非本地会话调用返回 `ACCESS_DENIED`。窗口标题、显示区域标识和原生句柄不能替代选择授权。
 
-Engine 将目标绑定到工作空间、稳定客户端身份、授权代次和本地权限范围，并记录 Agent 实例与认证连接。同一客户端重新建立本地业务连接后可继续使用尚有效的绑定。调用方在 `run.prepare` 和 `run.start` 的 `targets` 中按槽名提供令牌。令牌未知、归属或类型不符返回 `RESOURCE_DENIED`。已登记的绑定失效返回 `TARGET_LOST`，应重新选择。准备计划和租约续期都不会延长[目标授权的有效期](../architecture/lifecycle.md#本地能力的签发与消费)。
+| `kind` | 选择范围和当前用途 |
+|---|---|
+| `window` | 窗口。可在[窗口输入流程](../development/engine.md#窗口输入流程)或单次输入中提供令牌，执行时另查 `desktop.input` 权限。 |
+| `desktop` | 全部显示屏。结果中的 `topology` 包含整个桌面，屏内像素格式的 `coverage` 为 `all`。 |
+| `display` | 单个显示区域。结果中的 `topology` 只包含所选区域，屏内像素格式的 `coverage` 为 `selected`。 |
+
+选择无需 `desktop.input`。当前[合成桌面和单屏](../development/engine.md#选择桌面或单屏)只供选择与查询，不能用于键鼠输入、轨迹回放、截图或录制。登记后显示拓扑变化会使原选择授权失效，收到 `DISPLAY_TOPOLOGY_CHANGED` 后应重新选择。单屏绑定未提供拓扑或选择 `region` 时返回 `METHOD_UNAVAILABLE`。
+
+结果中的 `topology` 固定为选择时的范围和版本。获取当前布局请另调 `desktop.topology`。首次选择、同键重读和 `request.status` 返回屏内像素前，均要求当前连接已协商 `display-coordinates-v1`。缺少该能力时返回 `SCHEMA_UNSUPPORTED`。首次选择因此被拒后，需要重新取得选择授权。重读被拒不改变已经成功的选择。
+
+Engine 将目标绑定到工作空间、稳定客户端身份、授权代次和本地权限范围，并记录 Agent 实例与认证连接。同一客户端重新建立本地业务连接后可继续使用尚有效的绑定。调用方在 `run.prepare` 和 `run.start` 的 `targets` 中按槽名提供窗口令牌。令牌未知、归属或类型不符返回 `RESOURCE_DENIED`。已登记的绑定失效返回 `TARGET_LOST`，应重新选择。准备计划和租约续期都不会延长[目标授权的有效期](../architecture/lifecycle.md#本地能力的签发与消费)。
 
 ## 幂等与外部效果
 
@@ -131,7 +141,9 @@ Engine 将目标绑定到工作空间、稳定客户端身份、授权代次和�
 
 `emergency.stop` 要求 `desktop.stop` 权限。Engine 独立提交请求登记后才向原 Agent 派发，嵌入式宿主须在工作空间事务和请求预算外调用。原客户端在原版本授权仍有效时可通过 `request.status` 查询。已完成时返回原急停回执，明确拒绝时返回 `accepted=false`、`code` 和 `retry`。结果未核实或回执丢失时，查询返回 `state=uncertain` 和 `result=null`，同键重试返回 `EFFECT_UNCERTAIN`。同键重试不会再次派发。当前桌面是否仍锁定、是否需要人工接管，另用 `emergency.status` 查询。
 
-`target.select` 在兑换前独立提交请求登记。嵌入式宿主须在工作空间事务和请求预算外调用，避免外层回滚后仍保留已兑换的绑定。原授权的本地客户端可用 `request.status` 查询。结果未核实时（包括目标绑定回包丢失、截断或未通过校验），`state=uncertain`，`result=null`，同键重试返回 `EFFECT_UNCERTAIN`。Agent 明确拒绝，或 Engine 已确定无法发放目标并登记结果后，查询可读到 `accepted=false`、`code` 和 `retry`。同键重读原拒绝。写入选择结果遇到数据库占用时，Engine 沿用原请求期限，等待期间复核原 Agent、连接和窗口有效期。结果已经提交而应答超时时，可通过原请求查询。兑换成功后仅在原绑定有效时返回原结果。同键重读和 `request.status` 都在交付窗口令牌前再次核对原连接和有效期。绑定失效或 Engine 重启后查询已成功的选择返回 `TARGET_LOST`。重试不会再次兑换。
+`target.select` 在兑换前独立提交请求登记。嵌入式宿主须在工作空间事务和请求预算外调用，避免外层回滚后仍保留已兑换的绑定。原授权的本地客户端可用 `request.status` 查询。结果未核实时（包括目标绑定回包丢失、截断或未通过校验），`state=uncertain`，`result=null`，同键重试返回 `EFFECT_UNCERTAIN`。Agent 明确拒绝，或 Engine 已确定无法发放目标并登记结果后，查询可读到 `accepted=false`、`code` 和 `retry`。同键重读原拒绝。
+
+写入选择结果遇到数据库占用时，Engine 沿用原请求期限，等待期间复核原 Agent、连接和目标有效期。结果已经提交而应答超时时，可通过原请求查询。成功绑定只在内存中保留目标令牌和所选拓扑，回执记录接受状态。同键重读和 `request.status` 在交付前再次核对原连接和有效期。绑定失效或 Engine 重启后查询已成功的选择返回 `TARGET_LOST`。重试不会再次兑换。
 
 已接收的 `run.start` 在原授权与流程权限仍有效时，同键同参重试返回原 `runId` 和接收状态，即使原目标或 `planId` 已失效。新请求重新检查目标与计划。原接收回执不表示输入已送达，当前运行及其效果通过 `run.snapshot` 和 `runEffects` 查询。断线后的核对只查询原输入段，见[输入段与回执](../development/execution-core.md#输入段与回执)。
 

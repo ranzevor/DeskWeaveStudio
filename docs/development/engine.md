@@ -365,7 +365,7 @@ print(result["snapshot"]["sources"]["runtime.maxQueuedRuns"])
 | asset.references | 按资产或版本分页[查询引用](assets.md#引用查询与删除)，返回头版本、全部使用关系数与不可见关系数 |
 | asset.delete | 核对当前版本和全部使用关系，删除整个资产、释放名称并返回已删除的版本数 |
 | resource.read | 按偏移读取最多 192KiB；返回整段资源摘要与实际块长度 |
-| target.select | Engine 代表可信本地会话向 Agent 兑换[窗口选择能力](../interfaces/local-protocol.md#本地目标选择)，返回受控令牌和期限 |
+| target.select | Engine 为可信本地会话兑换[目标选择能力](../interfaces/local-protocol.md#本地目标选择)，返回目标令牌、名称、类型和期限，桌面与单屏选择还返回拓扑 |
 | input.submit | 向已授权的合成窗口提交[单次键鼠动作或固定版本轨迹](#单次窗口输入)，取得桌面租约后返回作业编号 |
 | run.prepare | 校验流程与依赖，可从[指定节点](run-plans.md#指定节点启动)检查初值、目标和可达动作，返回限时计划、需求与诊断查询集合 |
 | run.start | 核验计划时效、版本漂移与未完成运行配额后排队或启动运行并记录请求回执 |
@@ -435,6 +435,46 @@ else:
 ```
 
 当前原生后端尚未提供实际显示屏枚举。带 `test-authority` 的 Agent 仅在显式指定 `--test-topology-desktop` 时启用[合成双屏拓扑](../../examples/platform/macos-topology.json)。该示例使用屏内像素，会话需协商 `display-coordinates-v1`。两种坐标格式及查询错误见[本地显示拓扑](../interfaces/local-protocol.md#本地显示拓扑)。
+
+## 选择桌面或单屏
+
+使用上述合成双屏测试 Agent 和已协商 `display-coordinates-v1` 的本地连接。每项选择授权只能兑换一次。
+
+| 测试授权 | 目标 | 返回的显示区域 |
+|---|---|---|
+| `topology-grant-desktop` | `desktop` | `main` 和 `left` |
+| `topology-grant-display-main` | `display` | `main`，3024 × 1964 像素 |
+| `topology-grant-display-left` | `display` | `left`，1920 × 1080 像素 |
+
+```python
+from uuid import uuid4
+
+selection_id = uuid4().hex
+reply = client.call(
+    "target.select", {"selectionGrant": "topology-grant-display-left"}, request_id=selection_id
+)
+if reply["ok"]:
+    target = reply["result"]
+    screen = target["topology"]["displays"][0]
+    print(target["kind"], screen["displayId"], screen["layoutBounds"]["x"])
+else:
+    print(reply["error"]["code"])
+```
+
+示例输出 `display left -1920`。单屏保留原有布局坐标和像素变换。若选择后断线，原客户端用同一授权重连并重新协商坐标能力，按原请求 ID [查询选择结果](../interfaces/local-protocol.md#幂等与外部效果)。
+
+```python
+status = client.call("request.status", {"requestId": selection_id}, request_id=uuid4().hex)
+if status["ok"]:
+    receipt = status["result"]
+    print(receipt["state"])
+    if receipt["state"] == "finished" and "targetToken" in receipt["result"]:
+        target = receipt["result"]
+else:
+    print(status["error"]["code"])
+```
+
+该装置只提供选择和拓扑查询。键鼠与轨迹回放使用下方的合成窗口。
 
 ## 窗口输入流程
 
