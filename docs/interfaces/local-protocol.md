@@ -72,6 +72,7 @@ Engine 消息结构见 [message.schema.json](../../contracts/message.schema.json
 | run.snapshot | runId | 状态、继续条件、调用树、游标和事件序号 |
 | debug.step | runId、frameId、控制版本 | 一步完成或具体失败 |
 | record.start/pause/resume/finish | 目标、配置、录制身份 | 录制状态或轨迹资产 |
+| desktop.topology | 可信本地会话传入空对象 `{}` | [显示拓扑](#本地显示拓扑) |
 | target.select | 可信本地会话提供 `selectionGrant` | [目标令牌、类型、显示名称和有效期](#本地目标选择) |
 | capture.create | 目标令牌、区域 | 帧资源 |
 | vision.match/observe | 资产/连接、帧/目标、参数 | 可取消作业 |
@@ -100,6 +101,15 @@ connection.configure 的 keyMode 为 keep、replace 或 none。replace 才接收
 Engine 以 `waitMs=0` 申请桌面租约，忙时返回 `DESKTOP_BUSY`。取得租约后返回 `accepted=true`、`operationId` 和 `state=running`。用 `operation.get` 查询最终结果，成功时包含 `intentId`、临时 `runId` 和段回执 `receipt`。作业收尾时释放按住的键和按钮。需要跨节点保持按住状态时，使用同一窗口的[输入流程](../development/engine.md#窗口输入流程)。
 
 Agent 方法由 [Agent 契约](../../contracts/agent.schema.json)完整定义，覆盖平台能力、显示拓扑、租约、输入段、目标、截图、录制状态、资源与急停。公开客户端不直接调用 segment.submit；紧急停止入口只能撤销，不能扩大输入能力。Agent 参数与资源交接见[原生协议](desktop-agent.md)。
+
+## 本地显示拓扑
+
+`desktop.topology` 只接受空对象 `{}`。非本地会话调用返回 `ACCESS_DENIED`，MCP 不公开该方法。成功时 `result` 直接包含拓扑版本 `version`、坐标空间 `coordinateSpace` 和显示区域列表 `displays`。按坐标空间读取其余字段。
+
+- `desktopPhysicalPixels` 使用全局物理像素。桌面范围见 `virtualBounds`，各显示区域的范围见 `bounds`，原点可以为负。旧客户端仍可读取这种格式。
+- `displayLocalPixels` 使用屏内像素。`nativeSpace` 标明后端原生坐标空间，`coverage` 区分全部区域（`all`）与已选区域（`selected`）。每个区域提供 `pixelSize`，缺少布局或变换时对应的 `layoutBounds` 或 `pixelToNative` 为 `null`。若客户端未协商 `display-coordinates-v1`，Engine 返回 `SCHEMA_UNSUPPORTED`。
+
+Agent 未连接时返回 `SESSION_UNAVAILABLE`。Agent 报告没有活动显示区域（`NO_ACTIVE_DISPLAYS`）或后端尚未实现枚举（`CAPABILITY_NOT_IMPLEMENTED`）时，Engine 保留原错误码。参见[查询示例](../development/engine.md#读取显示拓扑)。
 
 ## 本地目标选择
 
@@ -223,7 +233,7 @@ workflow.revisions、connection.list、debug.variables.read 分别提供版本�
 
 ## 全显示屏录制
 
-本地方法 desktop.topology 返回显示区域、逐屏像素、可用的布局与坐标变换信息；record.start 要求预期拓扑版本，record.snapshot 返回固定来源及当前录制状态。全部显示屏录制须由目标授权、显示覆盖及后端被动录制能力共同确认，不能由 target.kind=desktop 单独推定；source 随轨迹内容保存。接口结构见[录制 Schema](../../contracts/recording.schema.json)，状态和坐标规则见[全显示屏录制](../design/recording.md)。
+`record.start` 要求预期的[显示拓扑](#本地显示拓扑)版本，`record.snapshot` 返回固定来源及当前录制状态。全部显示屏录制须由目标授权、显示覆盖及后端被动录制能力共同确认，不能由 `target.kind=desktop` 单独推定。`source` 随轨迹内容保存。接口结构见[录制 Schema](../../contracts/recording.schema.json)，状态和坐标规则见[全显示屏录制](../design/recording.md)。
 
 ## 集合查询
 

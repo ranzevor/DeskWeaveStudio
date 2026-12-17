@@ -377,6 +377,7 @@ print(result["snapshot"]["sources"]["runtime.maxQueuedRuns"])
 | debug.variables.read | 读取运行或帧作用域的脱敏变量快照，超限明文按协商导出为私有资源 |
 | event.subscribe / event.read / event.unsubscribe | 建立事件订阅、按实例 epoch 与序号分页读取增量事件及退订关闭 |
 | system.capabilities | 返回平台标识、组件版本、已实现动作、有界容量；会话协商 `platform-capabilities-v1` 且已连接 Agent 时透传并复验 `desktop` 能力摘要 |
+| desktop.topology | 可信本地会话[读取显示拓扑](#读取显示拓扑)，取得当前版本、坐标空间和显示区域 |
 
 `workflow.save` 固定图像、轨迹和子流程的正式版本，核对依赖内容与完整授权范围；存储接口、复制规则和容量见[资产版本与流程依赖](assets.md)。`trajectoryEdit` 封存完整轨迹 JSON，由资产编辑应用服务进行时长与正式版本提交。方法与参数见[本机协议](../interfaces/local-protocol.md)。
 
@@ -414,6 +415,26 @@ with engine.open_document(session, workflow_id) as document:
 大内容按[私有分块规则](../design/persistence-transactions.md#内容通道与字节校验)上传。用 `document.begin(role, length, sha256)` 为 `source` 或 `model` 取得上传编号，再用 `document.write(upload_id, offset, data)` 依次写入 UTF-8 字节。单块最多 4 MiB，原文和模型合计最多 32 MiB。把 `document.seal(upload_id)` 返回的引用放入对应字段。闲置上传 60 秒后过期，主动释放用 `document.discard_upload(upload_id)`。读取快照用 `document.read(resource_id, offset=0, length=4194304)`，返回指定区间的字节。快照资源只在原文档会话内读取，不能通过通用 `resource.read` 获取。
 
 [草稿用例](../../tests/engine/test_drafts.py)演示原文和模型恢复、分支冲突、资源读取与[资产删除保护](assets.md#引用查询与删除)。
+
+## 读取显示拓扑
+
+在已打开的工作空间中，用可信本地连接 `client`（`NativeClient`）查询 Agent 当前可见的显示区域。嵌入式宿主须在工作空间事务和请求预算外调用。查询只读，不授予输入、采集或录制权限。
+
+```python
+from uuid import uuid4
+
+reply = client.call("desktop.topology", {}, request_id=uuid4().hex)
+if reply["ok"]:
+    topology = reply["result"]
+    print(topology["version"], topology["coordinateSpace"])
+    for display in topology["displays"]:
+        size = display.get("pixelSize") or display["bounds"]
+        print(display["displayId"], size["width"], size["height"])
+else:
+    print(reply["error"]["code"])
+```
+
+当前原生后端尚未提供实际显示屏枚举。带 `test-authority` 的 Agent 仅在显式指定 `--test-topology-desktop` 时启用[合成双屏拓扑](../../examples/platform/macos-topology.json)。该示例使用屏内像素，会话需协商 `display-coordinates-v1`。两种坐标格式及查询错误见[本地显示拓扑](../interfaces/local-protocol.md#本地显示拓扑)。
 
 ## 窗口输入流程
 
@@ -474,7 +495,7 @@ if reply["ok"]:
 
 `Engine.open_session` 由受信启动器或适配器调用，传入已认证的稳定客户端身份、权限、流程范围和已协商的 `capabilities`。使用内容传输时传入 `capabilities={"contentRefsV1"}`；能力选择独立于用途权限。`ConnectionAuthority` 与 `ClientConnection` 实现[连接认证](../interfaces/connection.md)，验证票据和双向应答后调用此入口，并传入 `authorization_version`；原生适配器提供已核验对端身份。网络消息不能创建会话或覆盖这些字段。`dispatch` 使用会话身份和公共消息信封；连接的 `authorize` 回调覆盖解析、处理、提交检查和响应编码。返回值符合公共响应契约。
 
-`local=True` 仅用于已经完成本地窗口身份核验的调用方。表达式预览、目标选择、单次输入、继续计划准备与取消保持本地准入限制；其他入口对相同业务参数调用相同方法处理器。`revoke_client` 关闭该客户端全部会话、查询与临时内容并撤销目标绑定，`close` 释放 Engine 与工作空间。单个临时文件关闭失败时仍清理其余资源及会话，随后向调用方报告存储异常。
+`local=True` 仅用于已经完成本地窗口身份核验的调用方。表达式预览、显示拓扑查询、目标选择、单次输入、继续计划准备与取消均限本地会话调用。其他入口对相同业务参数调用相同方法处理器。`revoke_client` 关闭该客户端全部会话、查询与临时内容并撤销目标绑定，`close` 释放 Engine 与工作空间。单个临时文件关闭失败时仍清理其余资源及会话，随后向调用方报告存储异常。
 
 内容上传与读取结果分别使用每工作空间 16 项、64MiB 的容量池，单项原始字节和规范编码各不超过 32MiB；流程保存按完整模型计数，命令字段单独计入 1MiB 控制帧。暂存与封存各有最多 60 秒的期限。同一会话重复读取相同流程内容复用原资源和期限，读取完成或取消后调用 `content.discard({resourceId})`。会话关闭与撤权释放全部临时内容；过期内容不可访问，在后续资源准入或访问时回收。完整的权限、重传、期限和摘要规则见[内容传输](../interfaces/content-transfer.md)。
 

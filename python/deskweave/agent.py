@@ -1238,13 +1238,13 @@ class AgentProcess(Resource):
         return self._peer.identity.process_id if self._peer is not None else None
 
     @property
+    def connection_lost(self) -> bool:
+        """Check close and transport failure signals without probing the peer."""
+        return self._stopping.is_set() or getattr(self, "_fatal_error", None) is not None
+
+    @property
     def running(self):
-        if (
-            self._stopping.is_set()
-            or getattr(self, "_fatal_error", None) is not None
-            or self._channel is None
-            or self._peer is None
-        ):
+        if self.connection_lost or self._channel is None or self._peer is None:
             return False
         if self._process is not None and self._process.poll() is not None:
             return False
