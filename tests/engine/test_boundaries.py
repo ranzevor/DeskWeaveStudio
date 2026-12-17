@@ -726,6 +726,7 @@ class BoundaryTests(EngineCase):
         second = self.save(workflow(name="Second"), first["revision"])
         self.engine.close()
         with closing(sqlite3.connect(self.directory / "data/workspace.db")) as connection:
+            connection.execute("DROP TABLE workspace_settings")
             drop_draft_tables(connection)
             connection.executescript("""
                 DROP TABLE asset_tombstone;
@@ -778,7 +779,7 @@ class BoundaryTests(EngineCase):
             self.success("request.status", {"requestId": "first-save"})["result"], first
         )
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 14)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
             rows = connection.execute(
                 "SELECT sequence,name_key,valid_until FROM revision ORDER BY sequence"
             ).fetchall()

@@ -205,6 +205,37 @@ class ConnectionTests(EngineCase):
         self.assertEqual(read(small)["error"]["code"], "LIMIT_EXCEEDED")
         self.assertEqual(read(current)["result"], snapshot)
 
+    def test_workspace_settings_check_frame_capacity_then_recover_a_lost_reply(self):
+        credential = self.authority.authorize(
+            ConnectionPolicy({"settings.read", "settings.write"}, local=True), lifetime=300
+        )
+        small = self.connect(credential=credential, max_frame_bytes=1024)
+        params = {
+            "scope": "workspace",
+            "expectedVersion": 0,
+            "expectedBaseVersion": 0,
+            "updates": [{"op": "set", "key": "runtime.maxQueuedRuns", "value": 4}],
+        }
+        failed = self.call(small, "settings.update", params, request_id="edit")
+        self.assertEqual(failed["error"]["code"], "LIMIT_EXCEEDED")
+        query = {"requestId": "edit"}
+        self.assertEqual(
+            self.call(small, "request.status", query)["result"]["state"], "notReceived"
+        )
+        current = self.connect(credential=credential)
+        client, server = current
+        request = client.request("settings.update", params, request_id="edit")
+        server.receive(wire(request))
+        server.close()
+        client.close()
+        restored = self.connect(credential=credential)
+        status = self.call(restored, "request.status", query)["result"]
+        self.assertEqual(status["state"], "finished")
+        replay = self.call(restored, "settings.update", params, request_id="edit")
+        self.assertEqual(replay["result"], status["result"])
+        self.assertEqual(replay["result"]["snapshot"]["version"], 1)
+        self.assertEqual(replay["result"]["snapshot"]["values"]["runtime.maxQueuedRuns"], 4)
+
     def test_local_topology_uses_the_negotiated_coordinates_on_each_connection(self):
         with closing(self.engine):
             agent = self.engine._desktop_agent = SyntheticAgent(self.engine, self.engine.clock)

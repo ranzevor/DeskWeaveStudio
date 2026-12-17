@@ -39,6 +39,7 @@ class EffectMigrationTests(EngineCase):
 
     def legacy_format(self, version):
         with self.workspace.transaction() as db:
+            db.execute("DROP TABLE workspace_settings")
             drop_draft_tables(db)
             db.execute("DROP TABLE asset_tombstone")
             db.execute("DROP TABLE object_event")
@@ -94,7 +95,7 @@ class EffectMigrationTests(EngineCase):
 
     def assert_upgraded(self, previous):
         version, _, rows = self.contents()
-        self.assertEqual(version, 14)
+        self.assertEqual(version, 15)
         new_tables = (
             "effect_intent",
             "run_effect_version",
@@ -131,7 +132,7 @@ class EffectMigrationTests(EngineCase):
                 return result
 
             def commit(self):
-                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 14:
+                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 15:
                     self.execute("SELECT segment_id FROM run_effect_version")
                     raise sqlite3.OperationalError("failed after version change")
                 super().commit()
@@ -182,7 +183,7 @@ class EffectMigrationTests(EngineCase):
                 self.assert_rejected()
                 db.execute(remove)
         with Workspace(self.directory):
-            self.assertEqual(self.contents()[0], 14)
+            self.assertEqual(self.contents()[0], 15)
 
     def test_format_eight_requires_original_constraints_and_indexes(self):
         self.legacy_format(8)
@@ -274,7 +275,7 @@ class EffectMigrationTests(EngineCase):
                 for (sql,) in definitions:
                     db.execute(sql)
         with Workspace(self.directory):
-            self.assertEqual(self.contents()[0], 14)
+            self.assertEqual(self.contents()[0], 15)
 
     def test_workspace_identity_effect_fields_and_historical_intervals(self):
         with self.workspace.transaction() as db:

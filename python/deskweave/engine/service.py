@@ -30,13 +30,13 @@ from deskweave.adapters.run_commands import (
     read_control_result,
     read_plan_result,
 )
+from deskweave.adapters.runtime_settings import read_settings_state
 from deskweave.adapters.workspace import Workspace, utc_time
 from deskweave.contracts import method_schema, schema_contents, validate
 from deskweave.domain.platform import current_platform_tag, topology_errors
-from deskweave.domain.settings import Settings
 from deskweave.domain.values import evaluate
 from deskweave.domain.workflow import validate_workflow
-from deskweave.engine import asset_deletion, asset_references, emergency_stop
+from deskweave.engine import asset_deletion, asset_references, emergency_stop, settings_service
 from deskweave.engine.actions import ActionPorts, LogicActions
 from deskweave.engine.input_jobs import InputJobs, InputRequest
 from deskweave.engine.inspection import Inspection
@@ -125,7 +125,9 @@ class Engine:
         )
         self._mutex = threading.RLock()
         self._settings_lock = threading.Lock()
-        self._settings: Settings | None = None
+        self._settings: settings_service.WorkspaceSettings | None = None
+        with workspace.transaction() as db:
+            self._initial_settings = read_settings_state(db)
         self._desktop_lock = threading.Lock()
         self._desktop_stopping = threading.Event()
         self._desktop_agent = None
@@ -243,6 +245,7 @@ class Engine:
         self.register("event.unsubscribe", self.events.unsubscribe, set())
         self.register("system.capabilities", self._system_capabilities, set())
         self.register("settings.read", self._read_settings, {"settings.read"}, local=True)
+        self.register("settings.update", self._update_settings, {"settings.write"}, local=True)
         self.register("desktop.topology", self._desktop_request, set(), local=True)
         self.register("emergency.status", self._desktop_request, {"desktop.stop"})
         self.register("emergency.stop", self._desktop_request, {"desktop.stop"})
@@ -667,6 +670,7 @@ class Engine:
                 "asset.delete",
                 "emergency.stop",
                 "input.submit",
+                "settings.update",
                 "desktop.topology",
             }:
                 self.workspace.require_independent()
@@ -691,6 +695,7 @@ class Engine:
                     "run.prepare",
                     "workspace.backup",
                     "input.submit",
+                    "settings.update",
                 }:
                     raise DeskWeaveError("WORKSPACE_CLOSED", "执行服务正在关闭。")
                 if desktop_request:
@@ -1481,25 +1486,28 @@ class Engine:
         return True
 
     @property
-    def settings(self) -> Settings:
-        """The embedded host and its local readers share this Engine's in-memory layers."""
+    def settings(self) -> settings_service.WorkspaceSettings:
+        """The embedded host and run admission share the last published settings."""
         # Run admission already owns the workspace lock. Do not acquire the
         # Engine dispatch lock in the opposite order on the first read.
         with self._settings_lock:
             if self._settings is None:
-                self._settings = Settings(current_platform_tag().partition("-")[0])
+                self._settings = settings_service.WorkspaceSettings(
+                    self.workspace, current_platform_tag().partition("-")[0], self._initial_settings
+                )
             return self._settings
 
     def _read_settings(self, session, params, _request_id):
-        snapshot = self.settings.read(params["scope"])
-        if "platform-settings-v1" not in session.capabilities:
-            # A snapshot without a platform uses the original Windows defaults.
-            if snapshot["platform"] != "windows":
-                raise DeskWeaveError(
-                    "SCHEMA_UNSUPPORTED", "读取当前平台的设置需要协商 platform-settings-v1。"
-                )
-            del snapshot["platform"]
-        return snapshot
+        return settings_service.snapshot_for(session, self.settings.read(params["scope"]))
+
+    def _update_settings(self, session, params, request_id):
+        return self.settings._save(
+            session,
+            params,
+            request_id,
+            limit=self.result_limit("settings.update"),
+            clock=self.clock,
+        )
 
     def _system_capabilities(self, session, _params, _request_id):
         actions = self.runs.ports.actions
@@ -1597,6 +1605,13 @@ class Engine:
         self.inputs.settle_admission(session, params["requestId"])
         with self.workspace.transaction() as connection:
             row = find_receipt(connection, session.client_id, params["requestId"])
+            if row is not None and row["method"] == "settings.update":
+                return {
+                    "requestId": params["requestId"],
+                    "state": "finished",
+                    "operationId": None,
+                    "result": self.settings._recover(session, row),
+                }
             if row is not None and row["method"] == "emergency.stop":
                 return emergency_stop.recover(self.workspace, session, row, status=True)
             if row is not None and row["method"] == "asset.delete":

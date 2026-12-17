@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
-from threading import Lock
+from threading import RLock
 
 from deskweave.contracts import method_schema, schema_issues, settings_catalog, validate
 from deskweave.errors import DeskWeaveError
@@ -47,6 +48,43 @@ def _hotkeys(values: dict, grammar: dict, platform: str, path: tuple) -> dict:
     return result
 
 
+def validate_workspace_snapshot(snapshot):
+    """Check a schema-valid historical response against its own platform and sources."""
+    if snapshot["scope"] != "workspace" or "platform" not in snapshot:
+        raise _invalid(("scope",), "设置回执必须包含工作空间和原平台。")
+    platform = snapshot["platform"]
+    catalog = settings_catalog()
+    overrides = snapshot["overrides"]
+    values = snapshot["values"]
+    for spec in catalog["keys"]:
+        key = spec["key"]
+        source = snapshot["sources"][key]
+        default = spec.get("platformDefaults", {}).get(platform, spec["default"])
+        if (
+            (source == "workspace") != (key in overrides)
+            or (source != "default" and source not in spec["scopes"])
+            or (source == "user" and snapshot["baseVersion"] == 0)
+            or (source == "default" and values[key] != default)
+            or (
+                source == "workspace" and (values[key] != overrides[key] or not snapshot["version"])
+            )
+        ):
+            raise _invalid(("sources", key), "设置值与来源或版本不一致。")
+    hotkeys = values["input.hotkeys"]
+    if (
+        _hotkeys(hotkeys, catalog["hotkeyGrammar"], platform, ("values", "input.hotkeys"))
+        != hotkeys
+    ):
+        raise _invalid(("values", "input.hotkeys"), "设置回执中的快捷键未经规范化。")
+    pending = snapshot["pending"]
+    if len(pending) > 1 or any(
+        not 1 <= item["savedVersion"] <= snapshot["baseVersion"]
+        or snapshot["sources"][item["key"]] != "user"
+        for item in pending
+    ):
+        raise _invalid(("pending",), "等待生效的设置与用户版本不一致。")
+
+
 @dataclass(frozen=True, slots=True)
 class _Layer:
     version: int = 0
@@ -57,7 +95,7 @@ class _Layer:
 class Settings:
     """Resolve and edit isolated layers. No settings are persisted or applied to the desktop."""
 
-    def __init__(self, platform: str):
+    def __init__(self, platform: str, *, workspace=None):
         catalog = settings_catalog()
         self._grammar = catalog["hotkeyGrammar"]
         if type(platform) is not str or platform not in self._grammar["reservedByPlatform"]:
@@ -72,7 +110,11 @@ class Settings:
             self._defaults["input.hotkeys"], self._grammar, platform, ("values", "input.hotkeys")
         )
         self._layers = {"user": _Layer(), "workspace": _Layer()}
-        self._lock = Lock()
+        if workspace is not None:
+            version, overrides = workspace
+            self._layers["workspace"] = _Layer(version, deepcopy(overrides))
+        self._lock = RLock()
+        self._publishing = False
 
     def _snapshot(self, scope: str, layer: _Layer) -> dict:
         values = self._defaults.copy()
@@ -181,10 +223,18 @@ class Settings:
         return batch
 
     def update(self, params: dict) -> dict:
-        """Compare both versions and publish all edits at one point under the layer lock."""
+        """Apply an in-memory edit without a persistence step."""
+        with self.staged(params) as result:
+            return result
+
+    @contextmanager
+    def staged(self, params, *, persisted=None):
+        """Keep both versions stable and publish only after the caller commits."""
         batch = self._prepare(params)
         scope = batch["scope"]
         with self._lock:
+            if self._publishing:
+                raise DeskWeaveError("RESOURCE_DENIED", "不能在提交设置期间再次修改设置。")
             current = self._layers[scope]
             base = self._layers["user"].version if scope == "workspace" else None
             if batch["expectedVersion"] != current.version or batch["expectedBaseVersion"] != base:
@@ -194,7 +244,7 @@ class Settings:
                     retry="afterQuery",
                     details={"currentVersion": current.version, "currentBaseVersion": base},
                 )
-            layer, changes = self._apply(current, batch["updates"])
+            layer, changes = self._apply(current, batch["updates"], persisted)
             kinds = {item["activation"] for item in changes if item["changed"]}
             result = {
                 "snapshot": self._snapshot(scope, layer),
@@ -202,10 +252,27 @@ class Settings:
                 "activation": "mixed" if len(kinds) > 1 else next(iter(kinds), "immediate"),
             }
             validate(method_schema("settings.update", "result"), result)
+            # Authorization callbacks may read the last committed snapshot
+            # on this thread. They must not replace either layer mid-commit.
+            self._publishing = True
+            try:
+                yield result
+            finally:
+                self._publishing = False
             self._layers[scope] = layer
-            return result
 
-    def _apply(self, current: _Layer, updates: list) -> tuple[_Layer, list]:
+    def reconcile(self, version, overrides, keys):
+        """Publish confirmed keys from the current table, retaining unrelated host edits."""
+        with self._lock:
+            values = self._layers["workspace"].overrides.copy()
+            for key in keys:
+                if key in overrides:
+                    values[key] = overrides[key]
+                else:
+                    values.pop(key, None)
+            self._layers["workspace"] = _Layer(version, values)
+
+    def _apply(self, current: _Layer, updates: list, persisted) -> tuple[_Layer, list]:
         overrides = current.overrides.copy()
         pending = current.pending.copy()
         changes = []
@@ -213,10 +280,12 @@ class Settings:
             key = row["key"]
             activation = self._keys[key]["activation"]
             if row["op"] == "reset":
-                changed = key in overrides
+                changed = key in overrides or (persisted is not None and key in persisted)
                 overrides.pop(key, None)
             else:
                 changed = key not in overrides or overrides[key] != row["value"]
+                if persisted is not None:
+                    changed = changed or key not in persisted or persisted[key] != row["value"]
                 overrides[key] = row["value"]
             changes.append({"key": key, "activation": activation, "changed": changed})
             if changed and activation == "restartAgent":
