@@ -33,6 +33,7 @@ from deskweave.adapters.run_commands import (
 from deskweave.adapters.workspace import Workspace, utc_time
 from deskweave.contracts import method_schema, schema_contents, validate
 from deskweave.domain.platform import current_platform_tag, topology_errors
+from deskweave.domain.settings import Settings
 from deskweave.domain.values import evaluate
 from deskweave.domain.workflow import validate_workflow
 from deskweave.engine import asset_deletion, asset_references, emergency_stop
@@ -123,6 +124,7 @@ class Engine:
             clock=clock, monotonic=lambda: self.monotonic(), checkpoint=workspace.check_deadline
         )
         self._mutex = threading.RLock()
+        self._settings: Settings | None = None
         self._desktop_lock = threading.Lock()
         self._desktop_stopping = threading.Event()
         self._desktop_agent = None
@@ -238,6 +240,7 @@ class Engine:
         self.register("event.read", self.events.read, {"run.read"})
         self.register("event.unsubscribe", self.events.unsubscribe, set())
         self.register("system.capabilities", self._system_capabilities, set())
+        self.register("settings.read", self._read_settings, {"settings.read"}, local=True)
         self.register("desktop.topology", self._desktop_request, set(), local=True)
         self.register("emergency.status", self._desktop_request, {"desktop.stop"})
         self.register("emergency.stop", self._desktop_request, {"desktop.stop"})
@@ -1474,6 +1477,25 @@ class Engine:
             return False
         payload["actions"] = [action for action in actions if action not in TextInputs.actions]
         return True
+
+    @property
+    def settings(self) -> Settings:
+        """The embedded host and its local readers share this Engine's in-memory layers."""
+        with self._mutex:
+            if self._settings is None:
+                self._settings = Settings(current_platform_tag().partition("-")[0])
+            return self._settings
+
+    def _read_settings(self, session, params, _request_id):
+        snapshot = self.settings.read(params["scope"])
+        if "platform-settings-v1" not in session.capabilities:
+            # A snapshot without a platform uses the original Windows defaults.
+            if snapshot["platform"] != "windows":
+                raise DeskWeaveError(
+                    "SCHEMA_UNSUPPORTED", "读取当前平台的设置需要协商 platform-settings-v1。"
+                )
+            del snapshot["platform"]
+        return snapshot
 
     def _system_capabilities(self, session, _params, _request_id):
         actions = self.runs.ports.actions

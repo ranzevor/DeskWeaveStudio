@@ -334,7 +334,27 @@ print(result["snapshot"]["sources"]["runtime.maxQueuedRuns"])
 
 `{"op": "reset", "key": "runtime.maxQueuedRuns"}` 删除覆盖，恢复继承。设置为与继承值相同的值仍会建立覆盖。重复写入同一覆盖或重置不存在的覆盖不增加版本。结果按请求顺序列出每一项是否改变和生效方式。修改预览刷新率后，`pending` 指向对应的用户设置版本。
 
-快照列出[设置目录](../../contracts/settings-catalog.json)中的 23 项。按[批量更新契约](../../contracts/settings.schema.json)可设置或重置其中的 21 项，`storage.runRetentionEnabled` 和 `storage.observationRetentionEnabled` 保持关闭。快捷键按平台检查保留组合与冲突。这里的结果用于本地计算，实际设置持久化、快捷键注册、Agent 重启及 `settings.read` 和 `settings.update` 服务入口尚未接入。详见[配置规则](../operations/configuration.md)。
+快照列出[设置目录](../../contracts/settings-catalog.json)中的 23 项。按[批量更新契约](../../contracts/settings.schema.json)可设置或重置其中的 21 项，`storage.runRetentionEnabled` 和 `storage.observationRetentionEnabled` 保持关闭。快捷键按平台检查保留组合与冲突。详见[配置规则](../operations/configuration.md)。
+
+## 读取设置
+
+在已打开的工作空间中，用具备 `settings.read` 权限并协商 `platform-settings-v1` 的可信本地连接 `client`（`NativeClient`）查看当前排队上限和来源。
+
+```python
+from uuid import uuid4
+
+reply = client.call("settings.read", {"scope": "workspace"}, request_id=uuid4().hex)
+if reply["ok"]:
+    snapshot = reply["result"]
+    key = "runtime.maxQueuedRuns"
+    print(snapshot["platform"], snapshot["values"][key], snapshot["sources"][key])
+else:
+    print(reply["error"]["code"])
+```
+
+将 `scope` 换成 `user` 可查看应用工作空间覆盖前的值。两种快照的版本含义和旧客户端兼容方式见[读取设置协议](../interfaces/local-protocol.md#读取设置)。
+
+每个 Engine 使用独立的内存设置，初始值来自当前平台的设置目录。嵌入式宿主可把上方示例中的 `settings` 换成 `engine.settings`，在同一实例的内存中计算覆盖值。再次读取可见已提交的内存修改。新建 Engine 会重新从默认值开始。当前未接入 `settings.update` 服务、配置持久化或对运行服务及桌面的实际应用，读取不会注册快捷键或重启 Agent。
 
 ## 测试时钟
 
@@ -377,6 +397,7 @@ print(result["snapshot"]["sources"]["runtime.maxQueuedRuns"])
 | debug.variables.read | 读取运行或帧作用域的脱敏变量快照，超限明文按协商导出为私有资源 |
 | event.subscribe / event.read / event.unsubscribe | 建立事件订阅、按实例 epoch 与序号分页读取增量事件及退订关闭 |
 | system.capabilities | 返回平台标识、组件版本、已实现动作、有界容量；会话协商 `platform-capabilities-v1` 且已连接 Agent 时透传并复验 `desktop` 能力摘要 |
+| settings.read | 具备读取权限的可信本地会话[查看用户或工作空间设置](#读取设置)，取得有效值、来源、覆盖项、版本和待生效项 |
 | desktop.topology | 可信本地会话[读取显示拓扑](#读取显示拓扑)，取得当前版本、坐标空间和显示区域 |
 
 `workflow.save` 固定图像、轨迹和子流程的正式版本，核对依赖内容与完整授权范围；存储接口、复制规则和容量见[资产版本与流程依赖](assets.md)。`trajectoryEdit` 封存完整轨迹 JSON，由资产编辑应用服务进行时长与正式版本提交。方法与参数见[本机协议](../interfaces/local-protocol.md)。
