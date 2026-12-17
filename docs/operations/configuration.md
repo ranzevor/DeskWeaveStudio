@@ -83,7 +83,7 @@ settings.update 使用 scope、expectedVersion、expectedBaseVersion 和 updates
 | 观察会话 | 每 Engine 最多 4 个会话，每会话最多一个在途请求，共用模型并发上限 |
 | 观察查询快照 | 默认 5 分钟、不续期；每工作空间 32 个快照、实际游标位置上限 1,000,000；过期重新查询 |
 | 观察保留 | 建议记录 30 天、截图 2GiB；用户确认后生效，固定引用除外 |
-| 接管策略 | 运行准备的 interruptPolicy 默认 pause，修改作用于新运行 |
+| 接管策略 | [运行准备与直接启动](../development/engine.md#运行接管策略)的 `interruptPolicy` 优先使用显式值，未指定时继承 `runtime.interruptPolicy`，默认 `pause`。原计划和已接收运行保持原值。当前用合成信号验证策略。 |
 | MCP 网络 | 默认不监听；启用时绑定回环地址，最多 32 个会话 |
 | 客户端限流 | 每客户端每秒 20 个请求、最多 8 个在途请求，超额明确拒绝 |
 

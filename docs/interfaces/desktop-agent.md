@@ -147,6 +147,10 @@ Agent 在解除生效前判定请求已超时时返回 `DEADLINE_EXCEEDED`，保
 
 ## 暂停与继续协议
 
+Agent 从 `lease.acquire` 读取本次租约的[接管策略](../development/engine.md#运行接管策略)。测试后端用独立的计数器表示普通操作，不记录键值或指针位置。租约开始时记录当前计数。`pause` 在输入事件边界和段间检查新的操作，沿用原暂停、检查点和清理流程。`ignore` 仅忽略普通操作，不改变显式暂停、目标核验、停止或急停。原生后端尚未提供普通操作信号。
+
+继续时以本次恢复开始前的计数为准，暂停期间的操作不会再次触发暂停。继续执行原段的最后一个事件时，若普通操作触发暂停且该事件已确认发送，检查点保留原段游标，`nextEventIndex` 等于 `eventCount`。再次继续只完成该段的回执，不重复执行末尾事件。
+
 检查点、租约快照与继续计划结构见 [execution-control.schema.json](../../contracts/execution-control.schema.json)。`lease.pause` 是正常控制路径，不能通过 lease.release 再申请租约代替；释放会使实时游标失效。Agent 在可确认的原生事件边界冻结源游标和剩余主动等待，再释放实际登记输入。单个 Unicode 标量的原生批次不拆分；系统调用部分接受、精确位置不明时进入 uncertain，不创建推测检查点。
 
 原生释放进行中，lease.status 返回 pausing 和 pending。清理成功或无须清理时进入 paused 并提供有效的 pauseSnapshot，清理失败时进入 uncertain。检查点的 leaseId、generation、agentEpoch 与租约一致，nextEventIndex 不超过 eventCount；heldInputs 是暂停清理前集合，实际释放结果另计。inputTargetToken 由 Agent 独立保存最后实际输入目标，不依赖 cursor 是否存在；显式 down 节点成功后保留租约持有集合，不能因段完成而误清理，停止或运行退出仍释放。segment.status 的 paused 及 pauseId 只表达当前仍存活的暂停，不把整段标为 sent。段结束且完成清理后才按原有收据规则报告完成。

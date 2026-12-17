@@ -12,6 +12,7 @@ from tests.engine import test_run_emergency_agent as emergency
 from tests.engine.test_lease_control_agent import control
 from tests.engine.test_run_text import RIGHTS, TEXT, launch, text_flow
 from tests.engine.test_service import EngineCase
+from tests.engine.test_settings import batch, change, reset
 from tests.engine.test_text_actions import assert_closing_blocks_input, timed_text
 from tests.engine.test_window_actions import drawing, point, window_run
 
@@ -115,11 +116,16 @@ class TextRunAgentTests(EngineCase):
 
     def test_prepare_then_start_evaluates_once_and_returns_a_sent_receipt(self):
         with self._desktop() as (client, _), transmitted_inputs(client) as writes:
+            settings = self.engine.settings
+            key = "runtime.interruptPolicy"
+            settings.update(batch(settings.read("workspace"), change(key, "ignore")))
             params = self.select()
             plan = self.success("run.prepare", params)
             self.assertTrue(plan["valid"])
             self.assertEqual(plan["diagnosticCount"], 0)
             self.assertEqual(writes, [])
+            settings.update(batch(settings.read("workspace"), reset(key)))
+            self.assertEqual(settings.read("workspace")["values"][key], "pause")
             start = {**params, "planId": plan["planId"]}
             accepted = self.success("run.start", start, request_id="write")
             run = accepted["runId"]
@@ -135,6 +141,7 @@ class TextRunAgentTests(EngineCase):
             acquire, segment, release = (item for _, item in writes)
             self.assertEqual(acquire["targets"], [target])
             self.assertEqual(acquire["runId"], run)
+            self.assertEqual(acquire["interruptPolicy"], "ignore")
             self.assertEqual(segment["targetToken"], target)
             operation = segment["operation"]
             self.assertEqual(operation["action"], "keyboard.text")
