@@ -4,6 +4,7 @@ import sqlite3
 import threading
 import time
 from dataclasses import dataclass
+from functools import cache
 
 from deskweave.adapters.run_leases import RunLeaseStore
 from deskweave.adapters.run_lifecycle import RunLifecycleStore
@@ -73,7 +74,14 @@ class RunManager:
             # capacity check uses an integer even for in-memory host edits.
             return self.runtime.max_runs + int(places)
 
-        self.planner = RunService(workspace, ports=ports, max_unfinished=capacity)
+        self.planner = RunService(
+            workspace,
+            ports=ports,
+            max_unfinished=capacity,
+            read_interrupt_policy=lambda: read_settings("workspace")["values"][
+                "runtime.interruptPolicy"
+            ],
+        )
         self.emergency = RunEmergency(
             workspace.id,
             desktop_agent,
@@ -92,6 +100,10 @@ class RunManager:
             raise DeskWeaveError("WORKSPACE_CLOSED", "运行服务已关闭。")
 
     def start(self, access, request_id, params, *, plan_provider=None, defer_input=False):
+        # Input admission can leave the workspace and try again after an Agent
+        # probe. Only a new, unplanned run needs to sample the setting.
+        policy = cache(self.planner.read_interrupt_policy)
+
         def accept(ticket=None):
             def check_input():
                 if ticket is None:
@@ -109,6 +121,7 @@ class RunManager:
                     request_id,
                     params,
                     plan_provider=plan_provider,
+                    default_policy=policy,
                     check_input=check_input,
                     on_accept=lambda result: self._register(
                         result["runId"], access, params["detached"], ticket

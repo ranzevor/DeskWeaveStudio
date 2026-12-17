@@ -9,6 +9,7 @@ from tests.engine import test_assets, test_run_emergency_agent
 from tests.engine.test_input_jobs import submit, wait_for
 from tests.engine.test_run_text_agent import transmitted_inputs
 from tests.engine.test_service import EngineCase
+from tests.engine.test_settings import batch, change
 
 
 class InputAgentTests(EngineCase):
@@ -28,6 +29,9 @@ class InputAgentTests(EngineCase):
 
     def test_held_key_is_released_before_job_success(self):
         with self._desktop() as (agent, _), transmitted_inputs(agent) as writes:
+            settings = self.engine.settings
+            key = "runtime.interruptPolicy"
+            settings.update(batch(settings.read("workspace"), change(key, "ignore")))
             params = submit(self.select(), "keyboard.down", key="ShiftLeft")
             job = self.success("input.submit", params, request_id="press")
             state = wait_for(self, job)
@@ -37,6 +41,7 @@ class InputAgentTests(EngineCase):
                 [m for m, _ in writes], ["lease.acquire", "segment.submit", "lease.release"]
             )
             self.assertEqual(writes[0][1]["waitMs"], 0)
+            self.assertEqual(writes[0][1]["interruptPolicy"], "pause")
             segment = writes[1][1]
             self.assertEqual(
                 state["result"]["receipt"],

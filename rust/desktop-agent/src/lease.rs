@@ -183,7 +183,8 @@ struct ActiveLease {
     agent_epoch: String,
     targets: Vec<String>,
     baseline_targets: Option<Vec<TargetState>>,
-    _interrupt_policy: InterruptPolicy,
+    interrupt_policy: InterruptPolicy,
+    ordinary_input_generation: u64,
     state: LeaseState,
     cleanup: CleanupOutcome,
     held_inputs: Vec<HeldInput>,
@@ -213,6 +214,18 @@ struct ActiveLease {
 }
 
 impl ActiveLease {
+    fn ordinary_input_pending(&self, desktop: &dyn DesktopSession) -> bool {
+        self.interrupt_policy == InterruptPolicy::Pause
+            && self.ordinary_input_generation != desktop.ordinary_input_generation()
+    }
+
+    fn segment_pause_requested(&self, desktop: &dyn DesktopSession) -> bool {
+        self.in_flight
+            .as_ref()
+            .is_some_and(|flight| flight.pause_requested)
+            || self.ordinary_input_pending(desktop)
+    }
+
     fn set_state(&mut self, next: LeaseState) {
         if self.state != next {
             self.state = next;
@@ -1399,6 +1412,9 @@ impl LeaseCoordinator {
             let emergency_locked = desktop.emergency().state() == EmergencyState::Locked;
             if !emergency_locked {
                 state = self.monitor_active_lease_targets_if_needed(state, desktop, stop);
+                if !stop.is_triggered() {
+                    state = self.pause_on_ordinary_input(state, desktop, stop);
+                }
             }
             if stop.is_triggered() {
                 break;
@@ -1507,6 +1523,49 @@ impl LeaseCoordinator {
             self.wait_cv.notify_all();
         }
         false
+    }
+
+    fn pause_on_ordinary_input<'a>(
+        &'a self,
+        state: MutexGuard<'a, CoordinatorState>,
+        desktop: &dyn DesktopSession,
+        stop: &StopSignal,
+    ) -> MutexGuard<'a, CoordinatorState> {
+        let Some(lease) = state.current_lease.as_ref() else {
+            return state;
+        };
+        if lease.state != LeaseState::Active
+            || lease.release_pending
+            || lease.release_waiters > 0
+            || lease.resuming
+            || lease.pause_probing
+            || !lease.ordinary_input_pending(desktop)
+        {
+            return state;
+        }
+        if lease.in_flight.is_some() {
+            // The segment worker owns its cursor and pauses at the event boundary.
+            self.wait_cv.notify_all();
+            return state;
+        }
+        let ctx = SessionContext {
+            agent_epoch: lease.agent_epoch.clone(),
+            session_id: lease.owner_session.clone(),
+            workspace_id: lease.owner_workspace.clone(),
+        };
+        let id = lease.lease_id.clone();
+        let generation = lease.generation;
+        self.finalize_or_uncertain_pausing(
+            state,
+            &id,
+            generation,
+            &ctx,
+            desktop,
+            ProbeDeadline::new(
+                Some(Instant::now() + MONITOR_PROBE_TIMEOUT),
+                Some(stop.probe_cancel()),
+            ),
+        )
     }
 
     fn monitor_active_lease_targets_if_needed<'a>(
@@ -2498,7 +2557,8 @@ impl LeaseCoordinator {
             agent_epoch: ctx.agent_epoch.clone(),
             targets,
             baseline_targets,
-            _interrupt_policy: interrupt_policy,
+            interrupt_policy,
+            ordinary_input_generation: desktop.ordinary_input_generation(),
             state: LeaseState::Active,
             cleanup: CleanupOutcome::NotRequired,
             held_inputs: Vec::new(),
@@ -3299,6 +3359,17 @@ impl LeaseCoordinator {
                     ));
                 }
                 if !waited_on_segment && lease.pause_probing {
+                    // The monitor can start a pause before the Engine sees
+                    // the next segment refused. Join the same checkpoint.
+                    if lease.state == LeaseState::Pausing
+                        && lease.ordinary_input_pending(desktop)
+                        && !lease.release_pending
+                        && lease.release_waiters == 0
+                    {
+                        let snapshot = lease.to_snapshot();
+                        snapshot.validate()?;
+                        return Ok(snapshot);
+                    }
                     return Err(PlatformError::new(
                         "DESKTOP_BUSY",
                         "当前桌面租约正在执行暂停探测。",
@@ -3559,6 +3630,9 @@ impl LeaseCoordinator {
         }
         self.refresh_lease_expiry_locked(&mut state, desktop);
 
+        // Ignore activity while paused (including local confirmation), but
+        // keep any new interruption observed during target checks or restore.
+        let ordinary_input_generation = desktop.ordinary_input_generation();
         let (targets, pause_snapshot, paused_held_inputs, resume_control_revision) = {
             let lease = require_active_owner_lease_mut(&mut state, &lease_id, generation, ctx)?;
             if lease.resuming
@@ -3724,6 +3798,7 @@ impl LeaseCoordinator {
 
         {
             let lease = state.current_lease.as_mut().unwrap();
+            lease.ordinary_input_generation = ordinary_input_generation;
             lease.resuming = true;
             resume_guard.arm(confirmation_grant);
         }
@@ -5318,7 +5393,7 @@ impl LeaseCoordinator {
                             );
                         };
                         (
-                            lease.in_flight.as_ref().is_some_and(|f| f.pause_requested),
+                            lease.segment_pause_requested(desktop),
                             lease.in_flight.as_ref().and_then(|f| f.drift_pause_reason),
                             lease.release_waiters > 0,
                             lease.expires_at_us,
@@ -5653,7 +5728,7 @@ impl LeaseCoordinator {
                             );
                         };
                         (
-                            lease.in_flight.as_ref().is_some_and(|f| f.pause_requested),
+                            lease.segment_pause_requested(desktop),
                             lease.in_flight.as_ref().and_then(|f| f.drift_pause_reason),
                             lease.release_waiters > 0,
                             lease.expires_at_us,
@@ -5774,8 +5849,7 @@ impl LeaseCoordinator {
                             emg_invalidated,
                         ) = {
                             let lease = state.current_lease.as_mut().unwrap();
-                            let pause_req =
-                                lease.in_flight.as_ref().is_some_and(|f| f.pause_requested);
+                            let pause_req = lease.segment_pause_requested(desktop);
                             let drift_pause_reason =
                                 lease.in_flight.as_ref().and_then(|f| f.drift_pause_reason);
                             let release_req = lease.release_waiters > 0;
@@ -5861,8 +5935,7 @@ impl LeaseCoordinator {
                                 emg_invalidated,
                             ) = {
                                 let lease = state.current_lease.as_mut().unwrap();
-                                let pause_req =
-                                    lease.in_flight.as_ref().is_some_and(|f| f.pause_requested);
+                                let pause_req = lease.segment_pause_requested(desktop);
                                 let release_req = lease.release_waiters > 0;
                                 let emg_invalidated = lease_emergency_invalidated(lease, desktop);
                                 lease.in_flight = None;
@@ -5980,7 +6053,7 @@ impl LeaseCoordinator {
                         emg_invalidated,
                     ) = {
                         let lease = state.current_lease.as_mut().unwrap();
-                        let pause_req = lease.in_flight.as_ref().is_some_and(|f| f.pause_requested);
+                        let pause_req = lease.segment_pause_requested(desktop);
                         let drift_pause_reason =
                             lease.in_flight.as_ref().and_then(|f| f.drift_pause_reason);
                         let release_req = lease.release_waiters > 0;
@@ -6302,7 +6375,7 @@ impl LeaseCoordinator {
                         emg_invalidated,
                     ) = {
                         let lease = state.current_lease.as_mut().unwrap();
-                        let pause_req = lease.in_flight.as_ref().is_some_and(|f| f.pause_requested);
+                        let pause_req = lease.segment_pause_requested(desktop);
                         let drift_pause_reason =
                             lease.in_flight.as_ref().and_then(|f| f.drift_pause_reason);
                         let release_req = lease.release_waiters > 0;
@@ -6353,7 +6426,7 @@ impl LeaseCoordinator {
                         emg_invalidated,
                     ) = {
                         let lease = state.current_lease.as_mut().unwrap();
-                        let pause_req = lease.in_flight.as_ref().is_some_and(|f| f.pause_requested);
+                        let pause_req = lease.segment_pause_requested(desktop);
                         let drift_pause_reason =
                             lease.in_flight.as_ref().and_then(|f| f.drift_pause_reason);
                         let release_req = lease.release_waiters > 0;
@@ -6478,11 +6551,43 @@ impl LeaseCoordinator {
 
         let (pause_req, drift_pause_reason, release_req, should_finalize_pausing, emg_invalidated) = {
             let lease = state.current_lease.as_mut().unwrap();
-            let pause_req = lease.in_flight.as_ref().is_some_and(|f| f.pause_requested);
+            let requested = lease.in_flight.as_ref().is_some_and(|f| f.pause_requested);
+            let ordinary_pause = !requested && lease.ordinary_input_pending(desktop);
+            let pause_req = requested || ordinary_pause;
             let drift_pause_reason = lease.in_flight.as_ref().and_then(|f| f.drift_pause_reason);
             let release_req = lease.release_waiters > 0;
             let emg_invalidated = desktop.emergency().state() == EmergencyState::Locked
                 || lease_emergency_invalidated(lease, desktop);
+            // A continuation must identify the original segment even if user
+            // input arrived during its last event. An end cursor settles it
+            // on the next resume without dispatching that event again.
+            if !run.fresh_submit
+                && ordinary_pause
+                && !release_req
+                && !lease.release_pending
+                && !emg_invalidated
+                && desktop.clock().now_us() < lease.expires_at_us
+            {
+                return self.handle_segment_pause_req_locked(
+                    state,
+                    ctx,
+                    desktop,
+                    &run,
+                    dispatched_count,
+                    run.events.len(),
+                    0,
+                    active_elapsed_now(&seg_wall_start, seg_clock_start_us),
+                    cumulative_shift_us,
+                    None,
+                    ProbeDeadline::new(
+                        Some(
+                            (rpc_wall_start + rpc_deadline_budget)
+                                .min(Instant::now() + MONITOR_PROBE_TIMEOUT),
+                        ),
+                        run.probe_cancel.clone(),
+                    ),
+                );
+            }
             lease.in_flight = None;
             lease.suspended_segment = None;
             let should_fin = lease.state == LeaseState::Pausing && lease.pending_pause.is_none();
@@ -7691,6 +7796,12 @@ fn check_resume_boundary_locked(
         PlatformError::session_unavailable("恢复期间探测或会话已取消。").with_retry("afterQuery")
     } else if check_ctx.rpc_wall_start.elapsed() >= check_ctx.rpc_deadline_budget {
         PlatformError::new("DEADLINE_EXCEEDED", "恢复执行超出请求时限。").with_retry("afterQuery")
+    } else if state
+        .current_lease
+        .as_ref()
+        .is_some_and(|lease| lease.ordinary_input_pending(desktop))
+    {
+        PlatformError::new("RESOURCE_DENIED", "恢复期间收到用户操作，运行保持暂停。")
     } else {
         return None;
     };
@@ -7908,6 +8019,16 @@ impl LeaseCoordinator {
         }) {
             self.revoke_current_lease_locked(&mut state, desktop, "LEASE_EXPIRED");
             return state;
+        }
+        // Publish the autonomous pause before the native probe unlocks the
+        // coordinator. A refused segment must be able to observe its cause.
+        if let Some(lease) = state.current_lease.as_mut()
+            && lease.lease_id == lease_id
+            && lease.generation == generation
+            && lease.state == LeaseState::Active
+            && lease.ordinary_input_pending(desktop)
+        {
+            lease.set_state(LeaseState::Pausing);
         }
         let (next_state, res) = self.finalize_pause(
             state,
@@ -10012,21 +10133,16 @@ mod tests {
         assert_probe_publication_order(true);
     }
 
-    fn setup_synthetic_segment_run(
+    fn synthetic_window_lease(
         session_id: &str,
         workspace_id: &str,
         run_id: &str,
-        segment_id: &str,
-        delay_before_us: u64,
-        lease_state: LeaseState,
-        pause_requested: bool,
+        policy: Option<&str>,
     ) -> (
         Arc<FakeDesktopSession>,
         LeaseCoordinator,
         SessionContext,
         LeaseAcquireResult,
-        (String, String),
-        SegmentRun,
     ) {
         let fake = fake_desktop();
         fake.register_grant(
@@ -10053,16 +10169,108 @@ mod tests {
                 fake.as_ref(),
             )
             .unwrap();
+        let mut request = to_obj(json!({"runId": run_id, "targets": ["target-a"], "waitMs": 0}));
+        if let Some(policy) = policy {
+            request.insert("interruptPolicy".to_owned(), json!(policy));
+        }
         let acq = leases
-            .handle_lease_acquire(
-                &to_obj(json!({"runId": run_id, "targets": ["target-a"], "waitMs": 0})),
-                &ctx,
-                fake.as_ref(),
-                || false,
-                5000,
-            )
+            .handle_lease_acquire(&request, &ctx, fake.as_ref(), || false, 5000)
             .unwrap();
+        (fake, leases, ctx, acq)
+    }
 
+    #[test]
+    fn ordinary_input_obeys_the_lease_policy_at_dispatch_and_between_segments() {
+        for policy in [None, Some("pause"), Some("ignore")] {
+            let (fake, leases, ctx, acq) = synthetic_window_lease("session", "ws", "run", policy);
+            leases.attach_desktop(fake.clone());
+            let desktop = fake.as_ref();
+            let op = json!({
+                "id": "press", "title": "按住", "action": "keyboard.down",
+                "params": {"target": "main", "key": "KeyA"}, "on": {}
+            });
+            let payload = compute_segment_payload_hash("target-a", &op, None).unwrap();
+            let submit = to_obj(json!({
+                "leaseId": acq.lease_id, "generation": acq.generation, "targetToken": "target-a",
+                "segmentId": "segment", "payloadHash": payload, "operation": op
+            }));
+            fake.signal_ordinary_input();
+            let result = leases
+                .handle_segment_submit(&submit, &ctx, desktop, 5000)
+                .unwrap();
+            if policy == Some("ignore") {
+                assert_eq!(result.state, SegmentState::Sent);
+            } else {
+                assert_eq!(result.state, SegmentState::Paused);
+                assert!(fake.submitted_actions().is_empty());
+                let pause = query_lease(&leases, desktop, &ctx, &acq.lease_id).unwrap();
+                let snapshot = pause.pause_snapshot.unwrap();
+                assert_eq!(snapshot.cursor.unwrap().next_event_index, 0);
+                // Activity while already paused must not cancel a subsequent resume.
+                fake.signal_ordinary_input();
+                leases
+                    .handle_lease_resume(
+                        &to_obj(json!({
+                            "leaseId": acq.lease_id, "generation": acq.generation,
+                            "pauseId": snapshot.pause_id, "resumeAttemptId": "continue",
+                            "resumePlanHash": "b".repeat(64)
+                        })),
+                        &ctx,
+                        desktop,
+                        5000,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(fake.submitted_actions().len(), 1);
+            fake.signal_ordinary_input();
+            let stop = StopSignal::new().unwrap();
+            let state = leases.state.lock().unwrap();
+            drop(leases.pause_on_ordinary_input(state, desktop, &stop));
+            if policy == Some("ignore") {
+                assert_eq!(
+                    query_lease(&leases, desktop, &ctx, &acq.lease_id)
+                        .unwrap()
+                        .state,
+                    LeaseState::Active
+                );
+                // Explicit controls remain effective even in ignore mode.
+                leases
+                    .handle_lease_pause(
+                        &to_obj(json!({
+                            "leaseId": acq.lease_id, "generation": acq.generation
+                        })),
+                        &ctx,
+                        desktop,
+                        5000,
+                    )
+                    .unwrap();
+            }
+            let paused = query_lease(&leases, desktop, &ctx, &acq.lease_id).unwrap();
+            assert_eq!(paused.state, LeaseState::Paused);
+            assert_eq!(paused.cleanup, CleanupOutcome::Succeeded);
+            assert_eq!(paused.pause_snapshot.unwrap().held_inputs.len(), 1);
+            assert_eq!(fake.released_batches().len(), 1);
+        }
+    }
+
+    fn setup_synthetic_segment_run(
+        session_id: &str,
+        workspace_id: &str,
+        run_id: &str,
+        segment_id: &str,
+        delay_before_us: u64,
+        lease_state: LeaseState,
+        pause_requested: bool,
+    ) -> (
+        Arc<FakeDesktopSession>,
+        LeaseCoordinator,
+        SessionContext,
+        LeaseAcquireResult,
+        (String, String),
+        SegmentRun,
+    ) {
+        let (fake, leases, ctx, acq) =
+            synthetic_window_lease(session_id, workspace_id, run_id, None);
         let op = json!({
             "id": format!("op-{segment_id}"),
             "title": "合成输入段",

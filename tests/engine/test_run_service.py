@@ -749,6 +749,70 @@ class RunPublicTests(EngineCase):
         self.assertTrue(result["ok"], result)
         return result["result"]
 
+    def test_new_runs_use_explicit_workspace_then_user_interrupt_policy(self):
+        settings = self.engine.settings
+        key = "runtime.interruptPolicy"
+        settings.update(batch(settings.read("user"), change(key, "ignore")))
+        inherited = self.start()
+
+        def policy(run):
+            return RunStore(self.workspace).read(run)["snapshot"]["interruptPolicy"]
+
+        self.assertEqual(policy(inherited), "ignore")
+        override = self.success("run.start", self.params | {"interruptPolicy": "pause"})
+        self.assertEqual(policy(override["runId"]), "pause")
+        settings.update(batch(settings.read("workspace"), change(key, "pause")))
+        queued = self.success("run.start", self.params)
+        self.assertEqual(policy(queued["runId"]), "pause")
+        explicit = self.params | {"interruptPolicy": "ignore"}
+        plan = self.success("run.prepare", explicit)
+        prepared = self.params | {"planId": plan["planId"]}
+        wrong = self.request("run.start", prepared | {"interruptPolicy": "pause"})
+        self.assertEqual(wrong["error"]["code"], "RUN_PLAN_STALE")
+        self.assertEqual(policy(self.success("run.start", prepared)["runId"]), "ignore")
+        settings.update(batch(settings.read("workspace"), reset(key)))
+        self.assertEqual(policy(self.success("run.start", self.params)["runId"]), "ignore")
+        self.assertEqual(policy(queued["runId"]), "pause")
+        self.assertEqual(policy(inherited), "ignore")
+
+    def test_start_replay_uses_stored_policy_after_plan_expiry_and_restart(self):
+        settings = self.engine.settings
+        settings.update(
+            batch(settings.read("workspace"), change("runtime.interruptPolicy", "ignore"))
+        )
+        direct = self.start()
+        plan = self.success("run.prepare", self.params)
+        prepared = self.params | {"planId": plan["planId"]}
+        planned = self.success("run.start", prepared, request_id="planned")
+        self.elapsed[0] += 61
+        self.engine.close()
+        self.workspace = Workspace(self.directory)
+        self.engine = self.make_engine()
+        self.editor = self.engine.open_session("runner", self.editor.permissions)
+        self.assertEqual(
+            self.engine.settings.read("workspace")["values"]["runtime.interruptPolicy"], "pause"
+        )
+        with patch.object(
+            self.engine.settings, "read", side_effect=AssertionError("reloaded settings")
+        ):
+            for key, params, run in (
+                ("start", self.params, direct),
+                ("planned", prepared, planned["runId"]),
+            ):
+                original = self.success("run.start", params, request_id=key)
+                self.assertEqual(original["runId"], run)
+                same = self.success(
+                    "run.start", params | {"interruptPolicy": "ignore"}, request_id=key
+                )
+                self.assertEqual(same, original)
+                changed = self.request(
+                    "run.start", params | {"interruptPolicy": "pause"}, request_id=key
+                )
+                self.assertEqual(changed["error"]["code"], "REQUEST_CONFLICT")
+        self.assertFalse(self.engine.has_work)
+        with self.workspace.transaction() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM run").fetchone()[0], 2)
+
     def test_prepared_start_checks_the_queue_limit_at_admission(self):
         first = self.start()
         plan = self.success("run.prepare", self.params)

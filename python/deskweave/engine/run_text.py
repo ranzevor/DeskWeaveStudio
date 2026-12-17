@@ -19,6 +19,8 @@ from deskweave.engine.execution import fault
 from deskweave.errors import DeskWeaveError
 from deskweave.json import loads
 
+_PAUSED_BEFORE_ADMISSION = object()
+
 # Leave one transport polling interval or clock tick for encoding and the
 # first write. The final check still uses the actual remaining time.
 _WINDOW_TICK = max(
@@ -190,6 +192,7 @@ class _Input:
     cancel: threading.Event = field(default_factory=threading.Event)
     payload_hash: str = ""
     checking: bool = False
+    awaiting_resume: bool = False
     version: int = 0
     deadline: float = 0
     shorter_deadline: bool = False
@@ -630,6 +633,42 @@ class TextInputs:
             raise DeskWeaveError("DEPENDENCY_MISMATCH", "封存内容与固定轨迹版本不符。")
         return {"resourceId": sealed["resourceId"], "sha256": sealed["sha256"]}
 
+    def _paused_before_admission(self, runtime, task, slot, effect):
+        from deskweave.transport.native._common import Budget
+
+        # A native pause between segments may precede the heartbeat. Query
+        # the original lease on the worker, without holding the step lock.
+        control = runtime.lease_control
+        monitor = control.monitor
+        _, left = self._check(runtime, task)
+        with monitor._condition:
+            entry = monitor._inputs.get(task.run_id)
+            if (
+                entry is None
+                or entry.connection.agent is not slot.agent
+                or entry.connection.session != slot.session
+                or entry.connection.epoch != slot.epoch
+                or entry.lease != slot.lease
+                or effect.run_id != task.run_id
+                or effect.agent_epoch != slot.epoch
+                or (effect.lease_id, effect.generation) != slot.lease
+                or effect.payload_hash != task.payload_hash
+            ):
+                raise _lost()
+            control._check_entry(task.run_id, entry)
+        status = control.status(entry, Budget(min(left, 5), task.cancel))
+        self._check(runtime, task)
+        with monitor._condition:
+            control._check_entry(task.run_id, entry)
+            if (
+                entry.lease != slot.lease
+                or status["agentEpoch"] != slot.epoch
+                or (status["leaseId"], status["generation"]) != slot.lease
+                or status["state"] not in {"active", "pausing", "paused"}
+            ):
+                raise _lost()
+        return status["state"] in {"pausing", "paused"}
+
     def _exchange(self, runtime, task):
         resource = None
         retry_deadline = None
@@ -655,7 +694,7 @@ class TextInputs:
                     timeout=left,
                     cancel=task.cancel,
                 )
-            except DeskWeaveError:
+            except DeskWeaveError as error:
                 # Even a local storage failure can follow delivery. Only a
                 # missing intent, a fenced write or an explicit rejection
                 # rules out a pending effect. Never submit a second time.
@@ -666,6 +705,14 @@ class TextInputs:
                     if task.shorter_deadline and effect is not None and effect.state == "not_sent":
                         # Rebuild the same unsubmitted segment with its new budget.
                         continue
+                    if (
+                        effect is not None
+                        and effect.state == "not_sent"
+                        and error.code == "DESKTOP_BUSY"
+                        and (error.details or {}).get("segmentAdmitted") is False
+                        and self._paused_before_admission(runtime, task, slot, effect)
+                    ):
+                        return _PAUSED_BEFORE_ADMISSION
                     raise
         slot = self._reservations.get(task.run_id)
         if slot is None or slot.lease is None:
@@ -689,15 +736,14 @@ class TextInputs:
                     effect = runtime.effect_store.lookup(task.segment, None)
                     if effect is None or effect.state == "not_sent":
                         return
-                elif task.asset is not None and not task.checking and error.code == "DESKTOP_BUSY":
-                    # Pause can win while the Agent is still decoding the trajectory.
-                    # Only a confirmed non-admission permits continuation of this id.
-                    effect = runtime.effect_store.lookup(task.segment, None)
-                    if effect is not None and effect.state == "not_sent":
-                        return
             # A failed status check, including loss of authorization before
             # the query, cannot be handled as a rejected write by on.error.
             task.outcome = _uncertain() if task.checking else error
+            return
+        if reply is _PAUSED_BEFORE_ADMISSION:
+            if run.state == "running" and run.control_version == task.version:
+                task.awaiting_resume = True
+                runtime.signal(run.id, "pause")
             return
         if reply["state"] in {"running", "accepted", "paused"}:
             task.checking = True
@@ -819,6 +865,9 @@ class TextInputs:
                 return True
             runtime._enqueue(*task.key)
             return
+        if task.awaiting_resume and run.control_version == task.version:
+            return
+        task.awaiting_resume = False
         task.version = run.control_version
         return self._launch(runtime, task)
 

@@ -838,6 +838,12 @@ pub trait DesktopSession: Send + Sync {
         Ok(snapshot)
     }
     fn topology(&self) -> Result<DisplayTopology, PlatformError>;
+    /// Nonblocking session counter for ordinary physical input only. Do not
+    /// include injected events or use this signal for mandatory interruptions.
+    /// Backends without an activity source keep the counter at zero.
+    fn ordinary_input_generation(&self) -> u64 {
+        0
+    }
     fn pointer_position(&self) -> Result<PausePoint, PlatformError> {
         Err(PlatformError::capability_not_implemented(
             "当前平台适配器尚未实现原生指针位置查询。",

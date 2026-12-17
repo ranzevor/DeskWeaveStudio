@@ -374,6 +374,34 @@ print(result["snapshot"]["values"]["runtime.maxQueuedRuns"])
 
 可用范围是 0～128。重置工作空间覆盖后，新请求继承用户设置。下调上限时保留正在执行和已经排队的运行，直到未完成数低于新容量才接收下一项。容量已满时，`run.start` 返回 `LIMIT_EXCEEDED`。详见[运行准入与重放](run-plans.md#原子接收与重放)。
 
+## 运行接管策略
+
+未指定 `interruptPolicy` 时，`run.prepare` 和不带计划的 `run.start` 使用当前工作空间的 `runtime.interruptPolicy`。工作空间未覆盖时继承用户值，两层都未设置时为 `pause`。嵌入式宿主可用上方的内存设置接口修改该项。
+
+Engine 将策略写入运行快照并随 `lease.acquire` 传给 Agent。当前[测试后端](../../rust/platform-api/src/fake.rs)提供合成的普通操作信号。原生后端尚未接入普通物理输入监听。
+
+| 策略 | Agent 收到合成的普通操作信号时 |
+|---|---|
+| `pause` | 在输入事件边界暂停，段间也会检查并释放已登记的按住输入 |
+| `ignore` | 不因该操作暂停 |
+
+两种策略都保留[失焦、按住冲突、锁屏、权限变化、停止和急停](../design/execution.md)处理。单次 `input.submit` 始终使用 `pause`。
+
+要让某次运行始终采用 `pause`，在准备时明确指定。以下 `params` 为已保存的逻辑流程启动参数，`client` 为具备该流程运行权限的 `NativeClient`。
+
+```python
+from uuid import uuid4
+
+request = {**params, "interruptPolicy": "pause"}
+prepared = client.call("run.prepare", request, request_id=uuid4().hex)
+if prepared["ok"] and prepared["result"]["valid"]:
+    start = {**request, "planId": prepared["result"]["planId"]}
+    start_id = uuid4().hex
+    accepted = client.call("run.start", start, request_id=start_id)
+```
+
+准备计划固定接管策略。用 `planId` 启动时可以省略策略，显式指定时必须与计划相同。若想改用另一策略，须重新准备。排队上限仍在实际接收时核对。断线后用 `start_id` [核对原请求](../interfaces/local-protocol.md#幂等与外部效果)。
+
 ## 测试时钟
 
 服务功能测试通过 `EngineCase.make_engine()` 注入可控的墙上时间与单调时钟，重开工作空间沿用同一时钟来源。容量、分页、内容和持久化用例按数据与状态断言；超时用例显式推进单调时钟，检查截止前、截止点、回滚和恢复。并发用例通过锁竞争事件确认第二个请求已经等待，再推进第一个请求的预算。查询响应阶段的回归覆盖首屏与续页、结果校验与完整响应编码，并核对快照及游标回滚、配额恢复与原游标重试。

@@ -124,12 +124,18 @@ def _invalid(message, *path):
 
 class RunService:
     def __init__(
-        self, workspace, *, ports=LOGIC_PORTS, max_unfinished: int | Callable[[], int] | None = None
+        self,
+        workspace,
+        *,
+        ports=LOGIC_PORTS,
+        max_unfinished: int | Callable[[], int] | None = None,
+        read_interrupt_policy: Callable[[], str] = lambda: "pause",
     ):
         self.supported_actions = ports.actions
         self.workspace = workspace
         self.store = RunStore(workspace)
         self.max_unfinished = max_unfinished
+        self.read_interrupt_policy = read_interrupt_policy
 
     def _parameters(self, params, *, preparing=False):
         value = loads(
@@ -143,9 +149,17 @@ class RunService:
         )
         if "debug" in value or ("initialVariables" in value and "startNode" not in value):
             raise DeskWeaveError("METHOD_UNAVAILABLE", "该运行入口尚未接入执行服务。")
-        if preparing and "startNode" in value:
-            value.setdefault("initialVariables", {})
-        return {"interruptPolicy": "pause", **value}
+        if preparing:
+            if "startNode" in value:
+                value.setdefault("initialVariables", {})
+            if "interruptPolicy" not in value:
+                value["interruptPolicy"] = self.read_interrupt_policy()
+        return value
+
+    def _start_hash(self, params):
+        return digest(
+            {"method": "run.start", "params": params}, checkpoint=self.workspace.check_deadline
+        )
 
     def _inputs(self, definition, supplied, report=None):
         def invalid(message, key):
@@ -419,9 +433,7 @@ class RunService:
         validate("urn:deskweave:run-plan:1", snapshot, checkpoint=self.workspace.check_deadline)
         return RunPlan(
             dumps(snapshot, max_bytes=33_554_432, checkpoint=self.workspace.check_deadline),
-            digest(
-                {"method": "run.start", "params": params}, checkpoint=self.workspace.check_deadline
-            ),
+            self._start_hash(params),
         )
 
     def prepare(self, access: RunAccess, params: dict) -> RunPlan:
@@ -429,9 +441,15 @@ class RunService:
             return self._prepare(access, self._parameters(params, preparing=True))
 
     def inspect(self, access, params):
-        report = {"diagnostics": [], "requirements": []}
         with self.workspace.budget(None, authorize=access.revalidate):
-            plan = self._prepare(access, self._parameters(params, preparing=True), report)
+            normalized = self._parameters(params, preparing=True)
+            report = {
+                "diagnostics": [],
+                "requirements": [],
+                "binding": digest(normalized, checkpoint=self.workspace.check_deadline),
+                "interruptPolicy": normalized["interruptPolicy"],
+            }
+            plan = self._prepare(access, normalized, report)
             report["requirements"].sort(
                 key=lambda item: (item["kind"], item["name"].encode("utf-16-be"))
             )
@@ -447,31 +465,37 @@ class RunService:
         on_accept=None,
         plan_provider=None,
         check_input=None,
+        default_policy: Callable[[], str] | None = None,
     ):
         if type(request_id) is not str or not 1 <= len(request_id) <= 128:
             _invalid("请求身份长度应为 1～128。", "requestId")
         with self.workspace.budget(None, authorize=access.revalidate):
             params = self._parameters(params)
             access.require("run.execute")
-            payload_hash = digest(
-                {"method": "run.start", "params": params}, checkpoint=self.workspace.check_deadline
-            )
             with self.workspace.transaction() as connection:
                 row = find_receipt(connection, access.client_id, request_id)
-                replay = replay_receipt(
-                    row, "run.start", payload_hash, self.workspace.check_deadline
-                )
-            if replay is not None:
+            if row is not None:
+                if row["method"] != "run.start":
+                    raise DeskWeaveError("REQUEST_CONFLICT", "请求标识已用于另一项修改。")
                 snapshot = self.store.read(row["subject_id"])["snapshot"]
-                # The admission receipt survives expiry and restart. Reading it
-                # does not attach, schedule or authorize a new desktop effect.
+                # A receipt can outlive the Agent and the prepared plan.
+                # Check its owner and permissions without reacquiring a target.
                 access.check_permissions(snapshot)
-                return replay
+                # Reconstruct the original effective request even if the plan
+                # expired or the Engine restarted with different settings.
+                params.setdefault("interruptPolicy", snapshot["interruptPolicy"])
+                return replay_receipt(
+                    row, "run.start", self._start_hash(params), self.workspace.check_deadline
+                )
             if "planId" in params:
                 if plan_provider is None:
                     raise DeskWeaveError("METHOD_UNAVAILABLE", "运行准备服务未接入。")
                 source = plan_provider(params["planId"], params)
                 snapshot = source.value(checkpoint=self.workspace.check_deadline)
+                policy = snapshot["interruptPolicy"]
+                if params.get("interruptPolicy", policy) != policy:
+                    raise DeskWeaveError("RUN_PLAN_STALE", "启动接管策略与准备计划不一致。")
+                params["interruptPolicy"] = policy
                 access.check_snapshot(snapshot)
                 if "desktop.input" in snapshot["requiredPermissions"] and any(
                     item["kind"] == "trajectory" for item in snapshot["assets"]
@@ -480,8 +504,10 @@ class RunService:
                     # snapshot. Check them again before accepting a prepared run.
                     if self._prepare(access, params).content != source.content:
                         raise DeskWeaveError("RUN_PLAN_STALE", "轨迹运行计划已变化，请重新准备。")
-                plan = RunPlan(source.content, payload_hash)
+                plan = RunPlan(source.content, self._start_hash(params))
             else:
+                if "interruptPolicy" not in params:
+                    params["interruptPolicy"] = (default_policy or self.read_interrupt_policy)()
                 plan = self._prepare(access, params)
 
             def authorize(snapshot):

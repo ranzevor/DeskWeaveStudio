@@ -18,6 +18,7 @@ from tests.engine import test_runtime as runtime
 from tests.engine.test_runs import definition
 from tests.engine.test_runtime import flow, node, path
 from tests.engine.test_service import ROOT, EngineCase
+from tests.engine.test_settings import batch, change, reset
 
 RIGHTS = {
     "workflow.read",
@@ -1122,6 +1123,80 @@ class TextRunTests(EngineCase):
             {key: segment[key] for key in ("segmentId", "payloadHash", "leaseId", "generation")}
         )
         return segment["segmentId"]
+
+    def test_agent_probe_cannot_change_the_policy_of_a_prepared_or_direct_run(self):
+        settings = self.engine.settings
+        key = "runtime.interruptPolicy"
+        params = self.params()
+        capture = self.engine.runs.emergency.capture
+
+        def change_during_probe(**options):
+            settings.update(batch(settings.read("workspace"), reset(key)))
+            return capture(**options)
+
+        for prepare in (True, False):
+            settings.update(batch(settings.read("workspace"), change(key, "ignore")))
+            with patch.object(self.engine.runs.emergency, "capture", change_during_probe):
+                if prepare:
+                    plan = self.success("run.prepare", params)
+                    start = {**params, "planId": plan["planId"]}
+                else:
+                    start = params
+                accepted = self.success("run.start", start)
+            self.terminal(accepted["runId"])
+            self.assertEqual(self.agent.acquire.call_args.args[0]["interruptPolicy"], "ignore")
+            self.assertEqual(settings.read("workspace")["values"][key], "pause")
+        self.assertEqual(self.agent.acquire.call_count, 2)
+
+    def test_agent_pause_before_admission_waits_for_explicit_resume_on_the_same_lease(self):
+        params = self.params()
+        status = emergency.pause_status(token=params["targets"]["editor"])
+
+        def interrupted(segment):
+            if self.agent.send.call_count == 1:
+                self.agent.lease_status.return_value = status
+                raise DeskWeaveError(
+                    "DESKTOP_BUSY",
+                    "租约已暂停。",
+                    retry="afterQuery",
+                    details={"segmentAdmitted": False},
+                )
+            return self.agent.sent(segment)
+
+        self.agent.send.side_effect = interrupted
+        self.agent.pause.side_effect = lambda _: status
+        # The next segment reaches the Agent before the regular lease heartbeat.
+        with patch.object(self.engine.runs.control, "heartbeat"):
+            run = self.success("run.start", params)["runId"]
+            paused = self.terminal(run, "paused")
+            self.agent.send.assert_called_once()
+            first = self.agent.send.call_args.args[0]
+            self.assert_effects(run, (first["segmentId"], "not_sent"))
+            self.agent.release.assert_not_called()
+            self.assertEqual(paused["resume"]["availability"], "ready")
+            self.success(
+                "run.resume", {"runId": run, "expectedControlVersion": paused["controlVersion"]}
+            )
+            self.terminal(run)
+        self.assertEqual(self.agent.send.call_count, 2)
+        self.assertEqual(self.agent.send.call_args.args[0], first)
+        self.agent.acquire.assert_called_once()
+        self.agent.resume.assert_called_once()
+        self.agent.release.assert_called_once()
+        self.agent.query.assert_not_called()
+        self.assert_effects(run, (first["segmentId"], "sent"))
+
+    def test_busy_before_admission_with_an_active_lease_does_not_retry_or_pause(self):
+        self.agent.send.side_effect = DeskWeaveError(
+            "DESKTOP_BUSY", "租约忙。", retry="afterQuery", details={"segmentAdmitted": False}
+        )
+        run = self.success("run.start", self.params())["runId"]
+        self.terminal(run, "failed")
+        self.assertEqual(self.result(run)["error"]["code"], "DESKTOP_BUSY")
+        self.agent.send.assert_called_once()
+        self.agent.pause.assert_not_called()
+        self.agent.query.assert_not_called()
+        self.assert_effects(run, (self.agent.send.call_args.args[0]["segmentId"], "not_sent"))
 
     def test_retry_while_in_flight_and_lost_reply_use_only_a_bound_status_query(self):
         entered, release = threading.Event(), threading.Event()

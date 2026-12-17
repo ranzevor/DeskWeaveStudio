@@ -70,6 +70,7 @@ struct FakeState {
 /// In-memory controllable `DesktopSession` test double with zero OS side effects.
 pub struct FakeDesktopSession {
     clock: FakeClock,
+    ordinary_input: AtomicU64,
     backend_version: String,
     emergency: EmergencyLatch,
     state: Mutex<FakeState>,
@@ -85,6 +86,7 @@ impl FakeDesktopSession {
         let backend_version = capabilities.backend_version.clone();
         Self {
             clock: FakeClock::new(0),
+            ordinary_input: AtomicU64::new(0),
             backend_version,
             emergency: EmergencyLatch::new(true),
             state: Mutex::new(FakeState {
@@ -108,6 +110,10 @@ impl FakeDesktopSession {
 
     pub fn fake_clock(&self) -> &FakeClock {
         &self.clock
+    }
+
+    pub fn signal_ordinary_input(&self) {
+        self.ordinary_input.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn set_capabilities(&self, capabilities: CapabilitySnapshot) {
@@ -265,6 +271,10 @@ impl FakeDesktopSession {
 }
 
 impl DesktopSession for FakeDesktopSession {
+    fn ordinary_input_generation(&self) -> u64 {
+        self.ordinary_input.load(Ordering::Acquire)
+    }
+
     fn os(&self) -> PlatformOs {
         self.state.lock().unwrap().capabilities.os
     }
