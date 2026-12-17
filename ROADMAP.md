@@ -25,7 +25,7 @@ M0 已提供设计、公共契约、原型和文档检查。M1 正在实施；�
 
 本地客户端可通过 `target.select` 选择合成窗口，准备并启动含[文本、组合键、按住与松开、指针移动、点击、拖拽和滚动](docs/development/engine.md#窗口输入流程)的流程。也可通过 [`input.submit` 提交单次窗口输入](docs/development/engine.md#单次窗口输入)，执行一个键鼠动作或回放固定版本的轨迹。测试 Agent 按租约执行输入，客户端可查询或取消作业，断线后可核对原回执。使用入口见[Engine 开发](docs/development/engine.md)。
 
-[分层设置](docs/development/engine.md#分层设置)支持在内存中读取平台默认值、合并覆盖和校验整批修改。可信本地客户端可通过 [`settings.read` 查询用户与工作空间设置](docs/development/engine.md#读取设置)。设置写入服务、持久化和桌面应用尚未接入。
+[分层设置](docs/development/engine.md#分层设置)支持在内存中读取平台默认值、合并覆盖和校验整批修改。可信本地客户端可通过 [`settings.read` 查询用户与工作空间设置](docs/development/engine.md#读取设置)。新运行遵循工作空间的[排队上限](docs/development/engine.md#运行排队上限)。设置写入服务、持久化和桌面应用尚未接入。
 
 可信本地客户端可通过 Engine 的 [`desktop.topology` 查询显示拓扑](docs/development/engine.md#读取显示拓扑)，也可用 [`target.select` 选择合成桌面或单屏](docs/development/engine.md#选择桌面或单屏)。单屏结果只包含该区域。原授权客户端重连后可查询选择时的拓扑。原生后端尚未接入实际显示屏枚举和选择。
 

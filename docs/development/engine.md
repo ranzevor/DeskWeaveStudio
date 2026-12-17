@@ -354,7 +354,25 @@ else:
 
 将 `scope` 换成 `user` 可查看应用工作空间覆盖前的值。两种快照的版本含义和旧客户端兼容方式见[读取设置协议](../interfaces/local-protocol.md#读取设置)。
 
-每个 Engine 使用独立的内存设置，初始值来自当前平台的设置目录。嵌入式宿主可把上方示例中的 `settings` 换成 `engine.settings`，在同一实例的内存中计算覆盖值。再次读取可见已提交的内存修改。新建 Engine 会重新从默认值开始。当前未接入 `settings.update` 服务、配置持久化或对运行服务及桌面的实际应用，读取不会注册快捷键或重启 Agent。
+每个 Engine 使用独立的内存设置，初始值来自当前平台的设置目录。再次读取可见已提交的内存修改。新建 Engine 会重新从默认值开始。当前未接入 `settings.update` 服务或配置持久化，读取不会注册快捷键或重启 Agent。
+
+## 运行排队上限
+
+Engine 同时执行一个根运行，默认允许另外 16 个根运行排队。嵌入式宿主可以在当前 `engine` 实例中把排队上限设为 0。此时已有未完成的运行就不能再接收新运行。
+
+```python
+settings = engine.settings
+before = settings.read("workspace")
+result = settings.update({
+    "scope": "workspace",
+    "expectedVersion": before["version"],
+    "expectedBaseVersion": before["baseVersion"],
+    "updates": [{"op": "set", "key": "runtime.maxQueuedRuns", "value": 0}],
+})
+print(result["snapshot"]["values"]["runtime.maxQueuedRuns"])
+```
+
+可用范围是 0～128。重置工作空间覆盖后，新请求继承用户设置。下调上限时保留正在执行和已经排队的运行，直到未完成数低于新容量才接收下一项。容量已满时，`run.start` 返回 `LIMIT_EXCEEDED`。详见[运行准入与重放](run-plans.md#原子接收与重放)。
 
 ## 测试时钟
 

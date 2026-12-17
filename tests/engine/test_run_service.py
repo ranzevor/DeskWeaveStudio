@@ -10,7 +10,9 @@ from deskweave.engine.run_planning import RunAccess, RunService
 from deskweave.engine.scheduler import Runtime
 from tests.engine.test_draft_migration import DRAFT_TABLES, drop_draft_tables
 from tests.engine.test_runs import definition
+from tests.engine.test_runtime import flow, node
 from tests.engine.test_service import EngineCase
+from tests.engine.test_settings import batch, change, reset
 from tests.engine.test_workspace_backup import use_legacy_operations
 
 
@@ -746,6 +748,67 @@ class RunPublicTests(EngineCase):
         result = self.raw_control(run, command, expected, **options)
         self.assertTrue(result["ok"], result)
         return result["result"]
+
+    def test_prepared_start_checks_the_queue_limit_at_admission(self):
+        first = self.start()
+        plan = self.success("run.prepare", self.params)
+        prepared = self.params | {"planId": plan["planId"]}
+        settings = self.engine.settings
+        settings.update(batch(settings.read("user"), change("runtime.maxQueuedRuns", 0)))
+
+        refused = self.request("run.start", prepared, request_id="planned")
+        self.assertEqual(refused["error"]["code"], "LIMIT_EXCEEDED")
+        status = self.success("request.status", {"requestId": "planned"})
+        self.assertEqual(status["state"], "notReceived")
+        with self.workspace.transaction() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM run").fetchone()[0], 1)
+
+        self.engine.runs.runtime.pump()
+        self.assertEqual(self.snapshot(first)["state"], "succeeded")
+        accepted = self.success("run.start", prepared, request_id="planned")
+        self.assertNotEqual(accepted["runId"], first)
+
+    def test_new_limit_is_checked_again_in_the_run_write_transaction(self):
+        first = self.start()
+        settings = self.engine.settings
+        store = self.engine.runs.planner.store
+        verify = store._verify_content
+
+        def reduce_limit(snapshot):
+            verify(snapshot)
+            settings.update(batch(settings.read("workspace"), change("runtime.maxQueuedRuns", 0.0)))
+
+        with patch.object(store, "_verify_content", reduce_limit):
+            reply = self.request("run.start", self.params, request_id="during")
+        self.assertEqual(reply["error"]["code"], "LIMIT_EXCEEDED")
+        self.assertEqual(
+            self.success("request.status", {"requestId": "during"})["state"], "notReceived"
+        )
+        self.assertEqual(self.snapshot(first)["state"], "queued")
+
+    def test_lowering_the_queue_limit_preserves_accepted_runs_and_receipts(self):
+        settings = self.engine.settings
+        key = "runtime.maxQueuedRuns"
+        settings.update(batch(settings.read("user"), change(key, 0)))
+        settings.update(batch(settings.read("workspace"), change(key, 1)))
+        first = self.start(flow("wait", [node("wait", "time.wait", {"durationMs": 1000})]))
+        self.engine.runs.runtime.pump()
+        self.assertTrue(self.success("run.prepare", self.params)["valid"])
+        queued = self.success("run.start", self.params, request_id="second")
+
+        settings.update(batch(settings.read("workspace"), reset(key)))
+        self.assertEqual(self.snapshot(first)["state"], "running")
+        self.assertEqual(self.snapshot(queued["runId"])["state"], "queued")
+        self.assertEqual(self.success("run.start", self.params, request_id="second"), queued)
+        self.elapsed[0] += 1
+        self.engine.runs.runtime.pump()
+        self.assertEqual(self.snapshot(first)["state"], "succeeded")
+        self.assertEqual(self.snapshot(queued["runId"])["state"], "running")
+
+        refused = self.request("run.start", self.params, request_id="third")
+        self.assertEqual(refused["error"]["code"], "LIMIT_EXCEEDED")
+        settings.update(batch(settings.read("user"), change(key, 1)))
+        self.assertTrue(self.success("run.start", self.params, request_id="third")["accepted"])
 
     def test_prepare_start_control_replay_and_cross_client_snapshot(self):
         value = definition("prepared")
