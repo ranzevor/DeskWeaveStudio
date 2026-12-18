@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import socket
 import subprocess
@@ -4099,6 +4100,100 @@ class MuxChannelRegressionTests(unittest.TestCase):
         )()
         proc.local = object()
         return proc
+
+    def test_frame_deadline_rounds_only_fractional_milliseconds_up(self):
+        clock = Mock()
+        with (
+            patch("deskweave.transport.native._common.time", clock),
+            patch("deskweave.process.control.time", clock),
+        ):
+            for origin in (0.0, 20.0, 100.0, 8192.0):
+                clock.monotonic.return_value = origin
+                for timeout, expected in (
+                    (0.0001, 1),
+                    (1.001, 1001),
+                    (4.968, 4968),
+                    (4.984, 4984),
+                    (math.nextafter(4.984, math.inf), 4985),
+                    (4.9840001, 4985),
+                    (86_401, 86_400_000),
+                ):
+                    with self.subTest(origin=origin, timeout=timeout):
+                        budget = agent.Budget(timeout)
+                        self.assertEqual(agent.AgentProcess._deadline_ms(budget), expected)
+
+    def test_frame_deadline_distinguishes_whole_waits_and_fractional_remainders(self):
+        clock = Mock()
+        with (
+            patch("deskweave.transport.native._common.time", clock),
+            patch("deskweave.process.control.time", clock),
+        ):
+            for origin, timeout, now, expected in (
+                (20.0, 4.984, 20.125, 4859),
+                (20.0, 4.984, 20.002, 4982),
+                (20.0, 4.984, math.nextafter(20.002, -math.inf), 4983),
+                (20.0, 4.984, 20.0020001, 4982),
+                (8192.0, 4.984, 8192.005, 4979),
+                (3.112, 27.295, 9.978, 20_429),
+                (0.001, 1.001, 0.009, 993),
+                (0.001, 4.98425, 0.001 + 0.00125, 4983),
+                (4194304.000000007, 4.984, 4194304.001000007, 4983),
+                (8388608.001, 4.984, 8388608.006, 4979),
+            ):
+                with self.subTest(origin=origin, timeout=timeout, now=now):
+                    clock.monotonic.return_value = origin
+                    budget = agent.Budget(timeout)
+                    clock.monotonic.return_value = now
+                    self.assertEqual(agent.AgentProcess._deadline_ms(budget), expected)
+
+            # Lease resume narrows the deadline before wrapping the budget.
+            clock.monotonic.return_value = 3.112
+            budget = agent.Budget(40)
+            budget.deadline = math.nextafter(3.112 + 27.295, -math.inf)
+            clock.monotonic.return_value = 9.978
+            self.assertEqual(agent.AgentProcess._deadline_ms(budget), 20_429)
+            wrapped = agent.GuardedFrameWrite(budget, threading.Event())
+            self.assertEqual(agent.AgentProcess._deadline_ms(wrapped), 20_429)
+
+            clock.monotonic.return_value = 20.0
+            budget = agent.Budget(4.984)
+            budget.deadline = 20.125
+            self.assertEqual(agent.AgentProcess._deadline_ms(budget), 125)
+            clock.monotonic.return_value = budget.deadline
+            with self.assertRaises(DeskWeaveError) as expired:
+                agent.AgentProcess._deadline_ms(budget)
+            self.assertEqual(expired.exception.code, "DEADLINE_EXCEEDED")
+
+    def test_frame_deadline_deducts_wait_before_send_without_adding_a_tick(self):
+        clock = Mock()
+        clock.monotonic.return_value = 20.0
+        channel = Mock()
+        proc = self._make_stub_process(channel)
+
+        def check_owner(*args):
+            clock.monotonic.return_value = 20.002
+
+        def reply(*, budget):
+            return {
+                "protocolVersion": "1.0",
+                "kind": "response",
+                "replyTo": channel.send.call_args.args[0]["id"],
+                "ok": True,
+                "result": {},
+            }
+
+        channel.receive.side_effect = reply
+        with (
+            patch("deskweave.transport.native._common.time", clock),
+            patch("deskweave.process.control.time", clock),
+            patch.object(agent, "_check_owner", check_owner),
+        ):
+            try:
+                proc.call("lease.status", timeout=4.984)
+                channel.send.assert_called_once()
+                self.assertEqual(channel.send.call_args.args[0]["deadlineMs"], 4982)
+            finally:
+                proc.close()
 
     def test_caller_timeout_in_send_or_wait_preserves_healthy_concurrent_call(self):
         import queue
