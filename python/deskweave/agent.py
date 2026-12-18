@@ -1880,6 +1880,11 @@ class AgentProcess(Resource):
                 return self._call_with_budget(method, payload, budget, validator)
         return self._call_with_budget(method, payload, budget, validator)
 
+    def _run_effect_status(self, params, *, timeout, cancel):
+        # Recovery owns the original binding and the separate batch deadline.
+        budget = Budget(timeout, Cancellation(cancel, self._stopping))
+        return self._call_with_budget("segment.status", params, budget, validate_segment_result)
+
     def _run_input(self, method, params, budget, attempt):
         # Single-input jobs have already persisted their own admission or
         # segment. Use the same guarded first write as workflow input.
@@ -2522,7 +2527,7 @@ def start_agent(
             current.close()
             engine._desktop_agent = None
         try:
-            engine._desktop_agent = AgentProcess(
+            agent = AgentProcess(
                 local,
                 installation,
                 authority,
@@ -2536,7 +2541,10 @@ def start_agent(
             if type(error.resource) is AgentProcess:
                 engine._desktop_agent = error.resource
             raise
-        engine._desktop_agent._run_emergency = engine.runs.emergency
-        return engine._desktop_agent
+        agent._run_emergency = engine.runs.emergency
+        engine._desktop_agent = agent
     finally:
         engine._desktop_lock.release()
+    if not agent.created:
+        agent._run_emergency.reconnected(agent)
+    return agent
