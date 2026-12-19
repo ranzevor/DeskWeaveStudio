@@ -176,20 +176,41 @@ class EffectAgentTests(EngineCase):
             self.assertEqual(missing.exception.code, "INVALID_ARGUMENT")
             original_session = client.session
             client.close()
-            self._wait_for_state(run, "interrupted")
-            fresh = self.engine.start_desktop_agent(
-                client.local, client.installation, client.authority, idle_grace=0.1
-            )
+            before = self._wait_for_state(run, "interrupted")
+            self.assert_effects(run, ("typed", "uncertain"))
+            calls = []
+            exchange = type(client)._exchange_frame
+
+            def observe(agent, key, outgoing, **kwargs):
+                if outgoing.get("method") in {"segment.submit", "segment.status"}:
+                    calls.append((agent, outgoing["method"], outgoing["params"]))
+                return exchange(agent, key, outgoing, **kwargs)
+
+            with patch.object(type(client), "_exchange_frame", observe):
+                fresh = self.engine.start_desktop_agent(
+                    client.local, client.installation, client.authority, idle_grace=0.1
+                )
+                self.engine.runs.emergency.join_effects()
+                self.assertEqual(loads(self.stored()["agent_receipt"]), reply["result"])
+                self.assert_effects(run, ("typed", "sent"))
+                recovered = fresh.segment_status("typed", params["payloadHash"])
+            binding = {
+                key: params[key] for key in ("segmentId", "payloadHash", "leaseId", "generation")
+            }
+            self.assertEqual(calls, [(fresh, "segment.status", binding)])
             self.assertEqual(fresh.workspace_id, client.workspace_id)
             self.assertEqual(fresh.epoch, lease["agentEpoch"])
             self.assertNotEqual(fresh.session, original_session)
-            self.assert_effects(run, ("typed", "uncertain"))
-            with self.bound_query(fresh, params):
-                recovered = fresh.segment_status("typed", params["payloadHash"])
             self.assertEqual(recovered, reply["result"])
-            self.assertEqual(loads(self.stored()["agent_receipt"]), recovered)
-            self.assert_effects(run, ("typed", "sent"))
-            self.assertEqual(self.success("run.snapshot", {"runId": run})["state"], "interrupted")
+            old = self.success(
+                "query.read",
+                {"kind": "runEffects", "collectionId": before["effectsQuery"]["collectionId"]},
+            )
+            self.assertEqual(old["items"][0]["value"], {"segmentId": "typed", "state": "uncertain"})
+            after = self.success("run.snapshot", {"runId": run})
+            self.assertEqual(after["dataVersion"], before["dataVersion"] + 1)
+            for key in ("state", "controlVersion", "lastSeq", "cleanup"):
+                self.assertEqual(after[key], before[key])
 
     def test_lost_conflict_cannot_adopt_same_payload_from_an_unmanaged_lease(self):
         with self._desktop() as (client, _other):

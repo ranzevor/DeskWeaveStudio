@@ -177,7 +177,7 @@ Engine 将目标绑定到工作空间、稳定客户端身份、授权代次和�
 
 已接收的 `run.start` 在原授权与流程权限仍有效时，同键同参重试返回原 `runId` 和接收状态，即使原目标或 `planId` 已失效，或运行队列已满。省略 `interruptPolicy` 的重试沿用原运行快照中的[接管策略](../development/engine.md#运行接管策略)，显式改变策略返回 `REQUEST_CONFLICT`。
 
-新请求重新检查目标、计划和[运行排队上限](../development/engine.md#运行排队上限)。因容量已满而被拒绝时返回 `LIMIT_EXCEEDED`。原接收回执不表示输入已送达，当前运行及其效果通过 `run.snapshot` 和 `runEffects` 查询。断线后的核对只查询原输入段，见[输入段与回执](../development/execution-core.md#输入段与回执)。
+新请求重新检查目标、计划和[运行排队上限](../development/engine.md#运行排队上限)。因容量已满而被拒绝时返回 `LIMIT_EXCEEDED`。原接收回执不表示输入已送达，当前运行及其效果通过 `run.snapshot` 和 `runEffects` 查询。中断后重新接入原 Agent 时，Engine 会在后台[核对原输入段](../development/execution-core.md#输入段与回执)。客户端可取新快照查看核定结果。旧集合、控制版本、运行终态和事件序号保持不变。
 
 向原租约派发 `run.pause` 或 `run.resume` 之前，Engine 先占用该客户端的请求 ID。登记后尚未核准结果时，`request.status` 返回 `uncertain`，`result` 为 `null`。同键重试只能读取结果，不能再次派发。原生明确拒绝时，已完成回执包含 `accepted=false`、错误码 `code` 和重试条件 `retry`。即使调用方在核实拒绝后超时，同键重试仍返回原拒绝。成功时返回已经提交的运行状态和控制版本。在途继续被再次暂停时，两个成功回执可同时指向同一新版本的 `paused`。两条原生命令均已发出后，任一调用方仍可能等候超时。另一份回包能单独核实同一尝试的新暂停点且没有矛盾信息时，超时的调用方可通过 `request.status` 读取最终结果。详见[原租约暂停与继续](../development/execution-core.md#原租约暂停与继续)。
 

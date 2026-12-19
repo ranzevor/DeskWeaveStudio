@@ -433,6 +433,334 @@ class RunEffectsTests(unittest.TestCase):
         self.assertEqual(self.state(), after)
         self.assertEqual(self.case.start(), self.run_id)
 
+    def reconnect(self):
+        self.case.monitor.reconnected(self.agent)
+        self.case.monitor.join_effects()
+
+    def test_reconnect_before_interruption_waits_for_the_terminal_commit(self):
+        self.send = lambda _: receipt("running")
+        self.submit()
+        self.case.connect()
+        self.install_agent()
+        self.reconnect()
+        self.assertFalse(self.lookups)
+        self.assertEqual(self.record()["state"], "in_flight")
+        self.case.monitor._poll()
+        self.assertFalse(self.lookups)
+        self.case.runtime.pump()
+        self.case.monitor.join_effects()
+        self.assertEqual(self.state()["state"], "interrupted")
+        self.assertEqual(self.record()["state"], "sent")
+        self.assertEqual(len(self.lookups), 1)
+        self.assertEqual(self.sent, [params()])
+
+    def test_reconnect_during_reacquisition_still_checks_the_previous_lease(self):
+        self.send = self.lost
+        self.fails("EFFECT_UNCERTAIN", self.submit)
+
+        def reconnect_while_reading(*args, **kwargs):
+            self.case.connect()
+            self.install_agent()
+            self.reconnect()
+            return RELEASED
+
+        self.agent.lease_status.side_effect = reconnect_while_reading
+        self.fails("SESSION_UNAVAILABLE", self.agent.lease_acquire, self.run_id, ["target"])
+        self.case.monitor._poll()
+        self.case.runtime.pump()
+        self.case.monitor.join_effects()
+        self.assertEqual(self.state()["state"], "interrupted")
+        self.assertEqual(self.record()["state"], "sent")
+        self.assertEqual(len(self.lookups), 1)
+        self.assertEqual(self.sent, [params()])
+
+    def test_reconnect_after_lost_grant_waits_for_the_signalled_interruption(self):
+        self.send = self.lost
+        self.fails("EFFECT_UNCERTAIN", self.submit)
+        self.agent.lease_release("lease", 11)
+        self.agent.lease_status.return_value = {**RELEASED, "reason": "finished"}
+        self.case.monitor._poll()
+        self.agent.acquire.side_effect = OSError("lost second grant")
+        with self.assertRaises(OSError):
+            self.agent.lease_acquire(self.run_id, ["target"])
+        self.case.connect()
+        self.install_agent()
+        self.reconnect()
+        self.assertFalse(self.lookups)
+        self.case.runtime.pump()
+        self.case.monitor.join_effects()
+        self.assertEqual(self.state()["state"], "interrupted")
+        self.assertEqual(self.record()["state"], "sent")
+        self.assertEqual(len(self.lookups), 1)
+        self.assertEqual(self.sent, [params()])
+
+    def test_confirmed_cancellation_does_not_delay_an_older_interrupted_receipt(self):
+        self.send = self.lost
+        self.fails("EFFECT_UNCERTAIN", self.submit)
+        self.restart()
+        other = self.case.start("other")
+        self.case.runtime.pump()
+        grant = self.agent.lease_acquire(other, ["target"])
+        self.agent.emergency_status.return_value = LOCKED
+        self.agent.lease_status.return_value = {
+            **RELEASED,
+            "leaseId": grant["leaseId"],
+            "generation": grant["generation"] + 1,
+        }
+        self.case.monitor._poll()
+        self.case.connect()
+        self.install_agent()
+        self.reconnect()
+        self.assertEqual(self.record()["state"], "sent")
+        self.assertEqual(len(self.lookups), 1)
+        self.case.runtime.pump()
+        self.assertEqual(self.case.history(other)["state"], "cancelled")
+
+    def test_one_reconnect_is_bounded_even_when_receipts_are_missing(self):
+        self.send = self.lost
+        for index in range(65):
+            self.fails("EFFECT_UNCERTAIN", self.submit, params(str(index)))
+        self.restart()
+        self.lookup = lambda _: DeskWeaveError("INVALID_ARGUMENT", "missing")
+        before = self.state()
+        self.reconnect()
+        self.assertEqual([p["segmentId"] for p in self.lookups], list(map(str, range(64, 0, -1))))
+        self.assertEqual(self.state(), before)
+        self.assertEqual(len(self.sent), 65)
+
+    def test_shutdown_cancels_the_batch_and_discards_its_late_receipt(self):
+        self.send = self.lost
+        self.fails("EFFECT_UNCERTAIN", self.submit)
+        self.fails("EFFECT_UNCERTAIN", self.submit, params("next"))
+        self.restart()
+        pending, resume = threading.Event(), threading.Event()
+
+        def delayed(p):
+            pending.set()
+            self.assertTrue(resume.wait(10))
+            return receipt(segmentId=p["segmentId"])
+
+        self.lookup = delayed
+        self.case.monitor.reconnected(self.agent)
+        try:
+            self.assertTrue(pending.wait(5))
+            self.case.engine.runs.begin_close()
+        finally:
+            resume.set()
+            self.case.monitor.join_effects()
+        self.assertEqual(len(self.lookups), 1)
+        self.assertEqual(self.record("next")["state"], "uncertain")
+        self.assertIsNone(self.record("next")["agent_receipt"])
+        self.assertIsNone(self.case.monitor._effect_worker)
+
+    def test_another_reconnect_supersedes_the_in_progress_lookup(self):
+        self.send = self.lost
+        self.fails("EFFECT_UNCERTAIN", self.submit)
+        self.restart()
+        pending, resume = threading.Event(), threading.Event()
+
+        def delayed(_):
+            pending.set()
+            self.assertTrue(resume.wait(10))
+            return receipt("rejected")
+
+        self.lookup = delayed
+        self.case.monitor.reconnected(self.agent)
+        try:
+            self.assertTrue(pending.wait(5))
+            self.case.connect()
+            self.install_agent()
+            self.case.monitor.reconnected(self.agent)
+        finally:
+            resume.set()
+            self.case.monitor.join_effects()
+        self.assertEqual(len(self.lookups), 2)
+        self.assertEqual(loads(self.record()["agent_receipt"]), receipt())
+        self.assertEqual(self.sent, [params()])
+
+    def block_recovery_commit(self, invalidate):
+        self.send = self.lost
+        self.fails("EFFECT_UNCERTAIN", self.submit)
+        self.restart()
+        self.lookup = lambda _: receipt("rejected")
+        before = self.state()
+        pending = threading.Event()
+        runtime, monitor = self.case.runtime, self.case.monitor
+        update = runtime.effect_update
+
+        @contextmanager
+        def waiting(budget=None):
+            pending.set()
+            with update(budget):
+                yield
+
+        with (
+            patch.object(runtime, "effect_update", waiting),
+            patch.object(monitor.effects, "reconcile", wraps=monitor.effects.reconcile) as recover,
+            update(),
+        ):
+            monitor.reconnected(self.agent)
+            self.assertTrue(pending.wait(5))
+            invalidate(recover.call_args.args[1])
+        monitor.join_effects()
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.record()["state"], "uncertain")
+        self.assertIsNone(self.record()["agent_receipt"])
+        self.assertEqual(self.sent, [params()])
+
+    def test_shutdown_while_a_recovery_receipt_waits_for_the_scheduler(self):
+        self.block_recovery_commit(lambda _: self.case.engine.runs.begin_close())
+
+    def test_reconnect_while_a_recovery_receipt_waits_for_the_scheduler(self):
+        def replace_connection(_):
+            self.case.connect()
+            self.install_agent()
+            self.lookup = lambda _: DeskWeaveError("INVALID_ARGUMENT", "missing")
+            self.case.monitor.reconnected(self.agent)
+
+        self.block_recovery_commit(replace_connection)
+        self.assertEqual(len(self.lookups), 2)
+
+    def test_batch_expiry_while_a_recovery_receipt_waits_for_the_scheduler(self):
+        def expire(budget):
+            budget.deadline = 0
+
+        self.block_recovery_commit(expire)
+
+    def test_cancellation_at_recovery_commit_rolls_back_both_versions(self):
+        from deskweave.adapters.run_effects import _publish
+
+        self.send = self.lost
+        self.fails("EFFECT_UNCERTAIN", self.submit)
+        self.restart()
+        before = self.state()
+
+        def cancel(*args):
+            _publish(*args)
+            self.case.engine.runs.begin_close()
+
+        with patch("deskweave.adapters.run_effects._publish", side_effect=cancel) as publish:
+            self.reconnect()
+            publish.assert_called_once()
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.record()["state"], "uncertain")
+        self.assertIsNone(self.record()["agent_receipt"])
+
+    def test_cancelled_recovery_does_not_retry_a_storage_failure(self):
+        self.send = self.lost
+        self.fails("EFFECT_UNCERTAIN", self.submit)
+        self.restart()
+
+        def fail(*args):
+            self.case.engine.runs.begin_close()
+            raise DeskWeaveError("STORAGE_ERROR", "synthetic failure")
+
+        with patch.object(self.case.monitor.effects.store, "settle", side_effect=fail) as settle:
+            self.reconnect()
+            settle.assert_called_once()
+        self.assertEqual(self.record()["state"], "uncertain")
+        self.assertIsNone(self.record()["agent_receipt"])
+
+    def test_reconnect_only_queries_unresolved_interrupted_effects_and_keeps_manual_lookup(self):
+        self.submit(params("done"))
+        self.send = lambda p: receipt("uncertain", segmentId=p["segmentId"], cleanup="succeeded")
+        self.submit(params("clean"))
+        self.send = self.lost
+        for segment in ("one", "missing", "expired", "conflict", "stale", "live", "old"):
+            self.fails("EFFECT_UNCERTAIN", self.submit, params(segment))
+        self.reconnect()
+        self.assertFalse(self.lookups)
+        self.restart()
+        before = self.snapshot()
+        answers = {
+            "one": receipt("rejected"),
+            "missing": DeskWeaveError("INVALID_ARGUMENT", "missing"),
+            "expired": DeskWeaveError("DEADLINE_EXCEEDED", "expired"),
+            "conflict": DeskWeaveError("REQUEST_CONFLICT", "another lease"),
+            "stale": receipt(segmentId="stale", agentEpoch="another"),
+            "live": receipt("paused", segmentId="live", pauseId="old"),
+            "old": DeskWeaveError("CAPABILITY_NOT_IMPLEMENTED", "legacy"),
+        }
+        self.lookup = lambda p: answers[p["segmentId"]]
+        self.reconnect()
+        self.assertEqual(
+            self.lookups,
+            [
+                {
+                    "segmentId": segment,
+                    "payloadHash": params()["payloadHash"],
+                    "leaseId": "lease",
+                    "generation": 11,
+                }
+                for segment in reversed(answers)
+            ],
+        )
+        after = self.snapshot()
+        self.assertEqual(after["dataVersion"], before["dataVersion"] + 1)
+        self.assertEqual(self.effects(before)[2], ("one", "uncertain"))
+        self.assertEqual(self.effects(after)[2], ("one", "rejected"))
+        for segment in answers.keys() - {"one"}:
+            self.assertEqual(self.record(segment)["state"], "uncertain")
+            self.assertIsNone(self.record(segment)["agent_receipt"])
+        self.lookup = lambda _: receipt(segmentId="old")
+        self.assertEqual(self.agent.segment_status("old", params()["payloadHash"])["state"], "sent")
+        self.assertEqual(len(self.sent), 9)
+        self.agent.acquire.assert_not_called()
+        self.agent.release.assert_not_called()
+        self.agent.lease_status.assert_not_called()
+
+    def test_recovery_cannot_use_another_workspace_or_a_superseded_session(self):
+        self.send = self.lost
+        self.fails("EFFECT_UNCERTAIN", self.submit)
+        self.restart("another")
+        self.reconnect()
+        self.restart()
+        self.agent.workspace_id = "elsewhere"
+        self.reconnect()
+        self.assertFalse(self.lookups)
+        self.agent.workspace_id = self.case.workspace.id
+
+        def changed(_):
+            self.agent.session = "different"
+            return receipt()
+
+        self.lookup = changed
+        self.reconnect()
+        self.assertEqual(len(self.lookups), 1)
+        self.assertEqual(self.record()["state"], "uncertain")
+        self.assertIsNone(self.record()["agent_receipt"])
+        self.assertEqual(self.sent, [params()])
+
+    def test_automatic_query_can_overlap_manual_cleanup_and_client_revocation(self):
+        self.send = lambda _: receipt("uncertain", cleanup="failed")
+        self.submit()
+        self.restart()
+        before = self.snapshot()
+        pending, resume = threading.Event(), threading.Event()
+
+        def delayed(_):
+            pending.set()
+            self.assertTrue(resume.wait(10))
+            return receipt("uncertain", cleanup="pending")
+
+        self.lookup = delayed
+        self.case.monitor.reconnected(self.agent)
+        try:
+            self.assertTrue(pending.wait(5))
+            self.assertEqual(self.effects(before), [("one", "uncertain")])
+            self.case.engine.revoke_client("runner")
+            self.lookup = lambda _: receipt("uncertain", cleanup="succeeded")
+            self.assertEqual(self.status(), receipt("uncertain", cleanup="succeeded"))
+        finally:
+            resume.set()
+            self.case.monitor.join_effects()
+        self.assertEqual(loads(self.record()["agent_receipt"])["cleanup"], "succeeded")
+        self.assertEqual(self.state()["data_version"], before["dataVersion"])
+        revoked = self.case.request("run.snapshot", {"runId": self.run_id})
+        self.assertEqual(revoked["error"]["code"], "ACCESS_DENIED")
+        self.assertEqual(len(self.lookups), 2)
+        self.assertEqual(self.sent, [params()])
+
     def test_replacement_agent_never_certifies_or_repeats_unresolved_input(self):
         self.send = self.lost
         self.fails("EFFECT_UNCERTAIN", self.submit)
@@ -464,6 +792,8 @@ class RunEffectsTests(unittest.TestCase):
             payload = self.case.workspace._read_object(row[0])
         self.assertEqual(payload["dataVersion"], final["dataVersion"])
         self.assertEqual(len(self.sent), 1)
+        self.reconnect()
+        self.assertFalse(self.lookups)
 
     def test_lease_loss_after_a_native_write_is_not_proof_of_rejection(self):
         for code in ("LEASE_EXPIRED", "RESOURCE_DENIED", "DEADLINE_EXCEEDED"):
@@ -511,11 +841,11 @@ class RunEffectsTests(unittest.TestCase):
         record = store.settle
         saved = []
 
-        def write(effect, state, result):
+        def write(effect, state, result, budget=None):
             saved.append(state)
             if len(saved) == 1:
                 raise DeskWeaveError("STORAGE_ERROR", "transient", retry="afterQuery")
-            return record(effect, state, result)
+            return record(effect, state, result, budget)
 
         with patch.object(store, "settle", write):
             self.assertEqual(self.submit(), receipt())
