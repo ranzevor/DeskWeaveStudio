@@ -30,6 +30,10 @@ class Cancellation:
 
 
 class Budget:
+    # Wrappers may carry only an absolute deadline. A new budget also retains
+    # its relative interval so a wire timeout need not reverse a float addition.
+    initial_interval: tuple[float, float] | None = None
+
     def __init__(
         self,
         timeout: float,
@@ -38,7 +42,9 @@ class Budget:
     ):
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("传输期限必须为有限正数。")
-        self.deadline = time.monotonic() + timeout
+        started = time.monotonic()
+        self.initial_interval = (started, timeout)
+        self.deadline = started + timeout
         self.cancel = cancel
         self.checkpoint = checkpoint
 

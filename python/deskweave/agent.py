@@ -14,6 +14,7 @@ from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from fractions import Fraction
 from pathlib import Path
 
 from deskweave.contracts import validate
@@ -36,7 +37,7 @@ from deskweave.json import MAX_FRAME as _MAX_CONTROL_FRAME
 from deskweave.json import dumps, loads
 from deskweave.process import _wire as wire
 from deskweave.process._wire import write_frame
-from deskweave.process.control import remaining
+from deskweave.process.control import remaining, sample_remaining
 from deskweave.transport.native import Installation, NativeListener, ProcessBinding, connect
 from deskweave.transport.native._common import (
     Budget,
@@ -815,6 +816,31 @@ def _watch_process(process):
         pass
 
 
+def _interval_ms(start: float, end: float) -> int | Fraction:
+    # Preserve whole milliseconds added to the original clock sample, even
+    # when subtracting the two floating-point timestamps would lose a tick.
+    whole = round((end - start) * 1000)
+    if start + whole / 1000 == end:
+        return whole
+    # For independent samples, use their round-trippable decimal values.
+    # Scaling a long-running clock to nanoseconds first can lose precision.
+    return (Fraction(str(end)) - Fraction(str(start))) * 1000
+
+
+def _frame_timeout(budget: Budget) -> tuple[float, int]:
+    now, seconds = sample_remaining(budget)
+    if seconds >= 86_400:
+        return seconds, 86_400_000
+    interval = budget.initial_interval
+    if interval is not None and budget.deadline == interval[0] + interval[1]:
+        started, timeout = interval
+        remaining_ms = _interval_ms(0, timeout) - _interval_ms(started, now)
+    else:
+        # A wrapper or a shortened deadline may only carry the absolute limit.
+        remaining_ms = _interval_ms(now, budget.deadline)
+    return seconds, max(1, min(86_400_000, math.ceil(remaining_ms)))
+
+
 class UnconfirmedTargetBinding(DeskWeaveError):
     """The target exchange stopped before a complete reply could be validated."""
 
@@ -1428,8 +1454,7 @@ class AgentProcess(Resource):
 
     @staticmethod
     def _deadline_ms(budget: Budget) -> int:
-        deadline_seconds = min(remaining(budget), 86_400)
-        return max(1, min(86_400_000, math.ceil(deadline_seconds * 1000)))
+        return _frame_timeout(budget)[1]
 
     def _exchange_frame(
         self,
@@ -1470,11 +1495,11 @@ class AgentProcess(Resource):
                             raise closed()
                         if self._fatal_error is not None:
                             raise self._fatal_error
-                        rem_seconds = remaining(budget)
                         if refresh_deadline:
-                            outgoing["deadlineMs"] = max(
-                                1, min(86_400_000, math.ceil(min(rem_seconds, 86_400) * 1000))
-                            )
+                            rem_seconds, deadline_ms = _frame_timeout(budget)
+                            outgoing["deadlineMs"] = min(outgoing["deadlineMs"], deadline_ms)
+                        else:
+                            rem_seconds = remaining(budget)
                         if key in self._pending:
                             raise DeskWeaveError("REQUEST_CONFLICT", "并发请求标识符冲突。")
                         self._pending[key] = waiter
