@@ -14,6 +14,7 @@ from deskweave.adapters.input_operations import InputStore
 from deskweave.adapters.operation_records import CANCEL, SUBMIT
 from deskweave.engine.input_actions import prepare
 from deskweave.engine.input_recovery import InputRecovery
+from deskweave.engine.run_targets import require_topology_capability
 from deskweave.errors import DeskWeaveError
 
 
@@ -177,8 +178,8 @@ class InputJobs:
             ):
                 raise DeskWeaveError("INVALID_ARGUMENT", "输入意图或请求标识无效。")
         authorize_target = targets.authorizer(session)
-        reference = targets.reference(token)
-        target = authorize_target("main", reference, "window")
+        target, topology = authorize_target.pin_input(targets.reference(token))
+        require_topology_capability(session, topology)
 
         def submit(deadline, current):
             with self.serving():
@@ -187,13 +188,43 @@ class InputJobs:
                 # performs many local checkpoints per event, not IPC.
                 with self.workspace.budget(deadline, self.engine.monotonic):
                     action = prepare(
-                        self.workspace, params, checkpoint=self.workspace.check_deadline
+                        self.workspace,
+                        params,
+                        checkpoint=self.workspace.check_deadline,
+                        display_topology=topology,
                     )
                 current()
-                task = InputTask(self, session, authorize_target, reference, target, action)
+                if topology is not None:
+                    self._check_display(topology, deadline, current)
+                task = InputTask(self, session, authorize_target, target, action)
                 return self._admit(task, deadline, current, request_id, params["intentId"], payload)
 
         return InputRequest(submit)
+
+    def _check_display(self, topology, deadline, current):
+        # This is a preflight only. The Agent checks the original picker's input
+        # grant on lease acquisition and its current mapping on dispatch.
+        try:
+            capabilities = self.engine._query_desktop_capabilities(deadline, current)
+        except (DeskWeaveError, OSError, ExceptionGroup) as error:
+            current()
+            if isinstance(error, DeskWeaveError) and error.code != "TRANSPORT_CLOSED":
+                raise DeskWeaveError(
+                    error.code, "桌面 Agent 未能确认点击能力。", retry=error.retry
+                ) from error
+            raise DeskWeaveError("SESSION_UNAVAILABLE", "桌面 Agent 连接不可用。") from error
+        current()
+        if capabilities is None:
+            raise DeskWeaveError("SESSION_UNAVAILABLE", "桌面 Agent 连接不可用。")
+        coverage = capabilities["topologyCoverage"]
+        if (
+            capabilities["features"]["input.pointerAbsolute"]["state"] != "available"
+            or coverage == "unknown"
+            or (topology["coverage"] == "all" and coverage != "all")
+        ):
+            raise DeskWeaveError("RESOURCE_DENIED", "当前桌面不支持所选范围的绝对位置输入。")
+        if capabilities["topologyVersion"] != topology["version"]:
+            raise DeskWeaveError("DISPLAY_TOPOLOGY_CHANGED", "显示拓扑已变化，请重新选择。")
 
     def _admit(self, task, deadline, current, request_id, intent, payload):
         engine, session = self.engine, task.session

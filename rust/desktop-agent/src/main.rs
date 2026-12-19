@@ -200,14 +200,22 @@ fn run() -> io::Result<()> {
     #[cfg(not(feature = "test-authority"))]
     let desktop = platform::current_session(bootstrap.wayland_backend.as_deref());
     #[cfg(feature = "test-authority")]
-    let desktop = if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--test-topology-desktop")
+    let desktop = if let Some(mode @ ("--test-topology-desktop" | "--test-display-click")) =
+        std::env::args_os()
+            .nth(1)
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str)
     {
         let topology = serde_json::from_str(include_str!(
             "../../../examples/platform/macos-topology.json"
         ))?;
-        platform::fake_desktop(Ok(topology))
+        if mode == "--test-display-click" {
+            let fixture = platform::fake_display_picker(Ok(topology), true);
+            fixture.disable_input_history();
+            fixture as std::sync::Arc<dyn deskweave_platform_api::DesktopSession>
+        } else {
+            platform::fake_desktop(Ok(topology))
+        }
     } else {
         platform::current_session(bootstrap.wayland_backend.as_deref())
     };
