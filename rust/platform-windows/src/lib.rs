@@ -3,7 +3,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use deskweave_platform_api::{
     BackendKind, CapabilitySnapshot, CaptureSource, CredentialStore, DesktopSession,
     DisplayTopology, EmergencyControl, FeatureSet, FeatureStatus, InputClock, InputEmitter,
-    InputRecorder, MAX_SAFE_INT, PausePoint, PlatformArch, PlatformError, PlatformOs,
+    InputRecorder, MAX_SAFE_INT, PausePoint, PlatformArch, PlatformError, PlatformOs, ProbeCancel,
     ProbeDeadline, TargetBinding, TopologyCoverage, TrajectoryVersion, UnimplementedPorts,
 };
 
@@ -11,6 +11,8 @@ use deskweave_platform_api::{
 mod emergency;
 #[cfg(windows)]
 mod takeover;
+#[cfg(any(windows, test))]
+mod topology;
 
 pub const BACKEND_VERSION: &str = "0.1.0";
 
@@ -219,6 +221,15 @@ struct TrackedWindowsState {
 
 type WindowsProbeFn =
     Box<dyn Fn(&ProbeDeadline) -> Result<WindowsSessionFacts, PlatformError> + Send + Sync>;
+type WindowsTopologyFn =
+    Arc<dyn Fn(&ProbeDeadline) -> Result<DisplayTopology, PlatformError> + Send + Sync>;
+
+struct TrackedWindowsTopology {
+    last: Option<DisplayTopology>,
+    session_generation: u64,
+    version: u64,
+    valid: bool,
+}
 
 struct ProbeGate {
     active: Mutex<bool>,
@@ -238,6 +249,11 @@ impl ProbeGate {
     }
 
     fn acquire(&self, probe: &ProbeDeadline) -> Result<ProbeGateGuard<'_>, PlatformError> {
+        self.enter(probe)?;
+        Ok(ProbeGateGuard { gate: self })
+    }
+
+    fn enter(&self, probe: &ProbeDeadline) -> Result<(), PlatformError> {
         let mut active = self
             .active
             .lock()
@@ -249,19 +265,110 @@ impl ProbeGate {
         }
         probe.check()?;
         *active = true;
-        Ok(ProbeGateGuard { gate: self })
+        Ok(())
+    }
+
+    fn release(&self) {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = false;
+        self.changed.notify_all();
     }
 }
 
 impl Drop for ProbeGateGuard<'_> {
     fn drop(&mut self) {
-        let mut active = self
-            .gate
-            .active
+        self.gate.release();
+    }
+}
+
+// Native display-driver calls cannot be interrupted. The worker retains the
+// single slot until the call really exits, even when its caller has cancelled.
+#[derive(Clone)]
+struct NativeTopologyExecutor {
+    gate: Arc<ProbeGate>,
+}
+
+struct NativeTopologySlot(Arc<ProbeGate>);
+
+impl Drop for NativeTopologySlot {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+struct NativeTopologyCancel(ProbeCancel);
+
+impl Drop for NativeTopologyCancel {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+impl NativeTopologyExecutor {
+    fn new() -> Self {
+        Self {
+            gate: Arc::new(ProbeGate::new()),
+        }
+    }
+
+    #[cfg(windows)]
+    fn shared() -> Self {
+        static SHARED: std::sync::OnceLock<NativeTopologyExecutor> = std::sync::OnceLock::new();
+        SHARED.get_or_init(Self::new).clone()
+    }
+
+    fn run(
+        &self,
+        probe: &ProbeDeadline,
+        enumerate: WindowsTopologyFn,
+    ) -> Result<DisplayTopology, PlatformError> {
+        self.gate.enter(probe)?;
+        let slot = NativeTopologySlot(Arc::clone(&self.gate));
+        let child = probe.child();
+        let _cancel = NativeTopologyCancel(child.cancel.clone().expect("child has cancellation"));
+        let result = Arc::new(Mutex::new(None));
+        let changed = Arc::new(Condvar::new());
+        let worker_result = Arc::clone(&result);
+        let worker_changed = Arc::clone(&changed);
+        std::thread::Builder::new()
+            .name("deskweave-windows-topology".to_owned())
+            .spawn(move || {
+                let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    child.check()?;
+                    let value = enumerate(&child);
+                    child.check()?;
+                    value
+                }))
+                .unwrap_or_else(|_| {
+                    Err(PlatformError::new(
+                        "INTERNAL_ERROR",
+                        "Windows 拓扑探测工作线程异常中止。",
+                    ))
+                });
+                drop(slot);
+                *worker_result
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
+                worker_changed.notify_all();
+            })
+            .map_err(|_| {
+                PlatformError::new("INTERNAL_ERROR", "无法启动 Windows 拓扑探测工作线程。")
+            })?;
+        let mut value = result
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *active = false;
-        self.gate.changed.notify_all();
+        loop {
+            if let Some(result) = value.take() {
+                probe.check()?;
+                return result;
+            }
+            value = probe
+                .wait_while(&changed, value, |v| v.is_none())
+                .map_err(|(_, error)| error)?;
+        }
     }
 }
 
@@ -269,6 +376,10 @@ pub struct WindowsBackend {
     arch: PlatformArch,
     probe: WindowsProbeFn,
     probe_gate: ProbeGate,
+    topology_probe: Option<WindowsTopologyFn>,
+    topology_executor: NativeTopologyExecutor,
+    topology_gate: ProbeGate,
+    topology_state: Mutex<TrackedWindowsTopology>,
     state: Mutex<TrackedWindowsState>,
     ports: UnimplementedPorts,
     #[cfg(windows)]
@@ -277,10 +388,17 @@ pub struct WindowsBackend {
 
 impl WindowsBackend {
     pub fn detect() -> Self {
-        Self::with_deadline_probe(
+        let backend = Self::with_deadline_probe(
             PlatformArch::current(),
             WindowsSessionFacts::probe_with_deadline,
-        )
+        );
+        #[cfg(windows)]
+        let backend = Self {
+            topology_probe: Some(Arc::new(topology::enumerate)),
+            topology_executor: NativeTopologyExecutor::shared(),
+            ..backend
+        };
+        backend
     }
 
     pub fn with_probe(
@@ -306,6 +424,15 @@ impl WindowsBackend {
             arch,
             probe: Box::new(probe),
             probe_gate: ProbeGate::new(),
+            topology_probe: None,
+            topology_executor: NativeTopologyExecutor::new(),
+            topology_gate: ProbeGate::new(),
+            topology_state: Mutex::new(TrackedWindowsTopology {
+                last: None,
+                session_generation: 0,
+                version: 1,
+                valid: false,
+            }),
             state: Mutex::new(TrackedWindowsState {
                 last_observation: None,
                 generation: 1,
@@ -374,6 +501,97 @@ impl WindowsBackend {
         }
     }
 
+    fn invalidate_topology(&self) {
+        let mut topology = self
+            .topology_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if topology.valid {
+            topology.valid = false;
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.generation = state.generation.saturating_add(1).min(MAX_SAFE_INT);
+        }
+    }
+
+    fn observe_topology(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<(DisplayTopology, u64), PlatformError> {
+        let _guard = self.topology_gate.acquire(probe)?;
+        let (before, generation, _) = self.refresh_with_deadline(probe)?;
+        if !before.interactive_session {
+            self.invalidate_topology();
+            return Err(PlatformError::session_unavailable(
+                "当前进程不在可交互 Windows 桌面会话中。",
+            ));
+        }
+        let Some(enumerate) = &self.topology_probe else {
+            return Err(PlatformError::capability_not_implemented(
+                "Windows 原生显示拓扑枚举不可用。",
+            ));
+        };
+        let result = self.topology_executor.run(probe, Arc::clone(enumerate));
+        probe.check()?;
+        let (after, current, _) = self.refresh_with_deadline(probe)?;
+        if !after.interactive_session || current != generation {
+            self.invalidate_topology();
+            return Err(PlatformError::session_unavailable(
+                "Windows 桌面会话在显示拓扑查询期间发生变化。",
+            )
+            .with_retry("afterQuery"));
+        }
+        let mut observed = match result {
+            Ok(topology) => topology,
+            Err(error) => {
+                self.invalidate_topology();
+                return Err(error);
+            }
+        };
+        if let Err(error) = observed.validate() {
+            self.invalidate_topology();
+            return Err(error);
+        }
+        let mut topology = self
+            .topology_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        probe.check()?;
+        if state.generation != current
+            || state.invalidation_revision != state.applied_invalidation_revision
+        {
+            return Err(
+                PlatformError::session_unavailable("Windows 桌面会话已变化。")
+                    .with_retry("afterQuery"),
+            );
+        }
+        let changed = topology.last.as_ref().is_none_or(|last| {
+            !topology.valid
+                || topology.session_generation != current
+                || !last.same_layout_ignoring_version(&observed)
+        });
+        if changed {
+            if topology.last.is_some() {
+                topology.version = topology.version.saturating_add(1).min(MAX_SAFE_INT);
+            }
+            state.generation = state.generation.saturating_add(1).min(MAX_SAFE_INT);
+        }
+        match &mut observed {
+            DisplayTopology::Physical(t) => t.version = topology.version,
+            DisplayTopology::DisplayLocal(t) => t.version = topology.version,
+        }
+        topology.session_generation = state.generation;
+        topology.valid = true;
+        topology.last = Some(observed.clone());
+        Ok((observed, state.generation))
+    }
+
     fn shortcut_status(&self, facts: &WindowsSessionFacts) -> FeatureStatus {
         if !facts.interactive_session {
             return FeatureStatus::session_unavailable();
@@ -413,9 +631,27 @@ impl DesktopSession for WindowsBackend {
         &self,
         probe: &ProbeDeadline,
     ) -> Result<CapabilitySnapshot, PlatformError> {
+        let topology = if self.topology_probe.is_some() {
+            match self.observe_topology(probe) {
+                Ok((topology, generation)) => Some((topology.version(), generation)),
+                Err(_) => {
+                    probe.check()?;
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let (facts, generation, shortcut) = self.refresh_with_deadline(probe)?;
         probe.check()?;
         let mut snapshot = build_capabilities(self.arch, &facts, generation);
+        if let Some((version, observed_generation)) = topology
+            && generation == observed_generation
+            && facts.interactive_session
+        {
+            snapshot.topology_version = Some(version);
+            snapshot.topology_coverage = TopologyCoverage::All;
+        }
         snapshot.features.control_global_shortcut = shortcut;
         Ok(snapshot)
     }
@@ -428,17 +664,7 @@ impl DesktopSession for WindowsBackend {
         &self,
         probe: &ProbeDeadline,
     ) -> Result<DisplayTopology, PlatformError> {
-        let (facts, _, _) = self.refresh_with_deadline(probe)?;
-        probe.check()?;
-        if facts.interactive_session {
-            Err(PlatformError::capability_not_implemented(
-                "Windows 原生显示拓扑枚举尚未实现。",
-            ))
-        } else {
-            Err(PlatformError::session_unavailable(
-                "当前进程不在可交互 Windows 桌面会话中。",
-            ))
-        }
+        self.observe_topology(probe).map(|(topology, _)| topology)
     }
 
     fn pointer_position_with_deadline(
@@ -694,6 +920,170 @@ mod tests {
             recovered.features.input_keyboard.state,
             FeatureState::SessionUnavailable
         );
+    }
+
+    fn synthetic_topology(width: i64) -> DisplayTopology {
+        use deskweave_platform_api::{
+            AffineTransform2D, DisplayLocalTopology, LayoutRect, LocalDisplay,
+            LocalTopologyCoverage, NativeSpace, PixelSize, Rotation,
+        };
+        DisplayTopology::DisplayLocal(DisplayLocalTopology {
+            version: 0,
+            native_space: NativeSpace::WindowsPhysicalPixels,
+            coverage: LocalTopologyCoverage::All,
+            displays: vec![LocalDisplay {
+                display_id: "synthetic-main".to_owned(),
+                name: "合成主屏".to_owned(),
+                output_names: vec!["synthetic-output".to_owned()],
+                pixel_size: PixelSize {
+                    width,
+                    height: 1080,
+                },
+                layout_bounds: Some(LayoutRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: width as f64,
+                    height: 1080.0,
+                }),
+                rotation: Rotation::Deg0,
+                primary: Some(true),
+                pixel_to_native: Some(AffineTransform2D([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])),
+            }],
+        })
+    }
+
+    #[test]
+    fn windows_topology_versions_follow_layout_failures_and_session_invalidation() {
+        use std::sync::Mutex;
+        let current = Arc::new(Mutex::new(Err(PlatformError::new(
+            "BACKEND_UNAVAILABLE",
+            "合成查询失败。",
+        ))));
+        let reader = Arc::clone(&current);
+        let mut backend = WindowsBackend::from_facts(
+            PlatformArch::X64,
+            WindowsSessionFacts {
+                interactive_session: true,
+                desktop_name: Some("Default".to_owned()),
+            },
+        );
+        backend.topology_probe = Some(Arc::new(move |probe| {
+            probe.check()?;
+            reader.lock().unwrap().clone()
+        }));
+
+        let initial_failure = backend.capabilities();
+        assert_eq!(initial_failure.topology_version, None);
+        *current.lock().unwrap() = Ok(synthetic_topology(1920));
+        let first = backend.topology().unwrap();
+        assert!(backend.capabilities().generation > initial_failure.generation);
+        assert_eq!(first.version(), 1);
+        let caps = backend.capabilities();
+        assert_eq!(caps.topology_version, Some(1));
+        assert_eq!(caps.topology_coverage, TopologyCoverage::All);
+        assert_eq!(backend.topology().unwrap(), first);
+
+        *current.lock().unwrap() = Ok(synthetic_topology(2560));
+        let second = backend.topology().unwrap();
+        assert_eq!(second.version(), 2);
+        assert!(backend.capabilities().generation > caps.generation);
+
+        *current.lock().unwrap() = Err(PlatformError::new("BACKEND_UNAVAILABLE", "合成查询失败。"));
+        assert!(backend.topology().is_err());
+        let unavailable = backend.capabilities();
+        assert_eq!(unavailable.topology_version, None);
+        *current.lock().unwrap() = Ok(synthetic_topology(2560));
+        assert_eq!(backend.topology().unwrap().version(), 3);
+        assert!(backend.capabilities().generation > unavailable.generation);
+        backend.invalidate();
+        assert_eq!(backend.topology().unwrap().version(), 4);
+    }
+
+    #[test]
+    fn windows_topology_rejects_a_session_switch_during_query() {
+        use std::sync::Mutex;
+        let facts = Arc::new(Mutex::new(WindowsSessionFacts {
+            interactive_session: true,
+            desktop_name: Some("Default".to_owned()),
+        }));
+        let session_reader = Arc::clone(&facts);
+        let session_switcher = Arc::clone(&facts);
+        let mut backend = WindowsBackend::with_probe(PlatformArch::X64, move || {
+            session_reader.lock().unwrap().clone()
+        });
+        backend.topology_probe = Some(Arc::new(move |probe| {
+            probe.check()?;
+            session_switcher.lock().unwrap().interactive_session = false;
+            Ok(synthetic_topology(1920))
+        }));
+        assert_eq!(backend.topology().unwrap_err().code, "SESSION_UNAVAILABLE");
+        assert_eq!(backend.capabilities().topology_version, None);
+    }
+
+    #[test]
+    fn windows_topology_cancel_and_deadline_preserve_verified_layout_and_bound_workers() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Condvar, mpsc};
+        use std::time::{Duration, Instant};
+
+        let block = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let (started_tx, started_rx) = mpsc::channel();
+        let mut backend = WindowsBackend::from_facts(
+            PlatformArch::X64,
+            WindowsSessionFacts {
+                interactive_session: true,
+                desktop_name: Some("Default".to_owned()),
+            },
+        );
+        let worker_block = Arc::clone(&block);
+        let worker_calls = Arc::clone(&calls);
+        let worker_release = Arc::clone(&release);
+        backend.topology_probe = Some(Arc::new(move |_| {
+            worker_calls.fetch_add(1, Ordering::SeqCst);
+            if worker_block.load(Ordering::SeqCst) {
+                started_tx.send(()).unwrap();
+                let (lock, changed) = &*worker_release;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = changed.wait(released).unwrap();
+                }
+            }
+            Ok(synthetic_topology(1920))
+        }));
+        let backend = Arc::new(backend);
+        let first = backend.topology().unwrap();
+        let generation = backend.capabilities().generation;
+        block.store(true, Ordering::SeqCst);
+        let cancel = ProbeCancel::new();
+        let worker_cancel = cancel.clone();
+        let caller = Arc::clone(&backend);
+        let thread = std::thread::spawn(move || {
+            caller.topology_with_deadline(&ProbeDeadline::new(
+                Some(Instant::now() + Duration::from_secs(3)),
+                Some(worker_cancel),
+            ))
+        });
+        started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        cancel.cancel();
+        assert_eq!(
+            thread.join().unwrap().unwrap_err().code,
+            "SESSION_UNAVAILABLE"
+        );
+        let expired = ProbeDeadline::new(Some(Instant::now() + Duration::from_millis(50)), None);
+        assert_eq!(
+            backend.topology_with_deadline(&expired).unwrap_err().code,
+            "DEADLINE_EXCEEDED"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        block.store(false, Ordering::SeqCst);
+        let (lock, changed) = &*release;
+        *lock.lock().unwrap() = true;
+        changed.notify_all();
+        let recovered = ProbeDeadline::new(Some(Instant::now() + Duration::from_secs(3)), None);
+        assert_eq!(backend.topology_with_deadline(&recovered).unwrap(), first);
+        assert_eq!(backend.capabilities().generation, generation);
     }
 
     #[cfg(windows)]

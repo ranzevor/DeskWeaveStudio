@@ -27,7 +27,7 @@ M0 已提供设计、公共契约、原型和文档检查。M1 正在实施；�
 
 可信本地客户端可通过 [`settings.read` 查询分层设置](docs/development/engine.md#读取设置)，通过 [`settings.update` 整批保存或重置工作空间运行设置](docs/development/engine.md#保存工作空间运行设置)。重新打开工作空间后，已保存的覆盖继续生效。原客户端重连后可核对提交时的完整回执。新运行遵循工作空间的[排队上限](docs/development/engine.md#运行排队上限)，将[接管策略](docs/development/engine.md#运行接管策略)固定到计划、快照和输入租约。Agent 当前通过合成信号验证普通操作触发的暂停。普通物理输入监听、用户层设置持久化和桌面应用尚未接入。
 
-可信本地客户端可通过 Engine 的 [`desktop.topology` 查询显示拓扑](docs/development/engine.md#读取显示拓扑)，也可用 [`target.select` 选择合成桌面或单屏](docs/development/engine.md#选择桌面或单屏)。单屏结果只包含该区域。原授权客户端重连后可查询选择时的拓扑。另获点击授权后，可在合成桌面或单屏上[按屏内像素定点点击](docs/development/engine.md#合成桌面和单屏定点点击)。原生后端尚未接入实际显示屏枚举和选择。
+可信本地客户端可通过 Engine 的 [`desktop.topology` 查询显示拓扑](docs/development/engine.md#读取显示拓扑)，也可用 [`target.select` 选择合成桌面或单屏](docs/development/engine.md#选择桌面或单屏)。单屏结果只包含该区域。原授权客户端重连后可查询选择时的拓扑。另获点击授权后，可在合成桌面或单屏上[按屏内像素定点点击](docs/development/engine.md#合成桌面和单屏定点点击)。Windows、macOS 和 Linux X11 可只读枚举原生显示拓扑。Wayland 枚举和原生显示选择尚未接入。
 
 Engine 已能通过[独立资源连接](docs/interfaces/desktop-agent.md#资源连接)向 Rust Agent 分块上传轨迹。Agent 校验内容并封存，通过原控制会话管理资源。合成窗口支持[固定版本轨迹回放](docs/development/execution-core.md#合成窗口轨迹回放)，带来源显示屏布局的轨迹仍需接入拓扑核对与映射。
 

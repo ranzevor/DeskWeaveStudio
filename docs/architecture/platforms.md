@@ -37,6 +37,7 @@ record.allDisplays 只有在全部活动显示区域已明确覆盖、物理位�
 
 ## 坐标、时间与轨迹格式
 
+Windows 使用活动显示配置，macOS 使用 Quartz 显示信息，Linux X11 使用 RandR 枚举只读拓扑。各后端核对会话与布局变化并更新版本。XWayland 不作为原生 X11 拓扑来源。Wayland 的 EI 输入区域映射需要单独授权的会话。
 保留 Trajectory 1.0 的全局物理坐标与整数相对量语义。Trajectory 1.1 增加 display 坐标模式；pointer.move 通过 displayId、x、y 表示当前方向下的屏内像素位置，支持小数。event 模式也可使用同一表达；来源拓扑为 displayLocalPixels 时，所有绝对位置必须带显示身份。relative 和 event 中的小数增量在 1.1 中原样保存，并由 source.inputProfile 指明后端及单位。
 
 逐屏拓扑分别保存像素尺寸 pixelSize、用于布局显示的 layoutBounds、当前方向、主屏状态及 pixelToNative。layoutBounds 是系统布局坐标，不能拿来当作截图像素尺寸；系统没有提供位置时为 null，界面按屏幕列表选择，不推测桌面排列。主屏信息未知时为 null。

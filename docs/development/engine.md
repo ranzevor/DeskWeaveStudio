@@ -536,7 +536,7 @@ else:
     print(reply["error"]["code"])
 ```
 
-当前原生后端尚未提供实际显示屏枚举。带 `test-authority` 的 Agent 在 `--test-topology-desktop` 和 `--test-display-click` 两种测试模式下使用[合成双屏拓扑](../../examples/platform/macos-topology.json)。该示例使用屏内像素，会话需协商 `display-coordinates-v1`。两种坐标格式及查询错误见[本地显示拓扑](../interfaces/local-protocol.md#本地显示拓扑)。
+Windows、macOS 和 Linux X11 后端可只读枚举活动显示拓扑。布局或会话变化后拓扑版本更新。Wayland 枚举和原生显示选择尚未接入。带 `test-authority` 的 Agent 在 `--test-topology-desktop` 和 `--test-display-click` 两种测试模式下使用[合成双屏拓扑](../../examples/platform/macos-topology.json)。该示例使用屏内像素，会话需协商 `display-coordinates-v1`。两种坐标格式及查询错误见[本地显示拓扑](../interfaces/local-protocol.md#本地显示拓扑)。
 
 ## 选择桌面或单屏
 
