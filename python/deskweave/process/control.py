@@ -42,9 +42,14 @@ class RemoteFailure(DeskWeaveError):
     pass
 
 
-def remaining(budget):
+def sample_remaining(budget: Budget) -> tuple[float, float]:
     budget.check_time()
-    return max(budget.deadline - time.monotonic(), 1e-9)
+    now = time.monotonic()
+    return now, max(budget.deadline - now, 1e-9)
+
+
+def remaining(budget):
+    return sample_remaining(budget)[1]
 
 
 class Connecting(Resource):
