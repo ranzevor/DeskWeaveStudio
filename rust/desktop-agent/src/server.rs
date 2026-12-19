@@ -1651,6 +1651,7 @@ fn run_sessions<S: SessionStream + 'static, L: SessionListener + 'static>(
 mod tests {
     use super::*;
     use crate::lease::LEASE_TTL_US;
+    use crate::platform::fake_desktop;
     use crate::protocol::{read_frame_bytes, write_frame_bounded};
     use deskweave_platform_api::{
         BackendKind, CapabilitySnapshot, DisplayTopology, EmergencyConfirmationBinding,
@@ -1872,25 +1873,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    fn fake_desktop(topology: Result<DisplayTopology, PlatformError>) -> Arc<dyn DesktopSession> {
-        let caps = CapabilitySnapshot {
-            os: PlatformOs::Macos,
-            arch: PlatformArch::Arm64,
-            backend: BackendKind::MacosQuartz,
-            backend_version: "0.1.0".to_owned(),
-            generation: 1,
-            topology_version: topology.as_ref().ok().map(DisplayTopology::version),
-            topology_coverage: if topology.is_ok() {
-                TopologyCoverage::All
-            } else {
-                TopologyCoverage::Unknown
-            },
-            trajectory_versions: vec![TrajectoryVersion::V1_0, TrajectoryVersion::V1_1],
-            features: FeatureSet::all(FeatureStatus::unimplemented()),
-        };
-        Arc::new(FakeDesktopSession::new(caps, topology))
     }
 
     fn test_config(
@@ -3859,6 +3841,10 @@ mod tests {
     }
 
     impl DesktopSession for ScriptedDesktop {
+        fn ordinary_input_generation(&self) -> u64 {
+            self.inner.ordinary_input_generation()
+        }
+
         fn os(&self) -> PlatformOs {
             self.inner.os()
         }
@@ -4444,6 +4430,137 @@ mod tests {
                 )
                 .unwrap()
         }
+
+        fn resume(
+            &self,
+            pause_id: &str,
+            attempt: &str,
+        ) -> Result<deskweave_platform_api::LeaseSnapshot, PlatformError> {
+            let params = json!({
+                "leaseId": self.lease.lease_id, "generation": self.lease.generation,
+                "pauseId": pause_id, "resumeAttemptId": attempt, "resumePlanHash": "b".repeat(64)
+            });
+            self.leases.handle_lease_resume(
+                &json_obj(params),
+                &self.ctx,
+                self.desktop.as_ref(),
+                5000,
+            )
+        }
+    }
+
+    #[test]
+    fn ordinary_input_before_admission_exposes_the_pause_during_the_probe() {
+        use deskweave_platform_api::LeaseState;
+        let case = WindowPlayback::new(json!([{"atUs":0,"kind":"text","text":"A"}]));
+        let status = || {
+            case.leases.handle_lease_status(
+                &json_obj(json!({"leaseId":case.lease.lease_id})),
+                &case.ctx,
+                case.desktop.as_ref(),
+            )
+        };
+        let (entered, release) = case.desktop.gate_pointer_on(1);
+        case.desktop.inner.signal_ordinary_input();
+        let stop = StopSignal::new().unwrap();
+        let (waiting, refused, joined, settled) = thread::scope(|scope| {
+            scope.spawn(|| {
+                case.leases
+                    .drive_target_monitor_loop(case.desktop.as_ref(), &stop)
+            });
+            let gate = entered.recv_timeout(Duration::from_secs(5));
+            let waiting = status();
+            let refused = case.play("ink");
+            let joined = case.leases.handle_lease_pause(
+                &json_obj(
+                    json!({"leaseId":case.lease.lease_id,"generation":case.lease.generation}),
+                ),
+                &case.ctx,
+                case.desktop.as_ref(),
+                5000,
+            );
+            let released = release.send(());
+            let limit = Instant::now() + Duration::from_secs(5);
+            let settled = loop {
+                let current = status();
+                if !current
+                    .as_ref()
+                    .is_ok_and(|s| s.state == LeaseState::Pausing)
+                    || Instant::now() >= limit
+                {
+                    break current;
+                }
+                thread::sleep(Duration::from_millis(5));
+            };
+            stop.trigger();
+            case.leases.notify_all();
+            gate.unwrap();
+            released.unwrap();
+            (waiting, refused, joined, settled)
+        });
+        assert_eq!(waiting.unwrap().state, LeaseState::Pausing);
+        let failure = refused.unwrap_err();
+        assert!(failure.not_admitted);
+        assert_eq!(failure.error.code, "DESKTOP_BUSY");
+        assert_eq!(joined.unwrap().state, LeaseState::Pausing);
+        assert_eq!(settled.unwrap().state, LeaseState::Paused);
+        assert!(case.desktop.inner.submitted_actions().is_empty());
+    }
+
+    #[test]
+    fn ordinary_input_during_resume_preserves_the_original_cursor() {
+        use deskweave_platform_api::{LeaseState, SegmentState};
+        let case = WindowPlayback::new(json!([{"atUs":0,"kind":"text","text":"A"}]));
+        case.desktop
+            .on_verify_call(1, FakeDesktopSession::signal_ordinary_input);
+        let paused = case.play("ink").unwrap();
+        assert_eq!(paused.state, SegmentState::Paused);
+        let snapshot = case.pause().pause_snapshot.unwrap();
+        assert_eq!(snapshot.cursor.as_ref().unwrap().next_event_index, 0);
+        let resume = |attempt| case.resume(&snapshot.pause_id, attempt);
+        case.desktop
+            .on_verify_call(1, FakeDesktopSession::signal_ordinary_input);
+        assert_eq!(resume("interrupted").unwrap_err().code, "RESOURCE_DENIED");
+        assert_eq!(case.pause().pause_snapshot.as_ref(), Some(&snapshot));
+        assert_eq!(case.play("ink").unwrap(), paused);
+        assert!(case.desktop.inner.submitted_actions().is_empty());
+        assert_eq!(resume("again").unwrap().state, LeaseState::Active);
+        assert_eq!(case.play("ink").unwrap().state, SegmentState::Sent);
+        assert_eq!(case.desktop.inner.submitted_actions().len(), 1);
+    }
+
+    #[test]
+    fn ordinary_input_during_the_last_resumed_event_keeps_the_end_cursor() {
+        use deskweave_platform_api::{LeaseState, SegmentState};
+        let case = WindowPlayback::new(json!([{"atUs":0,"kind":"text","text":"A"}]));
+        case.desktop.inner.signal_ordinary_input();
+        let original = case.play("ink").unwrap();
+        assert_eq!(original.state, SegmentState::Paused);
+        let first = case.pause().pause_snapshot.unwrap();
+        let start = first.cursor.unwrap();
+        assert_eq!(start.next_event_index, 0);
+        let paused = thread::scope(|scope| {
+            let (entered, release) = case.desktop.gate_submit_on(1);
+            let worker = scope.spawn(|| case.resume(&first.pause_id, "continue"));
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            case.desktop.inner.signal_ordinary_input();
+            release.send(()).unwrap();
+            worker.join().unwrap().unwrap()
+        });
+        assert_eq!(paused.state, LeaseState::Paused);
+        let end = paused.pause_snapshot.unwrap();
+        let cursor = end.cursor.unwrap();
+        assert_ne!(end.pause_id, first.pause_id);
+        assert_eq!(cursor.segment_id, start.segment_id);
+        assert_eq!(cursor.payload_hash, start.payload_hash);
+        assert_eq!((cursor.next_event_index, cursor.event_count), (1, 1));
+        assert_eq!(case.play("ink").unwrap().state, SegmentState::Paused);
+        assert_eq!(
+            case.resume(&end.pause_id, "finish").unwrap().state,
+            LeaseState::Active
+        );
+        assert_eq!(case.play("ink").unwrap().state, SegmentState::Sent);
+        assert_eq!(case.desktop.inner.submitted_actions().len(), 1);
     }
 
     #[test]

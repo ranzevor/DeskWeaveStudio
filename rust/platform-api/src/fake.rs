@@ -9,9 +9,10 @@ use crate::emergency::{EmergencyConfirmationBinding, EmergencyLatch, EmergencySn
 use crate::error::PlatformError;
 use crate::ports::{
     CaptureRoi, CaptureSource, CapturedFrame, CleanupOutcome, CredentialStore, DesktopSession,
-    EmergencyControl, EmergencyState, HeldInput, InputClock, InputEmitter, InputRecorder,
-    NativeInputAction, ProbeDeadline, RecordedBatch, RecordingConfig, RecordingHandle,
-    SubmissionOutcome, TargetBinding, TargetDescriptor, TargetKind, TargetStatus, TargetToken,
+    DisplaySelection, EmergencyControl, EmergencyState, HeldInput, InputClock, InputEmitter,
+    InputRecorder, NativeInputAction, ProbeDeadline, RecordedBatch, RecordingConfig,
+    RecordingHandle, SubmissionOutcome, TargetBinding, TargetDescriptor, TargetKind, TargetStatus,
+    TargetToken,
 };
 use crate::topology::{DisplayTopology, MAX_COORD_F64, PhysicalPoint};
 
@@ -60,7 +61,8 @@ struct FakeState {
     pointer: PausePoint,
     pointer_error: Option<PlatformError>,
     targets: HashMap<String, (TargetDescriptor, TargetStatus)>,
-    grants: HashMap<String, TargetDescriptor>,
+    grants: HashMap<String, (TargetDescriptor, Option<DisplaySelection>)>,
+    selection_only: bool,
     history: Option<InputHistory>,
     secrets: HashMap<(String, String), Vec<u8>>,
 }
@@ -68,6 +70,7 @@ struct FakeState {
 /// In-memory controllable `DesktopSession` test double with zero OS side effects.
 pub struct FakeDesktopSession {
     clock: FakeClock,
+    ordinary_input: AtomicU64,
     backend_version: String,
     emergency: EmergencyLatch,
     state: Mutex<FakeState>,
@@ -83,6 +86,7 @@ impl FakeDesktopSession {
         let backend_version = capabilities.backend_version.clone();
         Self {
             clock: FakeClock::new(0),
+            ordinary_input: AtomicU64::new(0),
             backend_version,
             emergency: EmergencyLatch::new(true),
             state: Mutex::new(FakeState {
@@ -95,6 +99,7 @@ impl FakeDesktopSession {
                 pointer_error: None,
                 targets: HashMap::new(),
                 grants: HashMap::new(),
+                selection_only: false,
                 history: Some(InputHistory::default()),
                 secrets: HashMap::new(),
             }),
@@ -105,6 +110,10 @@ impl FakeDesktopSession {
 
     pub fn fake_clock(&self) -> &FakeClock {
         &self.clock
+    }
+
+    pub fn signal_ordinary_input(&self) {
+        self.ordinary_input.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn set_capabilities(&self, capabilities: CapabilitySnapshot) {
@@ -193,7 +202,24 @@ impl FakeDesktopSession {
             descriptor.token.0.clone(),
             (descriptor.clone(), TargetStatus::Active),
         );
-        state.grants.insert(selection_grant.into(), descriptor);
+        state
+            .grants
+            .insert(selection_grant.into(), (descriptor, None));
+    }
+
+    /// A read-only picker. Only the supplied one-shot grants can be redeemed,
+    /// and none of the resulting tokens authorizes an input lease.
+    pub fn with_selection_only_grants(
+        mut self,
+        grants: impl IntoIterator<Item = (String, TargetDescriptor, DisplaySelection)>,
+    ) -> Self {
+        let state = self.state.get_mut().unwrap();
+        state.selection_only = true;
+        state.grants = grants
+            .into_iter()
+            .map(|(key, descriptor, scope)| (key, (descriptor, Some(scope))))
+            .collect();
+        self
     }
 
     pub fn register_target(&self, descriptor: TargetDescriptor, status: TargetStatus) {
@@ -245,6 +271,10 @@ impl FakeDesktopSession {
 }
 
 impl DesktopSession for FakeDesktopSession {
+    fn ordinary_input_generation(&self) -> u64 {
+        self.ordinary_input.load(Ordering::Acquire)
+    }
+
     fn os(&self) -> PlatformOs {
         self.state.lock().unwrap().capabilities.os
     }
@@ -336,18 +366,27 @@ impl DesktopSession for FakeDesktopSession {
     }
 }
 
-impl TargetBinding for FakeDesktopSession {
-    fn bind_selection(&self, selection_grant: &str) -> Result<TargetDescriptor, PlatformError> {
+impl FakeDesktopSession {
+    fn take_selection(
+        &self,
+        selection_grant: &str,
+    ) -> Result<(TargetDescriptor, Option<DisplaySelection>), PlatformError> {
         if selection_grant.is_empty() {
             return Err(PlatformError::invalid_argument("选择授权无效。"));
         }
         let mut state = self.state.lock().unwrap();
-        if let Some(desc) = state.grants.remove(selection_grant) {
+        if let Some((desc, scope)) = state.grants.remove(selection_grant) {
             state
                 .targets
                 .entry(desc.token.0.clone())
                 .or_insert_with(|| (desc.clone(), TargetStatus::Active));
-            return Ok(desc);
+            return Ok((desc, scope));
+        }
+        if state.selection_only {
+            return Err(PlatformError::new(
+                "RESOURCE_DENIED",
+                "目标选择授权已消耗或无效。",
+            ));
         }
         let desc = TargetDescriptor {
             token: TargetToken(format!("fake-target-{selection_grant}")),
@@ -360,11 +399,23 @@ impl TargetBinding for FakeDesktopSession {
             .targets
             .entry(desc.token.0.clone())
             .or_insert_with(|| (desc.clone(), TargetStatus::Active));
-        Ok(desc)
+        Ok((desc, None))
+    }
+}
+
+impl TargetBinding for FakeDesktopSession {
+    fn bind_selection(&self, selection_grant: &str) -> Result<TargetDescriptor, PlatformError> {
+        self.take_selection(selection_grant).map(|(desc, _)| desc)
     }
 
     fn verify_target(&self, token: &TargetToken) -> Result<TargetStatus, PlatformError> {
         let state = self.state.lock().unwrap();
+        if state.selection_only {
+            return Err(PlatformError::new(
+                "RESOURCE_DENIED",
+                "选择目标未授予输入权限。",
+            ));
+        }
         if let Some((_, status)) = state.targets.get(&token.0) {
             return Ok(*status);
         }
@@ -403,13 +454,13 @@ impl TargetBinding for FakeDesktopSession {
             .map(|(desc, _)| desc.target_version.clone()))
     }
 
-    fn bind_selection_with_deadline(
+    fn bind_selection_with_display(
         &self,
         selection_grant: &str,
         probe: &ProbeDeadline,
-    ) -> Result<TargetDescriptor, PlatformError> {
+    ) -> Result<(TargetDescriptor, Option<DisplaySelection>), PlatformError> {
         probe.check()?;
-        let desc = self.bind_selection(selection_grant)?;
+        let desc = self.take_selection(selection_grant)?;
         probe.check()?;
         Ok(desc)
     }

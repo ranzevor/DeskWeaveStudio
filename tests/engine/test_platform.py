@@ -11,8 +11,10 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from deskweave import agent
@@ -32,8 +34,15 @@ from deskweave.engine.service import Engine
 from deskweave.errors import DeskWeaveError
 from deskweave.json import loads
 from deskweave.transport.native import ProcessBinding
-from tests.engine.test_agent import _BINARY, _SIGNER, _agent_installation, _SignatureRequest
+from tests.engine.test_agent import (
+    _BINARY,
+    _SIGNER,
+    _agent_fixture_mode,
+    _agent_installation,
+    _SignatureRequest,
+)
 from tests.engine.test_native import installation
+from tests.engine.test_service import EngineCase
 
 _ROOT = Path(__file__).resolve().parents[2]
 _EXAMPLES = _ROOT / "examples" / "platform"
@@ -911,6 +920,103 @@ class PlatformContractTests(unittest.TestCase):
         self.assertTrue(bad_caps._channel.closed)
 
 
+class DesktopTopologyTests(EngineCase):
+    def setUp(self):
+        super().setUp()
+        self.reader = self.engine.open_session(
+            "viewer", set(), local=True, capabilities={"display-coordinates-v1"}
+        )
+        self.topology = _load_example("macos-topology.json")
+        self.query = Mock(return_value=self.topology)
+        self.agent = self.engine._desktop_agent = SimpleNamespace(
+            epoch="instance",
+            session="connection",
+            workspace_id=self.workspace.id,
+            running=True,
+            desktop_topology=self.query,
+            close=Mock(),
+        )
+
+    def tearDown(self):
+        try:
+            self.engine.close()
+        finally:
+            super().tearDown()
+
+    def read(self, **options):
+        return self.request("desktop.topology", {}, session=self.reader, **options)
+
+    def test_invalid_params_and_nested_transactions_never_reach_the_agent(self):
+        extra = self.request("desktop.topology", {"displayId": "left"}, session=self.reader)
+        self.assertEqual(extra["error"]["code"], "INVALID_ARGUMENT")
+        for outer in (self.workspace.transaction(), self.workspace.budget(None)):
+            with outer:
+                self.assertEqual(self.read()["error"]["code"], "RESOURCE_DENIED")
+        with patch.object(self.engine, "_desktop_agent", None):
+            self.assertEqual(self.read()["error"]["code"], "SESSION_UNAVAILABLE")
+        self.query.assert_not_called()
+
+    def test_no_displays_backend_errors_and_inconsistent_results(self):
+        for code in ("NO_ACTIVE_DISPLAYS", "CAPABILITY_NOT_IMPLEMENTED", "SESSION_UNAVAILABLE"):
+            self.query.side_effect = DeskWeaveError(code, "当前显示区域不可用。")
+            self.assertEqual(self.read()["error"]["code"], code)
+        self.query.side_effect = OSError("connection lost")
+        self.assertEqual(self.read()["error"]["code"], "SESSION_UNAVAILABLE")
+        self.query.side_effect = None
+        for bad in (
+            self.topology | {"displays": []},
+            _load_example("invalid-singular-transform.json"),
+            loads((_ROOT / "examples/recording/invalid-bounds.json").read_bytes()),
+        ):
+            self.query.return_value = bad
+            self.assertEqual(self.read()["error"]["code"], "INTERNAL_ERROR")
+
+    def test_read_needs_no_engine_lock_or_workspace_writer_and_leaves_no_receipt(self):
+        with ThreadPoolExecutor(max_workers=1) as pool, self.engine._mutex, self.workspace._mutex:
+            result = pool.submit(self.read, request_id="read-only").result(timeout=3)
+        self.assertEqual(result["result"], self.topology)
+        status = self.success("request.status", {"requestId": "read-only"}, session=self.reader)
+        self.assertEqual(status["state"], "notReceived")
+        self.assertFalse(self.engine.has_work)
+
+    def test_wait_and_reply_consume_the_same_deadline(self):
+        def acquire(*, timeout):
+            self.elapsed[0] += timeout
+            return self.elapsed[0] >= 0.05
+
+        with patch.object(self.engine, "_desktop_lock", acquire=acquire):
+            self.assertEqual(self.read(deadline_ms=20)["error"]["code"], "DEADLINE_EXCEEDED")
+            self.query.assert_not_called()
+            self.elapsed[0] = 0
+            self.assertTrue(self.read(deadline_ms=125)["ok"])
+            self.assertAlmostEqual(self.query.call_args.kwargs["timeout"], 0.075)
+
+        def late(**options):
+            self.elapsed[0] += 1
+            return self.topology
+
+        self.query.side_effect = late
+        self.assertEqual(self.read(deadline_ms=1000)["error"]["code"], "DEADLINE_EXCEEDED")
+
+    def test_revocation_and_replacement_discard_inflight_results(self):
+        def revoke(*, timeout, cancel):
+            self.engine.revoke_client(self.reader.client_id)
+            self.assertTrue(cancel.is_set())
+            return self.topology
+
+        respond = self.engine._response
+
+        def replace(*args, **kwargs):
+            value = respond(*args, **kwargs)
+            self.agent.epoch = "replacement"
+            return value
+
+        with patch.object(self.engine, "_response", replace):
+            self.assertEqual(self.read()["error"]["code"], "SESSION_UNAVAILABLE")
+        self.query.side_effect = revoke
+        self.assertEqual(self.read()["error"]["code"], "ACCESS_DENIED")
+
+
 class PlatformAgentIntegrationTests(unittest.TestCase):
     def setUp(self):
         if not _BINARY.is_file() or not _SIGNER.is_file():
@@ -936,13 +1042,13 @@ class PlatformAgentIntegrationTests(unittest.TestCase):
 
         return runtime_directory(local, self.runtime)
 
-    def _call_engine(self, engine, session, method, params):
+    def _call_engine(self, engine, session, method, params, *, request_id=None):
         return engine.dispatch(
             session.id,
             {
                 "protocolVersion": "1.0",
                 "kind": "request",
-                "id": "req-" + secrets.token_hex(6),
+                "id": request_id or "req-" + secrets.token_hex(6),
                 "session": session.id,
                 "workspace": engine.workspace.id,
                 "method": method,
@@ -1010,6 +1116,111 @@ class PlatformAgentIntegrationTests(unittest.TestCase):
             if process is not None:
                 self.assertEqual(process.wait(timeout=5), 0)
 
+    @contextmanager
+    def _topology_agent(self):
+        engine = Engine(Workspace(self.root / "ws", create=True))
+        process = None
+        try:
+            with _agent_fixture_mode(self.agent_installation, "--test-topology-desktop"):
+                client = engine.start_desktop_agent(
+                    self.local, self.agent_installation, self.authority, idle_grace=0.2
+                )
+            process = client._process
+            self.assertTrue(client.created)
+            yield engine, client
+        finally:
+            engine.close()
+            if process is not None:
+                self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_engine_reads_display_local_topology_after_a_legacy_session_is_refused(self):
+        with self._topology_agent() as (engine, client):
+            legacy = engine.open_session("legacy", set(), local=True)
+            refused = self._call_engine(engine, legacy, "desktop.topology", {})
+            self.assertFalse(refused["ok"], refused)
+            self.assertEqual(refused["error"]["code"], "SCHEMA_UNSUPPORTED")
+
+            session = engine.open_session(
+                "studio", set(), local=True, capabilities={"display-coordinates-v1"}
+            )
+            reply = self._call_engine(engine, session, "desktop.topology", {})
+            self.assertTrue(reply["ok"], reply)
+            self.assertEqual(reply["result"], _load_example("macos-topology.json"))
+            self.assertEqual(client.probe(), client.epoch)
+            capabilities = client.desktop_capabilities()
+            self.assertEqual(capabilities["topologyVersion"], reply["result"]["version"])
+            self.assertEqual(
+                {feature["state"] for feature in capabilities["features"].values()},
+                {"unimplemented"},
+            )
+
+            # A host can close this connection inside the last authorization
+            # callback without replacing the Agent instance or its epoch.
+            encoded = threading.Event()
+            respond = engine._response
+
+            def encode(*args, **kwargs):
+                value = respond(*args, **kwargs)
+                encoded.set()
+                return value
+
+            def revalidate():
+                if encoded.is_set():
+                    client.close()
+
+            closing = engine.open_session(
+                "closing",
+                set(),
+                local=True,
+                capabilities={"display-coordinates-v1"},
+                revalidate=revalidate,
+            )
+            with patch.object(engine, "_response", encode):
+                late = self._call_engine(engine, closing, "desktop.topology", {})
+            self.assertTrue(encoded.is_set())
+            self.assertFalse(client.running)
+            self.assertFalse(late["ok"])
+            self.assertEqual(late["error"]["code"], "SESSION_UNAVAILABLE")
+
+    def test_desktop_and_display_selections_keep_their_topology_after_reconnect(self):
+        with self._topology_agent() as (engine, _):
+
+            def connect():
+                return engine.open_session(
+                    "studio", set(), local=True, capabilities={"display-coordinates-v1"}
+                )
+
+            def call(method, params, request_id=None):
+                reply = self._call_engine(engine, session, method, params, request_id=request_id)
+                self.assertTrue(reply["ok"], reply)
+                return reply["result"]
+
+            session = connect()
+            topology = call("desktop.topology", {})
+            desktop = call("target.select", {"selectionGrant": "topology-grant-desktop"}, "whole")
+            self.assertEqual(desktop["kind"], "desktop")
+            self.assertEqual(desktop["topology"], topology)
+
+            grant = {"selectionGrant": "topology-grant-display-left"}
+            display = call("target.select", grant, "left")
+            self.assertEqual(display["kind"], "display")
+            self.assertNotEqual(display["targetToken"], desktop["targetToken"])
+            left = next(d for d in topology["displays"] if d["displayId"] == "left")
+            self.assertEqual(
+                display["topology"], topology | {"coverage": "selected", "displays": [left]}
+            )
+
+            engine.close_session(session.id)
+            session = connect()
+            for key, selection in (("whole", desktop), ("left", display)):
+                status = call("request.status", {"requestId": key})
+                self.assertEqual((status["state"], status["result"]), ("finished", selection))
+            self.assertEqual(call("target.select", grant, "left"), display)
+            duplicate = self._call_engine(engine, session, "target.select", grant)
+            self.assertFalse(duplicate["ok"], duplicate)
+            self.assertEqual(duplicate["error"]["code"], "RESOURCE_DENIED")
+            self.assertEqual(call("desktop.topology", {}), topology)
+
     def test_agent_rpc_errors_and_envelope_isolation_preserve_live_sessions(self):
         engine_a = Engine(Workspace(self.root / "ws-a", create=True))
         engine_b = Engine(Workspace(self.root / "ws-b", create=True))
@@ -1023,6 +1234,13 @@ class PlatformAgentIntegrationTests(unittest.TestCase):
             second = engine_b.start_desktop_agent(
                 self.local, self.agent_installation, authority_b, idle_grace=0.2
             )
+
+            # A client may attach to a previously started ordinary test Agent.
+            # Its synthetic window fallback must not consume topology grants.
+            for key in ("desktop", "display-main", "display-left"):
+                with self.assertRaises(DeskWeaveError) as refused:
+                    second.target_bind(f"topology-grant-{key}")
+                self.assertEqual(refused.exception.code, "CAPABILITY_NOT_IMPLEMENTED")
 
             # Local bad/oversized params MUST fail before channel I/O, keeping Agent alive.
             with self.assertRaises(DeskWeaveError) as oversized:

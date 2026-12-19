@@ -1,10 +1,16 @@
+import sqlite3
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from unittest.mock import patch
 
+from deskweave.adapters.backup import backup_workspace
+from deskweave.adapters.receipts import find_receipt
+from deskweave.adapters.workspace import Workspace
 from deskweave.contracts import validate
 from deskweave.domain.settings import Settings
 from deskweave.errors import DeskWeaveError
+from tests.engine.test_service import EngineCase
 
 
 def change(key, value):
@@ -22,6 +28,349 @@ def batch(snapshot, *updates):
         "expectedBaseVersion": snapshot["baseVersion"],
         "updates": list(updates),
     }
+
+
+class SettingsReadTests(EngineCase):
+    def setUp(self):
+        super().setUp()
+        self.editor = self.engine.open_session(
+            "reader", {"settings.read"}, local=True, capabilities={"platform-settings-v1"}
+        )
+
+    def tearDown(self):
+        self.engine.close()
+        super().tearDown()
+
+    def test_read_lists_current_overrides_sources_and_pending_user_version(self):
+        settings = self.engine.settings
+        key = "runtime.maxQueuedRuns"
+        settings.update(batch(settings.read("user"), change(key, 5), change("ui.theme", "dark")))
+        settings.update(batch(settings.read("workspace"), change(key, 3)))
+        settings.update(batch(settings.read("user"), change("agent.previewHz", 10)))
+
+        user = self.success("settings.read", {"scope": "user"})
+        self.assertEqual(user, settings.read("user"))
+        self.assertEqual((user["version"], user["baseVersion"], user["values"][key]), (2, None, 5))
+        params = {"scope": "workspace"}
+        workspace = self.success("settings.read", params, request_id="snapshot")
+        self.assertEqual((workspace["version"], workspace["baseVersion"]), (1, 2))
+        self.assertEqual(workspace["overrides"], {key: 3})
+        self.assertEqual(workspace["sources"][key], "workspace")
+        self.assertEqual(workspace["sources"]["ui.theme"], "user")
+        self.assertEqual(workspace["sources"]["input.hotkeys"], "default")
+        self.assertEqual(
+            workspace["pending"],
+            [{"key": "agent.previewHz", "activation": "restartAgent", "savedVersion": 2}],
+        )
+        workspace["values"]["input.hotkeys"].clear()
+        workspace["pending"].clear()
+        settings.update(batch(settings.read("workspace"), reset(key)))
+        inherited = self.success("settings.read", params, request_id="snapshot")
+        self.assertEqual(inherited, settings.read("workspace"))
+        self.assertEqual((inherited["values"][key], inherited["sources"][key]), (5, "user"))
+        self.assertEqual(inherited["pending"], user["pending"])
+        self.assertEqual(inherited["values"]["input.hotkeys"], user["values"]["input.hotkeys"])
+
+    def test_read_rejects_extra_fields_and_does_not_grant_write_permission(self):
+        for params in ({}, {"scope": "default"}, {"scope": "user", "platform": "windows"}):
+            reply = self.request("settings.read", params)
+            self.assertEqual(reply["error"]["code"], "INVALID_ARGUMENT")
+        snapshot = self.success("settings.read", {"scope": "workspace"})
+        params = batch(snapshot, change("runtime.maxQueuedRuns", 3))
+        self.assertEqual(self.request("settings.update", params)["error"]["code"], "ACCESS_DENIED")
+        self.assertEqual(self.success("settings.read", {"scope": "workspace"}), snapshot)
+
+    def test_viewer_must_still_be_authorized_after_reading_the_snapshot(self):
+        read = self.engine.settings.read
+
+        def close_reader(scope):
+            result = read(scope)
+            self.engine.close_session(self.editor.id)
+            return result
+
+        with patch.object(self.engine.settings, "read", side_effect=close_reader):
+            reply = self.request("settings.read", {"scope": "user"})
+        self.assertEqual(reply["error"]["code"], "ACCESS_DENIED")
+        self.assertNotIn("result", reply)
+
+
+class SettingsWriteTests(EngineCase):
+    queue = "runtime.maxQueuedRuns"
+    policy = "runtime.interruptPolicy"
+
+    def setUp(self):
+        super().setUp()
+        self.editor = self.connect()
+
+    def tearDown(self):
+        self.engine.close()
+        super().tearDown()
+
+    def connect(self, client="host", *, rights=None, local=True, version=1, legacy=False):
+        return self.engine.open_session(
+            client,
+            {"settings.read", "settings.write"} if rights is None else rights,
+            local=local,
+            authorization_version=version,
+            capabilities=set() if legacy else {"platform-settings-v1"},
+        )
+
+    def reopen(self):
+        self.engine.close()
+        self.workspace = Workspace(self.directory)
+        self.engine = self.make_engine()
+        self.editor = self.connect()
+
+    def read(self):
+        return self.success("settings.read", {"scope": "workspace"})
+
+    def denied(self, code, method, params, **options):
+        reply = self.request(method, params, **options)
+        self.assertEqual(reply["error"]["code"], code)
+        self.assertNotIn("result", reply)
+        return reply["error"]
+
+    def test_reset_inherits_user_values_and_both_versions_protect_the_batch(self):
+        old = self.read()
+        user = self.success("settings.read", {"scope": "user"})
+        self.engine.settings.update(batch(user, change(self.queue, 3)))
+        edits = change(self.queue, 0), change(self.policy, "ignore")
+        stale = self.denied("SETTINGS_CONFLICT", "settings.update", batch(old, *edits))
+        self.assertEqual(stale["details"], {"currentVersion": 0, "currentBaseVersion": 1})
+        initial = self.read()
+        changed = self.success("settings.update", batch(initial, *edits))
+        self.assertEqual(changed["activation"], "nextRun")
+        self.assertEqual(changed["snapshot"], self.read())
+        self.assertEqual(changed["snapshot"]["overrides"], {self.queue: 0, self.policy: "ignore"})
+        stale = self.denied("SETTINGS_CONFLICT", "settings.update", batch(initial, *edits))
+        self.assertEqual(stale["details"], {"currentVersion": 1, "currentBaseVersion": 1})
+        same = self.success("settings.update", batch(self.read(), *edits))
+        self.assertEqual(same["activation"], "immediate")
+        self.assertEqual(same["snapshot"], changed["snapshot"])
+        self.assertEqual(
+            [(row["key"], row["changed"]) for row in same["changes"]],
+            [(self.queue, False), (self.policy, False)],
+        )
+        clear = batch(self.read(), reset(self.queue), reset(self.policy))
+        restored = self.success("settings.update", clear)["snapshot"]
+        self.assertEqual((restored["version"], restored["overrides"]), (2, {}))
+        self.assertEqual(restored["values"][self.queue], 3)
+        self.assertEqual(restored["sources"][self.queue], "user")
+        self.assertEqual(restored["sources"][self.policy], "default")
+        self.reopen()
+        reopened = self.read()
+        # The transient user layer is gone. Its old pair of versions must
+        # not work again if a new user edit later takes the same base version.
+        self.assertEqual((reopened["version"], reopened["overrides"]), (3, {}))
+        self.assertEqual(reopened["values"][self.queue], 16)
+        self.assertEqual(reopened["sources"][self.queue], "default")
+
+    def test_unsupported_or_duplicate_changes_do_not_commit_any_part_of_a_batch(self):
+        user = self.success("settings.read", {"scope": "user"})
+        current = self.read()
+        first = change(self.queue, 128)
+        for params, error in (
+            (batch(user, first), "METHOD_UNAVAILABLE"),
+            (batch(current, first, change("storage.imageCacheMiB", 64)), "METHOD_UNAVAILABLE"),
+            (batch(current, first, reset(self.queue)), "INVALID_ARGUMENT"),
+        ):
+            with self.subTest(params=params):
+                self.denied(error, "settings.update", params, request_id="edit")
+                self.assertEqual(self.read(), current)
+                self.assertEqual(self.success("settings.read", {"scope": "user"}), user)
+                status = self.success("request.status", {"requestId": "edit"})
+                self.assertEqual(status["state"], "notReceived")
+
+    def test_restart_keeps_latest_values_and_replays_the_original_receipt(self):
+        first = batch(self.read(), change(self.queue, 128), change(self.policy, "ignore"))
+        original = self.success("settings.update", first, request_id="edit")
+        second = batch(original["snapshot"], change(self.queue, 0))
+        latest = self.success("settings.update", second)["snapshot"]
+        self.reopen()
+        self.assertEqual(self.read(), latest)
+        query = {"requestId": "edit"}
+        status = self.success("request.status", query)
+        self.assertEqual((status["state"], status["result"]), ("finished", original))
+        self.assertEqual(self.success("settings.update", first, request_id="edit"), original)
+        self.denied("REQUEST_CONFLICT", "settings.update", second, request_id="edit")
+        self.assertEqual(self.read(), latest)
+
+    def test_published_settings_follow_the_commit_even_if_its_acknowledgement_is_lost(self):
+        before = self.read()
+        params = batch(before, change(self.queue, 0), change(self.policy, "ignore"))
+        query = {"requestId": "batch"}
+        commit = self.workspace._begin_or_commit
+        attempts = []
+
+        def interrupt(db, *args, **kwargs):
+            if not kwargs["commit"]:
+                return commit(db, *args, **kwargs)
+            self.assertEqual(self.engine.settings.read("workspace"), before)
+            attempts.append(True)
+            if len(attempts) == 2:
+                commit(db, *args, **kwargs)
+            raise sqlite3.OperationalError("interrupted commit")
+
+        with patch.object(self.workspace, "_begin_or_commit", interrupt):
+            self.denied("STORAGE_UNAVAILABLE", "settings.update", params, request_id="batch")
+        self.assertEqual(self.read(), before)
+        self.assertEqual(self.success("request.status", query)["state"], "notReceived")
+        with patch.object(self.workspace, "_begin_or_commit", interrupt):
+            result = self.success("settings.update", params, request_id="batch")
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(self.read(), result["snapshot"])
+        self.assertEqual(result["snapshot"]["version"], 1)
+        self.assertEqual(self.success("request.status", query)["result"], result)
+        self.reopen()
+        self.assertEqual(self.read(), result["snapshot"])
+
+    def test_historical_response_never_installs_user_values_or_unedited_host_overrides(self):
+        host = self.engine.settings
+        host.update(
+            batch(host.read("user"), change("ui.theme", "dark"), change("agent.previewHz", 10))
+        )
+        host.update(batch(self.read(), change(self.policy, "ignore")))
+        params = batch(self.read(), change(self.queue, 2))
+        result = self.success("settings.update", params, request_id="history")
+        self.assertEqual(result["snapshot"]["values"]["ui.theme"], "dark")
+        self.assertEqual(result["snapshot"]["values"][self.policy], "ignore")
+        self.reopen()
+        self.assertEqual(self.success("settings.update", params, request_id="history"), result)
+        self.assertEqual(self.read()["overrides"], {self.queue: 2})
+        self.assertEqual(self.read()["values"][self.policy], "pause")
+        self.assertEqual(self.read()["sources"]["ui.theme"], "default")
+        self.assertEqual(self.engine.settings.read("user")["version"], 0)
+
+    def test_offline_edit_cannot_reuse_a_temporary_version_after_restart(self):
+        self.engine.settings.update(batch(self.read(), change(self.policy, "ignore")))
+        old = self.read()
+        self.assertEqual(old["version"], 1)
+        self.reopen()
+        reopened = self.read()
+        self.assertEqual((reopened["version"], reopened["overrides"]), (2, {}))
+        latest = self.success("settings.update", batch(reopened, change(self.policy, "pause")))
+        stale = self.denied("SETTINGS_CONFLICT", "settings.update", batch(old, reset(self.policy)))
+        self.assertEqual(stale["details"], {"currentVersion": 3, "currentBaseVersion": 0})
+        self.assertEqual(self.read(), latest["snapshot"])
+
+    def test_writing_an_existing_temporary_value_changes_the_persisted_layer(self):
+        self.success("settings.update", batch(self.read(), change(self.queue, 8)))
+        self.engine.settings.update(batch(self.read(), change(self.queue, 9)))
+        self.success("settings.update", batch(self.read(), change(self.policy, "ignore")))
+        for edit in (change(self.queue, 9), reset(self.policy)):
+            if edit["op"] == "reset":
+                self.engine.settings.update(batch(self.read(), edit))
+            before = self.read()
+            saved = self.success("settings.update", batch(before, edit))
+            self.assertTrue(saved["changes"][0]["changed"])
+            self.assertEqual(saved["activation"], "nextRun")
+            self.assertEqual(saved["snapshot"]["version"], before["version"] + 1)
+            again = self.success("settings.update", batch(self.read(), edit))
+            self.assertFalse(again["changes"][0]["changed"])
+            self.assertEqual(again["snapshot"], saved["snapshot"])
+        self.reopen()
+        self.assertEqual(self.read()["overrides"], {self.queue: 9})
+
+    def test_failed_commit_readback_is_resolved_before_settings_are_used_again(self):
+        self.engine.settings.update(batch(self.read(), change(self.queue, 3)))
+        self.success("settings.update", batch(self.read(), change(self.policy, "ignore")))
+        params = batch(self.read(), change(self.policy, "pause"))
+        commit = self.workspace._begin_or_commit
+        committed = False
+
+        def lose_reply(db, *args, **options):
+            nonlocal committed
+            commit(db, *args, **options)
+            if options["commit"]:
+                committed = True
+                raise sqlite3.OperationalError("lost reply")
+
+        def lookup(*args):
+            if committed:
+                raise sqlite3.OperationalError("readback unavailable")
+            return find_receipt(*args)
+
+        with patch("deskweave.engine.settings_service.find_receipt", lookup):
+            with patch.object(self.workspace, "_begin_or_commit", lose_reply):
+                self.denied("STORAGE_UNAVAILABLE", "settings.update", params, request_id="once")
+            self.denied("STORAGE_UNAVAILABLE", "settings.read", {"scope": "workspace"})
+        self.assertEqual(self.engine.runs.planner.read_interrupt_policy(), "pause")
+        result = self.success("request.status", {"requestId": "once"})["result"]
+        self.assertEqual(self.read(), result["snapshot"])
+        self.assertEqual(self.read()["overrides"], {self.queue: 3, self.policy: "pause"})
+        self.assertEqual(self.success("settings.update", params, request_id="once"), result)
+        self.reopen()
+        self.assertEqual(self.read()["overrides"], {self.policy: "pause"})
+
+    def test_a_current_receipt_with_transient_values_requires_a_newer_restart_version(self):
+        self.engine.settings.update(batch(self.read(), change(self.policy, "ignore")))
+        self.success("settings.update", batch(self.read(), change(self.queue, 8)))
+        with self.workspace.transaction() as db:
+            state = db.execute("SELECT version,restart_version FROM workspace_settings").fetchone()
+            self.assertEqual(tuple(state), (2, 3))
+            db.execute("UPDATE workspace_settings SET restart_version=version")
+        destination = self.directory.parent / "backup"
+        with self.assertRaises(DeskWeaveError) as backup:
+            backup_workspace(self.workspace, destination)
+        self.assertEqual(backup.exception.code, "STORAGE_CORRUPT")
+        self.assertFalse((destination / "manifest.json").exists())
+        self.engine.close()
+        with self.assertRaises(DeskWeaveError) as opening:
+            Workspace(self.directory)
+        self.assertEqual(opening.exception.code, "STORAGE_CORRUPT")
+
+    def test_receipt_validation_rejects_a_mismatched_inherited_value(self):
+        params = batch(self.read(), change(self.queue, 3))
+        self.success("settings.update", params, request_id="edit")
+        with self.workspace.transaction() as db:
+            db.execute(
+                "UPDATE command_receipt SET result=json_set(result, ?, ?) "
+                "WHERE method='settings.update'",
+                ('$.snapshot.values."runtime.interruptPolicy"', "ignore"),
+            )
+        self.denied("STORAGE_CORRUPT", "request.status", {"requestId": "edit"})
+        self.engine.close()
+        with self.assertRaises(DeskWeaveError) as caught:
+            Workspace(self.directory)
+        self.assertEqual(caught.exception.code, "STORAGE_CORRUPT")
+
+    def test_write_and_receipt_require_the_original_local_authorization(self):
+        params = batch(self.read(), change(self.queue, 1))
+        remote = self.connect(local=False)
+        self.denied("ACCESS_DENIED", "settings.update", params, session=remote, request_id="edit")
+        writer = self.connect(rights={"settings.write"})
+        self.denied("ACCESS_DENIED", "settings.read", {"scope": "workspace"}, session=writer)
+        saved = self.success("settings.update", params, session=writer, request_id="edit")
+        self.engine.close_session(writer.id)
+        query = {"requestId": "edit"}
+        self.assertEqual(self.success("request.status", query)["result"], saved)
+        reader = self.connect(rights={"settings.read"})
+        for session in (reader, remote, self.connect(version=2)):
+            self.denied("ACCESS_DENIED", "request.status", query, session=session)
+            self.denied(
+                "ACCESS_DENIED", "settings.update", params, session=session, request_id="edit"
+            )
+        other = self.success("request.status", query, session=self.connect("other"))
+        self.assertEqual(other["state"], "notReceived")
+
+    def test_platform_negotiation_precedes_the_write_and_applies_to_replay(self):
+        legacy = self.connect(legacy=True)
+        before = self.read()
+        params = batch(before, change(self.policy, "ignore"))
+        options = {"session": legacy, "request_id": "edit"}
+        if before["platform"] == "windows":
+            saved = self.success("settings.update", params, **options)
+            self.assertNotIn("platform", saved["snapshot"])
+        else:
+            self.denied("SCHEMA_UNSUPPORTED", "settings.update", params, **options)
+            self.assertEqual(self.read(), before)
+        current = self.success("settings.update", params, request_id="edit")
+        self.assertEqual(current["snapshot"]["platform"], before["platform"])
+        query = {"requestId": "edit"}
+        if before["platform"] == "windows":
+            self.assertEqual(self.success("request.status", query, session=legacy)["result"], saved)
+        else:
+            self.denied("SCHEMA_UNSUPPORTED", "request.status", query, session=legacy)
 
 
 class SettingsTests(unittest.TestCase):

@@ -10,7 +10,9 @@ from deskweave.engine.run_planning import RunAccess, RunService
 from deskweave.engine.scheduler import Runtime
 from tests.engine.test_draft_migration import DRAFT_TABLES, drop_draft_tables
 from tests.engine.test_runs import definition
+from tests.engine.test_runtime import flow, node
 from tests.engine.test_service import EngineCase
+from tests.engine.test_settings import batch, change, reset
 from tests.engine.test_workspace_backup import use_legacy_operations
 
 
@@ -126,6 +128,7 @@ class RunStorageTests(EngineCase):
             connection,
         ):
             for table in (
+                "workspace_settings",
                 *DRAFT_TABLES,
                 "asset_tombstone",
                 "object_event",
@@ -155,7 +158,7 @@ class RunStorageTests(EngineCase):
         self.assertEqual(self.rows("command_receipt"), receipts)
         self.assertEqual(len(self.rows("run_frame_version")), 1)
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 14)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
             self.assertEqual(
                 connection.execute(
                     "SELECT frame_count FROM run_metrics WHERE run_id=?", (run,)
@@ -182,6 +185,7 @@ class RunStorageTests(EngineCase):
         ):
             self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 5)
             for table in (
+                "workspace_settings",
                 *DRAFT_TABLES,
                 "asset_tombstone",
                 "object_event",
@@ -231,6 +235,7 @@ class RunStorageTests(EngineCase):
         self.assertEqual(self.runtime.read_state(run, access=self.access)["state"], "succeeded")
         self.runtime.close()
         with self.workspace.transaction() as connection:
+            connection.execute("DROP TABLE workspace_settings")
             drop_draft_tables(connection)
             connection.execute("DROP TABLE asset_tombstone")
             connection.execute("DROP TABLE object_event")
@@ -262,7 +267,7 @@ class RunStorageTests(EngineCase):
         run, original = self.format_six()
         self.workspace = Workspace(self.directory)
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 14)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
             self.assertEqual(
                 [row[1] for row in connection.execute("PRAGMA table_info(run_input_lease)")],
                 ["run_id", "agent_epoch", "lease_id", "generation", "cleanup"],
@@ -278,7 +283,7 @@ class RunStorageTests(EngineCase):
 
         class FailingConnection(sqlite3.Connection):
             def commit(self):
-                if self.execute("PRAGMA user_version").fetchone()[0] == 14:
+                if self.execute("PRAGMA user_version").fetchone()[0] == 15:
                     self.execute("SELECT run_id FROM run_input_lease")
                     raise sqlite3.OperationalError("format nine commit failed")
                 super().commit()
@@ -296,7 +301,7 @@ class RunStorageTests(EngineCase):
         self.assert_original_database(6, original)
         self.workspace = Workspace(self.directory)
         with self.workspace.transaction() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 14)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 15)
             self.assertIsNone(connection.execute("SELECT 1 FROM run_input_lease").fetchone())
             self.assertEqual(self.business_rows(connection), original)
         self.assertEqual(RunStore(self.workspace).read(run)["state"], "succeeded")
@@ -307,6 +312,7 @@ class RunStorageTests(EngineCase):
         self.assertEqual(saved["snapshot"]["formatVersion"], "1.0")
         self.runtime.close()
         with self.workspace.transaction() as db:
+            db.execute("DROP TABLE workspace_settings")
             use_legacy_operations(db)
             db.execute("PRAGMA user_version=12")
             original = self.business_rows(db)
@@ -317,8 +323,8 @@ class RunStorageTests(EngineCase):
 
         class Interrupted(sqlite3.Connection):
             def commit(self):
-                if self.execute("PRAGMA user_version").fetchone()[0] == 14:
-                    raise sqlite3.OperationalError("format 14 commit interrupted")
+                if self.execute("PRAGMA user_version").fetchone()[0] == 15:
+                    raise sqlite3.OperationalError("format 15 commit interrupted")
                 super().commit()
 
         with (
@@ -326,13 +332,13 @@ class RunStorageTests(EngineCase):
                 "deskweave.adapters.workspace.sqlite3.connect",
                 side_effect=lambda *args, **kwargs: connect(*args, factory=Interrupted, **kwargs),
             ),
-            self.assertRaisesRegex(sqlite3.OperationalError, "format 14 commit interrupted"),
+            self.assertRaisesRegex(sqlite3.OperationalError, "format 15 commit interrupted"),
         ):
             Workspace(self.directory)
         self.assertEqual(database.read_bytes(), before)
         self.workspace = Workspace(self.directory)
         with self.workspace.transaction() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 14)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 15)
             self.assertEqual(self.business_rows(db), original)
         self.assertEqual(RunStore(self.workspace).read(run), saved)
 
@@ -346,12 +352,14 @@ class RunStorageTests(EngineCase):
         incomplete = self.workspace._put_object({"formatVersion": "1.0"})
         self.workspace.close()
         database = self.directory / "data/workspace.db"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("DROP TABLE workspace_settings")
+            use_legacy_operations(db)
+            db.execute("PRAGMA user_version=12")
         for identity in (newer, incomplete):
             with self.subTest(identity=identity):
                 with closing(sqlite3.connect(database)) as db, db:
                     db.execute("UPDATE run SET snapshot_hash=? WHERE id=?", (identity, run))
-                    use_legacy_operations(db)
-                    db.execute("PRAGMA user_version=12")
                 before = database.read_bytes()
                 with self.assertRaises(DeskWeaveError) as caught, Workspace(self.directory):
                     self.fail("Upgraded an old workspace containing an incompatible plan")
@@ -363,15 +371,16 @@ class RunStorageTests(EngineCase):
 
         _, original = self.format_six()
         with closing(sqlite3.connect(self.directory / "data/workspace.db")) as connection:
-            connection.execute("PRAGMA user_version=15")
+            connection.execute("PRAGMA user_version=16")
         with self.assertRaises(DeskWeaveError) as caught:
             Workspace(self.directory)
         self.assertEqual(caught.exception.code, "SCHEMA_UNSUPPORTED")
-        self.assert_original_database(15, original)
+        self.assert_original_database(16, original)
 
     def lease_database(self):
         run = self.accepted()
         with self.workspace.transaction() as db:
+            db.execute("DROP TABLE workspace_settings")
             drop_draft_tables(db)
             db.execute("DROP TABLE asset_tombstone")
             db.execute("DROP TABLE object_event")
@@ -746,6 +755,163 @@ class RunPublicTests(EngineCase):
         result = self.raw_control(run, command, expected, **options)
         self.assertTrue(result["ok"], result)
         return result["result"]
+
+    def test_new_runs_use_explicit_workspace_then_user_interrupt_policy(self):
+        settings = self.engine.settings
+        key = "runtime.interruptPolicy"
+        settings.update(batch(settings.read("user"), change(key, "ignore")))
+        inherited = self.start()
+
+        def policy(run):
+            return RunStore(self.workspace).read(run)["snapshot"]["interruptPolicy"]
+
+        self.assertEqual(policy(inherited), "ignore")
+        override = self.success("run.start", self.params | {"interruptPolicy": "pause"})
+        self.assertEqual(policy(override["runId"]), "pause")
+        settings.update(batch(settings.read("workspace"), change(key, "pause")))
+        queued = self.success("run.start", self.params)
+        self.assertEqual(policy(queued["runId"]), "pause")
+        explicit = self.params | {"interruptPolicy": "ignore"}
+        plan = self.success("run.prepare", explicit)
+        prepared = self.params | {"planId": plan["planId"]}
+        wrong = self.request("run.start", prepared | {"interruptPolicy": "pause"})
+        self.assertEqual(wrong["error"]["code"], "RUN_PLAN_STALE")
+        self.assertEqual(policy(self.success("run.start", prepared)["runId"]), "ignore")
+        settings.update(batch(settings.read("workspace"), reset(key)))
+        self.assertEqual(policy(self.success("run.start", self.params)["runId"]), "ignore")
+        self.assertEqual(policy(queued["runId"]), "pause")
+        self.assertEqual(policy(inherited), "ignore")
+
+    def test_start_replay_uses_stored_policy_after_plan_expiry_and_restart(self):
+        settings = self.engine.settings
+        settings.update(
+            batch(settings.read("workspace"), change("runtime.interruptPolicy", "ignore"))
+        )
+        direct = self.start()
+        plan = self.success("run.prepare", self.params)
+        prepared = self.params | {"planId": plan["planId"]}
+        planned = self.success("run.start", prepared, request_id="planned")
+        self.elapsed[0] += 61
+        self.engine.close()
+        self.workspace = Workspace(self.directory)
+        self.engine = self.make_engine()
+        self.editor = self.engine.open_session("runner", self.editor.permissions)
+        self.assertEqual(
+            self.engine.settings.read("workspace")["values"]["runtime.interruptPolicy"], "pause"
+        )
+        with patch.object(
+            self.engine.settings, "read", side_effect=AssertionError("reloaded settings")
+        ):
+            for key, params, run in (
+                ("start", self.params, direct),
+                ("planned", prepared, planned["runId"]),
+            ):
+                original = self.success("run.start", params, request_id=key)
+                self.assertEqual(original["runId"], run)
+                same = self.success(
+                    "run.start", params | {"interruptPolicy": "ignore"}, request_id=key
+                )
+                self.assertEqual(same, original)
+                changed = self.request(
+                    "run.start", params | {"interruptPolicy": "pause"}, request_id=key
+                )
+                self.assertEqual(changed["error"]["code"], "REQUEST_CONFLICT")
+        self.assertFalse(self.engine.has_work)
+        with self.workspace.transaction() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM run").fetchone()[0], 2)
+
+    def test_committed_settings_gate_new_admission_and_keep_the_original_plan_policy(self):
+        first = self.start()
+        plan = self.success("run.prepare", self.params)
+        prepared = self.params | {"planId": plan["planId"]}
+        host = self.engine.open_session(
+            "settings",
+            {"settings.read", "settings.write"},
+            local=True,
+            capabilities={"platform-settings-v1"},
+        )
+        before = self.success("settings.read", {"scope": "workspace"}, session=host)
+        self.success(
+            "settings.update",
+            batch(
+                before,
+                change("runtime.maxQueuedRuns", 0),
+                change("runtime.interruptPolicy", "ignore"),
+            ),
+            session=host,
+        )
+        self.assertEqual(self.request("run.start", prepared)["error"]["code"], "LIMIT_EXCEEDED")
+        self.assertEqual(self.success("run.start", self.params, request_id="start")["runId"], first)
+        self.engine.runs.runtime.pump()
+        planned = self.success("run.start", prepared)["runId"]
+        self.engine.runs.runtime.pump()
+        new = self.success("run.start", self.params)["runId"]
+        store = RunStore(self.workspace)
+        self.assertEqual(
+            [store.read(run)["snapshot"]["interruptPolicy"] for run in (first, planned, new)],
+            ["pause", "pause", "ignore"],
+        )
+
+    def test_prepared_start_checks_the_queue_limit_at_admission(self):
+        first = self.start()
+        plan = self.success("run.prepare", self.params)
+        prepared = self.params | {"planId": plan["planId"]}
+        settings = self.engine.settings
+        settings.update(batch(settings.read("user"), change("runtime.maxQueuedRuns", 0)))
+
+        refused = self.request("run.start", prepared, request_id="planned")
+        self.assertEqual(refused["error"]["code"], "LIMIT_EXCEEDED")
+        status = self.success("request.status", {"requestId": "planned"})
+        self.assertEqual(status["state"], "notReceived")
+        with self.workspace.transaction() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM run").fetchone()[0], 1)
+
+        self.engine.runs.runtime.pump()
+        self.assertEqual(self.snapshot(first)["state"], "succeeded")
+        accepted = self.success("run.start", prepared, request_id="planned")
+        self.assertNotEqual(accepted["runId"], first)
+
+    def test_new_limit_is_checked_again_in_the_run_write_transaction(self):
+        first = self.start()
+        settings = self.engine.settings
+        store = self.engine.runs.planner.store
+        verify = store._verify_content
+
+        def reduce_limit(snapshot):
+            verify(snapshot)
+            settings.update(batch(settings.read("workspace"), change("runtime.maxQueuedRuns", 0.0)))
+
+        with patch.object(store, "_verify_content", reduce_limit):
+            reply = self.request("run.start", self.params, request_id="during")
+        self.assertEqual(reply["error"]["code"], "LIMIT_EXCEEDED")
+        self.assertEqual(
+            self.success("request.status", {"requestId": "during"})["state"], "notReceived"
+        )
+        self.assertEqual(self.snapshot(first)["state"], "queued")
+
+    def test_lowering_the_queue_limit_preserves_accepted_runs_and_receipts(self):
+        settings = self.engine.settings
+        key = "runtime.maxQueuedRuns"
+        settings.update(batch(settings.read("user"), change(key, 0)))
+        settings.update(batch(settings.read("workspace"), change(key, 1)))
+        first = self.start(flow("wait", [node("wait", "time.wait", {"durationMs": 1000})]))
+        self.engine.runs.runtime.pump()
+        self.assertTrue(self.success("run.prepare", self.params)["valid"])
+        queued = self.success("run.start", self.params, request_id="second")
+
+        settings.update(batch(settings.read("workspace"), reset(key)))
+        self.assertEqual(self.snapshot(first)["state"], "running")
+        self.assertEqual(self.snapshot(queued["runId"])["state"], "queued")
+        self.assertEqual(self.success("run.start", self.params, request_id="second"), queued)
+        self.elapsed[0] += 1
+        self.engine.runs.runtime.pump()
+        self.assertEqual(self.snapshot(first)["state"], "succeeded")
+        self.assertEqual(self.snapshot(queued["runId"])["state"], "running")
+
+        refused = self.request("run.start", self.params, request_id="third")
+        self.assertEqual(refused["error"]["code"], "LIMIT_EXCEEDED")
+        settings.update(batch(settings.read("user"), change(key, 1)))
+        self.assertTrue(self.success("run.start", self.params, request_id="third")["accepted"])
 
     def test_prepare_start_control_replay_and_cross_client_snapshot(self):
         value = definition("prepared")

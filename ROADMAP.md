@@ -21,11 +21,13 @@
 
 ## 当前交付
 
-M0 已提供设计、公共契约、原型和文档检查。M1 正在实施；已交付 Python 服务库包括严格 JSON/帧解析、表达式预览、流程校验、流程版本存储、[本地草稿保存与恢复](docs/development/engine.md#本地编辑草稿)、内容分块传输、资源化模型读取、条件分页、原请求查询、连接认证内核、原生 IPC 端点及对端身份核验、独立 Engine 服务进程、受控启动与连接登记、跨宿主发现与启动协调、[本地目录授权与工作空间打开](docs/development/workspace-coordination.md#本地目录授权与工作空间打开)、共享实例空闲退出、正式资产版本存储、流程依赖版本绑定与[资产引用查询、整项删除与内容回收](docs/development/assets.md#引用查询与删除)、不可变运行计划、[从指定节点启动新运行](docs/development/run-plans.md#指定节点启动)与原子运行接收内部接口、逻辑解释器与协作调度内核，以及公共运行服务、运行目录与查询、变量脱敏读取、原生事件流、数据库格式 14 启动恢复、输入租约核对、[输入段登记与回执查询](docs/development/execution-core.md#输入段与回执)、[原租约暂停与继续](docs/development/execution-core.md#原租约暂停与继续)和宿主/客户端退出生命周期协调。已打开的工作空间支持在[本地目录授权](docs/development/workspace-coordination.md#备份目录授权与结果核定)后发起备份、查询作业和请求取消。[本地启动器](docs/development/workspace-coordination.md#恢复作业与目录授权)可将完整备份恢复到新目录，支持查询、取消和中断后的原位置核定。恢复成功后由用户另行打开副本。
+M0 已提供设计、公共契约、原型和文档检查。M1 正在实施；已交付 Python 服务库包括严格 JSON/帧解析、表达式预览、流程校验、流程版本存储、[本地草稿保存与恢复](docs/development/engine.md#本地编辑草稿)、内容分块传输、资源化模型读取、条件分页、原请求查询、连接认证内核、原生 IPC 端点及对端身份核验、独立 Engine 服务进程、受控启动与连接登记、跨宿主发现与启动协调、[本地目录授权与工作空间打开](docs/development/workspace-coordination.md#本地目录授权与工作空间打开)、共享实例空闲退出、正式资产版本存储、流程依赖版本绑定与[资产引用查询、整项删除与内容回收](docs/development/assets.md#引用查询与删除)、不可变运行计划、[从指定节点启动新运行](docs/development/run-plans.md#指定节点启动)与原子运行接收内部接口、逻辑解释器与协作调度内核，以及公共运行服务、运行目录与查询、变量脱敏读取、原生事件流、数据库格式 15 启动恢复、输入租约核对、[输入段登记与回执查询](docs/development/execution-core.md#输入段与回执)、[原租约暂停与继续](docs/development/execution-core.md#原租约暂停与继续)和宿主/客户端退出生命周期协调。已打开的工作空间支持在[本地目录授权](docs/development/workspace-coordination.md#备份目录授权与结果核定)后发起备份、查询作业和请求取消。[本地启动器](docs/development/workspace-coordination.md#恢复作业与目录授权)可将完整备份恢复到新目录，支持查询、取消和中断后的原位置核定。恢复成功后由用户另行打开副本。
 
 本地客户端可通过 `target.select` 选择合成窗口，准备并启动含[文本、组合键、按住与松开、指针移动、点击、拖拽和滚动](docs/development/engine.md#窗口输入流程)的流程。也可通过 [`input.submit` 提交单次窗口输入](docs/development/engine.md#单次窗口输入)，执行一个键鼠动作或回放固定版本的轨迹。测试 Agent 按租约执行输入，客户端可查询或取消作业，断线后可核对原回执。使用入口见[Engine 开发](docs/development/engine.md)。
 
-[分层设置](docs/development/engine.md#分层设置)支持在内存中读取平台默认值、合并覆盖和校验整批修改，尚未接入持久化与桌面应用。
+可信本地客户端可通过 [`settings.read` 查询分层设置](docs/development/engine.md#读取设置)，通过 [`settings.update` 整批保存或重置工作空间运行设置](docs/development/engine.md#保存工作空间运行设置)。重新打开工作空间后，已保存的覆盖继续生效。原客户端重连后可核对提交时的完整回执。新运行遵循工作空间的[排队上限](docs/development/engine.md#运行排队上限)，将[接管策略](docs/development/engine.md#运行接管策略)固定到计划、快照和输入租约。Agent 当前通过合成信号验证普通操作触发的暂停。普通物理输入监听、用户层设置持久化和桌面应用尚未接入。
+
+可信本地客户端可通过 Engine 的 [`desktop.topology` 查询显示拓扑](docs/development/engine.md#读取显示拓扑)，也可用 [`target.select` 选择合成桌面或单屏](docs/development/engine.md#选择桌面或单屏)。单屏结果只包含该区域。原授权客户端重连后可查询选择时的拓扑。原生后端尚未接入实际显示屏枚举和选择。
 
 Engine 已能通过[独立资源连接](docs/interfaces/desktop-agent.md#资源连接)向 Rust Agent 分块上传轨迹。Agent 校验内容并封存，通过原控制会话管理资源。合成窗口支持[固定版本轨迹回放](docs/development/execution-core.md#合成窗口轨迹回放)，带来源显示屏布局的轨迹仍需接入拓扑核对与映射。
 

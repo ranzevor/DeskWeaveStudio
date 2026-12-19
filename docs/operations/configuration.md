@@ -6,7 +6,9 @@
 
 基础层次为应用默认 → 用户 → 工作空间。用户作用域只展示默认与用户值；工作空间作用域合并全部三层。流程和运行只能覆盖目录 runOverrides 明确列出的业务参数，使用相应流程/运行方法自己的字段，不能传入通用 settings 对象。实际运行封存合并后的非敏感值与来源；新设置不改变既有运行的参数。
 
-同一用户的 Host 设置协调器是用户配置的唯一写入者，按登录 SID 选举单实例并持久化版本；各 Engine 转交用户设置的 CAS，订阅已提交的用户版本。协调器不可用时返回具体服务失败，不由多个 Engine 分别覆写用户文件。工作空间配置由该 Engine 的数据库事务写入。Host 用户配置与工作空间配置分开存储和备份；工作空间恢复不能降低用户版本。
+当前 Engine 允许可信本地客户端[保存工作空间运行设置](../development/engine.md#保存工作空间运行设置)。`settings.update` 仅支持 `workspace` 下的排队上限和接管策略。嵌入式宿主直接调用 `engine.settings.update(...)` 时，临时值只在当前 Engine 生效。为避免重启后复用旧版本，Engine 会按需在当前设置表[预留下次打开的版本号](../design/storage.md#提交顺序)。下表列出设置目录的作用域和生效规则。
+
+按用户配置的设计，同一用户的 Host 设置协调器是用户配置的唯一写入者，按登录 SID 选举单实例并持久化版本。各 Engine 转交用户设置的 CAS，订阅已提交的用户版本。协调器不可用时返回具体服务失败，不由多个 Engine 分别覆写用户文件。该协调器尚未接入。工作空间配置由该 Engine 的数据库事务写入。Host 用户配置与工作空间配置分别存储和备份。
 
 | 设置类别 | 作用域 | 默认与范围 | 生效 |
 |---|---|---|---|
@@ -34,15 +36,19 @@ storage.runRetentionEnabled 与 storage.observationRetentionEnabled 初始均为
 
 ## 读取、重置与整批提交
 
+本机协议分别检查 `settings.read` 与 `settings.write` 权限。保存运行设置时，当前设置表只更新批次明确指定的工作空间覆盖。完整历史回执包含提交时的有效快照，连同当时从用户层继承的值一起进入[工作空间备份](../design/storage.md#完整备份格式)。恢复后只从当前设置表加载已保存的覆盖，历史回执仅供核对，不改写用户配置或用户版本。
+
 settings.read(scope) 返回 scope、version、baseVersion、完整有效 values、本层显式 overrides、逐键 sources，以及等待 Agent 重启的 pending。当前仅用户键 agent.previewHz 需要重启，因此 pending.savedVersion 为用户设置版本：user 快照以 version 核对，workspace 快照以 baseVersion 核对，不能与工作空间自身版本混用。workspace 的 baseVersion 是其合并所依据的用户版本；user 的 baseVersion 为 null。即使本层未覆盖也返回有效值和来源，界面能区分“当前值”“继承值”和“恢复继承”。
 
-settings.update 使用 scope、expectedVersion、expectedBaseVersion 和 updates 数组。set 写入当前作用域的显式值；reset 删除当前作用域的覆盖，重新继承下一层，不是把 null 当作删除。null 仅在该键值类型允许时有业务含义。一次请求不能重复出现同一键，包括 set 与 reset 的组合；空批次拒绝。
+[`settings.update`](../interfaces/local-protocol.md#写入工作空间运行设置) 使用 scope、expectedVersion、expectedBaseVersion 和 updates 数组。set 写入当前作用域的显式值，reset 删除当前作用域的覆盖并恢复继承。null 仅在该键值类型允许时有业务含义。一次请求不能重复出现同一键，包括 set 与 reset 的组合。空批次拒绝。
 
 事务先检查完整批次、合并结果、全部跨键条件和权限，再准备必要外部资源。提交时同时比较本层版本与所读用户 baseVersion；任何冲突返回 SETTINGS_CONFLICT 和可重新读取的版本，不提交其中一部分，也不覆盖客户端未保存编辑。用户修改也不能在工作空间批次准备与提交之间无声改变合并结果；协调器为这段短提交提供版本屏障，不在网络或用户确认等待期间持有它。
 
 热键等外部准备全部成功后，以日志化提交意图完成配置版本和资源切换；提交结果丢失先查原请求。崩溃恢复核对配置提交标记：未提交释放新注册，已提交按新配置重建并报告实际可用状态。主题等 UI 状态仅在持久化成功后发布给其他窗口。磁盘写入或外部资源失败不发布部分批次。
 
-结果返回 snapshot、逐键 changes（key、activation、changed）和汇总 activation。相同值的 set 仍可能建立显式覆盖；reset 未存在的覆盖为 changed=false。多个实际生效类别同时存在时 activation=mixed；全部没有变化时 immediate，版本保持不变。immediate 在提交后应用；nextRun 用于新运行或新作业准入，已在途请求不抢断；restartAgent 仅登记 pending，空闲重启成功后清除。下调并发不取消在途工作，调度器等活动数降至新上限后再发新请求。
+结果返回 snapshot、逐键 changes（key、activation、changed）和汇总 activation。保存工作空间设置时，同时核对内存和已保存的覆盖。`set` 即使与继承值相同，也可能建立显式覆盖。`reset` 仅在两处都没有该键的覆盖时才返回 `changed=false`。整批有变化时版本增加一次，全部未变时版本保持不变，汇总为 `immediate`。
+
+多个实际生效类别同时存在时汇总为 `mixed`。`immediate` 在提交后应用，`nextRun` 用于新运行或新作业准入，不抢断已在途请求。`restartAgent` 仅登记 `pending`，空闲重启成功后清除。下调并发不取消在途工作，调度器等活动数降至新上限后再发新请求。
 
 损坏配置保留原文和最近有效副本，读取返回具体配置损坏错误及恢复入口，不用空配置覆盖。升级遇到新版本未知键须按格式兼容策略保留原始数据并拒绝旧客户端写入，不把未知键当作可自由扩展的设置。
 
@@ -83,7 +89,7 @@ settings.update 使用 scope、expectedVersion、expectedBaseVersion 和 updates
 | 观察会话 | 每 Engine 最多 4 个会话，每会话最多一个在途请求，共用模型并发上限 |
 | 观察查询快照 | 默认 5 分钟、不续期；每工作空间 32 个快照、实际游标位置上限 1,000,000；过期重新查询 |
 | 观察保留 | 建议记录 30 天、截图 2GiB；用户确认后生效，固定引用除外 |
-| 接管策略 | 运行准备的 interruptPolicy 默认 pause，修改作用于新运行 |
+| 接管策略 | [运行准备与直接启动](../development/engine.md#运行接管策略)的 `interruptPolicy` 优先使用显式值，未指定时继承 `runtime.interruptPolicy`，默认 `pause`。原计划和已接收运行保持原值。当前用合成信号验证策略。 |
 | MCP 网络 | 默认不监听；启用时绑定回环地址，最多 32 个会话 |
 | 客户端限流 | 每客户端每秒 20 个请求、最多 8 个在途请求，超额明确拒绝 |
 
