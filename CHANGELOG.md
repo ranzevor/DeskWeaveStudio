@@ -56,6 +56,7 @@
 
 ### 变更
 
+- GitHub Actions 的 setup-node 更新至 7.2.0，继续使用固定提交。
 - GitHub Actions 的 setup-uv 更新至 10.4.2，继续使用固定提交。
 
 - 将运行与文档校验依赖 referencing 更新为 0.37.0，开发检查工具 ruff 更新为 0.17.5。
