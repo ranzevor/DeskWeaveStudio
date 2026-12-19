@@ -82,7 +82,7 @@ Engine 消息结构见 [message.schema.json](../../contracts/message.schema.json
 | operation.get/cancel | operationId | 已知状态、取消结果 |
 | request.status | 原请求 ID | 原准入和操作结果 |
 | connection.configure/test | 连接、端点、模型、密钥模式或连接身份 | 配置状态或可达性 |
-| input.submit | intentId、targetToken、operation、可选轨迹版本映射 | [单次输入作业](../development/engine.md#单次窗口输入)的接收回执 |
+| input.submit | intentId、targetToken、operation、可选轨迹版本映射 | [窗口输入](../development/engine.md#单次窗口输入)或[合成桌面和单屏定点点击](../development/engine.md#合成桌面和单屏定点点击)的作业接收回执 |
 | event.subscribe/read/unsubscribe | 运行、游标、epoch 或订阅身份 | 一致快照、补拉事件或关闭结果 |
 | emergency.stop | 空参数 | 急停锁定状态、代次和当前清理结果 |
 | emergency.status | 空参数 | 当前急停状态、代次、清理结果与人工接管标志 |
@@ -96,7 +96,9 @@ Engine 消息结构见 [message.schema.json](../../contracts/message.schema.json
 
 connection.configure 的 keyMode 为 keep、replace 或 none。replace 才接收 writeOnly 的 apiKey，keep 复用已有凭据，none 适用于无密钥的本地服务。服务端不得把密钥回写到结果、配置查询或诊断。connection.test 只返回连接及模型可用性。
 
-`input.submit` 仅供已打开工作空间中具有 `desktop.input` 权限的本地客户端使用。`operation` 为一个输入节点，`on` 为空对象，不带 `store`，`operation.params.target` 固定为 `main`。用本次请求的 `targetToken` 绑定[已选择的窗口](#本地目标选择)。轨迹操作另需 `asset.read`，`trajectoryVersions` 只能有一项，键为 `operation.params.trajectory`，值为固定资产版本。其他动作不能绑定轨迹版本。
+`input.submit` 仅供已打开工作空间中具有 `desktop.input` 权限的本地客户端使用。`operation` 为一个输入节点，`on` 为空对象，不带 `store`，`operation.params.target` 固定为 `main`。用本次请求的 `targetToken` 绑定[已选择的目标](#本地目标选择)。窗口轨迹操作另需 `asset.read`，`trajectoryVersions` 只能有一项，键为 `operation.params.trajectory`，值为固定资产版本。其他动作不能绑定轨迹版本。
+
+合成桌面和单屏只接受另行授权的 `pointer.click`。本地会话须协商 `display-coordinates-v1`。`position` 求值后必须为 `kind=point`、`space=displayPixels`，包含所选范围内的 `displayId` 和该屏的像素坐标 `x`、`y`。以屏幕左上角为原点，坐标非负且分别小于 `pixelSize.width` 和 `pixelSize.height`。不提供点位时不会使用当前指针位置。
 
 Engine 以 `waitMs=0` 申请桌面租约，忙时返回 `DESKTOP_BUSY`。取得租约后返回 `accepted=true`、`operationId` 和 `state=running`。用 `operation.get` 查询最终结果，成功时包含 `intentId`、临时 `runId` 和段回执 `receipt`。作业收尾时释放按住的键和按钮。需要跨节点保持按住状态时，使用同一窗口的[输入流程](../development/engine.md#窗口输入流程)。
 
@@ -149,7 +151,7 @@ Agent 未连接时返回 `SESSION_UNAVAILABLE`。Agent 报告没有活动显示�
 | `desktop` | 全部显示屏。结果中的 `topology` 包含整个桌面，屏内像素格式的 `coverage` 为 `all`。 |
 | `display` | 单个显示区域。结果中的 `topology` 只包含所选区域，屏内像素格式的 `coverage` 为 `selected`。 |
 
-选择无需 `desktop.input`。当前[合成桌面和单屏](../development/engine.md#选择桌面或单屏)只供选择与查询，不能用于键鼠输入、轨迹回放、截图或录制。登记后显示拓扑变化会使原选择授权失效，收到 `DISPLAY_TOPOLOGY_CHANGED` 后应重新选择。单屏绑定未提供拓扑或选择 `region` 时返回 `METHOD_UNAVAILABLE`。
+选择无需 `desktop.input`。[合成桌面和单屏](../development/engine.md#选择桌面或单屏)的只读选择令牌不能用于输入。定点点击需要 Agent 另行登记的授权，不能借此启动窗口流程、回放轨迹、截图或录制。登记后显示拓扑变化会使原选择授权失效，收到 `DISPLAY_TOPOLOGY_CHANGED` 后应重新选择。单屏绑定未提供拓扑或选择 `region` 时返回 `METHOD_UNAVAILABLE`。
 
 结果中的 `topology` 固定为选择时的范围和版本。获取当前布局请另调 `desktop.topology`。首次选择、同键重读和 `request.status` 返回屏内像素前，均要求当前连接已协商 `display-coordinates-v1`。缺少该能力时返回 `SCHEMA_UNSUPPORTED`。首次选择因此被拒后，需要重新取得选择授权。重读被拒不改变已经成功的选择。
 

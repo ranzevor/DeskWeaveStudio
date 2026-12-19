@@ -5,7 +5,7 @@ from deskweave.adapters.input_operations import InputStore
 from deskweave.contracts import method_schema, validate
 from deskweave.engine.input_actions import prepare
 from deskweave.errors import DeskWeaveError
-from deskweave.json import digest
+from deskweave.json import digest, loads
 from tests.engine import test_assets
 from tests.engine.test_runtime import node, operation, path
 from tests.engine.test_service import ROOT, EngineCase
@@ -22,6 +22,59 @@ def request(action, fields, versions=None):
 
 
 class InputActionTests(unittest.TestCase):
+    def test_display_click_checks_the_resolved_point_against_selected_pixels(self):
+        layout = loads((ROOT / "examples/platform/macos-topology.json").read_bytes())
+        selected = {**layout, "coverage": "selected", "displays": layout["displays"][:1]}
+        main = {"kind": "point", "space": "displayPixels", "displayId": "main", "x": 0, "y": 0}
+
+        def click(position):
+            fields = {
+                "position": position,
+                "button": "left",
+                "clicks": operation("add", 1, 1),
+                "intervalMs": 0,
+                "pressDurationMs": 10,
+            }
+            return prepare(
+                None,
+                request("pointer.click", fields),
+                checkpoint=lambda: None,
+                display_topology=selected,
+            )
+
+        for point in (main, main | {"x": 3023.75, "y": 1963.5}):
+            result = click(operation("coalesce", path("inputs", "missing"), point))
+            self.assertEqual(result.operation["params"]["position"], point)
+            self.assertEqual(result.operation["params"]["clicks"], 2)
+            self.assertEqual(result.event_count, 5)
+        for position, code in (
+            (main | {"x": 3024}, "INVALID_ARGUMENT"),
+            (main | {"y": 1964}, "INVALID_ARGUMENT"),
+            (main | {"displayId": "left"}, "RESOURCE_DENIED"),
+            (main | {"displayId": "内建显示屏"}, "RESOURCE_DENIED"),
+            ({"kind": "point", "space": "desktopPhysical", "x": 0, "y": 0}, "INVALID_ARGUMENT"),
+            ({"kind": "location", "token": "location"}, "METHOD_UNAVAILABLE"),
+        ):
+            with self.subTest(position=position), self.assertRaises(DeskWeaveError) as caught:
+                click({"$literal": position})
+            self.assertEqual(caught.exception.code, code)
+        selected["displays"][0]["pixelToNative"] = None
+        with self.assertRaises(DeskWeaveError) as caught:
+            click(main)
+        self.assertEqual(caught.exception.code, "RESOURCE_DENIED")
+
+    def test_display_input_rejects_other_operations_before_loading_assets(self):
+        layout = loads((ROOT / "examples/platform/macos-topology.json").read_bytes())
+        main = {"kind": "point", "space": "displayPixels", "displayId": "main", "x": 0, "y": 0}
+        for params in (
+            request("pointer.move", {"position": main, "durationMs": 0}),
+            request("pointer.button", {"button": "left", "state": "down"}),
+            request("input.trajectory", {"trajectory": "stroke"}, {"stroke": "version"}),
+        ):
+            with self.subTest(params=params), self.assertRaises(DeskWeaveError) as caught:
+                prepare(None, params, checkpoint=lambda: None, display_topology=layout)
+            self.assertEqual(caught.exception.code, "RESOURCE_DENIED")
+
     def test_expression_context_is_empty_and_only_resolved_fields_are_dispatched(self):
         fields = {
             "text": operation("coalesce", path("inputs", "message"), "织🧵"),

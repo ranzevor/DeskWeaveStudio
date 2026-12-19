@@ -99,6 +99,7 @@ pub(crate) struct EmergencyUnlock<'a> {
 #[derive(Clone)]
 struct BoundTarget {
     descriptor: TargetDescriptor,
+    display_click: Option<DisplaySelection>,
     expires_at_ns: i128,
     owner_workspace: String,
     synthetic: bool,
@@ -182,6 +183,7 @@ struct ActiveLease {
     emergency_generation: u64,
     agent_epoch: String,
     targets: Vec<String>,
+    display_click: Option<DisplaySelection>,
     baseline_targets: Option<Vec<TargetState>>,
     interrupt_policy: InterruptPolicy,
     ordinary_input_generation: u64,
@@ -2063,8 +2065,8 @@ impl LeaseCoordinator {
         }
 
         let grant_for_probe = selection_grant.clone();
-        let (descriptor, expires_at_ns, topology, synthetic) =
-            self.run_native_probe(desktop, probe_ctx, move |d, p| {
+        let (descriptor, expires_at_ns, topology, display_click, synthetic) = self
+            .run_native_probe(desktop, probe_ctx, move |d, p| {
                 let (descriptor, scope, synthetic) = bind_target_selection(d, &grant_for_probe, p)?;
                 let expires_at_ns = parse_utc_timestamp_nanos(&descriptor.expires_at)?;
                 if expires_at_ns <= current_utc_nanos() {
@@ -2074,7 +2076,15 @@ impl LeaseCoordinator {
                     ));
                 }
                 let topology = selection_topology(d, descriptor.kind, scope.as_ref(), p)?;
-                Ok((descriptor, expires_at_ns, topology, synthetic))
+                let display_click =
+                    scope.filter(|_| d.targets().permits_display_click(&descriptor.token));
+                Ok((
+                    descriptor,
+                    expires_at_ns,
+                    topology,
+                    display_click,
+                    synthetic,
+                ))
             })??;
 
         let result = TargetBindResult {
@@ -2099,6 +2109,16 @@ impl LeaseCoordinator {
         }
 
         if let Some(existing) = state.bound_targets.get(&descriptor.token.0) {
+            if matches!(
+                existing.descriptor.kind,
+                TargetKind::Desktop | TargetKind::Display
+            ) || matches!(descriptor.kind, TargetKind::Desktop | TargetKind::Display)
+            {
+                return Err(PlatformError::new(
+                    "RESOURCE_DENIED",
+                    "显示目标令牌不能重新绑定到其他选择授权。",
+                ));
+            }
             let referenced_by_lease = state
                 .current_lease
                 .as_ref()
@@ -2143,6 +2163,7 @@ impl LeaseCoordinator {
             descriptor.token.0.clone(),
             BoundTarget {
                 descriptor,
+                display_click,
                 expires_at_ns,
                 owner_workspace: ctx.workspace_id.clone(),
                 synthetic,
@@ -2555,6 +2576,7 @@ impl LeaseCoordinator {
             generation,
             emergency_generation: expected_emg_gen,
             agent_epoch: ctx.agent_epoch.clone(),
+            display_click: state.bound_targets[&targets[0]].display_click.clone(),
             targets,
             baseline_targets,
             interrupt_policy,
@@ -4607,7 +4629,7 @@ impl LeaseCoordinator {
                 .and_then(Value::as_u64)
                 .is_some_and(|d| d > 0);
 
-        let (lease_targets, submit_control_revision, submit_segment_revision) = {
+        let (lease_targets, submit_control_revision, submit_segment_revision, display_click) = {
             let lease = require_segment_slot(&mut state, &lease_id, generation, ctx)?;
             if !lease.targets.contains(&target_token) {
                 return Err(PlatformError::new(
@@ -4619,6 +4641,7 @@ impl LeaseCoordinator {
                 lease.targets.clone(),
                 lease.control_revision,
                 lease.segment_revision,
+                lease.display_click.clone(),
             )
         };
 
@@ -4655,6 +4678,14 @@ impl LeaseCoordinator {
                     return Err(err);
                 }
             };
+        if display_click.is_some()
+            && operation.get("action").and_then(Value::as_str) != Some("pointer.click")
+        {
+            return Err(PlatformError::new(
+                "RESOURCE_DENIED",
+                "该显示目标仅授权屏内点击。",
+            ));
+        }
         // Only the original window and the hold state observed on this lease
         // may be used. The revision checks below reject concurrent transitions.
         let replay = if let Some(reference) = trajectory_ref.as_ref() {
@@ -4892,6 +4923,14 @@ impl LeaseCoordinator {
                 return Err(err);
             }
         };
+        if let Some(scope) = &display_click
+            && current_topology.as_ref() != Some(scope.topology.as_ref())
+        {
+            return Err(PlatformError::new(
+                "DISPLAY_TOPOLOGY_CHANGED",
+                "显示拓扑在选择后发生了变化，请重新选择。",
+            ));
+        }
         let baseline_drift = state
             .current_lease
             .as_ref()
@@ -4952,6 +4991,14 @@ impl LeaseCoordinator {
                     current_pointer.as_ref(),
                     current_topology.as_ref(),
                 )?;
+                if let Some(scope) = &display_click {
+                    let Some(NativeInputAction::PointerMoveDisplay(point)) =
+                        events.first().map(|event| &event.action)
+                    else {
+                        return Err(PlatformError::invalid_argument("点击必须指定屏内像素点。"));
+                    };
+                    scope.check_click_point(point)?;
+                }
                 let duration = events
                     .iter()
                     .fold(0_u64, |acc, ev| acc.saturating_add(ev.delay_before_us));
@@ -5619,6 +5666,9 @@ impl LeaseCoordinator {
                                             || p.is_cancelled() =>
                                     {
                                         DriftOutcome::ProbeAbort(e)
+                                    }
+                                    Err(e) if e.code == "DISPLAY_TOPOLOGY_CHANGED" => {
+                                        DriftOutcome::PausableDrift(e, "TOPOLOGY_CHANGED")
                                     }
                                     Err(e) => DriftOutcome::HardLoss(e),
                                     Ok(TargetStatus::Unfocused) => DriftOutcome::PausableDrift(
@@ -8344,8 +8394,14 @@ fn probe_active_targets_unlocked(
                 "TARGET_LOST",
             ));
         }
-        let status =
-            verify_target_checked(desktop, token, deadline).map_err(|e| (e, "TARGET_LOST"))?;
+        let status = verify_target_checked(desktop, token, deadline).map_err(|e| {
+            let reason = if e.code == "DISPLAY_TOPOLOGY_CHANGED" {
+                "TOPOLOGY_CHANGED"
+            } else {
+                "TARGET_LOST"
+            };
+            (e, reason)
+        })?;
         if status == TargetStatus::Active {
             any_target_active = true;
         }
@@ -9609,6 +9665,16 @@ fn collect_acquirable_target_fallbacks_locked(
                 "目标令牌不属于当前工作空间。",
             ));
         }
+        if matches!(
+            bound.descriptor.kind,
+            TargetKind::Desktop | TargetKind::Display
+        ) && (bound.display_click.is_none() || targets.len() != 1)
+        {
+            return Err(PlatformError::new(
+                "RESOURCE_DENIED",
+                "显示目标需要单独的点击授权和输入租约。",
+            ));
+        }
         let expires_at_ns = bound.expires_at_ns;
         if expires_at_ns <= now_ns {
             return Err(PlatformError::target_lost(format!(
@@ -10000,6 +10066,8 @@ mod tests {
             "unknown",
             "test-grant-win-a",
             "topology-grant-display-other",
+            "click-grant-display-left",
+            "click-grant-desktop",
         ] {
             assert_eq!(bind(grant).unwrap_err().code, "RESOURCE_DENIED");
         }
@@ -10023,6 +10091,305 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.code, "RESOURCE_DENIED");
         }
+    }
+
+    #[test]
+    fn display_click_emits_only_the_selected_point_and_replays_the_original_receipt() {
+        use deskweave_platform_api::{DisplayPoint, PointerButton};
+
+        for (grant, display, x, y) in [
+            ("click-grant-desktop", "left", 0.0, 0.0),
+            ("click-grant-display-left", "left", 1919.75, 1079.5),
+            ("click-grant-display-main", "main", 3023.5, 1963.25),
+        ] {
+            let fixture = DisplayClickFixture::bind(grant);
+            let lease = fixture.acquire().unwrap();
+            let op = display_click(display, x, y);
+            let submit = fixture.segment(&lease, &op);
+            let result = fixture.submit(&submit).unwrap();
+            assert_eq!(result.state, SegmentState::Sent);
+            assert_eq!(fixture.submit(&submit).unwrap(), result);
+            let mut status = submit;
+            status.remove("operation");
+            status.remove("targetToken");
+            assert_eq!(
+                fixture
+                    .leases
+                    .handle_segment_status(&status, &fixture.ctx, fixture.desktop.as_ref())
+                    .unwrap(),
+                result
+            );
+            let token = TargetToken(fixture.token);
+            assert_eq!(
+                fixture.desktop.submitted_actions(),
+                [
+                    (
+                        token.clone(),
+                        NativeInputAction::PointerMoveDisplay(DisplayPoint {
+                            display_id: display.into(),
+                            x,
+                            y,
+                        })
+                    ),
+                    (
+                        token.clone(),
+                        NativeInputAction::PointerButtonDown(PointerButton::Left)
+                    ),
+                    (
+                        token,
+                        NativeInputAction::PointerButtonUp(PointerButton::Left)
+                    ),
+                ]
+            );
+        }
+    }
+
+    struct DisplayClickFixture {
+        desktop: Arc<FakeDesktopSession>,
+        leases: LeaseCoordinator,
+        ctx: SessionContext,
+        token: String,
+    }
+
+    impl DisplayClickFixture {
+        fn bind(grant: &str) -> Self {
+            Self::with_topology(grant, fake_desktop().topology().unwrap())
+        }
+
+        fn with_topology(grant: &str, topology: DisplayTopology) -> Self {
+            let desktop = crate::platform::fake_display_picker(Ok(topology), true);
+            let leases = LeaseCoordinator::new();
+            leases.attach_desktop(desktop.clone());
+            let ctx = SessionContext {
+                agent_epoch: "a".repeat(64),
+                session_id: "1".repeat(32),
+                workspace_id: "ws-1".into(),
+            };
+            let bound = leases
+                .handle_target_bind(
+                    &to_obj(json!({"selectionGrant": grant})),
+                    &ctx,
+                    desktop.as_ref(),
+                )
+                .unwrap();
+            Self {
+                desktop,
+                leases,
+                ctx,
+                token: bound.target_token,
+            }
+        }
+
+        fn acquire(&self) -> Result<LeaseAcquireResult, PlatformError> {
+            self.leases.handle_lease_acquire(
+                &to_obj(json!({"runId": "run", "targets": [self.token], "waitMs": 0})),
+                &self.ctx,
+                self.desktop.as_ref(),
+                || false,
+                5000,
+            )
+        }
+
+        fn segment(&self, lease: &LeaseAcquireResult, operation: &Value) -> Map<String, Value> {
+            to_obj(json!({
+                "leaseId": lease.lease_id, "generation": lease.generation, "targetToken": self.token,
+                "segmentId": "click", "operation": operation,
+                "payloadHash": compute_segment_payload_hash(&self.token, operation, None).unwrap(),
+            }))
+        }
+
+        fn submit(&self, params: &Map<String, Value>) -> Result<SegmentResult, PlatformError> {
+            self.leases
+                .handle_segment_submit(params, &self.ctx, self.desktop.as_ref(), 5000)
+        }
+
+        fn refused(&self, lease: &LeaseAcquireResult, operation: &Value, code: &str) {
+            let err = self
+                .leases
+                .handle_segment_submit_with_deadline(
+                    &self.segment(lease, operation),
+                    &self.ctx,
+                    self.desktop.as_ref(),
+                    Instant::now() + Duration::from_secs(5),
+                    None,
+                    None,
+                )
+                .unwrap_err();
+            assert_eq!(err.error.code, code);
+            assert!(err.not_admitted);
+            assert!(self.desktop.submitted_actions().is_empty());
+        }
+    }
+
+    fn display_click(display: &str, x: f64, y: f64) -> Value {
+        json!({
+            "id": "click", "title": "点击", "action": "pointer.click", "on": {},
+            "params": {"target": "main", "button": "left", "clicks": 1, "intervalMs": 0,
+                "pressDurationMs": 0, "position": {
+                    "kind": "point", "space": "displayPixels", "displayId": display, "x": x, "y": y
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn display_click_rejects_unregistered_grants_other_actions_and_out_of_scope_points() {
+        let fixture = DisplayClickFixture::bind("click-grant-display-left");
+        for grant in [
+            "click-grant-display-left",
+            "click-grant-display-other",
+            "topology-grant-display-left",
+            "test-grant-win-a",
+            "test-grant-display-main",
+        ] {
+            let err = fixture
+                .leases
+                .handle_target_bind(
+                    &to_obj(json!({"selectionGrant":grant})),
+                    &fixture.ctx,
+                    fixture.desktop.as_ref(),
+                )
+                .unwrap_err();
+            assert_eq!(err.code, "RESOURCE_DENIED");
+        }
+        let second = fixture
+            .leases
+            .handle_target_bind(
+                &to_obj(json!({"selectionGrant": "click-grant-desktop"})),
+                &fixture.ctx,
+                fixture.desktop.as_ref(),
+            )
+            .unwrap();
+        let mixed = fixture.leases.handle_lease_acquire(
+            &to_obj(json!({"runId":"mixed","waitMs":0,"targets":[fixture.token, second.target_token]})),
+            &fixture.ctx, fixture.desktop.as_ref(), || false, 5000,
+        ).unwrap_err();
+        assert_eq!(mixed.code, "RESOURCE_DENIED");
+        fixture.desktop.set_hotkey_ready(false);
+        assert_eq!(fixture.acquire().unwrap_err().code, "RESOURCE_DENIED");
+        fixture.desktop.set_hotkey_ready(true);
+        assert_eq!(fixture.acquire().unwrap_err().code, "RESOURCE_DENIED");
+        assert!(fixture.desktop.submitted_actions().is_empty());
+
+        let fixture = DisplayClickFixture::bind("click-grant-display-left");
+        let lease = fixture.acquire().unwrap();
+        let point = display_click("left", 10.0, 20.0)["params"]["position"].clone();
+        for (action, params) in [
+            ("keyboard.down", json!({"target": "main", "key": "KeyA"})),
+            (
+                "pointer.move",
+                json!({"target":"main","position": point,"durationMs":0}),
+            ),
+            (
+                "pointer.drag",
+                json!({"target":"main","from":point,"to":point,"button":"left","durationMs":0}),
+            ),
+            (
+                "input.trajectory",
+                json!({"target":"main","trajectory":"track"}),
+            ),
+        ] {
+            let op =
+                json!({"id":"other","title":"其他操作","action":action,"params":params,"on":{}});
+            fixture.refused(&lease, &op, "RESOURCE_DENIED");
+        }
+        for display in ["main", "missing"] {
+            fixture.refused(&lease, &display_click(display, 0.0, 0.0), "RESOURCE_DENIED");
+        }
+        for (x, y) in [(1920.0, 0.0), (0.0, 1080.0), (-1.0, 0.0), (0.0, -0.01)] {
+            fixture.refused(&lease, &display_click("left", x, y), "INVALID_ARGUMENT");
+        }
+        let mut physical = display_click("left", 10.0, 20.0);
+        physical["params"]["position"] =
+            json!({"kind":"point","space":"desktopPhysical","x":1,"y":2});
+        fixture.refused(&lease, &physical, "INVALID_ARGUMENT");
+        fixture
+            .desktop
+            .set_target_status(&fixture.token, TargetStatus::Expired);
+        fixture.refused(&lease, &display_click("left", 10.0, 20.0), "TARGET_LOST");
+    }
+
+    #[test]
+    fn display_click_rejects_missing_native_mapping_and_expired_binding() {
+        let DisplayTopology::DisplayLocal(mut local) = fake_desktop().topology().unwrap() else {
+            panic!("expected a local topology");
+        };
+        local
+            .displays
+            .iter_mut()
+            .find(|d| d.display_id == "left")
+            .unwrap()
+            .pixel_to_native = None;
+        let fixture = DisplayClickFixture::with_topology(
+            "click-grant-desktop",
+            DisplayTopology::DisplayLocal(local),
+        );
+        let lease = fixture.acquire().unwrap();
+        fixture.refused(&lease, &display_click("left", 10.0, 0.0), "RESOURCE_DENIED");
+        fixture
+            .leases
+            .state
+            .lock()
+            .unwrap()
+            .bound_targets
+            .get_mut(&fixture.token)
+            .unwrap()
+            .expires_at_ns = current_utc_nanos();
+        fixture.refused(&lease, &display_click("main", 0.0, 0.0), "TARGET_LOST");
+    }
+
+    #[test]
+    fn display_click_checks_full_topology_before_lease_admission_and_dispatch() {
+        let fixture = DisplayClickFixture::bind("click-grant-display-left");
+        let desktop = &fixture.desktop;
+        let original = desktop.topology().unwrap();
+        let DisplayTopology::DisplayLocal(mut changed) = original.clone() else {
+            panic!("expected a local topology");
+        };
+        // An unselected output changed without a version bump.
+        changed.displays.retain(|d| d.display_id != "main");
+        let drift = DisplayTopology::DisplayLocal(changed);
+        desktop.set_topology(Ok(drift.clone()));
+        assert_eq!(
+            fixture.acquire().unwrap_err().code,
+            "DISPLAY_TOPOLOGY_CHANGED"
+        );
+        desktop.set_topology(Ok(original.clone()));
+        assert_eq!(
+            fixture.acquire().unwrap_err().code,
+            "DISPLAY_TOPOLOGY_CHANGED"
+        );
+
+        let fixture = DisplayClickFixture::bind("click-grant-display-left");
+        let desktop = &fixture.desktop;
+        let lease = fixture.acquire().unwrap();
+        let op = display_click("left", 0.0, 0.0);
+        let caps = desktop.capabilities();
+        let mut revoked = caps.clone();
+        revoked.features.input_pointer_absolute = FeatureStatus::unimplemented();
+        desktop.set_capabilities(revoked);
+        fixture.refused(&lease, &op, "RESOURCE_DENIED");
+        desktop.set_capabilities(caps);
+        desktop.set_topology(Ok(drift.clone()));
+        fixture.refused(&lease, &op, "DISPLAY_TOPOLOGY_CHANGED");
+        desktop.set_topology(Ok(original));
+        fixture.refused(&lease, &op, "DISPLAY_TOPOLOGY_CHANGED");
+
+        let fixture = DisplayClickFixture::bind("click-grant-display-left");
+        let desktop = &fixture.desktop;
+        let lease = fixture.acquire().unwrap();
+        let late = desktop.clone();
+        fixture
+            .leases
+            .set_after_expand_hook(move || late.set_topology(Ok(drift)));
+        assert_eq!(
+            fixture
+                .submit(&fixture.segment(&lease, &op))
+                .unwrap_err()
+                .code,
+            "DISPLAY_TOPOLOGY_CHANGED"
+        );
+        assert!(desktop.submitted_actions().is_empty());
     }
 
     #[test]

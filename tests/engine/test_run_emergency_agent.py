@@ -37,7 +37,7 @@ class RunEmergencyAgentTests(EngineCase):
         return Engine(self.workspace)
 
     @contextmanager
-    def _desktop(self):
+    def _desktop(self, *, mode="--test-emergency-desktop"):
         runtime = self.directory.parent / "runtime"
         scope = hashlib.sha256(os.fsencode(runtime)).hexdigest()
         host = installation(component_paths=(Path(agent.__file__), Path(__file__)))
@@ -48,7 +48,7 @@ class RunEmergencyAgentTests(EngineCase):
                 agent, "_runtime", side_effect=lambda _: runtime_directory(local, runtime)
             ),
             patch.object(agent, "_scope", return_value=scope),
-            _agent_fixture_mode(binary, "--test-emergency-desktop"),
+            _agent_fixture_mode(binary, mode),
         ):
             authority = agent.AgentAuthority(
                 (local,), _SignatureRequest, submit_local_emergency_signature=_SignatureRequest
