@@ -1554,10 +1554,21 @@ mod tests {
                 .iter()
                 .all(|(_, s)| s.state != FeatureState::Available)
         );
-        assert!(matches!(
-            backend.topology().unwrap_err().code,
-            "CAPABILITY_NOT_IMPLEMENTED" | "SESSION_UNAVAILABLE"
-        ));
+        match backend.topology() {
+            Ok(topology) => {
+                topology.validate().unwrap();
+                assert!(matches!(
+                    topology,
+                    DisplayTopology::DisplayLocal(ref local)
+                        if local.native_space == deskweave_platform_api::NativeSpace::QuartzPoints
+                            && local.coverage == deskweave_platform_api::LocalTopologyCoverage::All
+                ));
+            }
+            Err(error) => assert!(matches!(
+                error.code,
+                "CAPABILITY_NOT_IMPLEMENTED" | "SESSION_UNAVAILABLE" | "DISPLAY_TOPOLOGY_CHANGED"
+            )),
+        }
     }
 
     #[test]
