@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::capabilities::{BackendKind, CapabilitySnapshot, PlatformArch, PlatformOs};
+use crate::capabilities::{
+    BackendKind, CapabilitySnapshot, FeatureStatus, PlatformArch, PlatformOs, TopologyCoverage,
+};
 use crate::control::PausePoint;
 use crate::emergency::{EmergencyConfirmationBinding, EmergencyLatch, EmergencySnapshot};
 use crate::error::PlatformError;
@@ -52,6 +54,19 @@ struct InputHistory {
     released: Vec<Vec<HeldInput>>,
 }
 
+enum DisplayPicker {
+    ReadOnly,
+    Clicks(HashMap<String, DisplaySelection>),
+    Stale,
+}
+
+fn topology_changed() -> PlatformError {
+    PlatformError::new(
+        "DISPLAY_TOPOLOGY_CHANGED",
+        "显示拓扑在选择后发生了变化，请重新选择。",
+    )
+}
+
 struct FakeState {
     capabilities: CapabilitySnapshot,
     topology: Result<DisplayTopology, PlatformError>,
@@ -62,9 +77,43 @@ struct FakeState {
     pointer_error: Option<PlatformError>,
     targets: HashMap<String, (TargetDescriptor, TargetStatus)>,
     grants: HashMap<String, (TargetDescriptor, Option<DisplaySelection>)>,
-    selection_only: bool,
+    display_picker: Option<DisplayPicker>,
     history: Option<InputHistory>,
     secrets: HashMap<(String, String), Vec<u8>>,
+}
+
+impl FakeState {
+    fn invalidate_clicks(&mut self) {
+        if matches!(self.display_picker, Some(DisplayPicker::Clicks(_))) {
+            self.display_picker = Some(DisplayPicker::Stale);
+        }
+    }
+
+    fn display_input(
+        &self,
+        token: &TargetToken,
+    ) -> Result<Option<&DisplaySelection>, PlatformError> {
+        let scope = match &self.display_picker {
+            None => return Ok(None),
+            Some(DisplayPicker::Stale) => return Err(topology_changed()),
+            Some(DisplayPicker::ReadOnly) => None,
+            Some(DisplayPicker::Clicks(permissions)) => permissions.get(&token.0),
+        }
+        .ok_or_else(|| PlatformError::new("RESOURCE_DENIED", "选择目标未授予输入权限。"))?;
+        if self.capabilities.features.input_pointer_absolute != FeatureStatus::available() {
+            return Err(PlatformError::new(
+                "RESOURCE_DENIED",
+                "绝对指针输入不可用。",
+            ));
+        }
+        if self.topology.as_ref().ok() != Some(scope.topology.as_ref())
+            || self.capabilities.topology_version != Some(scope.topology.version())
+            || self.capabilities.topology_coverage != TopologyCoverage::All
+        {
+            return Err(topology_changed());
+        }
+        Ok(Some(scope))
+    }
 }
 
 /// In-memory controllable `DesktopSession` test double with zero OS side effects.
@@ -99,7 +148,7 @@ impl FakeDesktopSession {
                 pointer_error: None,
                 targets: HashMap::new(),
                 grants: HashMap::new(),
-                selection_only: false,
+                display_picker: None,
                 history: Some(InputHistory::default()),
                 secrets: HashMap::new(),
             }),
@@ -117,11 +166,21 @@ impl FakeDesktopSession {
     }
 
     pub fn set_capabilities(&self, capabilities: CapabilitySnapshot) {
-        self.state.lock().unwrap().capabilities = capabilities;
+        let mut state = self.state.lock().unwrap();
+        if state.capabilities.topology_version != capabilities.topology_version
+            || state.capabilities.topology_coverage != capabilities.topology_coverage
+        {
+            state.invalidate_clicks();
+        }
+        state.capabilities = capabilities;
     }
 
     pub fn set_topology(&self, topology: Result<DisplayTopology, PlatformError>) {
-        self.state.lock().unwrap().topology = topology;
+        let mut state = self.state.lock().unwrap();
+        if state.topology != topology {
+            state.invalidate_clicks();
+        }
+        state.topology = topology;
     }
 
     pub fn set_submission_outcome(&self, outcome: SubmissionOutcome) {
@@ -214,12 +273,23 @@ impl FakeDesktopSession {
         grants: impl IntoIterator<Item = (String, TargetDescriptor, DisplaySelection)>,
     ) -> Self {
         let state = self.state.get_mut().unwrap();
-        state.selection_only = true;
+        state.display_picker = Some(DisplayPicker::ReadOnly);
         state.grants = grants
             .into_iter()
             .map(|(key, descriptor, scope)| (key, (descriptor, Some(scope))))
             .collect();
         self
+    }
+
+    /// Only the picker's listed grants allow clicks in their original display scope.
+    pub fn with_display_click_grants(
+        self,
+        grants: impl IntoIterator<Item = (String, TargetDescriptor, DisplaySelection)>,
+    ) -> Self {
+        let mut picker = self.with_selection_only_grants(grants);
+        picker.state.get_mut().unwrap().display_picker =
+            Some(DisplayPicker::Clicks(HashMap::new()));
+        picker
     }
 
     pub fn register_target(&self, descriptor: TargetDescriptor, status: TargetStatus) {
@@ -376,13 +446,22 @@ impl FakeDesktopSession {
         }
         let mut state = self.state.lock().unwrap();
         if let Some((desc, scope)) = state.grants.remove(selection_grant) {
+            match (&mut state.display_picker, &scope) {
+                (Some(DisplayPicker::Stale), _) => return Err(topology_changed()),
+                (Some(DisplayPicker::Clicks(permissions)), Some(original)) => {
+                    permissions
+                        .entry(desc.token.0.clone())
+                        .or_insert_with(|| original.clone());
+                }
+                _ => {}
+            }
             state
                 .targets
                 .entry(desc.token.0.clone())
                 .or_insert_with(|| (desc.clone(), TargetStatus::Active));
             return Ok((desc, scope));
         }
-        if state.selection_only {
+        if state.display_picker.is_some() {
             return Err(PlatformError::new(
                 "RESOURCE_DENIED",
                 "目标选择授权已消耗或无效。",
@@ -410,12 +489,7 @@ impl TargetBinding for FakeDesktopSession {
 
     fn verify_target(&self, token: &TargetToken) -> Result<TargetStatus, PlatformError> {
         let state = self.state.lock().unwrap();
-        if state.selection_only {
-            return Err(PlatformError::new(
-                "RESOURCE_DENIED",
-                "选择目标未授予输入权限。",
-            ));
-        }
+        state.display_input(token)?;
         if let Some((_, status)) = state.targets.get(&token.0) {
             return Ok(*status);
         }
@@ -424,6 +498,10 @@ impl TargetBinding for FakeDesktopSession {
         } else {
             Ok(TargetStatus::Lost)
         }
+    }
+
+    fn permits_display_click(&self, token: &TargetToken) -> bool {
+        matches!(self.state.lock().unwrap().display_input(token), Ok(Some(_)))
     }
 
     fn focus_target(&self, token: &TargetToken) -> Result<(), PlatformError> {
@@ -550,6 +628,26 @@ impl InputEmitter for FakeDesktopSession {
         let emergency = self.emergency.snapshot();
         if emergency.state == EmergencyState::Locked || !emergency.hotkey_ready {
             return Ok(SubmissionOutcome::Rejected);
+        }
+        // Recheck under the same lock that changes the synthetic pointer.
+        // This also covers a change after the last interruptible Agent probe.
+        if state.display_picker.is_some() {
+            let Ok(Some(scope)) = state.display_input(token) else {
+                return Ok(SubmissionOutcome::Rejected);
+            };
+            let point = match (action, &state.pointer) {
+                (NativeInputAction::PointerMoveDisplay(point), _) => point,
+                (
+                    NativeInputAction::PointerButtonDown(_) | NativeInputAction::PointerButtonUp(_),
+                    PausePoint::Display(point),
+                ) => point,
+                _ => return Ok(SubmissionOutcome::Rejected),
+            };
+            if !matches!(state.targets.get(&token.0), Some((_, TargetStatus::Active)))
+                || scope.check_click_point(point).is_err()
+            {
+                return Ok(SubmissionOutcome::Rejected);
+            }
         }
         if state.submission_outcome == SubmissionOutcome::Submitted {
             match action {

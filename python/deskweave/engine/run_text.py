@@ -114,7 +114,7 @@ def resolve_input(node, *, evaluate, integer_value, checkpoint, guard=lambda _se
         if next(schema_issues(schema, point, checkpoint), None) is not None:
             raise DeskWeaveError("INVALID_ARGUMENT", "指针位置不符合坐标要求。")
         if point["kind"] == "location":
-            raise DeskWeaveError("METHOD_UNAVAILABLE", "窗口输入暂不支持定位令牌。")
+            raise DeskWeaveError("METHOD_UNAVAILABLE", "当前输入暂不支持定位令牌。")
         if point["space"] == "desktopPhysical":
             point["x"], point["y"] = int(point["x"]), int(point["y"])
         params[key] = point

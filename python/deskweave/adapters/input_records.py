@@ -15,8 +15,9 @@ _STAGES = ("queued", "acquiring", "leased", "dispatching", "settled")
 _MESSAGES = {
     "PROCESS_INTERRUPTED": "上次单次输入在完成前中断。",
     "ACCESS_DENIED": "执行输入的授权已失效。",
-    "RESOURCE_DENIED": "原窗口不允许本次输入。",
-    "TARGET_LOST": "原输入窗口已失效。",
+    "RESOURCE_DENIED": "原目标不允许本次输入。",
+    "TARGET_LOST": "原输入目标已失效。",
+    "DISPLAY_TOPOLOGY_CHANGED": "显示拓扑已变化，请重新选择。",
     "DESKTOP_BUSY": "桌面忙，未取得输入租约。",
     "EMERGENCY_LOCKED": "桌面已急停。",
     "LEASE_EXPIRED": "输入租约已失效。",
@@ -38,6 +39,10 @@ _MESSAGES = {
     "REQUEST_CONFLICT": "输入请求与原登记不符。",
     "INPUT_FAILED": "未能完成单次输入。",
 }
+_WINDOW_MESSAGES = {
+    "RESOURCE_DENIED": "原窗口不允许本次输入。",
+    "TARGET_LOST": "原输入窗口已失效。",
+}
 
 
 def failure(code):
@@ -49,6 +54,15 @@ def failure(code):
         "message": _MESSAGES[code],
         "retry": "afterQuery" if code == "EFFECT_UNCERTAIN" else "never",
     }
+
+
+def _known_failure(error):
+    expected = failure(error["code"])
+    if error == expected:
+        return True
+    # Historical snapshots and cancellation receipts contain the window-only wording.
+    previous = _WINDOW_MESSAGES.get(error["code"])
+    return previous is not None and error == {**expected, "message": previous}
 
 
 def accepted(identity):
@@ -225,7 +239,7 @@ def _check_snapshot(row, value, point, checkpoint):
         raise records.corrupt()
     error = value["error"]
     if error is not None and (
-        error != failure(error["code"])
+        not _known_failure(error)
         or (error["code"] == "CANCELLED") != (value["state"] == "cancelled")
         or (error["code"] == "EFFECT_UNCERTAIN") != (value["state"] == "uncertain")
     ):

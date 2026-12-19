@@ -6,7 +6,9 @@ import unittest
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
+from deskweave.adapters import input_records
 from deskweave.adapters import operation_records as records
 from deskweave.adapters.assets import Assets
 from deskweave.adapters.backup import backup_workspace, restore_workspace
@@ -122,6 +124,21 @@ class InputOperationTests(unittest.TestCase):
         self.assertEqual(self.replay("cancel", records.CANCEL, key)["state"], "cancelling")
         self.assertEqual(self.status()["result"]["code"], "CANCELLED")
         self.history()
+
+    def test_original_window_failure_snapshots_survive_display_input_support(self):
+        for code, message in (
+            ("RESOURCE_DENIED", "原窗口不允许本次输入。"),
+            ("TARGET_LOST", "原输入窗口已失效。"),
+        ):
+            with self.subTest(code=code):
+                row = self.create(request=code, intent=code)
+                with patch.dict(input_records._MESSAGES, {code: message}):
+                    row = self.move(row, "failed", error=code, cleanup="notRequired")
+                self.assertEqual(self.store.snapshot(row)["error"]["message"], message)
+                with self.assertRaises(DeskWeaveError) as refused:
+                    self.replay(request=code)
+                self.assertEqual(refused.exception.code, code)
+                self.history()
 
     def test_only_matching_receipt_can_finish_after_recovery_and_cancel(self):
         row = self.admit()
