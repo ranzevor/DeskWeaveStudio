@@ -366,6 +366,15 @@ impl Tracker {
                 .map_err(Clone::clone)?;
             let session_before = session(probe)?;
             let revision = watch.revision(probe, session_before)?;
+            if let Some((topology, fence)) = self.cached(expected, session_before, revision)? {
+                *current = fence;
+                if revision != watch.revision(probe, session_before)?
+                    || session_before != session(probe)?
+                {
+                    return Err(changed());
+                }
+                return Ok(topology);
+            }
             let raw = displays(probe)?;
             if revision != watch.revision(probe, session_before)?
                 || session_before != session(probe)?

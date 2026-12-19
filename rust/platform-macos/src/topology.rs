@@ -234,6 +234,40 @@ impl Tracker {
             None
         }
     }
+    // Quartz's reconfiguration callback fences the verified layout. A cache hit
+    // still advances the read fence so an older failed probe cannot clear it.
+    fn cached(
+        &self,
+        expected: u64,
+        session: u32,
+        revision: u64,
+    ) -> Result<Option<(DisplayTopology, u64)>, PlatformError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if expected == u64::MAX || state.invalidation == u64::MAX {
+            return Err(PlatformError::new(
+                "DISPLAY_TOPOLOGY_CHANGED",
+                "显示拓扑查询栅栏已耗尽。",
+            ));
+        }
+        if let Some((old_session, old_revision, layout)) = &state.last
+            && *old_session == session
+            && *old_revision == revision
+        {
+            let topology = DisplayTopology::DisplayLocal(layout.clone());
+            state.invalidation += 1;
+            return Ok(Some((topology, state.invalidation)));
+        }
+        if state.invalidation != expected {
+            return Err(PlatformError::new(
+                "DISPLAY_TOPOLOGY_CHANGED",
+                "显示拓扑查询期间会话已失效。",
+            ));
+        }
+        Ok(None)
+    }
     fn observe(
         &self,
         expected: u64,
@@ -305,6 +339,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cached_layout_requires_the_verified_session_and_revision() {
+        let tracker = Tracker::default();
+        let initial = tracker
+            .observe(
+                tracker.revision(),
+                7,
+                11,
+                vec![display("main", 0.0, 0.0, 0.0)],
+            )
+            .unwrap();
+        let before = tracker.revision();
+        let (cached, fence) = tracker.cached(before, 7, 11).unwrap().unwrap();
+        assert_eq!(cached, initial);
+        assert_eq!(tracker.revision(), fence);
+        assert!(fence > before);
+        // A failed older read cannot invalidate a newer cache hit.
+        tracker.invalidate_if_current(before);
+        assert_eq!(tracker.if_current(Some(initial.version()), || ()), Some(()));
+        assert!(tracker.cached(tracker.revision(), 8, 11).unwrap().is_none());
+        assert!(tracker.cached(tracker.revision(), 7, 12).unwrap().is_none());
+        tracker.invalidate();
+        assert!(tracker.cached(tracker.revision(), 7, 11).unwrap().is_none());
+        let recovered = tracker
+            .observe(
+                tracker.revision(),
+                7,
+                11,
+                vec![display("main", 0.0, 0.0, 0.0)],
+            )
+            .unwrap();
+        assert!(recovered.version() > initial.version());
+    }
     #[test]
     fn cancelled_or_expired_reads_preserve_the_last_verified_layout() {
         use deskweave_platform_api::{ProbeCancel, ProbeDeadline};
