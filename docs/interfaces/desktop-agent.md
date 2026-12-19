@@ -4,6 +4,8 @@
 
 Agent 使用与 Engine 相同的字节帧、UTF-8、时限和错误信封。请求结构为 [agent.schema.json](../../contracts/agent.schema.json)；Engine 方法使用独立的 service Schema。共享 requestEnvelope 定义消息字段，接收端按自己的方法集合校验，不能只验证信封后直接派发。
 
+Engine 按单调时钟的剩余时间填写 `deadlineMs`。整毫秒保持原值，不足一毫秒的余量向上取整。等待发送锁后只能缩短该字段，输入写入前仍按原截止时间复核。
+
 连接验证登录会话、交互桌面、实际对端与随机 epoch。Agent 只接收已认证 Engine 和受限本地控制入口；MCP、WebView 和视觉工作单元不能直接提交输入段。普通与提升实例共用桌面互斥身份，握手不兼容时保留已有拥有者并拒绝新输入。
 
 workspace 与 run 标识用于所有权核对，不替代连接授权。能力、租约和资源均绑定当前 Agent epoch；Agent 重启后旧代次失效。目标选择能力来自可信原生选择与受保护登记路径，target.bind 只兑换已登记记录。租约续期不延长目标权限，expiresAt 到期后停止新的输入和采集。
