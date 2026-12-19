@@ -3,17 +3,17 @@ import sqlite3
 import threading
 import time
 from functools import partial
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from deskweave.adapters.assets import Assets
 from deskweave.engine.service import Engine
 from deskweave.errors import DeskWeaveError
-from deskweave.json import dumps
+from deskweave.json import dumps, loads
 from tests.engine.test_assets import trajectory
 from tests.engine.test_backup_job_recovery import CommitFault
 from tests.engine.test_run_text import SyntheticAgent
 from tests.engine.test_runtime import node
-from tests.engine.test_service import EngineCase
+from tests.engine.test_service import ROOT, EngineCase
 
 
 def submit(token, action="keyboard.text", *, intent="draw", **values):
@@ -24,6 +24,18 @@ def submit(token, action="keyboard.text", *, intent="draw", **values):
         "targetToken": token,
         "operation": node("input", action, {"target": "main", **values}),
     }
+
+
+def display_click(token, display, x, y, intent):
+    return submit(
+        token,
+        "pointer.click",
+        intent=intent,
+        position={"kind": "point", "space": "displayPixels", "displayId": display, "x": x, "y": y},
+        button="left",
+        clicks=1,
+        intervalMs=0,
+    )
 
 
 def wait_for(case, job, *, until=("succeeded", "cancelled", "failed", "uncertain")):
@@ -379,3 +391,141 @@ class InputJobsTests(EngineCase):
         self.assertEqual(self.success("request.status", {"requestId": "cancel"})["result"], marked)
         self.agent.send.assert_not_called()
         self.agent.release.assert_called_once()
+
+
+class DisplayInputTests(EngineCase):
+    make_engine = InputJobsTests.make_engine
+    denied = InputJobsTests.denied
+
+    def setUp(self):
+        super().setUp()
+        self.editor = self.engine.open_session(
+            "owner", {"desktop.input"}, local=True, capabilities={"display-coordinates-v1"}
+        )
+        self.agent = self.engine._desktop_agent = SyntheticAgent(self.engine, self.engine.clock)
+        topology = loads((ROOT / "examples/platform/macos-topology.json").read_bytes())
+        self.agent.issued.update(kind="desktop", topology=topology)
+        self.capabilities = loads((ROOT / "examples/platform/macos-capabilities.json").read_bytes())
+        self.agent.desktop_capabilities = Mock(return_value=self.capabilities)
+        self.token = self.success("target.select", {"selectionGrant": "synthetic-picker"})[
+            "targetToken"
+        ]
+        self.params = display_click(self.token, "main", 3023.5, 1963.5, "click")
+
+    def tearDown(self):
+        self.engine.close()
+        super().tearDown()
+
+    def test_new_click_requires_current_negotiation_local_permission_and_original_owner(self):
+        rights, coordinate = {"desktop.input"}, {"display-coordinates-v1"}
+        for caller, code in (
+            (self.engine.open_session("owner", rights, local=True), "SCHEMA_UNSUPPORTED"),
+            (self.engine.open_session("owner", rights, capabilities=coordinate), "ACCESS_DENIED"),
+            (self.engine.open_session("owner", set(), local=True), "ACCESS_DENIED"),
+            (self.engine.open_session("other", rights, local=True), "RESOURCE_DENIED"),
+            (
+                self.engine.open_session("owner", rights, local=True, authorization_version=2),
+                "RESOURCE_DENIED",
+            ),
+        ):
+            with self.subTest(code=code):
+                self.denied(code, "input.submit", self.params, session=caller)
+        self.denied("RESOURCE_DENIED", "input.submit", submit(self.token))
+        self.assertNotIn("pointer.click", self.success("system.capabilities", {})["actions"])
+        self.agent.desktop_capabilities.assert_not_called()
+        self.agent.acquire.assert_not_called()
+        self.agent.send.assert_not_called()
+
+    def test_click_requires_current_absolute_input_and_matching_topology_before_admission(self):
+        denied = {"state": "denied", "reason": "PERMISSION_DENIED", "nextAction": "none"}
+        self.capabilities["features"]["record.allDisplays"] = denied
+        features = self.capabilities["features"] | {"input.pointerAbsolute": denied}
+        for changes, code in (
+            ({"topologyVersion": 8}, "DISPLAY_TOPOLOGY_CHANGED"),
+            ({"features": features}, "RESOURCE_DENIED"),
+            ({"topologyCoverage": "selected"}, "RESOURCE_DENIED"),
+        ):
+            with self.subTest(changes=changes.keys()):
+                self.agent.desktop_capabilities.return_value = self.capabilities | changes
+                self.denied(code, "input.submit", self.params)
+        self.agent.acquire.assert_not_called()
+        self.agent.send.assert_not_called()
+
+    def test_single_display_uses_only_the_original_selection_and_preserves_fractions(self):
+        layout = self.agent.issued["topology"]
+        selected = layout | {"coverage": "selected", "displays": layout["displays"][1:]}
+        self.agent.issued.update(kind="display", topology=selected, targetToken="another-target")
+        target = self.success("target.select", {"selectionGrant": "left-picker"})
+        target["topology"]["displays"].append(layout["displays"][0])
+        self.agent.issued["topology"] = layout
+        token = target["targetToken"]
+        self.denied("RESOURCE_DENIED", "input.submit", display_click(token, "main", 0, 0, "main"))
+        params = display_click(token, "left", 1919.5, 1079.25, "left")
+        job = self.success("input.submit", params, request_id="once")
+        self.assertEqual(wait_for(self, job)["state"], "succeeded")
+        self.agent.acquire.assert_called_once()
+        self.agent.send.assert_called_once()
+        write = self.agent.send.call_args.args[0]
+        self.assertEqual(write["targetToken"], token)
+        self.assertEqual(write["operation"]["params"], params["operation"]["params"])
+        self.agent.release.assert_called_once()
+
+    def test_replacing_the_selection_during_capability_query_invalidates_the_click(self):
+        def replace(**kwargs):
+            self.engine.targets.clear()
+            self.success("target.select", {"selectionGrant": "replacement-picker"})
+            return self.capabilities
+
+        self.agent.desktop_capabilities.side_effect = replace
+        self.denied("TARGET_LOST", "input.submit", self.params)
+        self.agent.acquire.assert_not_called()
+        self.agent.send.assert_not_called()
+
+    def test_failed_capability_query_refuses_without_forwarding_agent_details(self):
+        self.agent.desktop_capabilities.side_effect = DeskWeaveError(
+            "SESSION_UNAVAILABLE", self.token, details={"targetToken": self.token}
+        )
+        error = self.denied("SESSION_UNAVAILABLE", "input.submit", self.params)
+        self.assertNotIn(self.token, str(error))
+        self.agent.acquire.assert_not_called()
+        self.agent.send.assert_not_called()
+
+    def test_agent_must_authorize_the_selection_even_when_absolute_input_is_available(self):
+        self.agent.acquire.side_effect = DeskWeaveError("RESOURCE_DENIED", "只读选择。")
+        for _ in range(2):
+            self.denied("RESOURCE_DENIED", "input.submit", self.params, request_id="refused")
+        self.agent.acquire.assert_called_once()
+        self.agent.send.assert_not_called()
+        self.agent.desktop_capabilities.assert_called_once()
+
+    def test_topology_change_at_dispatch_keeps_the_refusal_and_does_not_resend(self):
+        self.agent.send.side_effect = DeskWeaveError(
+            "DISPLAY_TOPOLOGY_CHANGED", "原拓扑已失效。", details={"segmentAdmitted": False}
+        )
+        job = self.success("input.submit", self.params, request_id="changed")
+        status = wait_for(self, job)
+        self.assertEqual(status["state"], "failed")
+        self.assertEqual(status["error"]["code"], "DISPLAY_TOPOLOGY_CHANGED")
+        self.assertEqual(self.success("input.submit", self.params, request_id="changed"), job)
+        self.agent.acquire.assert_called_once()
+        self.agent.send.assert_called_once()
+        self.agent.query.assert_not_called()
+        self.agent.release.assert_called_once()
+
+    def test_expiry_before_segment_write_releases_the_original_lease_without_resending(self):
+        exchange = self.agent._exchange_frame
+
+        def expire(key, request, **options):
+            if request["method"] == "segment.submit":
+                self.now[0] += 25
+            return exchange(key, request, **options)
+
+        with patch.object(self.agent, "_exchange_frame", expire):
+            job = self.success("input.submit", self.params, request_id="expiring")
+            status = wait_for(self, job)
+        self.assertEqual(status["state"], "failed")
+        self.assertEqual(status["error"]["code"], "TARGET_LOST")
+        self.assertEqual(self.success("input.submit", self.params, request_id="expiring"), job)
+        self.agent.acquire.assert_called_once()
+        self.agent.release.assert_called_once()
+        self.agent.send.assert_not_called()

@@ -44,6 +44,40 @@ pub struct DisplaySelection {
     pub display_id: Option<String>,
 }
 
+impl DisplaySelection {
+    /// A click uses the pixel extent of the original output, never the layout
+    /// bounds or the desktop's combined bounding rectangle.
+    pub fn check_click_point(&self, point: &DisplayPoint) -> Result<(), PlatformError> {
+        point.validate()?;
+        let DisplayTopology::DisplayLocal(topology) = self.topology.as_ref() else {
+            return Err(PlatformError::new(
+                "RESOURCE_DENIED",
+                "选择目标不支持屏内点击。",
+            ));
+        };
+        let display = topology
+            .displays
+            .iter()
+            .find(|d| {
+                d.pixel_to_native.is_some()
+                    && d.display_id == point.display_id
+                    && self
+                        .display_id
+                        .as_ref()
+                        .is_none_or(|id| id == &d.display_id)
+            })
+            .ok_or_else(|| {
+                PlatformError::new("RESOURCE_DENIED", "所选目标不允许在此显示区域输入。")
+            })?;
+        if !display.contains_pixel(point.x, point.y) {
+            return Err(PlatformError::invalid_argument(
+                "点击位置超出显示区域的像素范围。",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetStatus {
     Active,
@@ -453,6 +487,11 @@ pub trait TargetBinding: Send + Sync {
     ) -> Result<(TargetDescriptor, Option<DisplaySelection>), PlatformError> {
         self.bind_selection_with_deadline(selection_grant, probe)
             .map(|descriptor| (descriptor, None))
+    }
+
+    /// A display selection alone does not authorize input.
+    fn permits_display_click(&self, _token: &TargetToken) -> bool {
+        false
     }
 
     fn verify_target_with_deadline(

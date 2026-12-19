@@ -3278,6 +3278,10 @@ mod tests {
                 expires_at: "2099-01-01T00:00:00Z".to_owned(),
             },
         );
+        fake.register_grant(
+            "grant-ttl-window",
+            target_desc("target-ttl-window", "2099-01-01T00:00:00Z"),
+        );
 
         let desktop: Arc<dyn DesktopSession> = fake.clone();
         let config = test_config(&key, Duration::from_millis(80), 2, desktop);
@@ -3310,7 +3314,34 @@ mod tests {
             topology.version()
         );
 
-        // 2. Acquire lease, hold a key, then advance monotonic clock by 2,000ms without renew.
+        // A desktop descriptor without a display input grant cannot authorize a lease.
+        let denied = client_rpc(
+            &mut client_a,
+            &json!({
+                "protocolVersion": "1.0", "kind": "request", "id": "req-deny-desk",
+                "session": sess_a, "workspace": "ws-1", "method": "lease.acquire",
+                "deadlineMs": 5000,
+                "params": {
+                    "runId": "run-desktop", "targets": ["target-desktop-all"], "waitMs": 0
+                }
+            }),
+            &client_stop,
+        )
+        .unwrap();
+        assert_eq!(denied["error"]["code"], "RESOURCE_DENIED");
+
+        // 2. Acquire a window lease, hold a key, then advance the clock by 2,000ms without renewal.
+        let window = client_rpc(
+            &mut client_a,
+            &json!({
+                "protocolVersion": "1.0", "kind": "request", "id": "req-bind-ttl-window",
+                "session": sess_a, "workspace": "ws-1", "method": "target.bind",
+                "deadlineMs": 5000, "params": {"selectionGrant": "grant-ttl-window"}
+            }),
+            &client_stop,
+        )
+        .unwrap();
+        assert_eq!(window["result"]["targetToken"], "target-ttl-window");
         let acq1 = client_rpc(
             &mut client_a,
             &json!({
@@ -3323,7 +3354,7 @@ mod tests {
                 "deadlineMs": 5000,
                 "params": {
                     "runId": "run-ttl",
-                    "targets": ["target-desktop-all"],
+                    "targets": ["target-ttl-window"],
                     "waitMs": 0
                 }
             }),
@@ -3344,7 +3375,7 @@ mod tests {
             },
             "on": {}
         });
-        let hash_key = compute_segment_payload_hash("target-desktop-all", &op_key, None).unwrap();
+        let hash_key = compute_segment_payload_hash("target-ttl-window", &op_key, None).unwrap();
         let seg1 = client_rpc(
             &mut client_a,
             &json!({
@@ -3360,7 +3391,7 @@ mod tests {
                     "generation": gen_1,
                     "segmentId": "seg-ttl-1",
                     "payloadHash": hash_key,
-                    "targetToken": "target-desktop-all",
+                    "targetToken": "target-ttl-window",
                     "operation": op_key
                 }
             }),
@@ -3431,7 +3462,7 @@ mod tests {
                 "deadlineMs": 5000,
                 "params": {
                     "runId": "run-uncertain",
-                    "targets": ["target-desktop-all"],
+                    "targets": ["target-ttl-window"],
                     "waitMs": 0
                 }
             }),
@@ -3457,7 +3488,7 @@ mod tests {
                     "generation": gen_2,
                     "segmentId": "seg-ttl-2",
                     "payloadHash": hash_key,
-                    "targetToken": "target-desktop-all",
+                    "targetToken": "target-ttl-window",
                     "operation": op_key
                 }
             }),
@@ -3502,7 +3533,7 @@ mod tests {
                 "deadlineMs": 5000,
                 "params": {
                     "runId": "run-3",
-                    "targets": ["target-desktop-all"],
+                    "targets": ["target-ttl-window"],
                     "waitMs": 0
                 }
             }),

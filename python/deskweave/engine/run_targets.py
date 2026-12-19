@@ -126,12 +126,21 @@ class _AuthorizedTargets:
         self._pinned = {}
 
     def __call__(self, slot, token, kind):
+        return self._pin(slot, token, (kind,), workflow=True)["targetToken"]
+
+    def pin_input(self, token):
+        """Pin a single input without widening the target kinds accepted by workflows."""
+        result = self._pin("main", token, ("window", "desktop", "display"), workflow=False)
+        topology = None if result["kind"] == "window" else deepcopy(result["topology"])
+        return result["targetToken"], topology
+
+    def _pin(self, slot, token, kinds, *, workflow):
         registry = self.registry
         with registry._lock:
             item = registry._items.get(token)
-            if item is None or item.owner != self.owner or item.result["kind"] != kind:
+            if item is None or item.owner != self.owner or item.result["kind"] not in kinds:
                 raise DeskWeaveError("RESOURCE_DENIED", "当前客户端没有符合目标槽的授权。")
-            if kind != "window":
+            if workflow and item.result["kind"] != "window":
                 raise DeskWeaveError("METHOD_UNAVAILABLE", "当前运行仅支持已绑定的窗口。")
         if item.agent is registry.engine._desktop_agent and not item.agent.running:
             raise _unavailable()
@@ -142,7 +151,7 @@ class _AuthorizedTargets:
                 or self._pinned.setdefault(slot, (token, item))[1] is not item
             ):
                 raise DeskWeaveError("TARGET_LOST", "运行所需的原目标已失效。")
-            return item.result["targetToken"]
+            return item.result
 
     def remaining(self, *, after_probe=None):
         registry = self.registry
@@ -154,7 +163,7 @@ class _AuthorizedTargets:
         # The process probe is local and may wait. Never hold the registry
         # lock for it. All slots must still name that single Agent afterwards.
         if not first.agent.running:
-            raise DeskWeaveError("TARGET_LOST", "原窗口的桌面连接已结束。")
+            raise DeskWeaveError("TARGET_LOST", "原目标的桌面连接已结束。")
         if after_probe is not None:
             after_probe()
         with registry._lock:
