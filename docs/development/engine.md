@@ -627,6 +627,8 @@ if selection["ok"]:
 2. 调用 `run.prepare` 查看前置要求和诊断，确认 `valid=true` 后，向 `run.start` 传入原参数和 `planId`。也可省略准备，直接从流程入口启动。两种方式都检查流程范围、`workflow.read`、`run.execute`、`desktop.input` 及依赖所需权限。
 3. 按接收结果中的 `runId` 查询 `run.snapshot`。使用 `effectsQuery.collectionId` 调用 `query.read`，查询种类为 `runEffects`。段状态 `sent` 表示 Agent 已完成发送，目标应用的结果需另行核实。
 
+若普通运行因连接中断而进入 `interrupted`，Engine 在重新接入原 Agent 后会[自动核对未确认的输入段](execution-core.md#输入段与回执)。核对在后台进行。再次调用 `run.snapshot`，用新快照的 `effectsQuery.collectionId` 查看最新结果。旧查询集合保留原来的内容，运行仍显示为已中断。
+
 具备 `desktop.input` 的本地会话持有有效窗口绑定且 Agent 连接可用时，`system.capabilities.actions` 才列出键盘动作 `keyboard.text`、`keyboard.chord`、`keyboard.down`、`keyboard.up` 和指针动作 `pointer.click`、`pointer.move`、`pointer.drag`、`pointer.delta`、`pointer.scroll`、`pointer.button`。同时具有 `asset.read` 权限的会话还会看到 `input.trajectory`。实际启动还要通过[桌面急停检查](execution-core.md#桌面急停)。
 
 关闭 Engine 时，调度器和单次输入服务停止接收输入，备份作业收到取消通知。Engine 先用原 Agent 连接处理单次输入的租约释放，再关闭连接、结束运行并等待备份线程退出。即使文件复制仍在等待，已排队的窗口动作也不会开始。各项收尾期间工作空间保持打开。

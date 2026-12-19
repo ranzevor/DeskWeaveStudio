@@ -371,6 +371,8 @@ class RunManager:
 
     def close(self):
         self.begin_close()
+        # A receipt writer may still need the scheduler lock taken by runtime.close().
+        self.emergency.join_effects()
         errors = []
         try:
             self.runtime.close(stop_observer=self.emergency.close)
