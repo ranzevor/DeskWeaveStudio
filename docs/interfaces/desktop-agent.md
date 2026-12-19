@@ -4,6 +4,8 @@
 
 Agent 使用与 Engine 相同的字节帧、UTF-8、时限和错误信封。请求结构为 [agent.schema.json](../../contracts/agent.schema.json)；Engine 方法使用独立的 service Schema。共享 requestEnvelope 定义消息字段，接收端按自己的方法集合校验，不能只验证信封后直接派发。
 
+Engine 按单调时钟的剩余时间填写 `deadlineMs`。整毫秒保持原值，不足一毫秒的余量向上取整。等待发送锁后只能缩短该字段，输入写入前仍按原截止时间复核。
+
 连接验证登录会话、交互桌面、实际对端与随机 epoch。Agent 只接收已认证 Engine 和受限本地控制入口；MCP、WebView 和视觉工作单元不能直接提交输入段。普通与提升实例共用桌面互斥身份，握手不兼容时保留已有拥有者并拒绝新输入。
 
 workspace 与 run 标识用于所有权核对，不替代连接授权。能力、租约和资源均绑定当前 Agent epoch；Agent 重启后旧代次失效。目标选择能力来自可信原生选择与受保护登记路径，target.bind 只兑换已登记记录。租约续期不延长目标权限，expiresAt 到期后停止新的输入和采集。
@@ -20,7 +22,7 @@ workspace 与 run 标识用于所有权核对，不替代连接授权。能力�
 | lease.pause | leaseId、generation | pausing/paused/uncertain 租约快照；完成释放后提供实时检查点 |
 | lease.status | leaseId | 当前拥有者的实时状态、检查点或失效原因 |
 | lease.resume | leaseId、generation、pauseId、resumeAttemptId、resumePlanHash、可选 confirmationGrant | 校验同一存活 Agent 的检查点，受控恢复后返回租约快照 |
-| target.bind | 原生目标选择能力 | targetToken、显示信息和有效期 |
+| target.bind | 已登记的一次性目标选择能力 | targetToken、显示信息、有效期及所选桌面或显示区域的拓扑 |
 | capture.create | targetToken、可选 roi | 帧、物理原点、尺寸、拓扑与资源 |
 | desktop.capabilities | 空参数 | 当前系统、架构、后端、能力代次、逐项状态、覆盖范围及轨迹版本 |
 | desktop.topology | 空参数 | 已协商的全局物理或屏内像素拓扑，包含实际显示集合与坐标映射 |
@@ -41,6 +43,12 @@ workspace 与 run 标识用于所有权核对，不替代连接授权。能力�
 | emergency.takeover.complete | 预期代次、人工接管确认能力、宿主签名 | 核验输入状态并终结不确定租约后的就绪代次 |
 
 结果字段以 Schema 对应方法的 result 为准；接收后状态与最终输入效果分开。record.finish 的 partial=true 表示中断或不完整分段，Engine 保存为可修复草稿，不能自动视为可回放轨迹。
+
+## 显示目标绑定
+
+`target.bind` 在选择授权的范围内返回结果。选择全部显示屏时，`kind=desktop` 的 `topology` 包含全部活动区域。选择单屏时，后端随绑定提供所选显示区域的身份。Agent 按该身份保留原有的像素尺寸、布局和坐标变换，屏内像素拓扑使用 `coverage=selected`。显示名称不用于匹配。
+
+[合成双屏测试装置](../development/engine.md#选择桌面或单屏)拒绝未登记和重复使用的授权。其桌面和单屏令牌不允许申请输入租约。
 
 ## 输入负载
 
@@ -140,6 +148,10 @@ Agent 在解除生效前判定请求已超时时返回 `DEADLINE_EXCEEDED`，保
 在 Windows 上，嵌入 Engine 的受信宿主和通过工作空间控制连接接入独立 Engine 的指定窗口宿主，都在自己的原生窗口显示待解除的急停代次。跨进程时，Engine 核对启动授权和稳定客户端版本，向同一宿主发起窗口核验。用户确认后，Engine 在原 Agent 认证连接上登记并兑换 `emergency.rearm` 确认。兑换提交前，窗口、稳定客户端、连接或代次失效，或用户取消，急停保持锁定。提交后若失去回执，宿主返回 `EFFECT_UNCERTAIN`，应先读取 `emergency.status` 核对实际状态和代次。需要人工接管的租约继续保持锁定。宿主接入方式见[Engine 开发](../development/engine.md#desktop-agent-连接基础)。
 
 ## 暂停与继续协议
+
+Agent 从 `lease.acquire` 读取本次租约的[接管策略](../development/engine.md#运行接管策略)。测试后端用独立的计数器表示普通操作，不记录键值或指针位置。租约开始时记录当前计数。`pause` 在输入事件边界和段间检查新的操作，沿用原暂停、检查点和清理流程。`ignore` 仅忽略普通操作，不改变显式暂停、目标核验、停止或急停。原生后端尚未提供普通操作信号。
+
+继续时以本次恢复开始前的计数为准，暂停期间的操作不会再次触发暂停。继续执行原段的最后一个事件时，若普通操作触发暂停且该事件已确认发送，检查点保留原段游标，`nextEventIndex` 等于 `eventCount`。再次继续只完成该段的回执，不重复执行末尾事件。
 
 检查点、租约快照与继续计划结构见 [execution-control.schema.json](../../contracts/execution-control.schema.json)。`lease.pause` 是正常控制路径，不能通过 lease.release 再申请租约代替；释放会使实时游标失效。Agent 在可确认的原生事件边界冻结源游标和剩余主动等待，再释放实际登记输入。单个 Unicode 标量的原生批次不拆分；系统调用部分接受、精确位置不明时进入 uncertain，不创建推测检查点。
 

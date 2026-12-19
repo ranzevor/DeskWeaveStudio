@@ -1,4 +1,4 @@
-"""SQLite snapshots and immutable content references for workspace formats 8 to 14."""
+"""SQLite snapshots and immutable content references for workspace formats 8 to 15."""
 
 from __future__ import annotations
 
@@ -12,10 +12,11 @@ from deskweave.adapters.asset_tombstones import check_deletions
 from deskweave.adapters.effect_schema import DRAFT_TABLES, LEGACY_OPERATIONS, check_versioned_schema
 from deskweave.adapters.run_commands import read_plan_result
 from deskweave.adapters.run_leases import initialize_run_leases
+from deskweave.adapters.settings_receipts import check_settings_receipts
 from deskweave.adapters.workspace import _STORAGE_VERSION, Workspace, register_workspace_sql
 from deskweave.errors import DeskWeaveError
 
-RESTORABLE_VERSIONS = (8, 9, 10, 11, 12, 13, 14)
+RESTORABLE_VERSIONS = (8, 9, 10, 11, 12, 13, 14, 15)
 
 # Request, segment, pause and resume digests and chunk checksums authenticate
 # other data. Only the following columns identify immutable workspace objects.
@@ -95,9 +96,10 @@ def _reference_structure(legacy_operations):
 
 def _check_structure(db, version):
     expected, migrated_receipt = _reference_structure(10 <= version < 14)
-    # Formats 9 to 12 added tables and indexes. Format 13 keeps the schema of 12.
-    if version < 12:
-        omit = set(DRAFT_TABLES)
+    if version < 15:
+        omit = {"workspace_settings"}
+        if version < 12:
+            omit.update(DRAFT_TABLES)
         if version < 11:
             omit.add("asset_tombstone")
         if version < 10:
@@ -304,11 +306,12 @@ def checked_snapshot(path, workspace_id, checkpoint, *, manifest_version=None):
             ):
                 raise DeskWeaveError("STORAGE_CORRUPT", "备份数据库完整性检查失败。")
             if db.execute(
-                "SELECT 1 FROM command_receipt WHERE subject_kind='workspace' "
+                "SELECT 1 FROM command_receipt WHERE subject_kind IN ('workspace','settings') "
                 "AND subject_id<>? LIMIT 1",
                 (workspace_id,),
             ).fetchone():
                 raise DeskWeaveError("WORKSPACE_MISMATCH", "工作空间回执与备份身份不一致。")
+            check_settings_receipts(db, checkpoint)
             _check_history(db)
             check_deletions(db, version, checkpoint)
             if version >= 9:

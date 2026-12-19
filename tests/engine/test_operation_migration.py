@@ -7,6 +7,12 @@ from unittest.mock import patch
 from deskweave.adapters.backup import backup_workspace, restore_workspace
 from deskweave.adapters.backup_operations import OperationStore
 from deskweave.adapters.backup_snapshot import references
+from deskweave.adapters.runtime_settings import (
+    read_runtime_settings,
+    read_settings_state,
+    reserve_restart_version,
+    write_runtime_settings,
+)
 from deskweave.adapters.workspace import Workspace, utc_time
 from deskweave.engine.run_planning import RunService
 from deskweave.errors import DeskWeaveError
@@ -36,6 +42,7 @@ class OperationMigrationTests(unittest.TestCase):
         used = case.prepare("used", 45)
         with case.workspace.transaction() as db:
             case.consume(db, used)
+            db.execute("DROP TABLE workspace_settings")
             drop_draft_tables(db)
             db.execute("DROP TABLE asset_tombstone")
             drop_operation_tables(db)
@@ -52,7 +59,7 @@ class OperationMigrationTests(unittest.TestCase):
         case = self.case
         with Workspace(case.directory) as workspace:
             version, _, rows = case.contents()
-            self.assertEqual(version, 14)
+            self.assertEqual(version, 15)
             self.assertEqual(
                 rows,
                 original[2]
@@ -87,11 +94,11 @@ class OperationMigrationTests(unittest.TestCase):
                 return cursor
 
             def commit(self):
-                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 14:
+                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 15:
                     raise sqlite3.OperationalError("migration interrupted")
                 super().commit()
 
-        for stage in (*stages, "PRAGMA user_version=14", "commit"):
+        for stage in (*stages, "PRAGMA user_version=15", "commit"):
             with self.subTest(stage=stage):
                 with (
                     patch(
@@ -113,6 +120,51 @@ class OperationMigrationTests(unittest.TestCase):
         )
         self.assert_upgraded(original)
 
+    def test_format_fourteen_migrates_settings_in_the_same_transaction_as_the_version(self):
+        case = self.case
+        case.history()
+        with case.workspace.transaction() as db:
+            db.execute("DROP TABLE workspace_settings")
+            db.execute("PRAGMA user_version=14")
+        case.workspace.close()
+        original = case.contents()
+        self.assert_rolls_back(
+            original, ("CREATE TABLE workspace_settings", "INSERT INTO workspace_settings")
+        )
+        with Workspace(case.directory) as workspace, workspace.transaction() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 15)
+            self.assertEqual(read_runtime_settings(db), (0, {}))
+            self.assertEqual(read_settings_state(db), (0, {}, 0))
+            self.assertEqual(case.contents()[2], original[2])
+        with patch("deskweave.adapters.workspace._STORAGE_VERSION", 14):
+            case.assert_rejected("SCHEMA_UNSUPPORTED")
+        # A downgraded header must not make an existing settings layer eligible
+        # for initialization as a fresh one.
+        with closing(sqlite3.connect(self.database)) as db:
+            db.execute("PRAGMA user_version=14")
+        case.assert_rejected()
+
+    def test_invalid_settings_are_not_reset_on_open(self):
+        self.case.workspace.close()
+        for sql in (
+            "UPDATE workspace_settings SET version=1,restart_version=1,max_queued_runs=129",
+            "UPDATE workspace_settings SET version=1,restart_version=1,interrupt_policy='other'",
+            "UPDATE workspace_settings SET restart_version=0.5",
+            "UPDATE workspace_settings SET restart_version=9007199254740992",
+            "UPDATE workspace_settings SET version=1,restart_version=0",
+            "UPDATE workspace_settings SET max_queued_runs=0",
+            "DELETE FROM workspace_settings",
+        ):
+            with self.subTest(sql=sql), closing(sqlite3.connect(self.database)) as db:
+                db.execute("PRAGMA ignore_check_constraints=ON")
+                db.execute(sql)
+                db.commit()
+                before = self.database.read_bytes()
+                self.case.assert_rejected()
+                self.assertEqual(self.database.read_bytes(), before)
+                db.execute("INSERT OR REPLACE INTO workspace_settings(id,version) VALUES(1,0)")
+                db.commit()
+
     def test_format_thirteen_preserves_backup_jobs_events_indexes_and_receipts(self):
         case = self.case
         session = case.engine.open_session("owner", {"workspace.manage"}, local=True)
@@ -126,6 +178,7 @@ class OperationMigrationTests(unittest.TestCase):
         source, target = root / "backup", root / "restored"
         backup_workspace(case.workspace, source)
         with closing(sqlite3.connect(source / "data/workspace.db")) as db, db:
+            db.execute("DROP TABLE workspace_settings")
             use_legacy_operations(db)
             db.execute("CREATE INDEX owner_lookup ON operation(owner_client_id)")
             db.execute("PRAGMA user_version=13")
@@ -134,7 +187,7 @@ class OperationMigrationTests(unittest.TestCase):
         original = (source / "data/workspace.db").read_bytes()
         self.assertEqual((target / "data/workspace.db").read_bytes(), original)
         with Workspace(target) as restored, restored.transaction() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 14)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 15)
             self.assertIsNotNone(
                 db.execute("SELECT 1 FROM sqlite_master WHERE name='owner_lookup'").fetchone()
             )
@@ -158,6 +211,7 @@ class OperationMigrationTests(unittest.TestCase):
             self.assertEqual(error.exception.code, "SCHEMA_UNSUPPORTED")
 
         with case.workspace.transaction() as db:
+            db.execute("DROP TABLE workspace_settings")
             use_legacy_operations(db)
             db.execute("PRAGMA user_version=13")
         case.workspace.close()
@@ -178,6 +232,7 @@ class OperationMigrationTests(unittest.TestCase):
         with OperationStore(case.workspace).write() as tx:
             row = tx.create(session, "queued", digest("request"), digest("output"))
         with case.workspace.transaction() as db:
+            db.execute("DROP TABLE workspace_settings")
             use_legacy_operations(db)
             db.execute("PRAGMA user_version=13")
         case.workspace.close()
@@ -193,6 +248,7 @@ class OperationMigrationTests(unittest.TestCase):
 
     def test_format_thirteen_refuses_reserved_names_and_extra_write_constraints(self):
         with self.case.workspace.transaction() as db:
+            db.execute("DROP TABLE workspace_settings")
             use_legacy_operations(db)
             db.execute("PRAGMA user_version=13")
         self.case.workspace.close()
@@ -233,6 +289,7 @@ class OperationMigrationTests(unittest.TestCase):
 
     def test_format_ten_rejects_missing_objects_and_altered_ddl_without_repair(self):
         with self.case.workspace.transaction() as db:
+            db.execute("DROP TABLE workspace_settings")
             drop_draft_tables(db)
             db.execute("DROP TABLE asset_tombstone")
             use_legacy_operations(db)
@@ -294,6 +351,52 @@ class OperationSchemaTests(unittest.TestCase):
         self.db.execute("PRAGMA foreign_keys=ON")
         Workspace._initialize_storage(self.db)
         self.now = utc_time()
+
+    def test_restart_reservation_preserves_the_committed_layer_and_obeys_rollback(self):
+        overrides = {"runtime.maxQueuedRuns": 0}
+        with self.db:
+            reserve_restart_version(self.db, 2)
+            self.assertEqual(read_settings_state(self.db), (0, {}, 2))
+            write_runtime_settings(self.db, 3, overrides, restart_version=5)
+        self.assertEqual(read_runtime_settings(self.db), (3, overrides))
+        reserve_restart_version(self.db, 6)
+        self.assertEqual(read_settings_state(self.db), (3, overrides, 6))
+        self.db.rollback()
+        self.assertEqual(read_settings_state(self.db), (3, overrides, 5))
+        with self.assertRaises(DeskWeaveError):
+            write_runtime_settings(self.db, 6, overrides, restart_version=5)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE workspace_settings SET restart_version=2")
+        with self.db:
+            write_runtime_settings(self.db, 6, {})
+            self.assertEqual(read_settings_state(self.db), (6, {}, 6))
+
+    def test_workspace_overrides_distinguish_zero_and_explicit_defaults_from_inheritance(self):
+        with self.db:
+            for version, overrides in enumerate(
+                (
+                    {"runtime.maxQueuedRuns": 0.0, "runtime.interruptPolicy": "ignore"},
+                    {"runtime.maxQueuedRuns": 128, "runtime.interruptPolicy": "pause"},
+                    {"runtime.maxQueuedRuns": 16},
+                    {},
+                ),
+                start=1,
+            ):
+                write_runtime_settings(self.db, version, overrides)
+                saved, values = read_runtime_settings(self.db)
+                self.assertEqual((saved, values), (version, overrides))
+                if "runtime.maxQueuedRuns" in values:
+                    self.assertIs(type(values["runtime.maxQueuedRuns"]), int)
+            for invalid in (
+                {"runtime.maxQueuedRuns": True},
+                {"runtime.maxQueuedRuns": 0.5},
+                {"runtime.interruptPolicy": None},
+                {"input.hotkeys": {}},
+            ):
+                with self.subTest(invalid=invalid), self.assertRaises(DeskWeaveError) as caught:
+                    write_runtime_settings(self.db, 5, invalid)
+                self.assertEqual(caught.exception.code, "INVALID_ARGUMENT")
+            self.assertEqual(read_runtime_settings(self.db), (4, {}))
 
     def insert(self, **values):
         row = {

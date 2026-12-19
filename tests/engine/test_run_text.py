@@ -11,12 +11,14 @@ from unittest.mock import Mock, patch
 
 from deskweave.engine.service import Engine
 from deskweave.errors import DeskWeaveError
+from deskweave.json import loads
 from tests.engine import test_effect_agent as effects
 from tests.engine import test_run_emergency_monitor as emergency
 from tests.engine import test_runtime as runtime
 from tests.engine.test_runs import definition
 from tests.engine.test_runtime import flow, node, path
-from tests.engine.test_service import EngineCase
+from tests.engine.test_service import ROOT, EngineCase
+from tests.engine.test_settings import batch, change, reset
 
 RIGHTS = {
     "workflow.read",
@@ -201,6 +203,97 @@ class TextRunTests(EngineCase):
         self.agent.bind.assert_called_once_with(self.grant)
         self.assertEqual(WINDOW_ACTIONS.intersection(self.actions()), WINDOW_ACTIONS)
         self.assertFalse(WINDOW_ACTIONS.intersection(self.actions(remote)))
+        self.no_run()
+
+    def test_selected_display_replay_uses_the_original_snapshot_and_current_negotiation(self):
+        layout = loads((ROOT / "examples/platform/macos-topology.json").read_bytes())
+        selected = {**layout, "coverage": "selected", "displays": layout["displays"][1:]}
+        self.agent.issued.update(kind="display", topology=selected)
+        self.denied("target.select", self.grant, "SCHEMA_UNSUPPORTED", request_id="legacy")
+        self.assert_refusal("legacy", "SCHEMA_UNSUPPORTED")
+        viewer = self.engine.open_session(
+            "runner", set(), local=True, capabilities={"display-coordinates-v1"}
+        )
+        first = self.success("target.select", self.grant, session=viewer, request_id="left")
+        first["topology"]["displays"][0]["pixelToNative"][4] = 0
+        self.agent.issued["topology"] = layout
+        self.denied("target.select", self.grant, "SCHEMA_UNSUPPORTED", request_id="left")
+        query = {"requestId": "left"}
+        self.denied("request.status", query, "SCHEMA_UNSUPPORTED")
+        status = self.success("request.status", query, session=viewer)
+        self.assertEqual(status["result"]["topology"]["displays"][0]["pixelToNative"][4], -1920)
+        status["result"]["topology"]["displays"].clear()
+        again = self.success("target.select", self.grant, session=viewer, request_id="left")
+        self.assertEqual([d["displayId"] for d in again["topology"]["displays"]], ["left"])
+        self.assertEqual(self.agent.bind.call_count, 2)
+        with self.workspace.transaction() as db:
+            row = db.execute(
+                "SELECT result FROM command_receipt WHERE request_id='left'"
+            ).fetchone()
+            self.assertEqual(loads(row["result"]), {"accepted": True})
+
+    def test_selection_scope_cannot_expand_to_other_displays(self):
+        layout = loads((ROOT / "examples/platform/macos-topology.json").read_bytes())
+        self.editor = self.engine.open_session(
+            "runner", RIGHTS, local=True, capabilities={"display-coordinates-v1"}
+        )
+        for kind, coverage, count in (
+            ("display", "selected", 2),
+            ("display", "all", 1),
+            ("desktop", "selected", 1),
+        ):
+            with self.subTest(kind=kind, coverage=coverage):
+                topology = {**layout, "coverage": coverage, "displays": layout["displays"][:count]}
+                self.agent.issued.update(kind=kind, topology=topology)
+                key = f"{kind}-{coverage}"
+                self.denied("target.select", self.grant, "RESOURCE_DENIED", request_id=key)
+                self.assert_refusal(key, "RESOURCE_DENIED")
+        self.no_run()
+
+    def test_reconnecting_viewer_loses_authorization_during_the_final_agent_probe(self):
+        layout = loads((ROOT / "examples/platform/macos-topology.json").read_bytes())
+        self.agent.issued.update(kind="desktop", topology=layout)
+        negotiated = {"display-coordinates-v1"}
+        viewer = self.engine.open_session("viewer", set(), local=True, capabilities=negotiated)
+        self.success("target.select", self.grant, session=viewer, request_id="screens")
+        self.engine.close_session(viewer.id)
+        revoked = threading.Event()
+
+        def revalidate():
+            if revoked.is_set():
+                raise DeskWeaveError("ACCESS_DENIED", "本地授权已撤销。")
+
+        viewer = self.engine.open_session(
+            "viewer", set(), local=True, capabilities=negotiated, revalidate=revalidate
+        )
+
+        def probe(_agent):
+            revoked.set()
+            return True
+
+        with patch.object(SyntheticAgent, "running", property(probe)):
+            self.denied("request.status", {"requestId": "screens"}, "ACCESS_DENIED", session=viewer)
+        self.assertTrue(revoked.is_set())
+        self.agent.bind.assert_called_once()
+
+    def test_physical_desktop_selection_cannot_enable_or_lease_window_input(self):
+        physical = loads((ROOT / "examples/platform/physical-v11.json").read_bytes())
+        self.agent.issued.update(kind="desktop", topology=physical["source"]["topology"])
+        result = self.success("target.select", self.grant)
+        self.assertEqual(result, self.agent.issued)
+        self.assertFalse(WINDOW_ACTIONS.intersection(self.actions()))
+        token = result["targetToken"]
+        operation = node("input", "keyboard.text", {"target": "main", "text": "a", "intervalMs": 0})
+        self.denied(
+            "input.submit",
+            {"intentId": "type", "targetToken": token, "operation": operation},
+            "RESOURCE_DENIED",
+        )
+        value = text_flow()
+        value["targets"]["editor"]["kind"] = "desktop"
+        params = launch(value, self.save(value)["revision"], token)
+        for method in ("run.prepare", "run.start"):
+            self.denied(method, params, "METHOD_UNAVAILABLE")
         self.no_run()
 
     def test_outer_rollback_cannot_leave_a_usable_selection_or_redeem_a_grant(self):
@@ -1030,6 +1123,80 @@ class TextRunTests(EngineCase):
             {key: segment[key] for key in ("segmentId", "payloadHash", "leaseId", "generation")}
         )
         return segment["segmentId"]
+
+    def test_agent_probe_cannot_change_the_policy_of_a_prepared_or_direct_run(self):
+        settings = self.engine.settings
+        key = "runtime.interruptPolicy"
+        params = self.params()
+        capture = self.engine.runs.emergency.capture
+
+        def change_during_probe(**options):
+            settings.update(batch(settings.read("workspace"), reset(key)))
+            return capture(**options)
+
+        for prepare in (True, False):
+            settings.update(batch(settings.read("workspace"), change(key, "ignore")))
+            with patch.object(self.engine.runs.emergency, "capture", change_during_probe):
+                if prepare:
+                    plan = self.success("run.prepare", params)
+                    start = {**params, "planId": plan["planId"]}
+                else:
+                    start = params
+                accepted = self.success("run.start", start)
+            self.terminal(accepted["runId"])
+            self.assertEqual(self.agent.acquire.call_args.args[0]["interruptPolicy"], "ignore")
+            self.assertEqual(settings.read("workspace")["values"][key], "pause")
+        self.assertEqual(self.agent.acquire.call_count, 2)
+
+    def test_agent_pause_before_admission_waits_for_explicit_resume_on_the_same_lease(self):
+        params = self.params()
+        status = emergency.pause_status(token=params["targets"]["editor"])
+
+        def interrupted(segment):
+            if self.agent.send.call_count == 1:
+                self.agent.lease_status.return_value = status
+                raise DeskWeaveError(
+                    "DESKTOP_BUSY",
+                    "租约已暂停。",
+                    retry="afterQuery",
+                    details={"segmentAdmitted": False},
+                )
+            return self.agent.sent(segment)
+
+        self.agent.send.side_effect = interrupted
+        self.agent.pause.side_effect = lambda _: status
+        # The next segment reaches the Agent before the regular lease heartbeat.
+        with patch.object(self.engine.runs.control, "heartbeat"):
+            run = self.success("run.start", params)["runId"]
+            paused = self.terminal(run, "paused")
+            self.agent.send.assert_called_once()
+            first = self.agent.send.call_args.args[0]
+            self.assert_effects(run, (first["segmentId"], "not_sent"))
+            self.agent.release.assert_not_called()
+            self.assertEqual(paused["resume"]["availability"], "ready")
+            self.success(
+                "run.resume", {"runId": run, "expectedControlVersion": paused["controlVersion"]}
+            )
+            self.terminal(run)
+        self.assertEqual(self.agent.send.call_count, 2)
+        self.assertEqual(self.agent.send.call_args.args[0], first)
+        self.agent.acquire.assert_called_once()
+        self.agent.resume.assert_called_once()
+        self.agent.release.assert_called_once()
+        self.agent.query.assert_not_called()
+        self.assert_effects(run, (first["segmentId"], "sent"))
+
+    def test_busy_before_admission_with_an_active_lease_does_not_retry_or_pause(self):
+        self.agent.send.side_effect = DeskWeaveError(
+            "DESKTOP_BUSY", "租约忙。", retry="afterQuery", details={"segmentAdmitted": False}
+        )
+        run = self.success("run.start", self.params())["runId"]
+        self.terminal(run, "failed")
+        self.assertEqual(self.result(run)["error"]["code"], "DESKTOP_BUSY")
+        self.agent.send.assert_called_once()
+        self.agent.pause.assert_not_called()
+        self.agent.query.assert_not_called()
+        self.assert_effects(run, (self.agent.send.call_args.args[0]["segmentId"], "not_sent"))
 
     def test_retry_while_in_flight_and_lost_reply_use_only_a_bound_status_query(self):
         entered, release = threading.Event(), threading.Event()

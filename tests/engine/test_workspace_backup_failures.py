@@ -94,6 +94,8 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
     @staticmethod
     def change_version(db, version):
         current = db.execute("PRAGMA user_version").fetchone()[0]
+        if version < 15 <= current:
+            db.execute("DROP TABLE workspace_settings")
         if 10 <= version < 14 <= current:
             use_legacy_operations(db)
         if version < 12 <= current:
@@ -110,7 +112,7 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
         db.execute(f"PRAGMA user_version={version}")
 
     def test_backup_refuses_unsupported_storage_without_migrating_it(self):
-        for version in (15, 13, 12, 11, 10, 9, 8, 7):
+        for version in (16, 14, 13, 12, 11, 10, 9, 8, 7):
             with self.subTest(version=version):
                 with self.workspace.transaction() as db:
                     self.change_version(db, version)
@@ -171,7 +173,7 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
         manifest = json.loads(path.read_bytes())
         for name, field, value, code in (
             ("old", "storageVersion", 7, "SCHEMA_UNSUPPORTED"),
-            ("future", "storageVersion", 15, "SCHEMA_UNSUPPORTED"),
+            ("future", "storageVersion", 16, "SCHEMA_UNSUPPORTED"),
             ("format", "formatVersion", "2.0", "SCHEMA_UNSUPPORTED"),
             ("manifest", "manifestVersion", "2.0", "SCHEMA_UNSUPPORTED"),
             ("identity", "workspaceId", "different", "WORKSPACE_MISMATCH"),
@@ -197,12 +199,12 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
         source = self.make_backup()
         path = source / "manifest.json"
         raw = path.read_bytes()
-        self.assertEqual(json.loads(raw)["storageVersion"], 14)
-        path.write_bytes(b'{"storageVersion":14,' + raw.lstrip()[1:])
+        self.assertEqual(json.loads(raw)["storageVersion"], 15)
+        path.write_bytes(b'{"storageVersion":15,' + raw.lstrip()[1:])
         self.reject_restore(source)
 
     def test_matching_digest_cannot_hide_unsupported_or_inconsistent_sqlite_data(self):
-        for case in ("7", "15", "foreign-key", "missing-head", "corrupt"):
+        for case in ("7", "16", "foreign-key", "missing-head", "corrupt"):
             with self.subTest(case=case):
                 source = self.make_backup(case)
                 database = source / "data/workspace.db"
@@ -222,7 +224,7 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
                         else:
                             self.change_version(db, int(case))
 
-                code = "SCHEMA_UNSUPPORTED" if case in ("7", "15") else "STORAGE_CORRUPT"
+                code = "SCHEMA_UNSUPPORTED" if case in ("7", "16") else "STORAGE_CORRUPT"
                 self.reject_modified_database(source, code)
 
     def reject_modified_database(self, source, code="STORAGE_CORRUPT", *, storage_version=None):
@@ -245,7 +247,7 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
         self.reject_modified_database(source, storage_version=storage_version)
 
     def test_manifest_and_database_must_agree_even_when_both_versions_are_supported(self):
-        for declared, actual in permutations((8, 9, 10, 11, 12, 13, 14), 2):
+        for declared, actual in permutations((8, 9, 10, 11, 12, 13, 14, 15), 2):
             with (
                 self.subTest(declared=declared, actual=actual),
                 self.invalid_snapshot(f"db-{actual}-{declared}", storage_version=declared) as db,
@@ -265,6 +267,10 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
                     db.execute("PRAGMA user_version=8")
                 else:
                     drop_pause_tables(db)
+
+    def test_restore_refuses_settings_in_an_older_format(self):
+        with self.invalid_snapshot("premature-settings", storage_version=14) as db:
+            db.execute("PRAGMA user_version=14")
 
     def test_restore_rejects_incomplete_or_damaged_version_specific_schema(self):
         for version, name, sql in (
@@ -286,6 +292,14 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
             (13, "unexpected-input", "ALTER TABLE operation ADD COLUMN segment_id TEXT"),
             (14, "no-input-index", "DROP INDEX operation_asset_target"),
             (14, "bad-intent", "ALTER TABLE operation RENAME COLUMN intent_id TO other"),
+            (15, "no-settings", "DROP TABLE workspace_settings"),
+            (15, "no-layer", "DELETE FROM workspace_settings"),
+            (
+                15,
+                "missing-receipt",
+                "UPDATE workspace_settings SET version=1,restart_version=1,max_queued_runs=0",
+            ),
+            (15, "wrong-key", "ALTER TABLE workspace_settings RENAME COLUMN id TO other"),
         ):
             with (
                 self.subTest(version=version, name=name),
@@ -301,6 +315,7 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
             ("no-drafts", "DROP TABLE draft"),
             ("no-events", "DROP TABLE object_event"),
             ("no-operations", "DROP TABLE operation"),
+            ("no-layer", "DELETE FROM workspace_settings"),
             ("wrong-key", "ALTER TABLE pause_record RENAME COLUMN held_inputs_hash TO other"),
         ):
             with self.subTest(name=name), Workspace(self.root / name, create=True) as workspace:

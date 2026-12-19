@@ -72,7 +72,8 @@ Engine 消息结构见 [message.schema.json](../../contracts/message.schema.json
 | run.snapshot | runId | 状态、继续条件、调用树、游标和事件序号 |
 | debug.step | runId、frameId、控制版本 | 一步完成或具体失败 |
 | record.start/pause/resume/finish | 目标、配置、录制身份 | 录制状态或轨迹资产 |
-| target.select | 可信本地会话提供 `selectionGrant` | [目标令牌、类型、显示名称和有效期](#本地目标选择) |
+| desktop.topology | 可信本地会话传入空对象 `{}` | [显示拓扑](#本地显示拓扑) |
+| target.select | 可信本地会话提供 `selectionGrant` | [目标令牌、类型、显示名称、有效期及适用的显示拓扑](#本地目标选择) |
 | capture.create | 目标令牌、区域 | 帧资源 |
 | vision.match/observe | 资产/连接、帧/目标、参数 | 可取消作业 |
 | asset.read/import | 对象身份、范围或导入能力 | 资源或作业 |
@@ -101,11 +102,58 @@ Engine 以 `waitMs=0` 申请桌面租约，忙时返回 `DESKTOP_BUSY`。取得�
 
 Agent 方法由 [Agent 契约](../../contracts/agent.schema.json)完整定义，覆盖平台能力、显示拓扑、租约、输入段、目标、截图、录制状态、资源与急停。公开客户端不直接调用 segment.submit；紧急停止入口只能撤销，不能扩大输入能力。Agent 参数与资源交接见[原生协议](desktop-agent.md)。
 
+## 读取设置
+
+可信本地会话在已打开的工作空间中调用 `settings.read`，须具备同名读取权限。缺少权限或会话不是本地会话时返回 `ACCESS_DENIED`。参数只接受 `scope`，平台由 Engine 确定。
+
+| `scope` | `values` 合并顺序 | `version` | `baseVersion` |
+|---|---|---|---|
+| `user` | 平台默认值、用户覆盖 | 用户版本 | `null` |
+| `workspace` | 平台默认值、用户覆盖、工作空间覆盖 | 工作空间版本 | 所依据的用户版本 |
+
+`overrides` 仅列出本层显式设置。`sources` 给出每个有效值的来源，即 `default`、`user` 或 `workspace`。`pending` 中的 `agent.previewHz` 等待 Agent 重启，`savedVersion` 对应用户层版本。
+
+协商 `platform-settings-v1` 后，快照的 `platform` 为 `windows`、`macos` 或 `linux`。未协商时，Windows 快照兼容省略 `platform` 的旧格式，macOS 和 Linux 快照返回 `SCHEMA_UNSUPPORTED`。写入结果和原请求查询也按当前连接的协商能力返回快照。未能协商出可用快照的新写入不会提交。见[读取示例](../development/engine.md#读取设置)。
+
+## 写入工作空间运行设置
+
+`settings.update` 只接受可信本地会话，要求 `settings.write` 权限。此权限与 `settings.read` 分开授予。读取当前配置需要读取权限，提交修改和核对原写入回执需要写入权限。
+
+将 `scope` 设为 `workspace`，用所读快照的 `version` 和 `baseVersion` 分别填写 `expectedVersion` 和 `expectedBaseVersion`。重启后临时修改失效时，工作空间版本可能向前跳。客户端应重新读取快照，不能根据旧回执推算当前版本。`updates` 至少包含一个操作，每个键只能出现一次。`set` 带 `value`，`reset` 删除覆盖并恢复继承。
+
+- `runtime.maxQueuedRuns` 取 0～128 的整数。默认允许 16 个运行排队，下调不取消已接收的运行。
+- `runtime.interruptPolicy` 取 `pause` 或 `ignore`，默认为 `pause`。已准备的计划和已接收的运行保留原策略。
+
+批次整体提交或整体拒绝。参数无效返回 `INVALID_ARGUMENT`。契约允许但服务尚未接入的用户层修改或其他设置键返回 `METHOD_UNAVAILABLE`。请求的任一版本与当前快照不匹配时返回 `SETTINGS_CONFLICT`，可用错误详情中的 `currentVersion` 和 `currentBaseVersion` 核对。若 Engine 检测到数据库中的设置已由其他实例修改，需重新打开工作空间后再核对。
+
+成功结果包含 `snapshot`、按请求顺序排列的 `changes` 和汇总 `activation`。每个键的 `set` 或 `reset` 同时核对内存覆盖和已保存的覆盖，任一侧有变化即为 `changed=true`。只要有一项变化，整批工作空间版本增加 1，汇总为 `nextRun`。全部未变时版本保持不变，汇总为 `immediate`。见[批量写入示例](../development/engine.md#保存工作空间运行设置)和[配置规则](../operations/configuration.md#读取重置与整批提交)。
+
+应答丢失时，原客户端可在相同工作空间通过 `request.status` 核对原请求。已提交的请求返回 `state=finished`、`operationId=null` 和原结果。重连或重启后仍核对本地身份、写权限和授权代次。[同键同参重试](#幂等与外部效果)返回原回执，不再次修改设置。改用其他参数返回 `REQUEST_CONFLICT`。回执中的完整快照保留提交时继承的用户值，随[工作空间备份](../design/storage.md#完整备份格式)保存，仅供核对。
+
+## 本地显示拓扑
+
+`desktop.topology` 只接受空对象 `{}`。非本地会话调用返回 `ACCESS_DENIED`，MCP 不公开该方法。成功时 `result` 直接包含拓扑版本 `version`、坐标空间 `coordinateSpace` 和显示区域列表 `displays`。按坐标空间读取其余字段。
+
+- `desktopPhysicalPixels` 使用全局物理像素。桌面范围见 `virtualBounds`，各显示区域的范围见 `bounds`，原点可以为负。旧客户端仍可读取这种格式。
+- `displayLocalPixels` 使用屏内像素。`nativeSpace` 标明后端原生坐标空间，`coverage` 区分全部区域（`all`）与已选区域（`selected`）。每个区域提供 `pixelSize`，缺少布局或变换时对应的 `layoutBounds` 或 `pixelToNative` 为 `null`。若客户端未协商 `display-coordinates-v1`，Engine 返回 `SCHEMA_UNSUPPORTED`。
+
+Agent 未连接时返回 `SESSION_UNAVAILABLE`。Agent 报告没有活动显示区域（`NO_ACTIVE_DISPLAYS`）或后端尚未实现枚举（`CAPABILITY_NOT_IMPLEMENTED`）时，Engine 保留原错误码。参见[查询示例](../development/engine.md#读取显示拓扑)。
+
 ## 本地目标选择
 
-在已打开的工作空间中，可信本地会话用一次性 `selectionGrant` 调用 `target.select`。Engine 在请求的剩余期限内调用 Agent 的 `target.bind`。Agent 连接不可用时返回 `SESSION_UNAVAILABLE`。兑换成功后，Engine 返回 `targetToken`、`displayName`、`kind` 和 UTC 时间 `expiresAt`。当前 Engine 接受 `kind=window`，见[窗口输入流程](../development/engine.md#窗口输入流程)。选择时无需 `desktop.input`，执行窗口输入时单独核对该权限。非本地会话调用选择方法返回 `ACCESS_DENIED`。窗口标题和原生句柄不能替代选择能力。
+在已打开的工作空间中，可信本地会话用一次性 `selectionGrant` 调用 `target.select`。Engine 在请求的剩余期限内调用 Agent 的 `target.bind`。Agent 连接不可用时返回 `SESSION_UNAVAILABLE`。兑换成功后，Engine 返回 `targetToken`、`displayName`、`kind` 和 UTC 时间 `expiresAt`。非本地会话调用返回 `ACCESS_DENIED`。窗口标题、显示区域标识和原生句柄不能替代选择授权。
 
-Engine 将目标绑定到工作空间、稳定客户端身份、授权代次和本地权限范围，并记录 Agent 实例与认证连接。同一客户端重新建立本地业务连接后可继续使用尚有效的绑定。调用方在 `run.prepare` 和 `run.start` 的 `targets` 中按槽名提供令牌。令牌未知、归属或类型不符返回 `RESOURCE_DENIED`。已登记的绑定失效返回 `TARGET_LOST`，应重新选择。准备计划和租约续期都不会延长[目标授权的有效期](../architecture/lifecycle.md#本地能力的签发与消费)。
+| `kind` | 选择范围和当前用途 |
+|---|---|
+| `window` | 窗口。可在[窗口输入流程](../development/engine.md#窗口输入流程)或单次输入中提供令牌，执行时另查 `desktop.input` 权限。 |
+| `desktop` | 全部显示屏。结果中的 `topology` 包含整个桌面，屏内像素格式的 `coverage` 为 `all`。 |
+| `display` | 单个显示区域。结果中的 `topology` 只包含所选区域，屏内像素格式的 `coverage` 为 `selected`。 |
+
+选择无需 `desktop.input`。当前[合成桌面和单屏](../development/engine.md#选择桌面或单屏)只供选择与查询，不能用于键鼠输入、轨迹回放、截图或录制。登记后显示拓扑变化会使原选择授权失效，收到 `DISPLAY_TOPOLOGY_CHANGED` 后应重新选择。单屏绑定未提供拓扑或选择 `region` 时返回 `METHOD_UNAVAILABLE`。
+
+结果中的 `topology` 固定为选择时的范围和版本。获取当前布局请另调 `desktop.topology`。首次选择、同键重读和 `request.status` 返回屏内像素前，均要求当前连接已协商 `display-coordinates-v1`。缺少该能力时返回 `SCHEMA_UNSUPPORTED`。首次选择因此被拒后，需要重新取得选择授权。重读被拒不改变已经成功的选择。
+
+Engine 将目标绑定到工作空间、稳定客户端身份、授权代次和本地权限范围，并记录 Agent 实例与认证连接。同一客户端重新建立本地业务连接后可继续使用尚有效的绑定。调用方在 `run.prepare` 和 `run.start` 的 `targets` 中按槽名提供窗口令牌。令牌未知、归属或类型不符返回 `RESOURCE_DENIED`。已登记的绑定失效返回 `TARGET_LOST`，应重新选择。准备计划和租约续期都不会延长[目标授权的有效期](../architecture/lifecycle.md#本地能力的签发与消费)。
 
 ## 幂等与外部效果
 
@@ -121,9 +169,13 @@ Engine 将目标绑定到工作空间、稳定客户端身份、授权代次和�
 
 `emergency.stop` 要求 `desktop.stop` 权限。Engine 独立提交请求登记后才向原 Agent 派发，嵌入式宿主须在工作空间事务和请求预算外调用。原客户端在原版本授权仍有效时可通过 `request.status` 查询。已完成时返回原急停回执，明确拒绝时返回 `accepted=false`、`code` 和 `retry`。结果未核实或回执丢失时，查询返回 `state=uncertain` 和 `result=null`，同键重试返回 `EFFECT_UNCERTAIN`。同键重试不会再次派发。当前桌面是否仍锁定、是否需要人工接管，另用 `emergency.status` 查询。
 
-`target.select` 在兑换前独立提交请求登记。嵌入式宿主须在工作空间事务和请求预算外调用，避免外层回滚后仍保留已兑换的绑定。原授权的本地客户端可用 `request.status` 查询。结果未核实时（包括目标绑定回包丢失、截断或未通过校验），`state=uncertain`，`result=null`，同键重试返回 `EFFECT_UNCERTAIN`。Agent 明确拒绝，或 Engine 已确定无法发放目标并登记结果后，查询可读到 `accepted=false`、`code` 和 `retry`。同键重读原拒绝。写入选择结果遇到数据库占用时，Engine 沿用原请求期限，等待期间复核原 Agent、连接和窗口有效期。结果已经提交而应答超时时，可通过原请求查询。兑换成功后仅在原绑定有效时返回原结果。同键重读和 `request.status` 都在交付窗口令牌前再次核对原连接和有效期。绑定失效或 Engine 重启后查询已成功的选择返回 `TARGET_LOST`。重试不会再次兑换。
+`target.select` 在兑换前独立提交请求登记。嵌入式宿主须在工作空间事务和请求预算外调用，避免外层回滚后仍保留已兑换的绑定。原授权的本地客户端可用 `request.status` 查询。结果未核实时（包括目标绑定回包丢失、截断或未通过校验），`state=uncertain`，`result=null`，同键重试返回 `EFFECT_UNCERTAIN`。Agent 明确拒绝，或 Engine 已确定无法发放目标并登记结果后，查询可读到 `accepted=false`、`code` 和 `retry`。同键重读原拒绝。
 
-已接收的 `run.start` 在原授权与流程权限仍有效时，同键同参重试返回原 `runId` 和接收状态，即使原目标或 `planId` 已失效。新请求重新检查目标与计划。原接收回执不表示输入已送达，当前运行及其效果通过 `run.snapshot` 和 `runEffects` 查询。断线后的核对只查询原输入段，见[输入段与回执](../development/execution-core.md#输入段与回执)。
+写入选择结果遇到数据库占用时，Engine 沿用原请求期限，等待期间复核原 Agent、连接和目标有效期。结果已经提交而应答超时时，可通过原请求查询。成功绑定只在内存中保留目标令牌和所选拓扑，回执记录接受状态。同键重读和 `request.status` 在交付前再次核对原连接和有效期。绑定失效或 Engine 重启后查询已成功的选择返回 `TARGET_LOST`。重试不会再次兑换。
+
+已接收的 `run.start` 在原授权与流程权限仍有效时，同键同参重试返回原 `runId` 和接收状态，即使原目标或 `planId` 已失效，或运行队列已满。省略 `interruptPolicy` 的重试沿用原运行快照中的[接管策略](../development/engine.md#运行接管策略)，显式改变策略返回 `REQUEST_CONFLICT`。
+
+新请求重新检查目标、计划和[运行排队上限](../development/engine.md#运行排队上限)。因容量已满而被拒绝时返回 `LIMIT_EXCEEDED`。原接收回执不表示输入已送达，当前运行及其效果通过 `run.snapshot` 和 `runEffects` 查询。断线后的核对只查询原输入段，见[输入段与回执](../development/execution-core.md#输入段与回执)。
 
 向原租约派发 `run.pause` 或 `run.resume` 之前，Engine 先占用该客户端的请求 ID。登记后尚未核准结果时，`request.status` 返回 `uncertain`，`result` 为 `null`。同键重试只能读取结果，不能再次派发。原生明确拒绝时，已完成回执包含 `accepted=false`、错误码 `code` 和重试条件 `retry`。即使调用方在核实拒绝后超时，同键重试仍返回原拒绝。成功时返回已经提交的运行状态和控制版本。在途继续被再次暂停时，两个成功回执可同时指向同一新版本的 `paused`。两条原生命令均已发出后，任一调用方仍可能等候超时。另一份回包能单独核实同一尝试的新暂停点且没有矛盾信息时，超时的调用方可通过 `request.status` 读取最终结果。详见[原租约暂停与继续](../development/execution-core.md#原租约暂停与继续)。
 
@@ -193,7 +245,7 @@ source 保存本次源码原文；lastValidModel 保存其对应 source、defini
 
 业务方法在完成连接层认证后按 service Schema 派发。启动锁、选择审批和本地确认属于受信本地控制路径，不增设可供外部客户端任意调用的授权方法。参数能力由登记方验证，字符串格式通过不能替代授权。
 
-图形工作台、Bridge 和[命令客户端](command-line.md)共用本机方法及请求去重。进程排空时保留停止、急停、必要收尾和原请求查询；新运行与新作业不再准入。完整关闭与恢复顺序见[组件生命周期](../architecture/lifecycle.md)。
+图形工作台、Bridge 和[命令客户端](command-line.md)共用本机方法及请求去重。进程排空时保留停止、急停、必要收尾和原请求查询，停止接收新运行、新作业和设置写入。完整关闭与恢复顺序见[组件生命周期](../architecture/lifecycle.md)。
 
 ## 资产删除、设置与接入管理
 
@@ -202,7 +254,7 @@ source 保存本次源码原文；lastValidModel 保存其对应 source、defini
 | asset.references | `assetId` 与 `assetVersion` 二选一，可选 `cursor` 和 `pageSize`，缺省为 `null` 和 50 | 需要 `asset.read`。返回固定头版本、查询范围、快照与分页引用。查看使用者详情还需对应读取权限 |
 | asset.delete | assetId、expectedCurrentVersion | deleted、removedVersionCount、contentCleanup=deferred；asset.read+asset.write，全部版本与强使用引用重查 |
 | settings.read | scope | 类型化 snapshot；settings.read，可信本地 |
-| settings.update | scope、expectedVersion、expectedBaseVersion、set/reset 批次 | snapshot、逐键 changes 和 activation；settings.write，可信本地 |
+| settings.update | scope、expectedVersion、expectedBaseVersion 和 [set/reset 批次](#写入工作空间运行设置) | snapshot、逐键 changes 和 activation，需 settings.write 和可信本地会话 |
 | bridge.read | 空对象 | 已保存/活动公开配置与版本、requiresRestart、state；workspace.manage，可信本地 |
 | bridge.token.list | cursor、pageSize、states | 元数据 items、nextCursor、snapshotAt；workspace.manage，可信本地 |
 | bridge.token.impact | tokenId、cursor、pageSize | 逐令牌计数、受限运行详情与分页快照；workspace.manage，可信本地 |
@@ -223,7 +275,7 @@ workflow.revisions、connection.list、debug.variables.read 分别提供版本�
 
 ## 全显示屏录制
 
-本地方法 desktop.topology 返回显示区域、逐屏像素、可用的布局与坐标变换信息；record.start 要求预期拓扑版本，record.snapshot 返回固定来源及当前录制状态。全部显示屏录制须由目标授权、显示覆盖及后端被动录制能力共同确认，不能由 target.kind=desktop 单独推定；source 随轨迹内容保存。接口结构见[录制 Schema](../../contracts/recording.schema.json)，状态和坐标规则见[全显示屏录制](../design/recording.md)。
+`record.start` 要求预期的[显示拓扑](#本地显示拓扑)版本，`record.snapshot` 返回固定来源及当前录制状态。全部显示屏录制须由目标授权、显示覆盖及后端被动录制能力共同确认，不能由 `target.kind=desktop` 单独推定。`source` 随轨迹内容保存。接口结构见[录制 Schema](../../contracts/recording.schema.json)，状态和坐标规则见[全显示屏录制](../design/recording.md)。
 
 ## 集合查询
 

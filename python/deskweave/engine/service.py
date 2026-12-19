@@ -30,12 +30,13 @@ from deskweave.adapters.run_commands import (
     read_control_result,
     read_plan_result,
 )
+from deskweave.adapters.runtime_settings import read_settings_state
 from deskweave.adapters.workspace import Workspace, utc_time
 from deskweave.contracts import method_schema, schema_contents, validate
-from deskweave.domain.platform import current_platform_tag
+from deskweave.domain.platform import current_platform_tag, topology_errors
 from deskweave.domain.values import evaluate
 from deskweave.domain.workflow import validate_workflow
-from deskweave.engine import asset_deletion, asset_references, emergency_stop
+from deskweave.engine import asset_deletion, asset_references, emergency_stop, settings_service
 from deskweave.engine.actions import ActionPorts, LogicActions
 from deskweave.engine.input_jobs import InputJobs, InputRequest
 from deskweave.engine.inspection import Inspection
@@ -46,7 +47,12 @@ from deskweave.engine.run_events import RunEvents
 from deskweave.engine.run_manager import RunManager
 from deskweave.engine.run_planning import DEFAULT_LIMITS, RunAccess
 from deskweave.engine.run_queries import RunQueries
-from deskweave.engine.run_targets import Selection, SelectionDelivery, TargetBindings
+from deskweave.engine.run_targets import (
+    Selection,
+    SelectionDelivery,
+    TargetBindings,
+    require_topology_capability,
+)
 from deskweave.engine.run_text import TextInputs
 from deskweave.errors import DeskWeaveError
 from deskweave.json import MAX_FRAME, digest, dumps, loads
@@ -118,6 +124,10 @@ class Engine:
             clock=clock, monotonic=lambda: self.monotonic(), checkpoint=workspace.check_deadline
         )
         self._mutex = threading.RLock()
+        self._settings_lock = threading.Lock()
+        self._settings: settings_service.WorkspaceSettings | None = None
+        with workspace.transaction() as db:
+            self._initial_settings = read_settings_state(db)
         self._desktop_lock = threading.Lock()
         self._desktop_stopping = threading.Event()
         self._desktop_agent = None
@@ -136,6 +146,7 @@ class Engine:
             wall_clock=clock,
             threaded=threaded,
             desktop_agent=lambda: self._desktop_agent,
+            read_settings=lambda scope: self.settings.read(scope),
         )
         self.runs.runtime.text_inputs = text
         self.runs.lifecycle.recover()
@@ -233,8 +244,11 @@ class Engine:
         self.register("event.read", self.events.read, {"run.read"})
         self.register("event.unsubscribe", self.events.unsubscribe, set())
         self.register("system.capabilities", self._system_capabilities, set())
-        self.register("emergency.status", self._emergency, {"desktop.stop"})
-        self.register("emergency.stop", self._emergency, {"desktop.stop"})
+        self.register("settings.read", self._read_settings, {"settings.read"}, local=True)
+        self.register("settings.update", self._update_settings, {"settings.write"}, local=True)
+        self.register("desktop.topology", self._desktop_request, set(), local=True)
+        self.register("emergency.status", self._desktop_request, {"desktop.stop"})
+        self.register("emergency.stop", self._desktop_request, {"desktop.stop"})
 
     @property
     def methods(self) -> tuple[str, ...]:
@@ -648,12 +662,19 @@ class Engine:
                     raise DeskWeaveError("ACCESS_DENIED", "客户端会话已关闭。")
                 session.revalidate()
 
-            # Desktop control cannot wait for the Engine lock. Only the stop path
-            # needs a workspace writer, released before contacting the Agent.
-            emergency = name in {"emergency.status", "emergency.stop"}
-            if name in {"target.select", "asset.delete", "emergency.stop", "input.submit"}:
+            # Desktop reads and emergency control make their own bounded calls
+            # without holding the Engine lock or a workspace transaction.
+            desktop_request = name in {"desktop.topology", "emergency.status", "emergency.stop"}
+            if name in {
+                "target.select",
+                "asset.delete",
+                "emergency.stop",
+                "input.submit",
+                "settings.update",
+                "desktop.topology",
+            }:
                 self.workspace.require_independent()
-            with nullcontext() if emergency else self._mutex:
+            with nullcontext() if desktop_request else self._mutex:
                 session = self._sessions.get(session_id)
                 if session is None or request["session"] != session_id:
                     raise DeskWeaveError("ACCESS_DENIED", "客户端会话无效。")
@@ -674,9 +695,10 @@ class Engine:
                     "run.prepare",
                     "workspace.backup",
                     "input.submit",
+                    "settings.update",
                 }:
                     raise DeskWeaveError("WORKSPACE_CLOSED", "执行服务正在关闭。")
-                if emergency:
+                if desktop_request:
                     return method.handler(
                         session,
                         name,
@@ -731,8 +753,9 @@ class Engine:
                     ):
                         value = result.value if isinstance(result, SelectionDelivery) else result
                         response = self._response(header, name, method, value, max_frame_bytes)
-                if isinstance(result, SelectionDelivery):
-                    self.targets.check_delivery(session, result.binding, deadline)
+            if isinstance(result, SelectionDelivery):
+                self.targets.check_delivery(session, result.binding, deadline, current)
+                return response
             if isinstance(result, InputRequest):
                 value = result.execute(deadline, current)
                 with (
@@ -1292,11 +1315,10 @@ class Engine:
             del self._collections[identity]
         return {"closed": True}
 
-    def _emergency(
+    def _desktop_request(
         self, session, name, params, deadline, authorize, header, method, max_frame_bytes
     ):
-        def remaining():
-            authorize()
+        def check_budget():
             if self._sessions.get(session.id) is not session:
                 raise DeskWeaveError("ACCESS_DENIED", "客户端会话已关闭。")
             if self._desktop_stopping.is_set() or self.workspace.closed:
@@ -1307,8 +1329,14 @@ class Engine:
                     raise DeskWeaveError(
                         "DEADLINE_EXCEEDED", "急停请求已超时。", retry="afterQuery"
                     )
+                if name == "desktop.topology":
+                    raise DeskWeaveError("DEADLINE_EXCEEDED", "显示拓扑查询已超时。")
                 raise DeskWeaveError("DEADLINE_EXCEEDED", "急停状态查询已超时。")
             return left
+
+        def remaining():
+            authorize()
+            return check_budget()
 
         validate(method_schema(name, "params"), params, checkpoint=remaining)
         while not self._desktop_lock.acquire(timeout=min(remaining(), 0.05)):
@@ -1335,13 +1363,15 @@ class Engine:
             # The liveness probe checks the native process and consumes the caller's budget.
             running = agent.running
             left = remaining()
-            if not running or cancel.is_set():
+            # Revalidation can close the channel without changing its identity.
+            if not running or cancel.is_set() or getattr(agent, "connection_lost", False) is True:
                 raise DeskWeaveError("SESSION_UNAVAILABLE", "桌面 Agent 连接已变化。")
             return left
 
         timeout = check_connection()
         try:
-            status = agent.emergency_status(timeout=timeout, cancel=cancel)
+            query = agent.desktop_topology if name == "desktop.topology" else agent.emergency_status
+            result = query(timeout=timeout, cancel=cancel)
         except (DeskWeaveError, OSError, ExceptionGroup) as error:
             # Resolve a concurrent close or revocation before reporting a transport failure.
             check_connection()
@@ -1349,12 +1379,24 @@ class Engine:
                 raise DeskWeaveError("SESSION_UNAVAILABLE", "桌面 Agent 连接不可用。") from error
             raise
         check_connection()
+        if name == "desktop.topology":
+            require_topology_capability(session, result)
+            # Check the full frame locally. The potentially blocking peer and
+            # Agent probes belong at the boundaries, not at every coordinate.
+            response = self._response(
+                header, name, method, result, max_frame_bytes, checkpoint=check_budget
+            )
+            if topology_errors(result):
+                raise DeskWeaveError("INTERNAL_ERROR", "桌面 Agent 返回的显示拓扑不一致。")
+            check_connection()
+            return response
+
         response = self._response(
-            header, "emergency.status", method, status, max_frame_bytes, checkpoint=remaining
+            header, name, method, result, max_frame_bytes, checkpoint=remaining
         )
-        check_summary(status)
+        check_summary(result)
         check_connection()
-        accepted = self.runs.emergency.observe(agent, epoch, agent_session, status.copy())
+        accepted = self.runs.emergency.observe(agent, epoch, agent_session, result.copy())
         check_connection()
         if accepted is False:
             raise DeskWeaveError("SESSION_UNAVAILABLE", "急停状态已变化，请重新查询。")
@@ -1442,6 +1484,30 @@ class Engine:
             return False
         payload["actions"] = [action for action in actions if action not in TextInputs.actions]
         return True
+
+    @property
+    def settings(self) -> settings_service.WorkspaceSettings:
+        """The embedded host and run admission share the last published settings."""
+        # Run admission already owns the workspace lock. Do not acquire the
+        # Engine dispatch lock in the opposite order on the first read.
+        with self._settings_lock:
+            if self._settings is None:
+                self._settings = settings_service.WorkspaceSettings(
+                    self.workspace, current_platform_tag().partition("-")[0], self._initial_settings
+                )
+            return self._settings
+
+    def _read_settings(self, session, params, _request_id):
+        return settings_service.snapshot_for(session, self.settings.read(params["scope"]))
+
+    def _update_settings(self, session, params, request_id):
+        return self.settings._save(
+            session,
+            params,
+            request_id,
+            limit=self.result_limit("settings.update"),
+            clock=self.clock,
+        )
 
     def _system_capabilities(self, session, _params, _request_id):
         actions = self.runs.ports.actions
@@ -1539,6 +1605,13 @@ class Engine:
         self.inputs.settle_admission(session, params["requestId"])
         with self.workspace.transaction() as connection:
             row = find_receipt(connection, session.client_id, params["requestId"])
+            if row is not None and row["method"] == "settings.update":
+                return {
+                    "requestId": params["requestId"],
+                    "state": "finished",
+                    "operationId": None,
+                    "result": self.settings._recover(session, row),
+                }
             if row is not None and row["method"] == "emergency.stop":
                 return emergency_stop.recover(self.workspace, session, row, status=True)
             if row is not None and row["method"] == "asset.delete":
