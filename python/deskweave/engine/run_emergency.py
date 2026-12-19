@@ -41,6 +41,20 @@ class _Connection:
 
 
 @dataclass(frozen=True, slots=True)
+class _EffectCancellation:
+    monitor: RunEmergency
+    connection: _Connection
+
+    def is_set(self):
+        # The transport can call this under its locks, including during reply validation.
+        return (
+            self.monitor._draining.is_set()
+            or not self.monitor._current(self.connection)
+            or self.connection.agent.connection_lost
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class _Ticket:
     connection: _Connection
     generation: int
@@ -111,6 +125,7 @@ class _Input:
     segments: dict = field(default_factory=dict)
     stopping: bool = False
     finished: bool = False
+    interrupted: bool = False
 
     @property
     def acquiring(self):
@@ -153,6 +168,8 @@ class RunEmergency:
         self._closed = threading.Event()
         self._draining = draining or self._closed
         self._worker = None
+        self._effect_worker = None
+        self._effect_connection = None
         self._registered = {}
         self._revoked = set()
         self._leases = leases
@@ -273,8 +290,12 @@ class RunEmergency:
             self._registered.pop(run_id, None)
             self._revoked.discard(run_id)
             self._ending.discard(run_id)
-            self._inputs.pop(run_id, None)
+            self._detach_input(run_id)
             self._condition.notify()
+
+    def _detach_input(self, run_id):
+        self._inputs.pop(run_id, None)
+        self._start_effects()
 
     @contextmanager
     def terminal_guard(self, run_id, state):
@@ -322,6 +343,7 @@ class RunEmergency:
         entry.stopping = True
         entry.checking = False
         entry.finished = state != "stopping"
+        entry.interrupted = state == "interrupted"
 
     def _hold(self, run_id, entry):
         if not (entry.checking or entry.stopping or entry.finished):
@@ -668,7 +690,7 @@ class RunEmergency:
                     entry.checking = False
                     self._runtime.hold_for_lease(run_id, False)
                 if not entry.planned and run_id not in self._ending:
-                    del self._inputs[run_id]
+                    self._detach_input(run_id)
         return True
 
     def _external(self, connection, run_id, budget, request):
@@ -956,10 +978,77 @@ class RunEmergency:
             else:
                 # EFFECT_UNCERTAIN on acquisition concerns the previous lease;
                 # it is an explicit refusal, not a grant to this run.
-                del self._inputs[run_id]
+                self._detach_input(run_id)
 
     def check_agent(self, agent, epoch, session):
         self._live(_Connection(agent, epoch, session))
+
+    def reconnected(self, agent):
+        """Coalesce reconnects without blocking emergency polling or the new session."""
+        connection = _Connection(agent, agent.epoch, agent.session)
+        with self._condition:
+            if self._draining.is_set() or not self._current(connection):
+                return
+            self._effect_connection = connection
+            self._start_effects()
+
+    def _start_effects(self):
+        connection = self._effect_connection
+        if connection is None or self._effect_worker is not None:
+            return
+        if self._draining.is_set() or not self._current(connection):
+            self._effect_connection = None
+            return
+        # A reconnect can precede the observer's first poll of the lost session.
+        # The old grant can be held by an acquisition attempt, or the observer
+        # may already have signalled interruption and dropped the attempt.
+        if any(
+            entry.connection.epoch == connection.epoch
+            and not entry.connection.same(connection)
+            and (
+                entry.interrupted
+                or not entry.finished
+                and entry.needs_cleanup
+                and entry.confirmed is None
+            )
+            for entry in self._inputs.values()
+        ):
+            return
+        self._effect_connection = None
+        worker = threading.Thread(
+            target=self._recover_effects,
+            args=(connection,),
+            name="deskweave-run-effects",
+            daemon=True,
+        )
+        try:
+            worker.start()
+        except RuntimeError:
+            # Manual lookups remain available on this authenticated connection.
+            return
+        self._effect_worker = worker
+
+    def _recover_effects(self, connection):
+        from deskweave.transport.native._common import Budget
+
+        try:
+            self._live(connection)
+            self.effects.reconcile(connection, Budget(5, _EffectCancellation(self, connection)))
+        except (DeskWeaveError, OSError, ExceptionGroup):
+            # No receipt is inferred from loss of an Agent or storage access.
+            pass
+        finally:
+            with self._condition:
+                self._effect_worker = None
+                self._start_effects()
+
+    def join_effects(self):
+        while True:
+            with self._condition:
+                worker = self._effect_worker
+            if worker is None:
+                return
+            worker.join()
 
     def input_owner(self, agent, lease_id, generation):
         with self._condition:
@@ -1144,7 +1233,7 @@ class RunEmergency:
                 entry.undelivered = False
                 entry.lease = None
             else:
-                del self._inputs[run_id]
+                self._detach_input(run_id)
 
     def _finish_lease(self, run_id, entry, snapshot, goal, checking, release_revision):
         with self._condition:
