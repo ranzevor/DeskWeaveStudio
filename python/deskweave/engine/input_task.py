@@ -93,12 +93,11 @@ class Outcome:
 
 
 class InputTask:
-    def __init__(self, jobs, session, targets, reference, target, prepared):
+    def __init__(self, jobs, session, targets, target, prepared):
         self.jobs = jobs
         self.engine = jobs.engine
         self.session = session
         self.targets = targets
-        self.reference = reference
         self.target = target
         self.prepared = prepared
         self.agent = self.engine._desktop_agent
@@ -200,9 +199,7 @@ class InputTask:
 
     def bind(self, current):
         current()
-        if self.targets("main", self.reference, "window") != self.target:
-            raise _error("TARGET_LOST")
-        self.ticket = self.jobs.monitor.capture(timeout=self.remaining())
+        self.ticket = self.jobs.monitor.capture(timeout=self.remaining(current))
         if not self.ticket.connection.matches(self.agent, self.engine.workspace.id):
             raise _error("SESSION_UNAVAILABLE")
         current()

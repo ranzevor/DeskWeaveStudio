@@ -1,4 +1,4 @@
-"""Resolve a single window operation against an empty expression context."""
+"""Resolve a single input operation against an empty expression context."""
 
 from __future__ import annotations
 
@@ -46,10 +46,26 @@ def _trajectory(workspace, source, versions, checkpoint):
     return params, count, asset, data
 
 
-def prepare(workspace, params, *, checkpoint) -> PreparedInput:
+def _check_display_point(point, topology):
+    if point["space"] != "displayPixels":
+        raise DeskWeaveError("INVALID_ARGUMENT", "点击桌面或单屏需要指定屏内像素位置。")
+    display = next((d for d in topology["displays"] if d["displayId"] == point["displayId"]), None)
+    if display is None or display["pixelToNative"] is None:
+        raise DeskWeaveError("RESOURCE_DENIED", "所选目标不允许在此显示区域输入。")
+    size = display["pixelSize"]
+    if not (0 <= point["x"] < size["width"] and 0 <= point["y"] < size["height"]):
+        raise DeskWeaveError("INVALID_ARGUMENT", "点击位置超出显示区域的像素范围。")
+
+
+def prepare(workspace, params, *, checkpoint, display_topology=None) -> PreparedInput:
     """Resolve validated input.submit parameters without retaining the target or title."""
     checkpoint()
     node = params["operation"]
+    if display_topology is not None and (
+        node["action"] != "pointer.click"
+        or display_topology["coordinateSpace"] != "displayLocalPixels"
+    ):
+        raise DeskWeaveError("RESOURCE_DENIED", "所选目标仅允许按屏内像素位置点击。")
     versions = params.get("trajectoryVersions", {})
     asset = data = None
     if node["action"] == "input.trajectory":
@@ -70,6 +86,8 @@ def prepare(workspace, params, *, checkpoint) -> PreparedInput:
         fields, bounds = resolve_input(
             node, evaluate=value, integer_value=integer, checkpoint=checkpoint
         )
+        if display_topology is not None:
+            _check_display_point(fields["position"], display_topology)
         count = bounds[1]
     if count > DEFAULT_LIMITS["inputEvents"]:
         raise DeskWeaveError("LIMIT_EXCEEDED", "单次输入超过运行的事件数量上限。")
