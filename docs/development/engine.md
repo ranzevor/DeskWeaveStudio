@@ -466,7 +466,7 @@ if prepared["ok"] and prepared["result"]["valid"]:
 | asset.delete | 核对当前版本和全部使用关系，删除整个资产、释放名称并返回已删除的版本数 |
 | resource.read | 按偏移读取最多 192KiB；返回整段资源摘要与实际块长度 |
 | target.select | Engine 为可信本地会话兑换[目标选择能力](../interfaces/local-protocol.md#本地目标选择)，返回目标令牌、名称、类型和期限，桌面与单屏选择还返回拓扑 |
-| input.submit | 向已授权的合成窗口提交[单次键鼠动作或固定版本轨迹](#单次窗口输入)，取得桌面租约后返回作业编号 |
+| input.submit | 向合成窗口提交[单次键鼠动作或固定版本轨迹](#单次窗口输入)，或在另获授权的[合成桌面和单屏定点点击](#合成桌面和单屏定点点击)，取得租约后返回作业编号 |
 | run.prepare | 校验流程与依赖，可从[指定节点](run-plans.md#指定节点启动)检查初值、目标和可达动作，返回限时计划、需求与诊断查询集合 |
 | run.start | 核验计划时效、版本漂移与未完成运行配额后排队或启动运行并记录请求回执 |
 | run.pause / run.resume / run.stop | 使用控制版本和请求回执暂停、继续或停止运行，有桌面租约时核对原 Agent |
@@ -536,11 +536,11 @@ else:
     print(reply["error"]["code"])
 ```
 
-当前原生后端尚未提供实际显示屏枚举。带 `test-authority` 的 Agent 仅在显式指定 `--test-topology-desktop` 时启用[合成双屏拓扑](../../examples/platform/macos-topology.json)。该示例使用屏内像素，会话需协商 `display-coordinates-v1`。两种坐标格式及查询错误见[本地显示拓扑](../interfaces/local-protocol.md#本地显示拓扑)。
+当前原生后端尚未提供实际显示屏枚举。带 `test-authority` 的 Agent 在 `--test-topology-desktop` 和 `--test-display-click` 两种测试模式下使用[合成双屏拓扑](../../examples/platform/macos-topology.json)。该示例使用屏内像素，会话需协商 `display-coordinates-v1`。两种坐标格式及查询错误见[本地显示拓扑](../interfaces/local-protocol.md#本地显示拓扑)。
 
 ## 选择桌面或单屏
 
-使用上述合成双屏测试 Agent 和已协商 `display-coordinates-v1` 的本地连接。每项选择授权只能兑换一次。
+使用 `--test-topology-desktop` 和已协商 `display-coordinates-v1` 的本地连接。每项选择授权只能兑换一次。
 
 | 测试授权 | 目标 | 返回的显示区域 |
 |---|---|---|
@@ -576,7 +576,48 @@ else:
     print(status["error"]["code"])
 ```
 
-该装置只提供选择和拓扑查询。键鼠与轨迹回放使用下方的合成窗口。
+这些授权只提供选择和拓扑查询。即使会话具有 `desktop.input`，也不能凭上述选择令牌点击。
+
+## 合成桌面和单屏定点点击
+
+另用 `--test-display-click` 启动测试 Agent。可信本地客户端需要 `desktop.input` 权限并协商 `display-coordinates-v1`。选择全部显示屏使用 `click-grant-desktop`。只授权左屏或主屏时，分别使用 `click-grant-display-left` 或 `click-grant-display-main`。这些一次性授权只允许向所选区域提交 `pointer.click`。
+
+下例点击左屏中心。左屏在桌面布局中的横坐标为 −1920，但 `displayPixels` 从该屏左上角计数，无需加减布局偏移。输入槽固定为 `main`，屏幕由 `position.displayId` 指定。
+
+```python
+from uuid import uuid4
+
+selection = client.call(
+    "target.select", {"selectionGrant": "click-grant-display-left"}, request_id=uuid4().hex
+)
+if selection["ok"]:
+    selected = selection["result"]
+    request_id = uuid4().hex
+    params = {
+        "intentId": uuid4().hex,
+        "targetToken": selected["targetToken"],
+        "operation": {
+            "id": "center",
+            "title": "点击左屏中心",
+            "action": "pointer.click",
+            "params": {
+                "target": "main",
+                "position": {
+                    "kind": "point", "space": "displayPixels", "displayId": "left",
+                    "x": 960, "y": 540,
+                },
+                "button": "left", "clicks": 1, "intervalMs": 0,
+            },
+            "on": {},
+        },
+    }
+    reply = client.call("input.submit", params, request_id=request_id)
+    if reply["ok"]:
+        job = {"operationId": reply["result"]["operationId"]}
+        snapshot = client.call("operation.get", job, request_id=uuid4().hex)
+```
+
+左屏像素范围为 `0 ≤ x < 1920`、`0 ≤ y < 1080`。越界返回 `INVALID_ARGUMENT`，使用左屏令牌点击主屏返回 `RESOURCE_DENIED`。收到 `DISPLAY_TOPOLOGY_CHANGED` 后须重新选择。查询、取消与断线核对沿用[单次输入作业](#单次窗口输入)的规则。普通流程和轨迹回放仍使用窗口目标。
 
 ## 窗口输入流程
 

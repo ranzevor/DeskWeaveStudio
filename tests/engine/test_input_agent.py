@@ -1,4 +1,5 @@
 import io
+import math
 import time
 from unittest.mock import patch
 
@@ -6,7 +7,7 @@ from deskweave.adapters.assets import Assets
 from deskweave.errors import DeskWeaveError
 from deskweave.json import dumps
 from tests.engine import test_assets, test_run_emergency_agent
-from tests.engine.test_input_jobs import submit, wait_for
+from tests.engine.test_input_jobs import display_click, submit, wait_for
 from tests.engine.test_run_text_agent import transmitted_inputs
 from tests.engine.test_service import EngineCase
 from tests.engine.test_settings import batch, change
@@ -26,6 +27,72 @@ class InputAgentTests(EngineCase):
             "owner", {"desktop.input", "asset.read", "asset.write"}, local=True
         )
         return self.success("target.select", {"selectionGrant": "test-grant-win-a"})["targetToken"]
+
+    def connect_displays(self):
+        self.editor = self.engine.open_session(
+            "owner", {"desktop.input"}, local=True, capabilities={"display-coordinates-v1"}
+        )
+
+    def test_display_and_desktop_click_stay_in_scope_and_replay_only_the_receipt(self):
+        with self._desktop(mode="--test-display-click") as (agent, _):
+            self.connect_displays()
+            selected = self.success("target.select", {"selectionGrant": "click-grant-display-left"})
+            left = selected["targetToken"]
+            self.assertEqual(selected["topology"]["coverage"], "selected")
+            with transmitted_inputs(agent) as writes:
+                for intent, display, x, error in (
+                    ("other-display", "main", 1, "RESOURCE_DENIED"),
+                    ("outside", "left", 1920, "INVALID_ARGUMENT"),
+                ):
+                    reply = self.request(
+                        "input.submit",
+                        display_click(left, display, x, 12, intent),
+                        request_id=intent,
+                    )
+                    self.assertEqual(reply["error"]["code"], error, reply)
+                self.assertEqual(writes, [])
+
+            desktop = self.success("target.select", {"selectionGrant": "click-grant-desktop"})
+            self.assertEqual(desktop["topology"]["coverage"], "all")
+            # JSON decoding in the Agent must preserve both the input digest
+            # and the last representable pixel position on the left display.
+            last_x = math.nextafter(1920.0, 0.0)
+            main_y = math.nextafter(100.0, math.inf)
+            for intent, params in (
+                ("left", display_click(left, "left", last_x, 1079.5, "left")),
+                ("whole", display_click(desktop["targetToken"], "main", 2400, main_y, "whole")),
+            ):
+                with self.subTest(intent=intent), transmitted_inputs(agent) as writes:
+                    job = self.success("input.submit", params, request_id=intent)
+                    final = wait_for(self, job)
+                    self.assertEqual(final["state"], "succeeded", final)
+                    self.assertEqual(final["result"]["receipt"]["state"], "sent")
+                    self.engine.close_session(self.editor.id)
+                    self.connect_displays()
+                    self.assertEqual(self.success("input.submit", params, request_id=intent), job)
+                    self.assertEqual(wait_for(self, job), final)
+                    self.assertEqual(
+                        [m for m, _ in writes], ["lease.acquire", "segment.submit", "lease.release"]
+                    )
+                    segment = writes[1][1]
+                    self.assertEqual(segment["targetToken"], params["targetToken"])
+                    self.assertEqual(
+                        segment["operation"]["params"]["position"],
+                        params["operation"]["params"]["position"],
+                    )
+                    self.assertEqual(segment["segmentId"], final["result"]["receipt"]["segmentId"])
+
+    def test_selection_only_display_does_not_authorize_a_click(self):
+        with self._desktop(mode="--test-topology-desktop") as (agent, _):
+            self.connect_displays()
+            selected = self.success(
+                "target.select", {"selectionGrant": "topology-grant-display-left"}
+            )
+            with transmitted_inputs(agent) as writes:
+                params = display_click(selected["targetToken"], "left", 100, 20, "readonly")
+                denied = self.request("input.submit", params, request_id="click")
+                self.assertEqual(denied["error"]["code"], "RESOURCE_DENIED", denied)
+                self.assertEqual(writes, [])
 
     def test_held_key_is_released_before_job_success(self):
         with self._desktop() as (agent, _), transmitted_inputs(agent) as writes:

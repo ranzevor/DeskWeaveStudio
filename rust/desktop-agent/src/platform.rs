@@ -1,20 +1,31 @@
 use std::sync::Arc;
 
 use deskweave_platform_api::DesktopSession;
+#[cfg(any(test, feature = "test-authority"))]
+use deskweave_platform_api::{DisplayTopology, FakeDesktopSession, PlatformError};
 
 #[cfg(any(test, feature = "test-authority"))]
 pub(crate) fn fake_desktop(
-    topology: Result<
-        deskweave_platform_api::DisplayTopology,
-        deskweave_platform_api::PlatformError,
-    >,
+    topology: Result<DisplayTopology, PlatformError>,
 ) -> Arc<dyn DesktopSession> {
+    fake_display_picker(topology, false)
+}
+
+#[cfg(any(test, feature = "test-authority"))]
+pub(crate) fn fake_display_picker(
+    topology: Result<DisplayTopology, PlatformError>,
+    allow_click: bool,
+) -> Arc<FakeDesktopSession> {
     use deskweave_platform_api::{
-        BackendKind, CapabilitySnapshot, DisplaySelection, DisplayTopology, FakeDesktopSession,
-        FeatureSet, FeatureStatus, LocalTopologyCoverage, PlatformArch, PlatformOs,
-        TargetDescriptor, TargetKind, TargetToken, TopologyCoverage, TrajectoryVersion,
+        BackendKind, CapabilitySnapshot, DisplaySelection, FeatureSet, FeatureStatus,
+        LocalTopologyCoverage, PlatformArch, PlatformOs, TargetDescriptor, TargetKind, TargetToken,
+        TopologyCoverage, TrajectoryVersion,
     };
 
+    let mut features = FeatureSet::all(FeatureStatus::unimplemented());
+    if allow_click {
+        features.input_pointer_absolute = FeatureStatus::available();
+    }
     let caps = CapabilitySnapshot {
         os: PlatformOs::Macos,
         arch: PlatformArch::Arm64,
@@ -32,16 +43,17 @@ pub(crate) fn fake_desktop(
             Err(_) => TopologyCoverage::Unknown,
         },
         trajectory_versions: vec![TrajectoryVersion::V1_0, TrajectoryVersion::V1_1],
-        features: FeatureSet::all(FeatureStatus::unimplemented()),
+        features,
     };
     let mut grants = Vec::new();
     if let Ok(DisplayTopology::DisplayLocal(t)) = &topology {
+        let purpose = if allow_click { "click" } else { "topology" };
         let original = Arc::new(DisplayTopology::DisplayLocal(t.clone()));
         let mut register = |key: &str, name: &str, kind, display_id| {
             grants.push((
-                format!("topology-grant-{key}"),
+                format!("{purpose}-grant-{key}"),
                 TargetDescriptor {
-                    token: TargetToken(format!("topology-target-{key}")),
+                    token: TargetToken(format!("{purpose}-target-{key}")),
                     display_name: name.to_owned(),
                     kind,
                     target_version: t.version.to_string(),
@@ -65,7 +77,12 @@ pub(crate) fn fake_desktop(
             );
         }
     }
-    Arc::new(FakeDesktopSession::new(caps, topology).with_selection_only_grants(grants))
+    let session = FakeDesktopSession::new(caps, topology);
+    Arc::new(if allow_click {
+        session.with_display_click_grants(grants)
+    } else {
+        session.with_selection_only_grants(grants)
+    })
 }
 
 pub(crate) fn current_session(wayland_backend: Option<&str>) -> Arc<dyn DesktopSession> {
