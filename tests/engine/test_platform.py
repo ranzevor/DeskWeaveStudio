@@ -1254,12 +1254,21 @@ class PlatformAgentIntegrationTests(unittest.TestCase):
             # Huge finite timeout clamps cleanly without OverflowError.
             validate_desktop_capabilities(first.desktop_capabilities(timeout=1e308))
 
-            # desktop.topology returns honest error in M1 without dropping connection.
-            with self.assertRaises(DeskWeaveError) as topo_err:
-                first.desktop_topology()
-            self.assertIn(
-                topo_err.exception.code, {"CAPABILITY_NOT_IMPLEMENTED", "SESSION_UNAVAILABLE"}
-            )
+            # Native topology may be available or the session may lack a verified backend.
+            try:
+                topology = first.desktop_topology()
+            except DeskWeaveError as error:
+                self.assertIn(
+                    error.code,
+                    {
+                        "CAPABILITY_NOT_IMPLEMENTED",
+                        "SESSION_UNAVAILABLE",
+                        "NO_ACTIVE_DISPLAYS",
+                        "DISPLAY_TOPOLOGY_CHANGED",
+                    },
+                )
+            else:
+                validate_desktop_topology(topology)
 
             # Unimplemented Agent method returns METHOD_UNAVAILABLE without dropping connection.
             with self.assertRaises(DeskWeaveError) as method_err:
