@@ -86,9 +86,10 @@ class RunEffects:
                 if not group.active:
                     del self._samples[segment]
 
-    def _settle(self, effect, state, result=None, *, sample=None):
-        # Finish the local write even if cancellation won the transport race.
-        with self.runtime.effect_update():
+    def _settle(self, effect, state, result=None, *, sample=None, recovery=None):
+        # Dispatch and manual lookups finish local writes independently of
+        # transport cancellation. Only the reconnect batch can expire here.
+        with self.runtime.effect_update(recovery):
             if sample is not None:
                 group, index = sample
                 # Cleanup can cycle between pending and failed, including a
@@ -97,12 +98,14 @@ class RunEffects:
                 if index < group.applied and result["cleanup"] in {"pending", "failed"}:
                     result = None
             try:
-                current, version = self.store.settle(effect, state, result)
+                current, version = self.store.settle(effect, state, result, recovery)
             except DeskWeaveError as error:
                 if error.code != "STORAGE_ERROR" or result is None:
                     raise
                 # Retry the idempotent write of the authenticated receipt only.
-                current, version = self.store.settle(effect, state, result)
+                if recovery is not None:
+                    recovery.check_time()
+                current, version = self.store.settle(effect, state, result, recovery)
             if sample is not None:
                 group.applied = max(group.applied, index)
             self.runtime.effect_version(effect.run_id, version)
@@ -110,10 +113,13 @@ class RunEffects:
                 self.monitor.finish_segment(current)
         return current
 
-    def _received(self, effect, result, check_connection, sample):
+    def _received(self, effect, result, check_connection, sample, *, recovery=None):
         _check_result(effect, result)
         state = result["state"]
         if state in {"accepted", "running", "paused"}:
+            if recovery is not None:
+                # A new session cannot resume an interrupted run's live segment.
+                raise _unconfirmed()
             current = self._settle(effect, "in_flight")
             if current.state == "in_flight":
                 try:
@@ -121,9 +127,9 @@ class RunEffects:
                 except (DeskWeaveError, OSError):
                     current = self._settle(effect, "uncertain")
         elif state == "uncertain":
-            current = self._settle(effect, state, result, sample=sample)
+            current = self._settle(effect, state, result, sample=sample, recovery=recovery)
         else:
-            current = self._settle(effect, state, result)
+            current = self._settle(effect, state, result, recovery=recovery)
         saved = current.receipt()
         if saved is not None:
             _check_result(current, saved)
@@ -132,7 +138,7 @@ class RunEffects:
             raise _unconfirmed()
         return result
 
-    def _lookup(self, effect, epoch, exchange, check_connection):
+    def _lookup(self, effect, epoch, exchange, check_connection, *, recovery=None):
         # A live pause contains an ephemeral pauseId. Never reconstruct it from disk.
         if effect.agent_epoch != epoch:
             raise _unconfirmed()
@@ -162,7 +168,29 @@ class RunEffects:
                     # give no evidence about dispatch. Never retry without the binding.
                     raise _unconfirmed() from error
                 raise
-            return self._received(effect, result, check_connection, sample)
+            return self._received(effect, result, check_connection, sample, recovery=recovery)
+
+    def reconcile(self, connection, budget):
+        from deskweave.process.control import remaining
+
+        agent = connection.agent
+
+        def exchange(method, params):
+            _check_params(method, params, budget)
+            return agent._run_effect_status(
+                params, timeout=min(2, remaining(budget)), cancel=budget.cancel
+            )
+
+        for effect in self.store.interrupted(connection.epoch, budget, limit=64):
+            self.monitor.check_agent(agent, connection.epoch, connection.session)
+            try:
+                # Re-read the intent and share sample ordering with manual lookups.
+                if self.store.lookup(effect.segment_id, budget) == effect:
+                    self._lookup(effect, connection.epoch, exchange, None, recovery=budget)
+            except (DeskWeaveError, OSError, ExceptionGroup):
+                # A missing, unsupported or mismatched receipt says nothing
+                # about the next segment, or whether this segment was sent.
+                budget.check_time()
 
     def call(self, agent, method, payload, budget, exchange):
         self.store.require_independent()
