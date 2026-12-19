@@ -12,6 +12,9 @@ use deskweave_platform_api::{EmergencyHotkey, PlatformOs};
 #[cfg(target_os = "macos")]
 mod native;
 
+#[cfg(target_os = "macos")]
+pub(crate) use native::SessionWatch;
+
 const PROBE_TIMEOUT: Duration = Duration::from_millis(100);
 const PROBE_PERIOD: Duration = Duration::from_millis(75);
 const SESSION_EVIDENCE_MAX_AGE: Duration = Duration::from_millis(250);

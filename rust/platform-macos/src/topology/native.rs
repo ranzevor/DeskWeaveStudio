@@ -75,12 +75,7 @@ unsafe extern "C" {
     fn SessionGetInfo(session: u32, actual: *mut u32, attributes: *mut u32) -> i32;
 }
 
-unsafe extern "C" {
-    fn dw_macos_hotkey_probe_session() -> u32;
-}
-
 const BEGIN_CONFIGURATION: u32 = 1;
-const SESSION_AVAILABLE: u32 = 1;
 const CALLER_SECURITY_SESSION: u32 = u32::MAX;
 const UTF8: u32 = 0x0800_0100;
 
@@ -101,7 +96,6 @@ struct WatchState {
     stop: AtomicBool,
     ready: Mutex<Option<bool>>,
     ready_cv: Arc<Condvar>,
-    session_sample: Mutex<Option<(Option<u32>, std::time::Instant)>>,
 }
 
 unsafe extern "C" fn reconfigured(_display: u32, flags: u32, context: *mut c_void) {
@@ -123,6 +117,8 @@ unsafe extern "C" fn reconfigured(_display: u32, flags: u32, context: *mut c_voi
 
 pub(super) struct Watch {
     state: Arc<WatchState>,
+    session: Arc<crate::emergency::SessionWatch>,
+    session_revision: Mutex<u64>,
 }
 
 impl Watch {
@@ -133,8 +129,8 @@ impl Watch {
             stop: AtomicBool::new(false),
             ready: Mutex::new(None),
             ready_cv: Arc::new(Condvar::new()),
-            session_sample: Mutex::new(None),
         });
+        let session = crate::emergency::SessionWatch::shared()?;
         let worker = Arc::clone(&state);
         thread::Builder::new()
             .name("deskweave-macos-display-watch".to_owned())
@@ -143,9 +139,6 @@ impl Watch {
                 // Registration and removal occur on the same run-loop thread.
                 let registered =
                     unsafe { CGDisplayRegisterReconfigurationCallback(reconfigured, context) } == 0;
-                if registered {
-                    sample_session(&worker);
-                }
                 *worker
                     .ready
                     .lock()
@@ -156,7 +149,6 @@ impl Watch {
                         let start = std::time::Instant::now();
                         unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 0) };
                         // A run loop without sources returns immediately.
-                        sample_session(&worker);
                         if let Some(rest) = Duration::from_millis(50).checked_sub(start.elapsed()) {
                             thread::sleep(rest);
                         }
@@ -171,10 +163,14 @@ impl Watch {
                 }
             })
             .map_err(|_| PlatformError::new("INTERNAL_ERROR", "无法启动 macOS 显示配置监听。"))?;
-        Ok(Self { state })
+        Ok(Self {
+            state,
+            session,
+            session_revision: Mutex::new(0),
+        })
     }
 
-    fn revision(&self, probe: &ProbeDeadline, session: u32) -> Result<u64, PlatformError> {
+    fn revision(&self, probe: &ProbeDeadline) -> Result<u64, PlatformError> {
         let ready = self
             .state
             .ready
@@ -188,16 +184,24 @@ impl Watch {
                 "无法注册 macOS 显示配置监听。",
             ));
         }
-        let sample = *self
-            .state
-            .session_sample
+        let session_revision = self.session.fence(probe)?;
+        let mut seen = self
+            .session_revision
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !sample.is_some_and(|(id, at)| {
-            id == Some(session) && at.elapsed() < Duration::from_millis(250)
-        }) {
-            return Err(unavailable());
+        if session_revision < *seen || session_revision == u64::MAX {
+            return Err(changed());
         }
+        if session_revision != *seen {
+            *seen = session_revision;
+            let _ = self
+                .state
+                .revision
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                    Some(n.saturating_add(1))
+                });
+        }
+        drop(seen);
         if self.state.configuring.load(Ordering::SeqCst) {
             return Err(changed());
         }
@@ -218,30 +222,8 @@ impl Drop for Watch {
     }
 }
 
-fn sample_session(state: &WatchState) {
-    let started = std::time::Instant::now();
-    let current = session(&ProbeDeadline::unlimited()).ok();
-    let mut sample = state
-        .session_sample
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if sample.is_some_and(|(previous, _)| previous != current) {
-        let _ = state
-            .revision
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                Some(n.saturating_add(1))
-            });
-    }
-    *sample = Some((current, started));
-}
-
 fn session(probe: &ProbeDeadline) -> Result<u32, PlatformError> {
     probe.check()?;
-    let flags = unsafe { dw_macos_hotkey_probe_session() };
-    probe.check()?;
-    if flags & SESSION_AVAILABLE == 0 {
-        return Err(unavailable());
-    }
     let mut id = 0;
     let status = unsafe { SessionGetInfo(CALLER_SECURITY_SESSION, &mut id, ptr::null_mut()) };
     probe.check()?;
@@ -365,25 +347,21 @@ impl Tracker {
                 .as_ref()
                 .map_err(Clone::clone)?;
             let session_before = session(probe)?;
-            let revision = watch.revision(probe, session_before)?;
+            let revision = watch.revision(probe)?;
             if let Some((topology, fence)) = self.cached(expected, session_before, revision)? {
                 *current = fence;
-                if revision != watch.revision(probe, session_before)?
-                    || session_before != session(probe)?
-                {
+                if revision != watch.revision(probe)? || session_before != session(probe)? {
                     return Err(changed());
                 }
                 return Ok(topology);
             }
             let raw = displays(probe)?;
-            if revision != watch.revision(probe, session_before)?
-                || session_before != session(probe)?
-            {
+            if revision != watch.revision(probe)? || session_before != session(probe)? {
                 return Err(changed());
             }
             let topology = self.observe(expected, session_before, revision, raw)?;
             *current = expected.saturating_add(1);
-            if revision != watch.revision(probe, session_before)? {
+            if revision != watch.revision(probe)? {
                 return Err(changed());
             }
             Ok(topology)
