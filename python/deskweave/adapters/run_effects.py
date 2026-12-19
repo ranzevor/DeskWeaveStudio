@@ -122,6 +122,23 @@ class RunEffectStore(InputStore):
         with self._transaction(budget) as db:
             return _read(db, segment_id)
 
+    def interrupted(self, epoch, budget, *, limit):
+        """Prefer recent receipts, which are least likely to have left Agent history."""
+        with self._transaction(budget) as db:
+            return [
+                Effect(*row)
+                for row in db.execute(
+                    "SELECT e.segment_id,e.run_id,e.agent_epoch,e.lease_id,e.generation,"
+                    "e.payload_hash,e.state,e.agent_receipt FROM effect_intent e "
+                    "JOIN run r ON r.id=e.run_id WHERE r.state='interrupted' "
+                    "AND e.agent_epoch=? AND e.state='uncertain' AND (e.agent_receipt IS NULL "
+                    "OR CASE WHEN json_valid(e.agent_receipt) THEN "
+                    "json_extract(e.agent_receipt,'$.cleanup') IN ('pending','failed') END) "
+                    "ORDER BY e.sequence DESC LIMIT ?",
+                    (epoch, limit),
+                )
+            ]
+
     def reserve(self, params, epoch, run_id, budget):
         """The intent must commit before the segment can enter the send queue."""
         segment = params["segmentId"]
