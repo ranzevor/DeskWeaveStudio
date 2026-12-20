@@ -1,10 +1,10 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use deskweave_platform_api::{ProbeCancel, ProbeDeadline};
+use deskweave_platform_api::{PlatformError, ProbeCancel, ProbeDeadline};
 
 use super::{
     Availability, DesktopEvents, HotkeySource, PROBE_TIMEOUT, SESSION_EVIDENCE_MAX_AGE,
@@ -44,19 +44,72 @@ struct SessionEvidence {
 
 #[derive(Clone, Copy, Default)]
 struct SessionObservation {
+    sampled: bool,
     evidence: Option<SessionEvidence>,
     loss_revision: u64,
 }
 
-struct SessionWatch {
+impl SessionObservation {
+    fn update(&mut self, evidence: Option<SessionEvidence>, published: Instant) {
+        let was_available = self
+            .evidence
+            .is_some_and(|sample| sample.flags & SESSION_AVAILABLE != 0);
+        let available = evidence.is_some_and(|sample| sample.flags & SESSION_AVAILABLE != 0);
+        // A gap long enough to expire evidence also fences a recovered session.
+        let expired = self.evidence.is_some_and(|sample| {
+            published.saturating_duration_since(sample.started) >= SESSION_EVIDENCE_MAX_AGE
+        });
+        if was_available && (!available || expired) {
+            self.loss_revision = self.loss_revision.saturating_add(1);
+        }
+        self.evidence = evidence;
+        self.sampled = true;
+    }
+}
+
+pub(crate) struct SessionWatch {
     observation: Arc<Mutex<SessionObservation>>,
+    sampled: Arc<Condvar>,
     cancel: ProbeCancel,
     worker: Option<JoinHandle<()>>,
 }
 
 impl SessionWatch {
-    fn open() -> Result<Self, Availability> {
-        Self::start(NativeProbeExecutor::shared(), session_flags)
+    pub(crate) fn shared() -> Result<Arc<Self>, PlatformError> {
+        // Topology and the emergency listener share one bounded WindowServer probe.
+        static SHARED: OnceLock<Mutex<Weak<SessionWatch>>> = OnceLock::new();
+        let mut shared = SHARED
+            .get_or_init(|| Mutex::new(Weak::new()))
+            .lock()
+            .unwrap();
+        if let Some(watch) = shared.upgrade() {
+            return Ok(watch);
+        }
+        let watch = Arc::new(
+            Self::start(NativeProbeExecutor::shared(), session_flags)
+                .map_err(|_| PlatformError::new("INTERNAL_ERROR", "无法启动 macOS 会话监听。"))?,
+        );
+        *shared = Arc::downgrade(&watch);
+        Ok(watch)
+    }
+
+    pub(crate) fn fence(&self, probe: &ProbeDeadline) -> Result<u64, PlatformError> {
+        let observation = self.observation.lock().unwrap();
+        let observation = probe
+            .wait_while(&self.sampled, observation, |observation| {
+                !observation.sampled
+            })
+            .map_err(|(_, error)| error)?;
+        if !observation.evidence.is_some_and(|evidence| {
+            evidence.flags & SESSION_AVAILABLE != 0
+                && evidence.started.elapsed() < SESSION_EVIDENCE_MAX_AGE
+        }) {
+            return Err(PlatformError::session_unavailable(
+                "当前 macOS 控制台会话不可用。",
+            ));
+        }
+        probe.check()?;
+        Ok(observation.loss_revision)
     }
 
     fn start(
@@ -65,6 +118,8 @@ impl SessionWatch {
     ) -> Result<Self, Availability> {
         let observation = Arc::new(Mutex::new(SessionObservation::default()));
         let worker_observation = observation.clone();
+        let sampled = Arc::new(Condvar::new());
+        let worker_sampled = Arc::clone(&sampled);
         let cancel = ProbeCancel::new();
         let worker_cancel = cancel.clone();
         let worker = thread::Builder::new()
@@ -81,16 +136,9 @@ impl SessionWatch {
                         .ok()
                         .map(|flags| SessionEvidence { started, flags });
                     let mut observation = worker_observation.lock().unwrap();
-                    let was_available = observation
-                        .evidence
-                        .is_some_and(|sample| sample.flags & SESSION_AVAILABLE != 0);
-                    let available =
-                        evidence.is_some_and(|sample| sample.flags & SESSION_AVAILABLE != 0);
-                    if was_available && !available {
-                        observation.loss_revision = observation.loss_revision.saturating_add(1);
-                    }
-                    observation.evidence = evidence;
+                    observation.update(evidence, Instant::now());
                     drop(observation);
+                    worker_sampled.notify_all();
                     let delay = session_probe_delay(started.elapsed());
                     if !delay.is_zero() {
                         thread::park_timeout(delay);
@@ -100,6 +148,7 @@ impl SessionWatch {
             .map_err(|_| Availability::ListenerFailed)?;
         Ok(Self {
             observation,
+            sampled,
             cancel,
             worker: Some(worker),
         })
@@ -126,7 +175,7 @@ impl Drop for SessionWatch {
 
 pub(super) struct NativeHotkey {
     context: Option<NonNull<c_void>>,
-    session: SessionWatch,
+    session: Arc<SessionWatch>,
     transitions: SessionTransitions,
 }
 
@@ -166,7 +215,7 @@ impl NativeHotkey {
     pub(super) fn open() -> Result<Self, Availability> {
         Ok(Self {
             context: None,
-            session: SessionWatch::open()?,
+            session: SessionWatch::shared().map_err(|_| Availability::ListenerFailed)?,
             transitions: SessionTransitions::default(),
         })
     }
@@ -274,11 +323,68 @@ mod tests {
     }
 
     #[test]
+    fn session_fence_advances_on_loss_and_expired_evidence_even_after_recovery() {
+        let mut observation = SessionObservation::default();
+        let now = Instant::now();
+        let active = |started| {
+            Some(SessionEvidence {
+                started,
+                flags: GRAPHICAL_SESSION | SESSION_AVAILABLE,
+            })
+        };
+        observation.update(active(now), now);
+        assert_eq!(observation.loss_revision, 0);
+        observation.update(None, now + Duration::from_millis(1));
+        assert_eq!(observation.loss_revision, 1);
+        let restored = now + Duration::from_millis(2);
+        observation.update(active(restored), restored);
+        assert_eq!(observation.loss_revision, 1);
+        let expired = restored + SESSION_EVIDENCE_MAX_AGE;
+        observation.update(active(expired), expired);
+        assert_eq!(observation.loss_revision, 2);
+    }
+
+    #[test]
+    fn session_fence_detects_expiry_while_the_next_sample_is_in_flight() {
+        let now = Instant::now();
+        let active = |started| {
+            Some(SessionEvidence {
+                started,
+                flags: GRAPHICAL_SESSION | SESSION_AVAILABLE,
+            })
+        };
+        let mut observation = SessionObservation::default();
+        observation.update(active(now), now);
+        observation.update(
+            active(now + Duration::from_millis(200)),
+            now + Duration::from_millis(299),
+        );
+        assert_eq!(observation.loss_revision, 1);
+
+        let mut before_expiry = SessionObservation::default();
+        before_expiry.update(active(now), now);
+        before_expiry.update(
+            active(now + Duration::from_millis(200)),
+            now + Duration::from_millis(249),
+        );
+        assert_eq!(before_expiry.loss_revision, 0);
+
+        let mut at_expiry = SessionObservation::default();
+        at_expiry.update(active(now), now);
+        at_expiry.update(
+            active(now + Duration::from_millis(200)),
+            now + SESSION_EVIDENCE_MAX_AGE,
+        );
+        assert_eq!(at_expiry.loss_revision, 1);
+    }
+
+    #[test]
     fn a_lock_notice_revokes_prior_evidence_and_later_console_evidence_restores_readiness() {
         let mut transitions = SessionTransitions::default();
         let initial = Instant::now();
         let lock_time = initial + Duration::from_millis(10);
         let old_console = SessionObservation {
+            sampled: true,
             evidence: Some(SessionEvidence {
                 started: initial,
                 flags: GRAPHICAL_SESSION | SESSION_AVAILABLE,
@@ -305,6 +411,7 @@ mod tests {
         );
 
         let inactive_observation = SessionObservation {
+            sampled: true,
             evidence: None,
             loss_revision: 1,
         };
@@ -313,6 +420,7 @@ mod tests {
 
         let restore_time = lock_time + Duration::from_millis(20);
         let restored = SessionObservation {
+            sampled: true,
             evidence: Some(SessionEvidence {
                 started: restore_time,
                 flags: GRAPHICAL_SESSION | SESSION_AVAILABLE,

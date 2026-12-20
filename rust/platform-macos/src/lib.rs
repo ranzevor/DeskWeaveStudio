@@ -14,6 +14,8 @@ use deskweave_platform_api::{
 mod emergency;
 #[cfg(any(target_os = "macos", test))]
 mod takeover;
+#[cfg(any(target_os = "macos", test))]
+mod topology;
 
 pub const BACKEND_VERSION: &str = "0.1.0";
 const LIVE_SESSION_PROBE_TTL: Duration = Duration::from_millis(50);
@@ -329,8 +331,24 @@ fn build_backend_unavailable_capabilities(
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+impl TrackedMacOsState {
+    fn observe_topology(&mut self, version: Option<u64>) -> u64 {
+        if self
+            .last_topology
+            .is_some_and(|previous| previous != version)
+        {
+            self.generation = self.generation.saturating_add(1).min(MAX_SAFE_INT);
+        }
+        self.last_topology = Some(version);
+        self.generation
+    }
+}
+
 struct TrackedMacOsState {
     last_observation: Option<(MacOsProbeState, u64)>,
+    #[cfg(any(target_os = "macos", test))]
+    last_topology: Option<Option<u64>>,
     generation: u64,
     invalidation_revision: u64,
     applied_invalidation_revision: u64,
@@ -683,13 +701,17 @@ pub struct MacOsBackend {
     state: Mutex<TrackedMacOsState>,
     ports: UnimplementedPorts,
     #[cfg(any(target_os = "macos", test))]
+    topology_tracker: Arc<topology::Tracker>,
+    #[cfg(target_os = "macos")]
+    native_topology: bool,
+    #[cfg(any(target_os = "macos", test))]
     emergency: emergency::MacOsEmergency,
 }
 
 impl MacOsBackend {
     pub fn detect() -> Self {
         let tracker = Mutex::new(MacOsPermissionTracker::new());
-        Self::with_deadline_session_probe(
+        let backend = Self::with_deadline_session_probe(
             PlatformArch::current(),
             move |probe| {
                 let raw = MacOsRawProbe::probe_with_deadline(probe)?;
@@ -703,7 +725,13 @@ impl MacOsBackend {
                 MacOsSessionFacts::probe_with_deadline(probe).map(|facts| facts.graphical_session)
             },
             LIVE_SESSION_PROBE_TTL,
-        )
+        );
+        #[cfg(target_os = "macos")]
+        let backend = Self {
+            native_topology: true,
+            ..backend
+        };
+        backend
     }
     pub fn with_probe(
         arch: PlatformArch,
@@ -739,11 +767,17 @@ impl MacOsBackend {
             native_probe_executor,
             state: Mutex::new(TrackedMacOsState {
                 last_observation: None,
+                #[cfg(any(target_os = "macos", test))]
+                last_topology: None,
                 generation: 1,
                 invalidation_revision: 0,
                 applied_invalidation_revision: 0,
             }),
             ports: UnimplementedPorts::new(PlatformOs::Macos),
+            #[cfg(any(target_os = "macos", test))]
+            topology_tracker: Arc::new(topology::Tracker::default()),
+            #[cfg(target_os = "macos")]
+            native_topology: false,
             #[cfg(any(target_os = "macos", test))]
             emergency: emergency::MacOsEmergency::new(),
         }
@@ -829,6 +863,8 @@ impl MacOsBackend {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.invalidation_revision = state.invalidation_revision.saturating_add(1);
         self.session_cache.clear();
+        #[cfg(any(target_os = "macos", test))]
+        self.topology_tracker.invalidate();
     }
 
     fn refresh_with_deadline(
@@ -882,6 +918,77 @@ impl MacOsBackend {
         }
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    fn capabilities_with_topology_probe(
+        &self,
+        probe: &ProbeDeadline,
+        mut topology_probe: impl FnMut(&ProbeDeadline) -> Result<DisplayTopology, PlatformError>,
+    ) -> Result<CapabilitySnapshot, PlatformError> {
+        // A topology query may block while session permissions or the shortcut
+        // generation changes. Publish only a snapshot from one observation.
+        for _ in 0..3 {
+            let topology_revision = self.topology_tracker.revision();
+            let (probed, generation, shortcut) = self.refresh_with_deadline(probe)?;
+            let topology = if probed.session.graphical_session {
+                match topology_probe(probe) {
+                    Ok(topology) => Some(topology),
+                    Err(error) if error.code == "DISPLAY_TOPOLOGY_CHANGED" => continue,
+                    Err(error) if error.code == "SESSION_UNAVAILABLE" => return Err(error),
+                    Err(_) => None,
+                }
+            } else {
+                self.topology_tracker
+                    .invalidate_if_current(topology_revision);
+                None
+            };
+            probe.check()?;
+            let (current, current_generation, current_shortcut) =
+                self.refresh_with_deadline(probe)?;
+            if current != probed || current_generation != generation || current_shortcut != shortcut
+            {
+                continue;
+            }
+            let version = topology.as_ref().map(DisplayTopology::version);
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (_, shortcut_revision) = self.shortcut_status();
+            if state.generation != generation
+                || state.applied_invalidation_revision != state.invalidation_revision
+                || state.last_observation != Some((probed, shortcut_revision))
+            {
+                continue;
+            }
+            let Some(generation) = self
+                .topology_tracker
+                .if_current(version, || {
+                    probe.check().map(|()| state.observe_topology(version))
+                })
+                .transpose()?
+            else {
+                continue;
+            };
+            drop(state);
+            probe.check()?;
+            let mut snapshot =
+                build_capabilities(self.arch, probed.session, probed.permissions, generation);
+            if probed.session.graphical_session {
+                snapshot.features.control_global_shortcut = shortcut;
+            }
+            snapshot.topology_version = version;
+            snapshot.topology_coverage = if version.is_some() {
+                TopologyCoverage::All
+            } else {
+                TopologyCoverage::Unknown
+            };
+            return Ok(snapshot);
+        }
+        Err(PlatformError::session_unavailable(
+            "读取显示拓扑期间 macOS 会话或能力代次已变化。",
+        ))
+    }
+
     fn shortcut_status(&self) -> (FeatureStatus, u64) {
         #[cfg(any(target_os = "macos", test))]
         {
@@ -929,6 +1036,11 @@ impl DesktopSession for MacOsBackend {
         &self,
         probe: &ProbeDeadline,
     ) -> Result<CapabilitySnapshot, PlatformError> {
+        #[cfg(target_os = "macos")]
+        if self.native_topology {
+            return self
+                .capabilities_with_topology_probe(probe, |p| self.topology_with_deadline(p));
+        }
         let (probed, generation, shortcut) = self.refresh_with_deadline(probe)?;
         probe.check()?;
         let mut snapshot =
@@ -947,6 +1059,8 @@ impl DesktopSession for MacOsBackend {
         &self,
         probe: &ProbeDeadline,
     ) -> Result<DisplayTopology, PlatformError> {
+        #[cfg(any(target_os = "macos", test))]
+        let topology_revision = self.topology_tracker.revision();
         probe.check()?;
         let graphical_session = match &self.session_probe {
             Some(session_probe) => self.session_cache.get_or_probe(
@@ -963,16 +1077,26 @@ impl DesktopSession for MacOsBackend {
             }
         };
         probe.check()?;
-        if graphical_session {
-            Err(PlatformError::capability_not_implemented(
-                "macOS 原生显示拓扑枚举尚未实现。",
-            ))
-        } else {
-            Err(PlatformError::session_unavailable(
+        if !graphical_session {
+            #[cfg(any(target_os = "macos", test))]
+            self.topology_tracker
+                .invalidate_if_current(topology_revision);
+            return Err(PlatformError::session_unavailable(
                 "当前进程不在活动 macOS 图形会话中。",
-            ))
+            ));
         }
+        #[cfg(target_os = "macos")]
+        if self.native_topology {
+            let tracker = Arc::clone(&self.topology_tracker);
+            return self
+                .native_probe_executor
+                .run(probe, move |probe| tracker.read(probe));
+        }
+        Err(PlatformError::capability_not_implemented(
+            "当前 macOS 探测器未提供原生显示拓扑。",
+        ))
     }
+
     fn pointer_position_with_deadline(
         &self,
         probe: &ProbeDeadline,
@@ -1430,10 +1554,21 @@ mod tests {
                 .iter()
                 .all(|(_, s)| s.state != FeatureState::Available)
         );
-        assert!(matches!(
-            backend.topology().unwrap_err().code,
-            "CAPABILITY_NOT_IMPLEMENTED" | "SESSION_UNAVAILABLE"
-        ));
+        match backend.topology() {
+            Ok(topology) => {
+                topology.validate().unwrap();
+                assert!(matches!(
+                    topology,
+                    DisplayTopology::DisplayLocal(ref local)
+                        if local.native_space == deskweave_platform_api::NativeSpace::QuartzPoints
+                            && local.coverage == deskweave_platform_api::LocalTopologyCoverage::All
+                ));
+            }
+            Err(error) => assert!(matches!(
+                error.code,
+                "CAPABILITY_NOT_IMPLEMENTED" | "SESSION_UNAVAILABLE" | "DISPLAY_TOPOLOGY_CHANGED"
+            )),
+        }
     }
 
     #[test]
