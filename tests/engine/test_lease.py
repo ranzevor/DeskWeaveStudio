@@ -3426,20 +3426,70 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             self.assertEqual(previous["state"], "uncertain")
             self.assertEqual((receipt["state"], receipt["cleanup"]), ("uncertain", "succeeded"))
 
+            takeover = "emergency.takeover.complete"
+
+            def confirmation_attempt(purpose):
+                grant = None
+                waiting_for_hotkey = False
+
+                def attempt():
+                    nonlocal grant, generation, locked, waiting_for_hotkey
+                    if waiting_for_hotkey:
+                        if self._native_shortcut_status(client)["state"] != "available":
+                            return None
+                        waiting_for_hotkey = False
+                    try:
+                        if grant is None:
+                            grant = client.register_emergency_confirmation(
+                                purpose, generation, **origin
+                            )
+                        try:
+                            client.redeem_emergency_confirmation(
+                                purpose, generation, grant, **origin
+                            )
+                        except DeskWeaveError as error:
+                            if (
+                                error.code != "RESOURCE_DENIED"
+                                or error.message != "当前急停代次已变化。"
+                            ):
+                                return error
+                            raise
+                    except DeskWeaveError as error:
+                        if (
+                            error.code != "RESOURCE_DENIED"
+                            or error.message != "当前急停代次已变化。"
+                        ):
+                            raise
+                        latest = client.emergency_status()
+                        self.assertEqual(latest["state"], "locked")
+                        self.assertEqual(latest["cleanup"], "succeeded")
+                        self.assertTrue(latest["requiresManualTakeover"])
+                        self.assertGreater(latest["generation"], generation)
+                        self.assertEqual(client.lease_status(lease), previous)
+                        self.assertEqual(client.segment_status(segment, payload_hash), receipt)
+                        locked, generation = latest, latest["generation"]
+                        grant = None
+                        waiting_for_hotkey = True
+                        return None
+                    self.fail("人工接管确认不应成功。")
+
+                return attempt
+
             def expect_denial(code, reason, marker=None):
-                takeover = "emergency.takeover.complete"
-                grant = client.register_emergency_confirmation(takeover, generation, **origin)
+                confirm = confirmation_attempt(takeover)
 
                 def observe():
                     self.assertEqual(foreground_pid(), os.getpid())
-                    with self.assertRaises(DeskWeaveError) as denied:
-                        client.redeem_emergency_confirmation(takeover, generation, grant, **origin)
-                    return denied.exception.code, denied.exception.message
+                    error = confirm()
+                    return None if error is None else (error.code, error.message)
 
                 self._wait_for_hotkey_test(
                     observe,
                     lambda e: (
-                        e[0] == code and reason in e[1] and (marker is None or marker.is_set())
+                        e is not None
+                        and e[0] == code
+                        and reason in e[1]
+                        and (marker is None or marker.is_set())
                     ),
                     timeout=5 if automatic else 25,
                 )
@@ -3467,10 +3517,12 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                             expect_denial("RESOURCE_DENIED", "按下", marker)
                         prompt.set("请松开键鼠")
                         expect_denial("CAPABILITY_NOT_IMPLEMENTED", "同一时刻")
-            grant = client.register_emergency_confirmation(rearm, generation, **origin)
-            with self.assertRaises(DeskWeaveError) as blocked:
-                client.redeem_emergency_confirmation(rearm, generation, grant, **origin)
-            self.assertEqual(blocked.exception.code, "RESOURCE_DENIED")
+            blocked = self._wait_for_hotkey_test(
+                confirmation_attempt(rearm),
+                lambda error: error is not None,
+                timeout=5 if automatic else 25,
+            )
+            self.assertEqual(blocked.code, "RESOURCE_DENIED")
             self.assertEqual(client.emergency_status(), locked)
             self.assertEqual(client.lease_status(lease), previous)
             self.assertEqual(client.segment_status(segment, payload_hash), receipt)
