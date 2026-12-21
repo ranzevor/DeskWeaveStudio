@@ -216,6 +216,48 @@ fn run() -> io::Result<()> {
         } else {
             platform::fake_desktop(Ok(topology))
         }
+    } else if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--test-workspace-contention")
+    {
+        use deskweave_platform_api::{
+            BackendKind, CapabilitySnapshot, FakeDesktopSession, FeatureSet, FeatureStatus,
+            PlatformArch, PlatformError, PlatformOs, TargetDescriptor, TargetKind, TargetToken,
+            TopologyCoverage, TrajectoryVersion,
+        };
+
+        let mut features = FeatureSet::all(FeatureStatus::unimplemented());
+        features.input_unicode_text = FeatureStatus::available();
+        let fixture = FakeDesktopSession::new(
+            CapabilitySnapshot {
+                os: PlatformOs::Macos,
+                arch: PlatformArch::Arm64,
+                backend: BackendKind::MacosQuartz,
+                backend_version: "0.1.0".to_owned(),
+                generation: 1,
+                topology_version: None,
+                topology_coverage: TopologyCoverage::Unknown,
+                trajectory_versions: vec![TrajectoryVersion::V1_0],
+                features,
+            },
+            Err(PlatformError::capability_not_implemented(
+                "合成工作空间竞争夹具不提供显示拓扑。",
+            )),
+        );
+        fixture.disable_input_history();
+        for side in ["a", "b"] {
+            fixture.register_grant(
+                format!("contention-grant-window-{side}"),
+                TargetDescriptor {
+                    token: TargetToken(format!("contention-target-window-{side}")),
+                    display_name: format!("Test window {side}"),
+                    kind: TargetKind::Window,
+                    target_version: "1".to_owned(),
+                    expires_at: "2099-01-01T00:00:00Z".to_owned(),
+                },
+            );
+        }
+        std::sync::Arc::new(fixture)
     } else {
         platform::current_session(bootstrap.wayland_backend.as_deref())
     };
