@@ -126,7 +126,7 @@ Agent 方法由 [Agent 契约](../../contracts/agent.schema.json)完整定义，
 - `runtime.maxQueuedRuns` 取 0～128 的整数。默认允许 16 个运行排队，下调不取消已接收的运行。
 - `runtime.interruptPolicy` 取 `pause` 或 `ignore`，默认为 `pause`。已准备的计划和已接收的运行保留原策略。
 
-批次整体提交或整体拒绝。参数无效返回 `INVALID_ARGUMENT`。契约允许但服务尚未接入的用户层修改或其他设置键返回 `METHOD_UNAVAILABLE`。请求的任一版本与当前快照不匹配时返回 `SETTINGS_CONFLICT`，可用错误详情中的 `currentVersion` 和 `currentBaseVersion` 核对。若 Engine 检测到数据库中的设置已由其他实例修改，需重新打开工作空间后再核对。
+批次整体提交或整体拒绝。参数无效返回 `INVALID_ARGUMENT`。若通过 Schema 校验、没有原回执的新请求原本会因作用域或设置键尚未接入而返回 `METHOD_UNAVAILABLE`，则先检查整批的重复键。发现重复时返回 `INVALID_ARGUMENT`，`details.fieldPath` 指向首个重复键第二次出现的 `key` 字段；无重复时仍返回 `METHOD_UNAVAILABLE`。请求的任一版本与当前快照不匹配时返回 `SETTINGS_CONFLICT`，可用错误详情中的 `currentVersion` 和 `currentBaseVersion` 核对。若 Engine 检测到数据库中的设置已由其他实例修改，需重新打开工作空间后再核对。
 
 成功结果包含 `snapshot`、按请求顺序排列的 `changes` 和汇总 `activation`。每个键的 `set` 或 `reset` 同时核对内存覆盖和已保存的覆盖，任一侧有变化即为 `changed=true`。只要有一项变化，整批工作空间版本增加 1，汇总为 `nextRun`。全部未变时版本保持不变，汇总为 `immediate`。见[批量写入示例](../development/engine.md#保存工作空间运行设置)和[配置规则](../operations/configuration.md#读取重置与整批提交)。
 

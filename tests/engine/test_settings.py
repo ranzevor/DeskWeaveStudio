@@ -200,17 +200,29 @@ class SettingsWriteTests(EngineCase):
         user = self.success("settings.read", {"scope": "user"})
         current = self.read()
         first = change(self.queue, 128)
-        for params, error in (
-            (batch(user, first), "METHOD_UNAVAILABLE"),
-            (batch(current, first, change("storage.imageCacheMiB", 64)), "METHOD_UNAVAILABLE"),
-            (batch(current, first, reset(self.queue)), "INVALID_ARGUMENT"),
+        cache = "storage.imageCacheMiB"
+        other = change(cache, 64)
+        with self.workspace.transaction() as db:
+            stored = read_settings_state(db)
+        for params, repeated_at in (
+            (batch(user, first), None),
+            (batch(current, first, other), None),
+            (batch(current, first, reset(self.queue)), 1),
+            (batch(current, other, reset(cache)), 1),
+            (batch(current, first, other, reset(cache)), 2),
+            (batch(user, first, reset(self.queue)), 1),
         ):
             with self.subTest(params=params):
-                self.denied(error, "settings.update", params, request_id="edit")
+                code = "METHOD_UNAVAILABLE" if repeated_at is None else "INVALID_ARGUMENT"
+                error = self.denied(code, "settings.update", params, request_id="edit")
+                if repeated_at is not None:
+                    self.assertEqual(error["details"], {"fieldPath": f"/updates/{repeated_at}/key"})
                 self.assertEqual(self.read(), current)
                 self.assertEqual(self.success("settings.read", {"scope": "user"}), user)
                 status = self.success("request.status", {"requestId": "edit"})
-                self.assertEqual(status["state"], "notReceived")
+                self.assertEqual((status["state"], status["result"]), ("notReceived", None))
+                with self.workspace.transaction() as db:
+                    self.assertEqual(read_settings_state(db), stored)
 
     def test_restart_keeps_latest_values_and_replays_the_original_receipt(self):
         first = batch(self.read(), change(self.queue, 128), change(self.policy, "ignore"))

@@ -178,6 +178,21 @@ class Settings:
                 return _invalid((*prefix, name), f"{label}的修改包含多余字段。")
         return _invalid((*prefix, "key"), f"{label}不支持通过此批次修改。")
 
+    def _unique_updates(self, updates):
+        seen = set()
+        for index, row in enumerate(updates):
+            key = row["key"]
+            if key in seen:
+                label = self._keys[key]["label"]
+                raise _invalid(("updates", index, "key"), f"{label}在本批设置中重复。")
+            seen.add(key)
+            yield index, row
+
+    def check_unique_updates(self, updates):
+        """Reject repeated keys in a schema-validated batch."""
+        for _ in self._unique_updates(updates):
+            pass
+
     def _prepare(self, params: dict) -> dict:
         try:
             check_value(params)
@@ -209,13 +224,8 @@ class Settings:
         issue = next(schema_issues(method_schema("settings.update", "params"), batch), None)
         if issue:
             raise self._batch_error(batch, issue[0])
-        seen = set()
-        for index, row in enumerate(batch["updates"]):
+        for index, row in self._unique_updates(batch["updates"]):
             key = row["key"]
-            if key in seen:
-                label = self._keys[key]["label"]
-                raise _invalid(("updates", index, "key"), f"{label}在本批设置中重复。")
-            seen.add(key)
             if row["op"] == "set" and key == "input.hotkeys":
                 row["value"] = _hotkeys(
                     row["value"], self._grammar, self._platform, ("updates", index, "value")
