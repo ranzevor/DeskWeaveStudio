@@ -1,10 +1,13 @@
+import errno
 import json
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -354,15 +357,59 @@ class ServiceTests(EngineCase):
             "definition": workflow(name="新内容"),
             "dependencies": {},
         }
-        with patch.object(self.workspace, "_atomic_write", side_effect=OSError("disk full")):
-            result = self.request("workflow.save", params, request_id="retry-save")
-        self.assertEqual(result["error"]["code"], "STORAGE_UNAVAILABLE")
-        self.assertEqual(
-            self.success("request.status", {"requestId": "retry-save"})["state"], "notReceived"
+        request_id = "retry-save"
+
+        def save(*, deadline_ms=30000):
+            return self.request(
+                "workflow.save", params, request_id=request_id, deadline_ms=deadline_ms
+            )
+
+        def assert_failed(response, code, message):
+            self.assertFalse(response["ok"], response)
+            self.assertEqual(
+                response["error"], {"code": code, "message": message, "retry": "afterQuery"}
+            )
+            status = self.success("request.status", {"requestId": request_id})
+            self.assertEqual(status["state"], "notReceived")
+
+        for cause, message in (
+            (errno.ENOSPC, "工作空间存储空间不足，请检查可用空间和配额，再查询原保存请求。"),
+            (errno.EACCES, "工作空间存储访问受限，请检查文件和目录权限，再查询原保存请求。"),
+            (errno.EIO, "工作空间存储不可用，请检查目录访问和剩余空间。"),
+        ):
+            with self.subTest(cause=cause):
+                with patch.object(
+                    self.workspace, "_atomic_write", side_effect=OSError(cause, "synthetic")
+                ):
+                    result = save()
+                assert_failed(result, "STORAGE_UNAVAILABLE", message)
+
+        database = self.directory / "data" / "workspace.db"
+        with closing(sqlite3.connect(database)) as blocker:
+            blocker.execute("BEGIN IMMEDIATE")
+            waits = []
+            with patch("deskweave.adapters.workspace.time") as timer:
+                timer.perf_counter.side_effect = lambda: sum(waits)
+                timer.sleep.side_effect = waits.append
+                expired = save(deadline_ms=10)
+                busy = save()
+            blocker.rollback()
+        assert_failed(expired, "DEADLINE_EXCEEDED", "请求处理超时。")
+        assert_failed(
+            busy, "STORAGE_UNAVAILABLE", "工作空间数据库暂时被占用，请稍后查询原保存请求。"
         )
+
         history = self.success("workflow.revisions", {"workflowId": "hello"})
         self.assertEqual(history["headRevision"], first["revision"])
-        self.success("workflow.save", params, request_id="retry-save")
+        self.assertEqual(len(history["items"]), 1)
+        saved = self.success(
+            "workflow.read", {"workflowId": "hello", "revision": first["revision"]}
+        )
+        self.assertEqual(saved["definition"], workflow())
+        retried = self.success("workflow.save", params, request_id=request_id)
+        self.assertNotEqual(retried["revision"], first["revision"])
+        status = self.success("request.status", {"requestId": request_id})
+        self.assertEqual(status["result"], retried)
 
     def test_missing_or_corrupted_objects_fail(self):
         first = self.save()
