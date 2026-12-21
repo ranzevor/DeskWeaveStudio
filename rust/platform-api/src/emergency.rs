@@ -108,11 +108,7 @@ impl LatchState {
     }
 }
 
-#[cfg(all(
-    target_os = "macos",
-    feature = "test-latch-evidence",
-    debug_assertions
-))]
+#[cfg(all(target_os = "macos", feature = "test-latch-evidence", debug_assertions))]
 pub mod test_latch_evidence {
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -185,11 +181,7 @@ impl EmergencyLatch {
         let mut state = self.state.lock().unwrap();
         if state.snapshot.hotkey_ready && !ready {
             state.lock();
-            #[cfg(all(
-                target_os = "macos",
-                feature = "test-latch-evidence",
-                debug_assertions
-            ))]
+            #[cfg(all(target_os = "macos", feature = "test-latch-evidence", debug_assertions))]
             test_latch_evidence::record(
                 state.snapshot.generation,
                 test_latch_evidence::Cause::ReadinessLost,
@@ -201,11 +193,7 @@ impl EmergencyLatch {
     pub fn trigger_lock(&self) -> u64 {
         let mut state = self.state.lock().unwrap();
         let generation = state.lock();
-        #[cfg(all(
-            target_os = "macos",
-            feature = "test-latch-evidence",
-            debug_assertions
-        ))]
+        #[cfg(all(target_os = "macos", feature = "test-latch-evidence", debug_assertions))]
         test_latch_evidence::record(generation, test_latch_evidence::Cause::StopEntry);
         generation
     }
