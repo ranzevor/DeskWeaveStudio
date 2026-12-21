@@ -10,7 +10,7 @@ from deskweave.engine.run_planning import RunAccess, RunService
 from deskweave.engine.scheduler import Runtime
 from tests.engine.test_draft_migration import DRAFT_TABLES, drop_draft_tables
 from tests.engine.test_runs import definition
-from tests.engine.test_runtime import flow, node
+from tests.engine.test_runtime import flow, node, operation, path
 from tests.engine.test_service import EngineCase
 from tests.engine.test_settings import batch, change, reset
 from tests.engine.test_workspace_backup import use_legacy_operations
@@ -755,6 +755,42 @@ class RunPublicTests(EngineCase):
         result = self.raw_control(run, command, expected, **options)
         self.assertTrue(result["ok"], result)
         return result["result"]
+
+    def test_run_expression_enforces_text_byte_budget_before_length(self):
+        boundary = "汉" * 87_381 + "x"
+        self.assertEqual(len(boundary.encode("utf-8")), 262_144)
+        for source in ("literal", "input"):
+            for over_limit in (False, True):
+                with self.subTest(source=source, over_limit=over_limit):
+                    text = boundary + ("x" if over_limit else "")
+                    operand = path("inputs", "text") if source == "input" else text
+                    workflow = flow(
+                        f"text-budget-{source}-{int(over_limit)}",
+                        [
+                            node(
+                                "measure",
+                                "flow.return",
+                                {"values": {"units": operation("length", operand)}},
+                            )
+                        ],
+                    )
+                    inputs = {}
+                    if source == "input":
+                        workflow["parameters"] = {
+                            "text": {"type": "string", "required": True, "sensitive": False}
+                        }
+                        inputs["text"] = text
+                    run = self.start(workflow, request_id=workflow["id"], inputs=inputs)
+                    self.engine.runs.runtime.pump()
+                    result = self.engine.runs.runtime.result(
+                        run, access=self.engine.run_access(self.editor)
+                    )
+                    if over_limit:
+                        self.assertEqual(result["state"], "failed", result)
+                        self.assertEqual(result["error"]["code"], "LIMIT_EXCEEDED")
+                    else:
+                        self.assertEqual(result["state"], "succeeded", result)
+                        self.assertEqual(result["output"]["value"], {"units": len(boundary)})
 
     def test_new_runs_use_explicit_workspace_then_user_interrupt_policy(self):
         settings = self.engine.settings
