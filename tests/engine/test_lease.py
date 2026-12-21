@@ -534,10 +534,25 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         return capabilities
 
     def _hotkey_lease(
-        self, client, *, grant="test-grant-win-a", segment_id="before-hotkey", expected="sent"
+        self,
+        client,
+        *,
+        grant="test-grant-win-a",
+        segment_id="before-hotkey",
+        expected="sent",
+        prior_emergency_status=None,
     ):
         target = client.target_bind(grant)["targetToken"]
-        acquired = client.lease_acquire("native-hotkey", [target], wait_ms=0)
+        try:
+            acquired = client.lease_acquire("native-hotkey", [target], wait_ms=0)
+        except DeskWeaveError as error:
+            if prior_emergency_status is not None and error.code == "RESOURCE_DENIED":
+                state, generation = prior_emergency_status
+                error.add_note(
+                    "lease.acquire: earlier fixture emergency status "
+                    f"state={state}, generation={generation}"
+                )
+            raise
         lease, generation = acquired["leaseId"], acquired["generation"]
         operation = {
             "id": "hold-shift",
@@ -3201,7 +3216,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         }
         return lambda: engine.bind_macos_emergency_window(session), client, lambda: claims, source
 
-    def _macos_rearm_fixture(self, *, independent=False):
+    def _macos_rearm_fixture(self, *, independent=False, diagnose_lease_denial=False):
         from types import SimpleNamespace
 
         from tests.engine.macos_rearm_fixture import foreground_windows
@@ -3218,7 +3233,8 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         self._hotkey_ready(client, "macos-quartz")
         armed = client.emergency_status()
         segment = "before-macos-rearm"
-        lease = self._hotkey_lease(client, segment_id=segment)
+        prior_status = (armed["state"], armed["generation"]) if diagnose_lease_denial else None
+        lease = self._hotkey_lease(client, segment_id=segment, prior_emergency_status=prior_status)
         client.call("emergency.stop", {})
         locked = self._assert_emergency_lease(client, lease, armed["generation"])
         self.assertFalse(locked["requiresManualTakeover"])
@@ -3241,9 +3257,33 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
 
     @unittest.skipUnless(_MACOS_REARM_TEST, "此回归需要独立的 AppKit 宿主与专用 macOS 测试会话。")
     def test_independent_macos_host_rejects_stale_generation_and_queued_window_switch(self):
-        self._assert_macos_window_switch(self._macos_rearm_fixture(independent=True))
+        from deskweave.coordination import emergency
 
-    def _assert_macos_window_switch(self, fixture):
+        fixture = self._macos_rearm_fixture(independent=True, diagnose_lease_denial=True)
+        bind = fixture.bind
+        binding_host = bind.__self__
+        read_status = emergency._read_window_status
+        binding_status = []
+
+        def observe_bind():
+            reads = []
+            binding_status.append(reads)
+
+            def observe_status(host, agent_epoch, budget):
+                result = read_status(host, agent_epoch, budget)
+                if host is binding_host:
+                    status = result["status"]
+                    phase = "initial" if agent_epoch is None else "recheck"
+                    reads.append((phase, status["generation"], status["state"]))
+                return result
+
+            with patch.object(emergency, "_read_window_status", observe_status):
+                return bind()
+
+        fixture.bind = observe_bind
+        self._assert_macos_window_switch(fixture, binding_status=binding_status)
+
+    def _assert_macos_window_switch(self, fixture, *, binding_status=None):
         from deskweave.engine import _macos_emergency as mac
 
         generation = fixture.locked["generation"]
@@ -3267,7 +3307,16 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             self.assertTrue(view.clicked)
             self.assertEqual(focus.exception.code, "RESOURCE_DENIED")
         self.assertEqual(fixture.read_claims(), [])
-        self.assertEqual(fixture.client.emergency_status(), fixture.locked)
+        final_status = fixture.client.emergency_status()
+        try:
+            self.assertEqual(final_status, fixture.locked)
+        except AssertionError as failure:
+            if binding_status is not None:
+                failure.add_note(
+                    "macOS bind reads (first/second; phase, generation, state): "
+                    f"{binding_status}"
+                )
+            raise
 
     @unittest.skipUnless(_MACOS_REARM_TEST, "此回归需要独立的 AppKit 宿主与专用 macOS 测试会话。")
     def test_macos_native_rearm_rejects_unattended_authentication(self):
