@@ -12,20 +12,24 @@ def needs_restart_version(snapshot, persisted):
     return snapshot["baseVersion"] != 0 or snapshot["overrides"] != persisted
 
 
-def _valid(version, overrides, restart_version):
-    return (
-        type(version) is int
-        and type(restart_version) is int
-        and 0 <= version <= restart_version <= MAX_SAFE_INTEGER
-        and type(overrides) is dict
-        and overrides.keys() <= {_QUEUE, _POLICY}
-        and (version > 0 or not overrides)
-        and (
-            _QUEUE not in overrides
-            or (type(overrides[_QUEUE]) is int and 0 <= overrides[_QUEUE] <= 128)
-        )
-        and (_POLICY not in overrides or overrides[_POLICY] in ("pause", "ignore"))
-    )
+def _invalid_reason(version, overrides, restart_version):
+    if (
+        type(version) is not int
+        or type(restart_version) is not int
+        or not 0 <= version <= restart_version <= MAX_SAFE_INTEGER
+    ):
+        return "设置版本或重启版本超出有效范围，或重启版本早于设置版本"
+    if type(overrides) is not dict or not overrides.keys() <= {_QUEUE, _POLICY}:
+        return "覆盖值无效"
+    if version == 0 and overrides:
+        return "初始设置版本不能含有覆盖值"
+    if _QUEUE in overrides and not (
+        type(overrides[_QUEUE]) is int and 0 <= overrides[_QUEUE] <= 128
+    ):
+        return f"排队上限（{_QUEUE}）必须是 0 到 128 的整数"
+    if _POLICY in overrides and overrides[_POLICY] not in ("pause", "ignore"):
+        return f"接管策略（{_POLICY}）必须为 pause 或 ignore"
+    return None
 
 
 def read_settings_state(db):
@@ -41,8 +45,12 @@ def read_settings_state(db):
         overrides[_QUEUE] = queue
     if policy is not None:
         overrides[_POLICY] = policy
-    if not _valid(version, overrides, restart_version):
-        raise DeskWeaveError("STORAGE_CORRUPT", "工作空间运行设置的版本或覆盖值无效。")
+    reason = _invalid_reason(version, overrides, restart_version)
+    if reason is not None:
+        raise DeskWeaveError(
+            "STORAGE_CORRUPT",
+            f"工作空间运行设置损坏：{reason}。请保留原工作空间；有完整备份时，可恢复到新目录。",
+        )
     return version, overrides, restart_version
 
 
@@ -57,7 +65,7 @@ def write_runtime_settings(db, version, overrides, *, restart_version=None):
     queue = overrides.get(_QUEUE) if type(overrides) is dict else None
     if type(queue) is float and queue.is_integer():
         overrides = {**overrides, _QUEUE: int(queue)}
-    if not _valid(version, overrides, restart_version):
+    if _invalid_reason(version, overrides, restart_version) is not None:
         raise DeskWeaveError("INVALID_ARGUMENT", "工作空间运行设置的版本或覆盖值无效。")
     result = db.execute(
         "UPDATE workspace_settings SET version=?,max_queued_runs=?,interrupt_policy=?,"
