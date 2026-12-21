@@ -7143,6 +7143,47 @@ impl LeaseCoordinator {
         }
         Ok(receipt.result.clone())
     }
+
+    #[cfg(test)]
+    pub(crate) fn paused_segment_diagnostic(
+        &self,
+        ctx: &SessionContext,
+        lease_id: &str,
+        generation: u64,
+        result: &SegmentResult,
+    ) -> Option<String> {
+        let pause_id = result.pause_id.as_deref()?;
+        let state = self.state.lock().ok()?;
+        let lease = state.current_lease.as_ref().filter(|lease| {
+            lease.lease_id == lease_id
+                && lease.generation == generation
+                && lease.owner_workspace == ctx.workspace_id
+                && lease.owner_session == ctx.session_id
+                && lease.state == LeaseState::Paused
+        })?;
+        let receipt = state
+            .segment_receipts
+            .get(&(ctx.workspace_id.clone(), result.segment_id.clone()))?;
+        let pause = lease.pause_snapshot.as_ref()?;
+        let cursor = pause.cursor.as_ref()?;
+        if receipt.lease_id != lease_id
+            || receipt.generation != generation
+            || &receipt.result != result
+            || pause.pause_id != pause_id
+            || cursor.segment_id != result.segment_id
+        {
+            return None;
+        }
+        let reason = match lease.reason.as_deref() {
+            Some(code @ ("INPUT_TIMING_OVERRUN" | "TARGET_LOST" | "TOPOLOGY_CHANGED")) => code,
+            Some(_) => "other",
+            None => "none",
+        };
+        Some(format!(
+            "reason={reason}, cursor={}/{}, active_elapsed_us={}",
+            cursor.next_event_index, cursor.event_count, cursor.active_elapsed_us
+        ))
+    }
 }
 
 struct ResumingGuard<'a> {
