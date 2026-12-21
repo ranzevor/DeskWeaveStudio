@@ -11130,6 +11130,56 @@ mod tests {
     }
 
     #[test]
+    fn expired_unreferenced_window_can_be_rebound_by_another_workspace() {
+        let desktop = fake_desktop();
+        let leases = LeaseCoordinator::new();
+        let ctx_a = SessionContext {
+            agent_epoch: "a".repeat(64),
+            session_id: "1".repeat(32),
+            workspace_id: "ws-1".to_owned(),
+        };
+        let ctx_b = SessionContext {
+            agent_epoch: ctx_a.agent_epoch.clone(),
+            session_id: "2".repeat(32),
+            workspace_id: "ws-2".to_owned(),
+        };
+        let token = "rebind-tok";
+        let descriptor = TargetDescriptor {
+            token: TargetToken(token.to_owned()),
+            display_name: "Window".to_owned(),
+            kind: TargetKind::Window,
+            target_version: "1".to_owned(),
+            expires_at: "2099-01-01T00:00:00Z".to_owned(),
+        };
+        for grant in ["grant-rebind-a", "grant-rebind-before", "grant-rebind-after"] {
+            desktop.register_grant(grant, descriptor.clone());
+        }
+        let bind = |grant: &str, ctx: &SessionContext| {
+            leases.handle_target_bind(
+                &to_obj(json!({"selectionGrant": grant})),
+                ctx,
+                desktop.as_ref(),
+            )
+        };
+
+        assert_eq!(bind("grant-rebind-a", &ctx_a).unwrap().target_token, token);
+        let refused = bind("grant-rebind-before", &ctx_b).unwrap_err();
+        assert_eq!(refused.code, "RESOURCE_DENIED");
+        {
+            let mut state = leases.state.lock().unwrap();
+            assert!(state.current_lease.is_none());
+            let original = state.bound_targets.get_mut(token).unwrap();
+            assert_eq!(original.owner_workspace, ctx_a.workspace_id);
+            original.expires_at_ns = 0;
+        }
+
+        let rebound = bind("grant-rebind-after", &ctx_b).unwrap();
+        assert_eq!(rebound.target_token, token);
+        let state = leases.state.lock().unwrap();
+        assert_eq!(state.bound_targets[token].owner_workspace, ctx_b.workspace_id);
+    }
+
+    #[test]
     fn drive_segment_events_rejects_already_exhausted_rpc_deadline_without_dispatch() {
         let (fake, leases, ctx, _acq, receipt_key, run) = setup_synthetic_segment_run(
             "sess-exhausted-dl",

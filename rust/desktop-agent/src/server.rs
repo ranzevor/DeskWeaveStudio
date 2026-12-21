@@ -8464,57 +8464,26 @@ mod tests {
     }
 
     #[test]
-    fn zero_delay_segment_enforces_deadline_and_expired_token_allows_cross_workspace_rebind() {
-        use deskweave_platform_api::{
-            NativeInputAction, SegmentState, compute_segment_payload_hash, format_utc_timestamp,
-        };
-        use std::time::{SystemTime, UNIX_EPOCH};
+    fn zero_delay_segment_enforces_deadline() {
+        use deskweave_platform_api::{NativeInputAction, SegmentState, compute_segment_payload_hash};
 
         let (base_topo, caps) = macos_topology_and_caps();
         let scripted = Arc::new(ScriptedDesktop::new(caps, Ok(base_topo)));
         let leases = Arc::new(LeaseCoordinator::new());
-        let ctx_1 = make_ctx("sess-1", "ws-1");
         let ctx_2 = make_ctx("sess-2", "ws-2");
-
-        // Part A (P3-1): Expired unreferenced bound_targets entry owned by ws-1 allows ws-2 re-bind.
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let short_exp_secs = now_secs + 1;
-        scripted.push_bind_override(Ok(target_desc(
-            "rebind-tok",
-            &format_utc_timestamp(short_exp_secs),
-        )));
-        leases
-            .handle_target_bind(
-                &json_obj(json!({"selectionGrant": "grant-rebind-1"})),
-                &ctx_1,
-                scripted.as_ref(),
-            )
-            .unwrap();
-        loop {
-            let cur_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64;
-            if cur_secs >= short_exp_secs {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-
-        scripted.push_bind_override(Ok(target_desc("rebind-tok", "2099-01-01T00:00:00Z")));
-        let rebound = leases
+        scripted
+            .inner
+            .register_grant("grant-rebind-2", target_desc("rebind-tok", "2099-01-01T00:00:00Z"));
+        let bound = leases
             .handle_target_bind(
                 &json_obj(json!({"selectionGrant": "grant-rebind-2"})),
                 &ctx_2,
                 scripted.as_ref(),
             )
             .unwrap();
-        assert_eq!(rebound.target_token, "rebind-tok");
+        assert_eq!(bound.target_token, "rebind-tok");
 
-        // Part B (P2-2): In-flight segment.status returns Running; zero-delay loop checks deadlineMs.
+        // In-flight segment.status returns Running; zero-delay loop checks deadlineMs.
         let acq = leases
             .handle_lease_acquire(
                 &json_obj(
