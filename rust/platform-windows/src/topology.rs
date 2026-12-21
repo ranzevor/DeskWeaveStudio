@@ -22,6 +22,13 @@ fn unavailable(message: &str) -> PlatformError {
 // A source can drive several cloned targets. A display represents the source
 // rectangle and retains every target identity in its output names.
 fn build_topology(paths: Vec<DisplayPath>) -> Result<DisplayTopology, PlatformError> {
+    if paths.is_empty() {
+        return Err(PlatformError::new(
+            "NO_ACTIVE_DISPLAYS",
+            "当前 Windows 桌面没有活动显示区域。",
+        )
+        .with_retry("afterQuery"));
+    }
     let mut sources: BTreeMap<_, Vec<DisplayPath>> = BTreeMap::new();
     let mut targets = std::collections::HashSet::new();
     for path in paths {
@@ -162,17 +169,20 @@ pub(super) fn enumerate(
         };
         probe.check()?;
         if status != ERROR_SUCCESS
-            || path_count == 0
             || path_count > 1024
-            || mode_count == 0
+            || (path_count != 0 && mode_count == 0)
             || mode_count > 2048
         {
             return Err(unavailable("无法读取 Windows 活动显示配置大小。"));
         }
+        // The sizing call provides capacities, not the active paths. Query
+        // into real buffers even when a capacity estimate is zero.
+        path_count = path_count.max(1);
+        mode_count = mode_count.max(1);
         let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
         let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-        // SAFETY: Arrays are sized using the preceding query. The optional
-        // topology ID must be null for QDC_ONLY_ACTIVE_PATHS.
+        // SAFETY: Counts match their nonempty buffers. The optional topology
+        // ID must be null for QDC_ONLY_ACTIVE_PATHS.
         let status = unsafe {
             QueryDisplayConfig(
                 QDC_ONLY_ACTIVE_PATHS,
@@ -334,8 +344,17 @@ mod tests {
     #[test]
     fn incomplete_and_ambiguous_configurations_are_rejected() {
         let main = path(1, "main", 0, 0, 1920, 1080, Rotation::Deg0);
-        assert!(build_topology(vec![]).is_err());
-        assert!(build_topology(vec![main.clone(), main.clone()]).is_err());
+        let empty = build_topology(vec![]).unwrap_err();
+        assert_eq!(
+            (empty.code, empty.retry),
+            ("NO_ACTIVE_DISPLAYS", "afterQuery")
+        );
+        assert_eq!(
+            build_topology(vec![main.clone(), main.clone()])
+                .unwrap_err()
+                .code,
+            "BACKEND_UNAVAILABLE"
+        );
         assert!(
             build_topology(vec![
                 main.clone(),
