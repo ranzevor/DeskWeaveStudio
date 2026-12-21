@@ -1,9 +1,19 @@
+from time import monotonic
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from deskweave.adapters.workspace import Workspace
 from deskweave.engine.service import Engine
 from deskweave.errors import DeskWeaveError
-from tests.engine.test_run_emergency_monitor import ARMED, LOCKED, PENDING, RELEASED, _Agent
+from tests.engine.test_run_emergency_monitor import (
+    ARMED,
+    LOCKED,
+    PENDING,
+    RELEASED,
+    _Agent,
+    pause_status,
+)
+from tests.engine.test_run_text import SyntheticAgent
 from tests.engine.test_runs import definition
 from tests.engine.test_service import EngineCase
 
@@ -207,6 +217,92 @@ class RunLeaseRecoveryTests(EngineCase):
         self.blocked()
         self.agent.lease_status.assert_not_called()
         self.assertEqual(self.association(run), ("epoch", "lease", 11, "pending"))
+
+    def test_replacement_epoch_rejects_a_confirmed_resume_before_interruption(self):
+        origin = monotonic()
+        clock = SimpleNamespace(monotonic=lambda: origin + self.elapsed[0])
+        self.enterContext(patch("deskweave.engine.run_emergency.monotonic", clock.monotonic))
+        self.enterContext(patch("deskweave.engine.lease_control.time", clock))
+        self.enterContext(patch("deskweave.engine.run_resume.time", clock))
+        self.engine.runs.control.plans.clock = lambda: self.now[0]
+        original = SyntheticAgent(self.engine, self.engine.clock)
+        original.session = self.agent.session
+        self.agent = self.engine._desktop_agent = original
+        controller = self.engine.open_session(
+            "runner", {"desktop.input", "run.control", "run.read"}, local=True
+        )
+        window = self.success(
+            "target.select", {"selectionGrant": "synthetic-selection"}, session=controller
+        )
+        self.assertEqual(window["kind"], "window")
+        token = window["targetToken"]
+        run = self.start()
+        self.runtime.pump()
+        original.lease_acquire(run, [token])
+        self.assertEqual(self.association(run), (original.epoch, "lease", 11, "pending"))
+        original.acquire.assert_called_once()
+        self.assertEqual(original.acquire.call_args.args[0]["targets"], [token])
+        original.register_resume_confirmation = Mock(return_value="a" * 64)
+        held = [{"kind": "key", "key": "ShiftLeft"}]
+        checkpoint = pause_status(token=token, held=held)
+        original.pause.side_effect = None
+        original.pause.return_value = checkpoint
+        original.lease_status.return_value = checkpoint
+
+        def snapshot():
+            return self.success("run.snapshot", {"runId": run}, session=controller)
+
+        def status(key):
+            return self.success("request.status", {"requestId": key}, session=controller)
+
+        self.runtime.start()
+        before = snapshot()
+        pause_args = {"runId": run, "expectedControlVersion": before["controlVersion"]}
+        paused = self.success("run.pause", pause_args, session=controller, request_id="pause")
+        self.assertEqual(paused["state"], "paused")
+        args = {**pause_args, "expectedControlVersion": paused["controlVersion"]}
+        plan = self.success("run.resume.prepare", args, session=controller, request_id="prepare")
+        self.assertTrue(plan["requiresConfirmation"])
+        self.assertEqual(plan["agentEpoch"], original.epoch)
+        self.assertEqual(plan["restoreTargetToken"], token)
+        review = Mock(return_value=True)
+        grant = self.engine.confirm_run_resume(controller, plan, review)
+        review.assert_called_once_with(plan)
+        original.register_resume_confirmation.assert_called_once()
+        args.update(resumePlanId=plan["planId"], confirmationGrant=grant)
+        self.assertEqual(status("prepare")["result"], plan)
+
+        self.connect(epoch="replacement")
+        replacement = self.agent
+        self.assertNotEqual(replacement.epoch, original.epoch)
+        refused = self.request("run.resume", args, session=controller, request_id="resume")
+        self.assertEqual(refused["error"]["code"], "LEASE_EXPIRED")
+        still_paused = snapshot()
+        self.assertEqual(
+            (still_paused["state"], still_paused["controlVersion"]),
+            ("paused", paused["controlVersion"]),
+        )
+        self.assertEqual(still_paused["resume"]["availability"], "unavailable")
+
+        self.monitor._poll()
+        self.runtime.tick()
+        terminal = snapshot()
+        self.assertEqual((terminal["state"], terminal["cleanup"]), ("interrupted", "pending"))
+        self.assertEqual(terminal["controlVersion"], paused["controlVersion"] + 1)
+        self.assertEqual(self.association(run), (original.epoch, "lease", 11, "pending"))
+        self.assertEqual(
+            status("prepare")["result"], {"planId": plan["planId"], "state": "cancelled"}
+        )
+        retried = self.request("run.resume", args, session=controller, request_id="resume")
+        self.assertEqual(retried["error"]["code"], "RESOURCE_DENIED")
+        self.assertEqual(
+            status("resume"),
+            {"requestId": "resume", "state": "notReceived", "operationId": None, "result": None},
+        )
+        original.resume.assert_not_called()
+        replacement.resume.assert_not_called()
+        replacement.acquire.assert_not_called()
+        replacement.lease_status.assert_not_called()
 
     def test_session_changed_mid_lookup_cannot_certify_the_old_lease(self):
         run = self.borrowed()
