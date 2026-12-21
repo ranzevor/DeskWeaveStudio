@@ -33,6 +33,52 @@ class InputAgentTests(EngineCase):
             "owner", {"desktop.input"}, local=True, capabilities={"display-coordinates-v1"}
         )
 
+    def _submit_with_lease_evidence(self, agent, writes, params, request_id):
+        from deskweave.engine.input_task import InputTask
+
+        run_input, release = agent._run_input, InputTask._release
+        segment = {"calls": 0, "returns": 0, "refusal_replies": 0, "not_admitted_replies": 0}
+        release_check = "unobserved"
+
+        def observe_input(method, params, budget, attempt):
+            if method != "segment.submit":
+                return run_input(method, params, budget, attempt)
+            segment["calls"] += 1
+            try:
+                result = run_input(method, params, budget, attempt)
+            finally:
+                segment["refusal_replies"] += int(attempt.refusal is not None)
+                segment["not_admitted_replies"] += int(attempt.not_admitted)
+            segment["returns"] += 1
+            return result
+
+        def observe_release(task):
+            nonlocal release_check
+            outcome = release(task)
+            if task.agent is agent and outcome in {"succeeded", "notRequired", "pending", "failed"}:
+                release_check = outcome
+            return outcome
+
+        with (
+            patch.object(agent, "_run_input", observe_input),
+            patch.object(InputTask, "_release", observe_release),
+        ):
+            job = self.success("input.submit", params, request_id=request_id)
+            final = wait_for(self, job)
+        detail = final
+        if final["state"] != "succeeded" and (final["error"] or {}).get("code") == "LEASE_EXPIRED":
+            # The channel observer counts local writes, not validated replies or native delivery.
+            channel = {
+                name: sum(method == name for method, _ in writes)
+                for name in ("lease.acquire", "segment.submit", "lease.release")
+            }
+            detail = (
+                f"LEASE_EXPIRED; submit_accepted={job['accepted'] is True}; "
+                f"segment_rpc={segment}; observed_channel={channel}; release_check={release_check}"
+            )
+        self.assertEqual(final["state"], "succeeded", detail)
+        return job, final
+
     def test_display_and_desktop_click_stay_in_scope_and_replay_only_the_receipt(self):
         with self._desktop(mode="--test-display-click") as (agent, _):
             self.connect_displays()
@@ -63,9 +109,12 @@ class InputAgentTests(EngineCase):
                 ("whole", display_click(desktop["targetToken"], "main", 2400, main_y, "whole")),
             ):
                 with self.subTest(intent=intent), transmitted_inputs(agent) as writes:
-                    job = self.success("input.submit", params, request_id=intent)
-                    final = wait_for(self, job)
-                    self.assertEqual(final["state"], "succeeded", final)
+                    if intent == "whole":
+                        job, final = self._submit_with_lease_evidence(agent, writes, params, intent)
+                    else:
+                        job = self.success("input.submit", params, request_id=intent)
+                        final = wait_for(self, job)
+                        self.assertEqual(final["state"], "succeeded", final)
                     self.assertEqual(final["result"]["receipt"]["state"], "sent")
                     self.engine.close_session(self.editor.id)
                     self.connect_displays()
@@ -100,9 +149,7 @@ class InputAgentTests(EngineCase):
             key = "runtime.interruptPolicy"
             settings.update(batch(settings.read("workspace"), change(key, "ignore")))
             params = submit(self.select(), "keyboard.down", key="ShiftLeft")
-            job = self.success("input.submit", params, request_id="press")
-            state = wait_for(self, job)
-            self.assertEqual(state["state"], "succeeded", state)
+            job, state = self._submit_with_lease_evidence(agent, writes, params, "press")
             self.assertEqual(self.success("input.submit", params, request_id="press"), job)
             self.assertEqual(
                 [m for m, _ in writes], ["lease.acquire", "segment.submit", "lease.release"]
@@ -153,9 +200,7 @@ class InputAgentTests(EngineCase):
                     Assets, "read_window_trajectory", autospec=True, side_effect=read
                 ) as load,
             ):
-                job = self.success("input.submit", params, request_id="draw")
-                result = wait_for(self, job)
-                self.assertEqual(result["state"], "succeeded", result)
+                job, result = self._submit_with_lease_evidence(agent, writes, params, "draw")
                 load.assert_called_once()
                 upload.assert_called_once()
                 self.assertEqual(upload.call_args.args[0], raw)
