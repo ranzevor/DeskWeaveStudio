@@ -6,6 +6,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from functools import partial
 from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -456,6 +457,43 @@ class MacEmergencyTests(MacEmergencyFixture):
                     self.assertEqual(refused, [True])
                     self.assertEqual(threads, [threading.main_thread()] * 2)
 
+    def _assert_rearm_refusal_with_deadline_source(self, binding, expected):
+        expiries = []
+        reported = None
+
+        class ObservedBudget(Budget):
+            def __init__(self, *args, role, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._role = role
+
+            def check_time(self):
+                try:
+                    return super().check_time()
+                except DeskWeaveError as error:
+                    if error.code == "DEADLINE_EXCEEDED":
+                        expiries.append((error, self._role))
+                    raise
+
+        def confirm(generation):
+            nonlocal reported
+            try:
+                return binding.confirm_rearm(generation)
+            except DeskWeaveError as error:
+                reported = error
+                raise
+
+        try:
+            with (
+                patch.object(mac, "Budget", partial(ObservedBudget, role="host")),
+                patch(f"{__name__}.Budget", partial(ObservedBudget, role="send")),
+            ):
+                self.assert_error(expected, confirm, 12)
+        except AssertionError as failure:
+            if reported is not None and reported.code == "DEADLINE_EXCEEDED":
+                role = next((tag for err, tag in expiries if err is reported), "unobserved")
+                failure.add_note(f"Rearm deadline budget: {role}")
+            raise
+
     def test_last_dispatch_rechecks_window_and_console_without_notifications(self):
         changes = (
             (self.info, "alpha", 0, "RESOURCE_DENIED"),
@@ -484,7 +522,16 @@ class MacEmergencyTests(MacEmergencyFixture):
                     self.assertEqual(wrote, ["register", "redeem"])
                     self.assertEqual(refused, [])
                 else:
-                    self.assert_error(error, binding.confirm_rearm, 12)
+                    if (
+                        stage == "register"
+                        and boundary == "timer"
+                        and state is self.info
+                        and key == "onscreen"
+                        and value is False
+                    ):
+                        self._assert_rearm_refusal_with_deadline_source(binding, error)
+                    else:
+                        self.assert_error(error, binding.confirm_rearm, 12)
                     self.assertEqual(wrote, [] if stage == "register" else ["register"])
                     self.assertEqual(refused, [True])
                 self.assertEqual(threads, [threading.main_thread()] * 2)
