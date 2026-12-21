@@ -33,6 +33,12 @@ class CallBudgetExpired(Exception):
     pass
 
 
+class LoopBudgetExpired(Exception):
+    def __init__(self, owner: str):
+        super().__init__(owner)
+        self.owner = owner
+
+
 class PauseExpired(Exception):
     pass
 
@@ -524,6 +530,23 @@ class Runtime:
     def supported_actions(self):
         return self.ports.actions
 
+    @staticmethod
+    def _check_loop_budget(run, frame, active):
+        if frame.loop_timeout is None:
+            return
+        deadline, owner_id, child_id = frame.loop_timeout
+        if active < deadline or frame.deadline <= deadline:
+            return
+        owner = run.frames.get(owner_id)
+        if (
+            owner is not None
+            and owner.state == "joining"
+            and owner.phase.get("kind") == "loop"
+            and owner.phase.get("child") == child_id
+            and child_id in run.frames
+        ):
+            raise LoopBudgetExpired(owner_id)
+
     def _checkpoint(self):
         run = self._executing
         if run is None:
@@ -531,11 +554,11 @@ class Runtime:
         run.access.revalidate()
         if run.active(self.clock()) >= run.plan["limits"]["activeMs"] / 1000:
             raise BudgetExpired()
-        if (
-            self._executing_frame is not None
-            and run.active(self.clock()) >= self._executing_frame.deadline
-        ):
-            raise CallBudgetExpired()
+        if self._executing_frame is not None:
+            active = run.active(self.clock())
+            self._check_loop_budget(run, self._executing_frame, active)
+            if active >= self._executing_frame.deadline:
+                raise CallBudgetExpired()
         with self._condition:
             if (
                 self._closing
@@ -1201,8 +1224,12 @@ class Runtime:
                     else:
                         self._executing = run
                         self._executing_frame = run.frames[key[1]]
+                        self._check_loop_budget(run, self._executing_frame, run.active(now))
                         change = self.kernel.step(run, key[1], now)
                     self._commit(run, change, self.clock(), checkpoint=self._checkpoint)
+                except LoopBudgetExpired as error:
+                    self._enqueue(run.id, error.owner)
+                    return True
                 except YieldStep:
                     self._enqueue(*key)
                     return True
