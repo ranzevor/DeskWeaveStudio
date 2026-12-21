@@ -3922,7 +3922,44 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                 mux_plan_hash,
                 confirmation_grant=mux_grant,
             )
-            self.assertEqual(mux_resumed["state"], "active", mux_resumed)
+            self.assertEqual(
+                (mux_resumed["leaseId"], mux_resumed["generation"], mux_resumed["agentEpoch"]),
+                (lease_a, gen_a, first.epoch),
+            )
+            self.assertEqual(mux_resumed["lastResumeAttemptId"], "attempt-mux-res")
+            mux_receipt = first.call(
+                "segment.status",
+                {
+                    "segmentId": "seg-mux-1",
+                    "payloadHash": long_hash,
+                    "leaseId": lease_a,
+                    "generation": gen_a,
+                },
+                validator=validate_segment_result,
+            )
+            self.assertEqual(mux_receipt["segmentId"], "seg-mux-1")
+            self.assertEqual(mux_receipt["agentEpoch"], first.epoch)
+            if mux_resumed["state"] == "paused":
+                # An overrun in the original suffix freezes a new checkpoint before the late event.
+                self.assertEqual(mux_resumed["reason"], "INPUT_TIMING_OVERRUN", mux_resumed)
+                next_pause = mux_resumed["pauseSnapshot"]
+                self.assertNotEqual(next_pause["pauseId"], mux_snap["pauseId"])
+                self.assertEqual(next_pause["inputTargetToken"], "target-win-a")
+                cursor = next_pause["cursor"]
+                self.assertIsNotNone(cursor, mux_resumed)
+                self.assertEqual(cursor["segmentId"], "seg-mux-1")
+                self.assertEqual(cursor["payloadHash"], long_hash)
+                self.assertEqual(cursor["eventCount"], len(op_long["params"]["text"]))
+                self.assertGreaterEqual(
+                    cursor["nextEventIndex"], mux_snap["cursor"]["nextEventIndex"]
+                )
+                self.assertLess(cursor["nextEventIndex"], cursor["eventCount"])
+                self.assertEqual(cursor["remainingDelayUs"], 0)
+                self.assertEqual(mux_receipt["state"], "paused", mux_receipt)
+                self.assertEqual(mux_receipt["pauseId"], next_pause["pauseId"])
+            else:
+                self.assertEqual(mux_resumed["state"], "active", mux_resumed)
+                self.assertEqual(mux_receipt["state"], "sent", mux_receipt)
 
             # 5. FIFO wait queue + Engine A disconnect auto-revocation (Q10 + Q19).
             waiter_result: dict[str, object] = {}
