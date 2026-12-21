@@ -198,9 +198,10 @@ class LogicActions:
                 0 if action == "flow.repeat" else 1,
                 10000,
             )
-            timeout, marked = (int((frame.deadline - now) * 1000), False)
+            deadline, marked = frame.deadline, False
             if action == "flow.loop":
                 timeout, marked = kernel._integer(change, frame, params["timeoutMs"], 1, 86400000)
+                deadline = min(frame.deadline, now + timeout / 1000)
             frame.phase = {
                 "kind": "loop",
                 "mode": "repeat" if action == "flow.repeat" else params["mode"],
@@ -208,7 +209,7 @@ class LogicActions:
                 "index": 0,
                 "iterations": 0,
                 "child": None,
-                "deadline": min(frame.deadline, now + timeout / 1000),
+                "deadline": deadline,
                 "sensitive": sensitive or marked,
             }
             frame.iteration_result = NULL
