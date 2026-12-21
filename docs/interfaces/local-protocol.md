@@ -199,6 +199,8 @@ event.subscribe 返回订阅身份、epoch 和序号 S 的一致运行快照，�
 
 核心错误码：INVALID_ARGUMENT、SCHEMA_UNSUPPORTED、REVISION_CONFLICT、REQUEST_CONFLICT、RESOURCE_DENIED、TARGET_LOST、DESKTOP_BUSY、LEASE_EXPIRED、INPUT_RELEASE_FAILED、INPUT_TIMING_OVERRUN、EFFECT_UNCERTAIN、LIMIT_EXCEEDED、STORAGE_UNAVAILABLE、NAME_CONFLICT、CURSOR_EXPIRED、PROCESS_INTERRUPTED、CREDENTIAL_UNAVAILABLE、CANCELLED。
 
+`workflow.save` 返回 `STORAGE_UNAVAILABLE`、`retry=afterQuery` 时，若能确认是存储空间不足、访问受限或数据库锁竞争，`message` 会说明相应原因。无法归因的存储故障沿用通用提示，期限或授权检查给出的拒绝保持原样。沿用原请求身份查询保存结果。
+
 NAME_CONFLICT 指明当前名称占用；CURSOR_EXPIRED 要求以原筛选重新建立查询；PROCESS_INTERRUPTED 保留原作业与效果记录，不提示直接重放；CREDENTIAL_UNAVAILABLE 区分凭据已撤销或无法读取，不能以重输业务参数代替连接处理。
 
 普通分页查询快照默认有效 5 分钟，每个 Engine 最多保留 32 个快照，实际登记的游标位置合计最多 100 万条，关闭或过期后释放；运行明细等更短期限及客户端限额见[分页查询](pagination.md)。游标绑定认证工作空间、查询条件与快照；到期或容量回收后返回 CURSOR_EXPIRED，不从游标猜测新分页位置。新查询取得新快照，结果更新时间不能被当成原快照的继续。
