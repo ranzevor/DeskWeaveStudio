@@ -357,9 +357,7 @@ class AssetDeletionTests(EngineCase):
         self.assertIsNotNone(fresh["nextCursor"])
         following = {**scope, "cursor": fresh["nextCursor"]}
         tail = self.success("workspace.catalog", following, session=successor)
-        self.assertEqual(
-            tail["items"], [{"id": "c", "name": "c", "version": last["assetVersion"]}]
-        )
+        self.assertEqual(tail["items"], [{"id": "c", "name": "c", "version": last["assetVersion"]}])
         self.assertEqual(tail["snapshotId"], fresh["snapshotId"])
         self.assertIsNone(tail["nextCursor"])
         close = {"snapshotId": fresh["snapshotId"]}
