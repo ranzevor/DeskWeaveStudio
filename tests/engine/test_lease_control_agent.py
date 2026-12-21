@@ -1,9 +1,11 @@
+import sys
 import time
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from threading import Event
 from unittest.mock import Mock, patch
 
 from deskweave.domain.execution_control import compute_segment_payload_hash
+from deskweave.engine.scheduler import EmergencyPreempted, Runtime
 from deskweave.errors import DeskWeaveError
 from deskweave.json import digest
 from tests.engine import test_run_emergency_agent as emergency
@@ -105,6 +107,88 @@ def _idle_pause_failure_note(client, other):
                         f"session_present={session_present}; latched={fatal}; "
                         f"process={process_state}; other_lost={other_lost}"
                     )
+            raise
+
+
+def _drag_pause_guard_site(caller):
+    code = caller.f_code
+    if code is Runtime._command.__code__ and caller.f_back is not None:
+        return {
+            Runtime._tick.__code__: "initial-check",
+            Runtime._finish_control.__code__: "worker-return-check",
+        }.get(caller.f_back.f_code, "unobserved")
+    return {
+        "Runtime._commit.<locals>.check": "commit-check",
+        "Runtime._apply_command.<locals>.authorize": "apply-authorization",
+        "RunManager._control_pending.<locals>.retention": "retention-check",
+    }.get(code.co_qualname, "unobserved")
+
+
+@contextmanager
+def _drag_pause_failure_note(case, drag_run):
+    request = case.request
+    api = case.engine.run_api
+    control_request = api.control
+    seen = failed = False
+    site = None
+
+    def observe_request(method, params, **kwargs):
+        nonlocal seen, failed
+        if (
+            seen
+            or method != "run.pause"
+            or params.get("runId") != drag_run
+            or kwargs.get("request_id") != "pause"
+        ):
+            return request(method, params, **kwargs)
+        seen = True
+        runtime = case.engine.runs.runtime
+        check_ordinary = runtime._check_ordinary
+        captured = {}
+
+        def observe_ordinary(run_id):
+            try:
+                return check_ordinary(run_id)
+            except EmergencyPreempted as error:
+                if run_id == drag_run:
+                    # _command catches this exception before the Future sees it.
+                    with suppress(Exception):
+                        captured[id(error)] = (error, _drag_pause_guard_site(sys._getframe(1)))
+                raise
+
+        def observe_control(*args, **options):
+            future = control_request(*args, **options)
+            result = future.result
+
+            def observe_result(*args, **options):
+                nonlocal site
+                try:
+                    return result(*args, **options)
+                except EmergencyPreempted as error:
+                    original, label = captured.get(id(error), (None, "unobserved"))
+                    site = label if original is error else "unobserved"
+                    raise
+
+            scope.enter_context(patch.object(future, "result", observe_result))
+            return future
+
+        with ExitStack() as scope:
+            scope.enter_context(patch.object(runtime, "_check_ordinary", observe_ordinary))
+            scope.enter_context(patch.object(api, "control", observe_control))
+            response = request(method, params, **kwargs)
+        error = response.get("error") if type(response) is dict else None
+        failed = type(error) is dict and (error.get("code"), error.get("retry")) == (
+            "REVISION_CONFLICT",
+            "never",
+        )
+        return response
+
+    with patch.object(case, "request", observe_request):
+        try:
+            yield
+        except AssertionError as failure:
+            if failed and site is not None:
+                failure.add_note(f"Drag pause: guard={site}; emergency/lease-hold=unobserved")
             raise
 
 
@@ -316,9 +400,10 @@ class LeaseControlAgentTests(EngineCase):
                 )
                 self.assertEqual(sent["state"], "sent")
             with dispatches(client) as writes:
-                paused, checkpoint = self.pause(
-                    client, lease, [{"kind": "button", "button": "left"}]
-                )
+                with _drag_pause_failure_note(self, run):
+                    paused, checkpoint = self.pause(
+                        client, lease, [{"kind": "button", "button": "left"}]
+                    )
                 self.assertIsNone(checkpoint["cursor"])
                 self.assertEqual(checkpoint["inputTargetToken"], target)
                 self.assertEqual(checkpoint["pointer"], {"x": 120, "y": 75})
