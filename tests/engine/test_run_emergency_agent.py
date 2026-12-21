@@ -69,11 +69,17 @@ class RunEmergencyAgentTests(EngineCase):
                 if process is not None:
                     self.assertEqual(process.wait(timeout=5), 0)
 
-    def _wait_for_state(self, run, expected):
+    def _wait_for_state(self, run, expected, *, timeout_note=None):
         deadline = time.monotonic() + 5
         # Poll committed state without invoking any desktop or Engine request handler.
         while (row := self.engine.runs.lifecycle.read(run))["state"] != expected:
-            self.assertLess(time.monotonic(), deadline, row["state"])
+            now = time.monotonic()
+            try:
+                self.assertLess(now, deadline, row["state"])
+            except self.failureException as error:
+                if timeout_note is not None:
+                    error.add_note(timeout_note(row))
+                raise
             time.sleep(0.02)
         snapshot = self.success("run.snapshot", {"runId": run})
         self.assertEqual(snapshot["state"], expected)

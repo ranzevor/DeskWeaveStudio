@@ -58,6 +58,22 @@ def held_steps():
     ]
 
 
+def _held_input_timeout_note(row):
+    def count(field):
+        value = row.get(field)
+        return value if type(value) is int and value >= 0 else "unobserved"
+
+    frames = count("frame_count")
+    intents = count("effect_count")
+    cleanup = row.get("cleanup")
+    if type(cleanup) is not str or cleanup not in ("notRequired", "pending", "succeeded", "failed"):
+        cleanup = "unobserved"
+    return (
+        f"Held input committed summary: frame_count={frames}; "
+        f"effect_intent_count={intents}; cleanup={cleanup}"
+    )
+
+
 class TextRunAgentTests(EngineCase):
     setUpClass = emergency.RunEmergencyAgentTests.setUpClass
     make_engine = emergency.RunEmergencyAgentTests.make_engine
@@ -267,7 +283,7 @@ class TextRunAgentTests(EngineCase):
             # Five movement events for 40 pixels, four presses/releases and one scroll.
             params = window_run(self, target["targetToken"], steps, budget=10)
             run = self.success("run.start", params)["runId"]
-            self._wait_for_state(run, "succeeded")
+            self._wait_for_state(run, "succeeded", timeout_note=_held_input_timeout_note)
             self.assertEqual(
                 [method for method, _ in writes],
                 ["lease.acquire", *(["segment.submit"] * len(steps)), "lease.release"],
