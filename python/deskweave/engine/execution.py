@@ -433,6 +433,11 @@ class Kernel:
         ):
             raise DeskWeaveError("INVALID_WORKFLOW", "循环体需要同步循环上下文。")
         identity = uuid.uuid4().hex
+        loop_timeout = parent.loop_timeout
+        if loop and node["action"] == "flow.loop":
+            deadline = parent.phase["deadline"]
+            if loop_timeout is None or deadline < loop_timeout[0]:
+                loop_timeout = (deadline, parent.id, identity)
         child = Frame(
             identity,
             parent.id,
@@ -449,6 +454,7 @@ class Kernel:
             loop_owner=parent.id if loop else None if background else parent.loop_owner,
             loop_index=parent.phase["index"] if loop else parent.loop_index,
             loop_last=parent.iteration_result if loop else parent.loop_last,
+            loop_timeout=loop_timeout,
         )
         change.value(identity, "runtime", "loopLast", child.loop_last)
         change.new.add(identity)
