@@ -299,17 +299,48 @@ class ServiceTests(EngineCase):
         )
 
     def test_revision_snapshot_and_expiry(self):
-        first = self.save()
-        second = self.save(workflow(name="第二版"), first["revision"])
-        page = self.success("workflow.revisions", {"workflowId": "hello", "pageSize": 1})
-        self.save(workflow(name="第三版"), second["revision"])
-        params = {"workflowId": "hello", "pageSize": 1, "cursor": page["nextCursor"]}
-        next_page = self.success("workflow.revisions", params)
-        self.assertEqual(next_page["headRevision"], second["revision"])
-        self.assertEqual(next_page["items"][0]["revision"], first["revision"])
+        later, earlier = "2026-10-29T02:00:01Z", "2026-10-29T02:00:00Z"
+        params = {"workflowId": "hello", "pageSize": 1}
+
+        def items(page):
+            return [(item["createdAt"], item["revision"]) for item in page["items"]]
+
+        def continuation(page):
+            self.assertIsNotNone(page["nextCursor"])
+            return {**params, "cursor": page["nextCursor"]}
+
+        with patch("deskweave.adapters.workspace.utc_time", side_effect=[later, earlier, earlier]):
+            first = self.save()
+            second = self.save(workflow(name="第二版"), first["revision"])
+            frozen_first = self.success("workflow.revisions", params)
+            frozen_params = continuation(frozen_first)
+            frozen_tail = self.success("workflow.revisions", frozen_params)
+            third = self.save(workflow(name="第三版"), second["revision"], session=self.remote)
+
+        self.assertEqual(items(frozen_first), [(later, first["revision"])])
+        self.assertEqual(items(frozen_tail), [(earlier, second["revision"])])
+        self.assertEqual(frozen_tail["snapshotId"], frozen_first["snapshotId"])
+        self.assertEqual(frozen_first["headRevision"], second["revision"])
+        self.assertEqual(frozen_tail["headRevision"], second["revision"])
+        self.assertIsNone(frozen_tail["nextCursor"])
+        self.assertEqual(self.success("workflow.revisions", frozen_params), frozen_tail)
+
+        latest = self.success("workflow.revisions", params)
+        middle = self.success("workflow.revisions", continuation(latest))
+        last = self.success("workflow.revisions", continuation(middle))
+        pages = (latest, middle, last)
+        self.assertNotEqual(latest["snapshotId"], frozen_first["snapshotId"])
+        self.assertEqual({page["snapshotId"] for page in pages}, {latest["snapshotId"]})
+        self.assertEqual({page["headRevision"] for page in pages}, {third["revision"]})
+        tied = sorted([second["revision"], third["revision"]], reverse=True)
+        self.assertEqual(
+            items(latest) + items(middle) + items(last),
+            [(later, first["revision"]), (earlier, tied[0]), (earlier, tied[1])],
+        )
+        self.assertIsNone(last["nextCursor"])
         self.now[0] += 300
         self.assertEqual(
-            self.request("workflow.revisions", params)["error"]["code"], "CURSOR_EXPIRED"
+            self.request("workflow.revisions", frozen_params)["error"]["code"], "CURSOR_EXPIRED"
         )
 
     def test_diagnostics_query_keeps_source_indices(self):

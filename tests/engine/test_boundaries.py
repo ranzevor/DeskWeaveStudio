@@ -573,7 +573,13 @@ class BoundaryTests(EngineCase):
                 "workflow.revisions",
                 {"workflowId": "history", "pageSize": 1, "cursor": first["nextCursor"]},
             )
-            self.assertEqual(next_page["items"][0]["revision"], "rev-11999")
+            self.assertEqual(first["headRevision"], "rev-12000")
+            self.assertEqual(next_page["headRevision"], first["headRevision"])
+            self.assertEqual(next_page["snapshotId"], first["snapshotId"])
+            self.assertEqual(
+                [first["items"][0]["revision"], next_page["items"][0]["revision"]],
+                ["rev-9999", "rev-9998"],
+            )
         with self.workspace.transaction() as connection:
             self.assertLessEqual(connection.total_changes - before, 24)
 

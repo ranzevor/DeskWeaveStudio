@@ -24,7 +24,7 @@ parameters.sensitive 标记加载后的运行输入，默认值同样适用。�
 
 ## 流程版本发现
 
-`workflow.revisions` 按流程返回 headRevision 和分页的 revision、parentRevision、名称、创建时间与 definitionHash。首次查询固定五分钟的版本元数据成员，按创建时间倒序、revision 作为稳定次序键；后续保存不插入旧分页。每页重新核对读取权，快照到期返回 CURSOR_EXPIRED。
+`workflow.revisions` 按流程返回 `headRevision` 和分页的 `revision`、`parentRevision`、名称、创建时间与 `definitionHash`。首次查询固定五分钟的版本元数据成员，按版本创建时间（`createdAt`）倒序，同秒按 `revision` 二进制倒序；后续保存不插入旧分页。`headRevision` 表示建立本次快照时的流程头，续页沿用该快照值。每页重新核对读取权，快照到期返回 `CURSOR_EXPIRED`。
 
 选择两个版本后分别调用 workflow.read，必要时分块取得模型，再按节点与参数比较。恢复以所选版本建立新草稿，保留其来源版本；保存仍与当前头做 CAS，不能把历史版本直接写成当前头或覆盖期间的新版本。
 
