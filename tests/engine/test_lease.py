@@ -3299,13 +3299,53 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
 
     @unittest.skipUnless(_MACOS_REARM_TEST, "此回归需要独立的 AppKit 宿主与专用 macOS 测试会话。")
     def test_macos_native_rearm_requires_active_window_and_current_authentication(self):
-        self._assert_macos_current_authentication(self._macos_rearm_fixture())
+        self._assert_macos_current_authentication(
+            self._macos_rearm_fixture(), diagnose_embedded_rearm=True
+        )
 
     @unittest.skipUnless(_MACOS_REARM_TEST, "此回归需要独立的 AppKit 宿主与专用 macOS 测试会话。")
     def test_independent_macos_host_requires_active_window_and_current_authentication(self):
         self._assert_macos_current_authentication(self._macos_rearm_fixture(independent=True))
 
-    def _assert_macos_current_authentication(self, fixture):
+    @staticmethod
+    def _confirm_embedded_macos_rearm(client, window, generation):
+        from traceback import walk_tb
+
+        from deskweave.engine.emergency import confirm_window_rearm
+
+        read_status = client.emergency_status
+        sample = None
+
+        def observe_status(*args, **kwargs):
+            nonlocal sample
+            status = read_status(*args, **kwargs)
+            if sample is None:
+                frame = sys._getframe(1)
+                caller = frame.f_back
+                if (
+                    frame.f_code.co_name == "check_generation"
+                    and caller is not None
+                    and caller.f_code is confirm_window_rearm.__code__
+                ):
+                    sample = frame, status["state"], status["generation"]
+            return status
+
+        try:
+            with patch.object(client, "emergency_status", observe_status):
+                return window.confirm_rearm(generation)
+        except DeskWeaveError as error:
+            if sample is not None and error.code == "RESOURCE_DENIED":
+                checked, state, actual = sample
+                if (state, actual) != ("locked", generation) and any(
+                    frame is checked for frame, _ in walk_tb(error.__traceback__)
+                ):
+                    error.add_note(
+                        f"首次急停代次核对：观察到 state={state}, generation={actual}；"
+                        f"预期 state=locked, generation={generation}。"
+                    )
+            raise
+
+    def _assert_macos_current_authentication(self, fixture, *, diagnose_embedded_rearm=False):
         from contextlib import nullcontext
 
         from deskweave.engine import _macos_emergency as mac
@@ -3337,7 +3377,10 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                 context.evaluatePolicy_localizedReason_reply_.side_effect = approve
                 confirmation = patch.object(mac, "_context", return_value=context)
             with confirmation:
-                result = window.confirm_rearm(generation)
+                if diagnose_embedded_rearm:
+                    result = self._confirm_embedded_macos_rearm(client, window, generation)
+                else:
+                    result = window.confirm_rearm(generation)
             if automatic:
                 context.evaluatePolicy_localizedReason_reply_.assert_called_once()
                 context.invalidate.assert_called_once_with()
