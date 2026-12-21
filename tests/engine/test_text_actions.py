@@ -437,7 +437,7 @@ class TextActionTests(EngineCase):
         for module in ("transport.native._common", "process.control"):
             self.enterContext(patch(f"deskweave.{module}.time", clock))
 
-    def delay_encoded_window_request(self, method, *, before_encode=False):
+    def delay_encoded_window_request(self, method, *, before_encode=False, reply_results=None):
         encoded, written = [], []
         if method != "lease.resume":
             self.now[0] += 55
@@ -486,7 +486,10 @@ class TextActionTests(EngineCase):
                 else:
                     channel.check.side_effect = lambda checkpoint: checkpoint()
                     NativeChannel.send(channel, request, budget=guard)
-            return self.exchange(key, request, **options)
+            reply = self.exchange(key, request, **options)
+            if reply_results is not None and request["method"] == method:
+                reply_results.append(reply.get("ok") is True)
+            return reply
 
         self.agent._exchange_frame = intercept
         return encoded, written
@@ -512,11 +515,29 @@ class TextActionTests(EngineCase):
         self.finish("failed")
 
     def test_unsent_lease_keeps_only_the_remaining_wait_budget(self):
-        encoded, written = self.delay_encoded_window_request("lease.acquire")
+        lease_replies = []
+        encoded, written = self.delay_encoded_window_request(
+            "lease.acquire", reply_results=lease_replies
+        )
         self.elapsed[0] = 56
         self.use_synthetic_transport_clock()
         self.start()
-        self.finish()
+        try:
+            self.finish()
+        except AssertionError as failure:
+            try:
+                error = self.runtime.store.snapshot(self.run)["error"]
+                code = (error or {}).get("code")
+            except Exception:
+                code = "unavailable"
+            failure.add_note(
+                f"run error code={code}; lease.acquire replies ok={lease_replies}; "
+                f"encoded={len(encoded)} deadlineMs={[ms for _, ms in encoded]}; "
+                f"written={len(written)} deadlineMs={[ms for _, ms in written]}; "
+                f"segment.submit attempts={len(self.attempts)} writes={len(self.writes)} "
+                f"deadlineMs={self.deadlines.get('segment.submit')}"
+            )
+            raise
         self.assertEqual(len(encoded), 2)
         self.assertGreater(encoded[0][1], 3800)
         self.assertEqual(written, [encoded[1]])
@@ -530,6 +551,7 @@ class TextActionTests(EngineCase):
     def test_spent_lease_wait_does_not_turn_into_an_immediate_acquisition(self):
         encoded, written = self.delay_encoded_window_request("lease.acquire")
         self.elapsed[0] = 57.9
+        self.use_synthetic_transport_clock()
         self.start()
         self.finish("failed")
         self.assertEqual(len(encoded), 1)

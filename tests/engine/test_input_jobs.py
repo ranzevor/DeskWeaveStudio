@@ -3,6 +3,7 @@ import sqlite3
 import threading
 import time
 from functools import partial
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from deskweave.adapters.assets import Assets
@@ -462,7 +463,15 @@ class DisplayInputTests(EngineCase):
         self.denied("RESOURCE_DENIED", "input.submit", display_click(token, "main", 0, 0, "main"))
         params = display_click(token, "left", 1919.5, 1079.25, "left")
         job = self.success("input.submit", params, request_id="once")
-        self.assertEqual(wait_for(self, job)["state"], "succeeded")
+        status = wait_for(self, job)
+        self.assertEqual(
+            status["state"],
+            "succeeded",
+            f"operation error code={(status.get('error') or {}).get('code')}; "
+            f"agent calls: acquire={self.agent.acquire.call_count}, "
+            f"send={self.agent.send.call_count}, query={self.agent.query.call_count}, "
+            f"release={self.agent.release.call_count}",
+        )
         self.agent.acquire.assert_called_once()
         self.agent.send.assert_called_once()
         write = self.agent.send.call_args.args[0]
@@ -514,18 +523,30 @@ class DisplayInputTests(EngineCase):
 
     def test_expiry_before_segment_write_releases_the_original_lease_without_resending(self):
         exchange = self.agent._exchange_frame
+        write_leases = []
 
         def expire(key, request, **options):
             if request["method"] == "segment.submit":
+                params = request["params"]
+                write_leases.append((params["leaseId"], params["generation"]))
                 self.now[0] += 25
             return exchange(key, request, **options)
 
-        with patch.object(self.agent, "_exchange_frame", expire):
+        # Expire only the target; scheduler delays must not age the synthetic lease.
+        lease_clock = SimpleNamespace(monotonic=lambda: 0.0)
+        with (
+            patch("deskweave.engine.input_task.time", lease_clock),
+            patch.object(self.agent, "_exchange_frame", expire),
+        ):
             job = self.success("input.submit", self.params, request_id="expiring")
             status = wait_for(self, job)
         self.assertEqual(status["state"], "failed")
         self.assertEqual(status["error"]["code"], "TARGET_LOST")
         self.assertEqual(self.success("input.submit", self.params, request_id="expiring"), job)
+        self.assertEqual(write_leases, [("lease", 11)])
         self.agent.acquire.assert_called_once()
-        self.agent.release.assert_called_once()
+        self.agent.release.assert_called_once_with(
+            {"leaseId": "lease", "generation": 11, "reason": "cancelled"}
+        )
         self.agent.send.assert_not_called()
+        self.agent.query.assert_not_called()
