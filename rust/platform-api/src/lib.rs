@@ -945,9 +945,8 @@ mod tests {
 
     #[test]
     fn input_operation_expansion_keeps_zero_and_one_millisecond_motion_distinct() {
-        let point = |x, y| {
-            serde_json::json!({"kind": "point", "space": "desktopPhysical", "x": x, "y": y})
-        };
+        let point =
+            |x, y| serde_json::json!({"kind": "point", "space": "desktopPhysical", "x": x, "y": y});
         let expand = |action, params| {
             let operation = serde_json::json!({
                 "id": "motionEdge",
