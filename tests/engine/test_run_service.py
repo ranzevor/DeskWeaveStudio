@@ -1009,6 +1009,79 @@ class RunPublicTests(EngineCase):
         )
         self.control(run, "stop", resumed["controlVersion"])
 
+    def test_running_flow_keeps_its_revision_when_the_head_is_saved(self):
+        def save_revision(answer, base=None):
+            value = flow(
+                "edited",
+                [
+                    node("wait", "time.wait", {"durationMs": 1000}, next="done"),
+                    node("done", "flow.return", {"values": {"answer": answer}}),
+                ],
+            )
+            return self.save(value, base=base)["revision"]
+
+        def root_frame(snapshot):
+            frames = self.success(
+                "query.read",
+                {"collectionId": snapshot["framesQuery"]["collectionId"], "kind": "runFrames"},
+                session=self.remote,
+            )
+            self.assertEqual(len(frames["items"]), 1)
+            return frames["items"][0]["value"]
+
+        old_revision = save_revision("旧结果")
+        params = {
+            "workflowId": "edited",
+            "revision": old_revision,
+            "inputs": {},
+            "targets": {},
+            "detached": False,
+        }
+        old_request = "start-old"
+        old = self.success("run.start", params, request_id=old_request)
+        runtime = self.engine.runs.runtime
+        runtime.pump()
+        waiting = self.snapshot(old["runId"])
+        self.assertEqual((waiting["state"], waiting["revision"]), ("running", old_revision))
+        frame = root_frame(waiting)
+        self.assertEqual((frame["state"], frame["nodeId"]), ("waiting", "wait"))
+
+        new_revision = save_revision("新结果", base=old_revision)
+        self.assertNotEqual(new_revision, old_revision)
+        new = self.success("run.start", params | {"revision": new_revision}, request_id="start-new")
+        self.assertNotEqual(new["runId"], old["runId"])
+        self.assertEqual(self.snapshot(new["runId"])["state"], "queued")
+
+        for _ in range(2):
+            self.elapsed[0] += 1.0
+            runtime.pump()
+
+        for run, revision, answer in (
+            (old["runId"], old_revision, "旧结果"),
+            (new["runId"], new_revision, "新结果"),
+        ):
+            with self.subTest(answer=answer):
+                snapshot = self.snapshot(run)
+                self.assertEqual((snapshot["state"], snapshot["revision"]), ("succeeded", revision))
+                outputs = self.success(
+                    "debug.variables.read",
+                    {
+                        "runId": run,
+                        "frameId": root_frame(snapshot)["frameId"],
+                        "scope": "outputs",
+                        "snapshotId": None,
+                    },
+                    session=self.remote,
+                )
+                self.assertEqual(
+                    [(item["name"], item["value"]) for item in outputs["items"]],
+                    [("answer", answer)],
+                )
+
+        receipt = self.success("request.status", {"requestId": old_request})
+        self.assertEqual((receipt["state"], receipt["result"]), ("finished", old))
+        self.assertEqual(self.success("run.start", params, request_id=old_request), old)
+
     def test_frame_pages_and_catalog_keep_source_version(self):
         run = self.start()
         old = self.snapshot(run)
