@@ -756,6 +756,45 @@ class RunPublicTests(EngineCase):
         self.assertTrue(result["ok"], result)
         return result["result"]
 
+    def test_missing_head_definition_does_not_block_previous_revision(self):
+        model = flow("versioned", [node("done", "flow.return", {"values": {}})])
+        previous = self.save(model)
+        head = self.save(model | {"name": "新版"}, base=previous["revision"])
+        missing = self.directory / "objects/sha256" / head["definitionHash"]
+        missing.unlink()
+
+        params = {
+            "workflowId": model["id"],
+            "revision": head["revision"],
+            "inputs": {},
+            "targets": {},
+            "detached": False,
+        }
+        request_id = "missing-head"
+        rejected = self.request("run.start", params, request_id=request_id)
+        self.assertFalse(rejected["ok"], rejected)
+        self.assertEqual(rejected["error"]["code"], "STORAGE_CORRUPT")
+        receipt = self.success("request.status", {"requestId": request_id})
+        self.assertEqual((receipt["state"], receipt["result"]), ("notReceived", None))
+        self.assertEqual(self.success("workspace.catalog", {"kind": "run"})["items"], [])
+
+        accepted = self.success(
+            "run.start", params | {"revision": previous["revision"]}, request_id="older-start"
+        )
+        self.engine.runs.runtime.pump()
+        snapshot = self.snapshot(accepted["runId"])
+        self.assertEqual(
+            (snapshot["state"], snapshot["revision"]), ("succeeded", previous["revision"])
+        )
+
+        history = self.success("workflow.revisions", {"workflowId": model["id"]})
+        self.assertEqual(history["headRevision"], head["revision"])
+        self.assertCountEqual(
+            [item["revision"] for item in history["items"]],
+            [previous["revision"], head["revision"]],
+        )
+        self.assertFalse(missing.exists())
+
     def test_new_runs_use_explicit_workspace_then_user_interrupt_policy(self):
         settings = self.engine.settings
         key = "runtime.interruptPolicy"
