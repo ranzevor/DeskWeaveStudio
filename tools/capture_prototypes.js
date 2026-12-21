@@ -9,6 +9,31 @@ async (page) => {
   const errors = [];
   const onError = error => errors.push(error.message || String(error));
   const results = [];
+
+  async function executionExtraFailure() {
+    let requestFailed = "unobserved", http = "unobserved", pageError = "unobserved";
+    try {
+      const script = new URL("src/views-config-extra.js", page.url()).href;
+      const matching = (await page.requests()).filter(request =>
+        request.resourceType() === "script" && request.url() === script);
+      if (matching.length === 1 && matching[0].frame() === page.mainFrame()) {
+        const request = matching[0];
+        if (request.failure()) requestFailed = "observed";
+        const status = request.existingResponse()?.status();
+        if (Number.isInteger(status) && status >= 100 && status <= 599) http = status;
+      }
+    } catch {
+      // Unavailable request history is not evidence that the script loaded.
+    }
+    try {
+      if ((await page.pageErrors({filter: "since-navigation"})).length) pageError = "observed";
+    } catch {
+      // Unavailable error history is not evidence that the page had no errors.
+    }
+    return `Missing view execution-extra; views-config-extra.js requestfailed=${requestFailed} ` +
+      `http=${http}; pageerror-since-navigation=${pageError}`;
+  }
+
   try {
   if (deviceScaleFactor === 2) {
     const originalUrl = page.url();
@@ -34,7 +59,13 @@ async (page) => {
         screenWidth: screen.viewport.width, screenHeight: screen.viewport.height
       });
     }
-    await page.evaluate(id => window.DW_PROTOTYPE.renderScreen(id), screen.id);
+    try {
+      await page.evaluate(id => window.DW_PROTOTYPE.renderScreen(id), screen.id);
+    } catch (error) {
+      if (!config.checkOnly ||
+          !/^(?:page\.evaluate: )?(?:Error: )?Missing view execution-extra(?:\r?\n|$)/.test(error?.message)) throw error;
+      throw new Error(await executionExtraFailure());
+    }
     await page.waitForFunction(id => window.DW_READY === id, screen.id);
     await page.evaluate(() => document.fonts.ready);
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));

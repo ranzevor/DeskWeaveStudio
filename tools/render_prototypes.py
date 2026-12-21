@@ -27,6 +27,24 @@ class QuietHandler(SimpleHTTPRequestHandler):
 
 
 
+def _missing_execution_view_report(stdout):
+    try:
+        envelope = json.loads(stdout)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(envelope, dict) or envelope.get("isError") is not True:
+        return None
+    error = envelope.get("error")
+    if not isinstance(error, str):
+        return None
+    match = re.fullmatch(
+        r"Error: (Missing view execution-extra; views-config-extra\.js requestfailed=(?:observed|unobserved)"
+        r" http=(?:[1-5][0-9]{2}|unobserved); pageerror-since-navigation=(?:observed|unobserved))",
+        error.partition("\n")[0],
+    )
+    return match.group(1) if match else None
+
+
 def check_interaction_outputs(value, *, suite="all"):
     from jsonschema import Draft202012Validator, FormatChecker
     from referencing import Registry, Resource
@@ -181,10 +199,12 @@ def main():
     session = "deskweave-render-" + str(os.getpid())
     prefix = [npx, "--yes", "--package", CLI_PACKAGE, "playwright-cli", "-s=" + session]
 
-    def command(*args):
+    def command(*args, capture_check=False):
         result = subprocess.run([*prefix, *args, "--json"], cwd=browser_directory.name, capture_output=True,
                                 text=True, encoding="utf-8", env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         if result.returncode:
+            if capture_check and (report := _missing_execution_view_report(result.stdout)):
+                raise SystemExit(report)
             raise RuntimeError(result.stderr or result.stdout)
         envelope = json.loads(result.stdout)
         if envelope.get("isError") or envelope.get("error"):
@@ -201,7 +221,9 @@ def main():
             if ids:
                 options["ids"] = ids
             command("eval", "window.DW_CAPTURE_OPTIONS=" + json.dumps(options, ensure_ascii=False))
-            result = command("run-code", "--filename", str(ROOT / "tools/capture_prototypes.js"))
+            result = command(
+                "run-code", "--filename", str(ROOT / "tools/capture_prototypes.js"), capture_check=args.check_only
+            )
             value = json.loads(result["result"]) if isinstance(result["result"], str) else result["result"]
             assert not value["pageErrors"], value["pageErrors"]
             for screen in value["screens"]:
