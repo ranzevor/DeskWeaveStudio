@@ -820,6 +820,54 @@ class RunPublicTests(EngineCase):
         with self.workspace.transaction() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM run").fetchone()[0], 2)
 
+    def test_owner_departure_pauses_the_full_accepted_queue(self):
+        host = self.engine.open_session(
+            "settings",
+            {"settings.read", "settings.write"},
+            local=True,
+            capabilities={"platform-settings-v1"},
+        )
+        settings = self.success("settings.read", {"scope": "workspace"}, session=host)
+        self.success(
+            "settings.update", batch(settings, change("runtime.maxQueuedRuns", 68)), session=host
+        )
+        runtime = self.engine.runs.runtime
+        first = self.start(flow("wait", [node("wait", "time.wait", {"durationMs": 1000})]))
+        runtime.pump()
+        self.assertEqual(self.snapshot(first)["state"], "running")
+        waiting = [
+            self.success("run.start", self.params, request_id=f"queued-{index}")
+            for index in range(64)
+        ]
+        detached = self.success("run.start", self.params | {"detached": True})["runId"]
+        other = self.engine.open_session("other", self.editor.permissions)
+        stopped = self.success("run.start", self.params, session=other)["runId"]
+        independent = self.engine.open_session("independent", self.editor.permissions)
+        retained = self.success("run.start", self.params, session=independent)["runId"]
+
+        self.engine.client_exited(self.editor.client_id)
+        self.engine.revoke_client(other.client_id)
+        self.assertEqual(runtime.pump(1), 1)
+        self.assertEqual(self.snapshot(stopped)["state"], "cancelled")
+        self.engine.close_session(self.editor.id)
+        reconnected = self.engine.open_session(
+            self.editor.client_id,
+            self.editor.permissions,
+            authorization_version=self.editor.authorization_version,
+        )
+        new = self.success("run.start", self.params, session=reconnected)["runId"]
+        runtime.pump()
+
+        catalog = self.success(
+            "workspace.catalog", {"kind": "run", "pageSize": 100}, session=self.remote
+        )
+        states = {item["id"]: item["state"] for item in catalog["items"]}
+        owned = [first, *(receipt["runId"] for receipt in waiting)]
+        self.assertEqual({run: states[run] for run in owned}, dict.fromkeys(owned, "paused"))
+        self.assertEqual([states[detached], states[retained], states[new]], ["queued"] * 3)
+        status = self.success("request.status", {"requestId": "queued-63"}, session=reconnected)
+        self.assertEqual((status["state"], status["result"]), ("finished", waiting[-1]))
+
     def test_committed_settings_gate_new_admission_and_keep_the_original_plan_policy(self):
         first = self.start()
         plan = self.success("run.prepare", self.params)

@@ -612,15 +612,17 @@ class Kernel:
                 return change
             if kind == "wait":
                 if now >= frame.phase["until"]:
+                    since = frame.phase["since"]
+                    # Recover the whole-millisecond request from the stored interval.
+                    planned_ms = round((frame.phase["until"] - since) * 1000)
+                    elapsed_ms = max(planned_ms, int((now - since) * 1000))
                     self._complete(
                         change,
                         frame,
                         node,
-                        Value.freeze(
-                            {
-                                "elapsedActiveMs": int((now - frame.phase["since"]) * 1000),
-                            }
-                        ).marked(frame.phase["sensitive"]),
+                        Value.freeze({"elapsedActiveMs": elapsed_ms}).marked(
+                            frame.phase["sensitive"]
+                        ),
                     )
                 return change
             if kind == "cancel":

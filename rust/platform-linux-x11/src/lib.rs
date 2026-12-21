@@ -16,6 +16,10 @@ mod connection;
 mod emergency;
 #[cfg(target_os = "linux")]
 mod takeover;
+#[cfg(any(target_os = "linux", test))]
+mod topology;
+mod topology_tracker;
+pub use topology_tracker::X11TopologyTracker;
 
 pub use X11Display as X11HotkeyDisplay;
 pub use emergency::X11Emergency;
@@ -373,6 +377,7 @@ pub struct LinuxX11Backend {
     arch: PlatformArch,
     probe: X11ProbeFn,
     state: Mutex<TrackedX11State>,
+    topology_tracker: X11TopologyTracker,
     ports: UnimplementedPorts,
 }
 
@@ -437,6 +442,7 @@ impl LinuxX11Backend {
         Self {
             arch,
             probe: Box::new(probe),
+            topology_tracker: X11TopologyTracker::new(),
             state: Mutex::new(TrackedX11State {
                 last_state: None,
                 generation: 1,
@@ -457,6 +463,88 @@ impl LinuxX11Backend {
         state.invalidate_seq = state.invalidate_seq.wrapping_add(1);
     }
 
+    fn refresh_topology_with_deadline(
+        &self,
+        probe: &ProbeDeadline,
+    ) -> Result<
+        (
+            bool,
+            u64,
+            Result<deskweave_platform_api::DisplayLocalTopology, PlatformError>,
+        ),
+        PlatformError,
+    > {
+        let sequence = self.topology_tracker.begin()?;
+        let (active, session_generation) = self.refresh_with_deadline(probe)?;
+        let display = if active {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .last_state
+                .and_then(|s| s.endpoint)
+                .and_then(|endpoint| X11Display::new(&std::env::var("DISPLAY").ok()?, endpoint))
+        } else {
+            None
+        };
+        let topology = if let Some(display) = display {
+            #[cfg(target_os = "linux")]
+            {
+                display.query_topology(probe)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = display;
+                Err(PlatformError::capability_not_implemented(
+                    "当前系统不支持 X11 显示拓扑。",
+                ))
+            }
+        } else {
+            Err(PlatformError::session_unavailable(
+                "无法核验当前活动 X11 会话的本地显示端点。",
+            ))
+        };
+        probe.check()?;
+        let (after_active, after_generation) = self.refresh_with_deadline(probe)?;
+        let after_display = if after_active {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .last_state
+                .and_then(|s| s.endpoint)
+                .and_then(|endpoint| X11Display::new(&std::env::var("DISPLAY").ok()?, endpoint))
+        } else {
+            None
+        };
+        if active != after_active
+            || session_generation != after_generation
+            || display != after_display
+        {
+            self.topology_tracker.invalidate_session(
+                sequence,
+                after_generation,
+                session_generation == after_generation,
+            )?;
+            return Err(PlatformError::session_unavailable(
+                "读取显示拓扑期间 X11 会话发生变化。",
+            ));
+        }
+        let (generation, tracked) = self.topology_tracker.finish(
+            sequence,
+            session_generation,
+            topology.as_ref().ok().cloned(),
+        )?;
+        let result = match (topology, tracked) {
+            (_, Some(layout)) => Ok(layout),
+            (Err(error), None) => Err(error),
+            (Ok(_), None) => Err(PlatformError::session_unavailable("X11 显示拓扑已失效。")),
+        };
+        Ok((active, generation, result))
+    }
+
     fn refresh(&self) -> (bool, u64) {
         self.refresh_with_deadline(&ProbeDeadline::unlimited())
             .unwrap_or_else(|_| {
@@ -470,6 +558,7 @@ impl LinuxX11Backend {
 
     fn refresh_with_deadline(&self, probe: &ProbeDeadline) -> Result<(bool, u64), PlatformError> {
         probe.check()?;
+        let topology_sequence = self.topology_tracker.begin()?;
         let (my_seq, seen_inv_seq) = {
             let mut state = self
                 .state
@@ -478,7 +567,24 @@ impl LinuxX11Backend {
             state.probe_seq = state.probe_seq.saturating_add(1);
             (state.probe_seq, state.invalidate_seq)
         };
-        let observed = (self.probe)(probe)?;
+        let observed = match (self.probe)(probe) {
+            Ok(observed) => observed,
+            Err(error) => {
+                if probe.check().is_ok() {
+                    let generation = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .generation;
+                    self.topology_tracker.invalidate_session(
+                        topology_sequence,
+                        generation,
+                        true,
+                    )?;
+                }
+                return Err(error);
+            }
+        };
         probe.check()?;
         let mut state = self
             .state
@@ -506,7 +612,11 @@ impl LinuxX11Backend {
         } else {
             state.last_state.map_or(observed.active, |s| s.active)
         };
-        Ok((active, state.generation))
+        let generation = state.generation;
+        drop(state);
+        self.topology_tracker
+            .invalidate_session(topology_sequence, generation, false)?;
+        Ok((active, generation))
     }
 }
 
@@ -556,17 +666,36 @@ impl DesktopSession for LinuxX11Backend {
     }
 
     fn capabilities(&self) -> CapabilitySnapshot {
-        let (active, generation) = self.refresh();
-        build_capabilities(self.arch, active, generation)
+        self.capabilities_with_deadline(&ProbeDeadline::unlimited())
+            .unwrap_or_else(|_| {
+                let (active, session_generation) = self.refresh();
+                let snapshot = self
+                    .topology_tracker
+                    .current_for_session(session_generation);
+                let generation = snapshot.as_ref().map_or(
+                    session_generation.max(self.topology_tracker.current_generation()),
+                    |(generation, _)| *generation,
+                );
+                let mut capabilities = build_capabilities(self.arch, active, generation);
+                if let Some((_, Some(topology))) = snapshot {
+                    capabilities.topology_version = Some(topology.version);
+                    capabilities.topology_coverage = TopologyCoverage::All;
+                }
+                capabilities
+            })
     }
 
     fn capabilities_with_deadline(
         &self,
         probe: &ProbeDeadline,
     ) -> Result<CapabilitySnapshot, PlatformError> {
-        let (active, generation) = self.refresh_with_deadline(probe)?;
-        probe.check()?;
-        Ok(build_capabilities(self.arch, active, generation))
+        let (active, generation, topology) = self.refresh_topology_with_deadline(probe)?;
+        let mut capabilities = build_capabilities(self.arch, active, generation);
+        if let Ok(topology) = topology {
+            capabilities.topology_version = Some(topology.version);
+            capabilities.topology_coverage = TopologyCoverage::All;
+        }
+        Ok(capabilities)
     }
 
     fn topology(&self) -> Result<DisplayTopology, PlatformError> {
@@ -577,17 +706,8 @@ impl DesktopSession for LinuxX11Backend {
         &self,
         probe: &ProbeDeadline,
     ) -> Result<DisplayTopology, PlatformError> {
-        let (active, _) = self.refresh_with_deadline(probe)?;
-        probe.check()?;
-        if active {
-            Err(PlatformError::capability_not_implemented(
-                "Linux X11 显示拓扑枚举尚未实现。",
-            ))
-        } else {
-            Err(PlatformError::session_unavailable(
-                "当前进程不在活动 X11 图形会话中。",
-            ))
-        }
+        let (_, _, topology) = self.refresh_topology_with_deadline(probe)?;
+        topology.map(DisplayTopology::DisplayLocal)
     }
 
     fn pointer_position_with_deadline(
@@ -659,6 +779,77 @@ mod tests {
     }
 
     #[test]
+    fn standalone_x11_session_loss_invalidates_high_topology_versions() {
+        use deskweave_platform_api::{
+            DisplayLocalTopology, LocalDisplay, LocalTopologyCoverage, NativeSpace, PixelSize,
+            Rotation,
+        };
+
+        let mode = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed_mode = Arc::clone(&mode);
+        let backend = LinuxX11Backend::with_deadline_probe(PlatformArch::X64, move |probe| {
+            probe.check()?;
+            match observed_mode.load(Ordering::Acquire) {
+                0 => Ok(Some(X11SocketIdentity {
+                    dev: 1,
+                    ino: 2,
+                    ctime: 3,
+                    ctime_nsec: 4,
+                })),
+                1 => Ok(None),
+                _ => Err(PlatformError::session_unavailable("合成会话不可用。")),
+            }
+        });
+        let layout = |width| DisplayLocalTopology {
+            version: 0,
+            native_space: NativeSpace::X11RootPixels,
+            coverage: LocalTopologyCoverage::All,
+            displays: vec![LocalDisplay {
+                display_id: "synthetic".to_owned(),
+                name: "synthetic".to_owned(),
+                output_names: vec!["synthetic".to_owned()],
+                pixel_size: PixelSize {
+                    width,
+                    height: 1080,
+                },
+                layout_bounds: None,
+                rotation: Rotation::Deg0,
+                primary: Some(true),
+                pixel_to_native: None,
+            }],
+        };
+        let probe = ProbeDeadline::unlimited();
+        let (_, session) = backend.refresh_with_deadline(&probe).unwrap();
+        let mut generation = 0;
+        for width in [1920, 1600, 1280] {
+            let sequence = backend.topology_tracker.begin().unwrap();
+            let (next, topology) = backend
+                .topology_tracker
+                .finish(sequence, session, Some(layout(width)))
+                .unwrap();
+            generation = next;
+            assert!(topology.is_some());
+        }
+        mode.store(2, Ordering::Release);
+        let failed = backend.capabilities();
+        assert_eq!(failed.topology_version, None);
+        assert!(failed.generation > generation);
+        mode.store(1, Ordering::Release);
+        let lost = backend.capabilities();
+        assert_eq!(lost.topology_version, None);
+        assert!(lost.generation >= failed.generation);
+        mode.store(0, Ordering::Release);
+        let (_, restored_session) = backend.refresh_with_deadline(&probe).unwrap();
+        let sequence = backend.topology_tracker.begin().unwrap();
+        let (restored_generation, restored) = backend
+            .topology_tracker
+            .finish(sequence, restored_session, Some(layout(1280)))
+            .unwrap();
+        assert!(restored_generation > lost.generation);
+        assert_eq!(restored.unwrap().version, 4);
+    }
+
+    #[test]
     fn x11_capabilities_are_valid_and_honest() {
         let active = LinuxX11Backend::new(PlatformArch::X64, true);
         let caps = active.capabilities();
@@ -670,10 +861,7 @@ mod tests {
                 .iter()
                 .all(|(_, s)| s.state == FeatureState::Unimplemented)
         );
-        assert_eq!(
-            active.topology().unwrap_err().code,
-            "CAPABILITY_NOT_IMPLEMENTED"
-        );
+        assert_eq!(active.topology().unwrap_err().code, "SESSION_UNAVAILABLE");
 
         let inactive = LinuxX11Backend::new(PlatformArch::Arm64, false);
         let icaps = inactive.capabilities();

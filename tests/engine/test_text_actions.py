@@ -429,6 +429,14 @@ class TextActionTests(EngineCase):
         self.assertLessEqual(self.deadlines["lease.acquire"], 500)
         self.assertLessEqual(self.deadlines["segment.submit"], 500)
 
+    def use_synthetic_transport_clock(self):
+        # The transport budget and the Engine's target deadline must advance
+        # together when these tests inject a delay.
+        initial, origin = self.elapsed[0], monotonic()
+        clock = SimpleNamespace(monotonic=lambda: origin + (self.elapsed[0] - initial))
+        for module in ("transport.native._common", "process.control"):
+            self.enterContext(patch(f"deskweave.{module}.time", clock))
+
     def delay_encoded_window_request(self, method, *, before_encode=False):
         encoded, written = [], []
         if method != "lease.resume":
@@ -506,6 +514,7 @@ class TextActionTests(EngineCase):
     def test_unsent_lease_keeps_only_the_remaining_wait_budget(self):
         encoded, written = self.delay_encoded_window_request("lease.acquire")
         self.elapsed[0] = 56
+        self.use_synthetic_transport_clock()
         self.start()
         self.finish()
         self.assertEqual(len(encoded), 2)
@@ -616,6 +625,7 @@ class TextActionTests(EngineCase):
 
     def test_wait_before_window_sample_cannot_mask_a_shorter_lease_deadline(self):
         self.start()
+        self.use_synthetic_transport_clock()
         run = self.runtime._active[self.run]
         remaining = run.access.target_remaining
 

@@ -76,7 +76,6 @@ mod macos {
     }
 
     fn post_hotkey(kind: u32, id: u32) -> Result<QueuedEvent, i32> {
-        // The Agent's first registration uses signature DsWE and ID 1.
         let hotkey = HotkeyId {
             signature: u32::from_be_bytes(*b"DsWE"),
             id,
@@ -172,10 +171,33 @@ mod macos {
             "the listener accepted the unregistered hotkey"
         );
 
-        let _pressed =
-            post_hotkey(HOTKEY_PRESSED, 1).expect("could not post the registered hotkey");
-        let _released = post_hotkey(HOTKEY_RELEASED, 1).expect("could not post the hotkey release");
-        listener.run_until(&|| presses.load(Ordering::Relaxed) > 0 || Instant::now() >= deadline);
+        // Session evidence can expire and cause a new registration before
+        // or during dispatch. Drain each candidate before trying the next.
+        for id in 1..=64 {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let pressed = post_hotkey(HOTKEY_PRESSED, id).expect("could not post a hotkey");
+            let released =
+                post_hotkey(HOTKEY_RELEASED, id).expect("could not post the hotkey release");
+            assert!(
+                pressed.is_pending() && released.is_pending(),
+                "the hotkey events did not enter the queue"
+            );
+            let drained = Cell::new(false);
+            listener.run_until(&|| {
+                if drained.get() || Instant::now() >= deadline {
+                    return true;
+                }
+                // Sample once after both events have left the queue.
+                drained.set(!pressed.is_pending() && !released.is_pending());
+                false
+            });
+            assert!(drained.get(), "AppKit did not dequeue the hotkey events");
+            if presses.load(Ordering::Relaxed) > 0 {
+                break;
+            }
+        }
         assert_eq!(
             presses.load(Ordering::Relaxed),
             1,
