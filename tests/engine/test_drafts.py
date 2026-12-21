@@ -1,6 +1,10 @@
 """Exercise local draft writes, recovery and discard through the document boundary."""
 
+import errno
 import hashlib
+import sqlite3
+from contextlib import closing
+from unittest.mock import patch
 from uuid import uuid4
 
 from deskweave.adapters.assets import Assets
@@ -104,6 +108,41 @@ class DraftTests(EngineCase):
         with self.workspace.transaction() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM revision").fetchone()[0], 0)
 
+    def test_sqlite_contention_reports_the_cause_and_preserves_the_draft(self):
+        source = self.model["source"] + "\r\n"
+        model = self.model | {"source": source}
+        with self.engine.open_document(self.editor, "hello") as document:
+            saved = self.call(
+                document,
+                "draft.write",
+                edit(document, source, model=model, model_version=1),
+                "draft-original",
+            )
+            pending = edit(document, '{"name":"未完成的编辑🧵', 2, 1, model=model, model_version=1)
+            with closing(sqlite3.connect(self.directory / "data/workspace.db", timeout=0)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                reply = document.call("draft.write", pending, request_id="draft-busy")
+            validate("urn:deskweave:message:1", reply)
+            self.assertFalse(reply["ok"], reply)
+            self.assertEqual(
+                reply["error"],
+                {
+                    "code": "STORAGE_UNAVAILABLE",
+                    "message": "工作空间数据库正被占用。请先查询原草稿保存请求的结果。",
+                    "retry": "afterQuery",
+                },
+            )
+            original = self.call(document, "request.status", {"requestId": "draft-original"})
+            self.assertEqual((original["state"], original["result"]), ("finished", saved))
+            blocked = self.call(document, "request.status", {"requestId": "draft-busy"})
+            self.assertEqual((blocked["state"], blocked["result"]), ("notReceived", None))
+            (item,) = self.page(document, document.editor_id)["items"]
+            self.assertEqual((item["editVersion"], item["modelEditVersion"]), (1, 1))
+            self.assertEqual(document.read(item["sourceResource"]["resourceId"]), source.encode())
+            self.assertEqual(
+                loads(document.read(item["lastValidModelResource"]["resourceId"])), model
+            )
+
     def test_a_delayed_write_and_a_replayed_receipt_do_not_replace_a_newer_edit(self):
         with self.engine.open_document(self.editor, "hello") as document:
             first = edit(document, "{")
@@ -117,6 +156,54 @@ class DraftTests(EngineCase):
             (item,) = self.page(document, document.editor_id)["items"]
             self.assertEqual(item["editVersion"], 2)
             self.assertEqual(document.read(item["sourceResource"]["resourceId"]), b"{{")
+
+    def test_draft_publication_reports_known_storage_failures(self):
+        cases = (
+            (errno.ENOSPC, "空间不足"),
+            (errno.EACCES, "写入权限"),
+            (errno.EPERM, "写入权限"),
+            (errno.EROFS, "只读"),
+            (errno.EIO, "无法访问草稿存储"),
+        )
+        with self.engine.open_document(self.editor, "hello") as document:
+            initial = self.call(document, "draft.write", edit(document, "{"), "initial")
+            source = '{"name":'
+            later = edit(document, source, 2, 1)
+            for number, message in cases:
+                with self.subTest(errno=number):
+                    with patch.object(
+                        self.workspace, "_atomic_write", side_effect=OSError(number, "write error")
+                    ) as write:
+                        reply = document.call("draft.write", later, request_id="later")
+                    write.assert_called_once()
+                    self.assertEqual(write.call_args.args[1], source.encode())
+                    self.assertEqual(reply["error"]["code"], "STORAGE_UNAVAILABLE")
+                    self.assertEqual(reply["error"]["retry"], "afterQuery")
+                    self.assertIn(message, reply["error"]["message"])
+
+            confirmed = self.call(document, "request.status", {"requestId": "initial"})
+            self.assertEqual((confirmed["state"], confirmed["result"]), ("finished", initial))
+            pending = self.call(document, "request.status", {"requestId": "later"})
+            self.assertEqual((pending["state"], pending["result"]), ("notReceived", None))
+            (saved,) = self.page(document, document.editor_id)["items"]
+            self.assertEqual(saved["editVersion"], 1)
+            self.assertEqual(document.read(saved["sourceResource"]["resourceId"]), b"{")
+            accepted = self.call(document, "draft.write", later, "later")
+            self.assertEqual(accepted["editVersion"], 2)
+
+    def test_draft_publication_failure_preserves_request_deadline(self):
+        def full(_path, _data):
+            self.elapsed[0] += 1.0
+            raise OSError(errno.ENOSPC, "write error")
+
+        with (
+            self.engine.open_document(self.editor, "hello") as document,
+            patch.object(self.workspace, "_atomic_write", side_effect=full),
+        ):
+            reply = document.call(
+                "draft.write", edit(document, "{"), request_id="late", deadline_ms=1000
+            )
+        self.assertEqual(reply["error"]["code"], "DEADLINE_EXCEEDED")
 
     def test_separate_editors_share_discovery_but_not_write_access(self):
         with (

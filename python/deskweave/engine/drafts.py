@@ -347,7 +347,22 @@ class DocumentSession:
                 if method == "draft.read":
                     reply, handles = self._read_page(params, header, max_frame_bytes, response)
                 else:
-                    reply, handles = records.modify(self, method, params, key, response)
+                    try:
+                        reply, handles = records.modify(self, method, params, key, response)
+                    except sqlite3.Error as error:
+                        code = getattr(error, "sqlite_errorcode", None)
+                        if (
+                            method == "draft.write"
+                            and type(code) is int
+                            and (code & 0xFF) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+                        ):
+                            check()
+                            raise DeskWeaveError(
+                                "STORAGE_UNAVAILABLE",
+                                "工作空间数据库正被占用。请先查询原草稿保存请求的结果。",
+                                retry="afterQuery",
+                            ) from error
+                        raise
                     if method == "draft.discard" and reply["result"]["discarded"]:
                         self.uploads.close()
                 check()

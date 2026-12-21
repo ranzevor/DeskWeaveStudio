@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+
 from deskweave.adapters.content import MAX_CONTENT
 from deskweave.adapters.draft_storage import draft_summary
 from deskweave.adapters.receipts import find_receipt, replay_receipt, write_receipt
@@ -156,8 +158,25 @@ def _check_model(previous, params, model_hash):
         raise _invalid()
 
 
+def _publish_content(put, value, check):
+    try:
+        return put(value)
+    except OSError as error:
+        if error.errno == errno.ENOSPC:
+            message = "草稿存储空间不足，请释放工作空间所在磁盘的空间。"
+        elif error.errno in (errno.EACCES, errno.EPERM):
+            message = "草稿存储访问被拒，请检查工作空间目录和文件的读取及写入权限。"
+        elif error.errno == errno.EROFS:
+            message = "草稿存储所在的文件系统为只读，请确认工作空间所在位置可写。"
+        else:
+            raise
+        check()
+        raise DeskWeaveError("STORAGE_UNAVAILABLE", message, retry="afterQuery") from error
+
+
 def _prepare(doc, params, previous):
-    check = doc.workspace.check_deadline
+    workspace = doc.workspace
+    check = workspace.check_deadline
     source = params["source"]
     raw = (
         source["text"].encode("utf-8")
@@ -177,12 +196,14 @@ def _prepare(doc, params, previous):
             model = loads(content, max_bytes=MAX_CONTENT, checkpoint=check)
 
     state, diagnostics, model, assets, revisions = validate_draft(
-        doc.workspace, doc.session, params, raw.decode("utf-8"), model
+        workspace, doc.session, params, raw.decode("utf-8"), model
     )
     encoded = dumps(model, max_bytes=MAX_CONTENT, checkpoint=check) if model is not None else None
     if encoded is not None and len(encoded) + len(raw) > MAX_CONTENT:
         raise DeskWeaveError("LIMIT_EXCEEDED", "草稿原文与模型合计超过 32 MiB。")
-    model_hash = doc.workspace._put_bytes(encoded) if encoded is not None else None
+    model_hash = (
+        _publish_content(workspace._put_bytes, encoded, check) if encoded is not None else None
+    )
     _check_model(previous, params, model_hash)
     return (
         {
@@ -192,11 +213,11 @@ def _prepare(doc, params, previous):
             "authorization_version": doc.session.authorization_version,
             "base_revision": params["baseRevision"],
             "edit_version": params["editVersion"],
-            "source_hash": doc.workspace._put_bytes(raw),
+            "source_hash": _publish_content(workspace._put_bytes, raw, check),
             "model_hash": model_hash,
             "model_edit_version": params["modelEditVersion"],
             "validation_state": state,
-            "diagnostics_hash": doc.workspace._put_object(diagnostics),
+            "diagnostics_hash": _publish_content(workspace._put_object, diagnostics, check),
         },
         assets,
         revisions,
