@@ -14028,7 +14028,20 @@ mod tests {
         let retry = leases
             .handle_segment_submit(&smooth_move, &ctx, scripted.as_ref(), 5000)
             .unwrap();
-        assert_eq!(retry.state, deskweave_platform_api::SegmentState::Sent);
+        assert_eq!(
+            retry.state,
+            deskweave_platform_api::SegmentState::Sent,
+            "stored pause: {}; fake actions submitted on retry: {}",
+            leases
+                .paused_segment_diagnostic(&ctx, &acq.lease_id, acq.generation, &retry)
+                .as_deref()
+                .unwrap_or("unavailable"),
+            scripted
+                .inner
+                .submitted_actions()
+                .len()
+                .saturating_sub(before.len())
+        );
 
         let moved = &scripted.inner.submitted_actions()[before.len()..];
         assert!(moved.len() >= 5);
