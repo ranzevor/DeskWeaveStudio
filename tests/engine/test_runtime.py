@@ -2314,7 +2314,7 @@ class RuntimeTests(EngineCase):
                 if expires_during_step:
                     step = self.runtime.kernel.step
 
-                    def expire_before_commit(*args):
+                    def expire_before_commit(*args, step=step, started=started):
                         change = step(*args)
                         self.elapsed[0] = started + 1.0
                         return change
