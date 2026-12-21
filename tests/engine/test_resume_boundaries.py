@@ -5,12 +5,14 @@ import math
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from deskweave.engine import lease_control, run_resume
 from deskweave.errors import DeskWeaveError
+from deskweave.transport.native import _common as native
 from tests.engine import test_lease_control
 
 
@@ -18,7 +20,11 @@ class ResumeBoundaryTests(unittest.TestCase):
     def setUp(self):
         self.lease = test_lease_control.RunLeaseControlTests()
         self.addCleanup(self.cleanup_lease)
-        self.lease.setUp()
+        window_checks = {
+            "test_waiting_for_the_other_reply_does_not_charge_a_verified_pause",
+            "test_expired_pause_reply_does_not_freeze_active_time_or_repeat_input",
+        }
+        self.lease.setUp(independent_window=self._testMethodName in window_checks)
         self.addCleanup(self.lease.tearDown)
         self.case = self.lease.case
         self.agent = self.lease.agent
@@ -608,23 +614,65 @@ class ResumeBoundaryTests(unittest.TestCase):
         self.runtime.pump()
         self.assert_unconfirmed_pair(responses)
 
-    def test_waiting_for_the_other_reply_does_not_charge_a_verified_pause(self):
+    @contextmanager
+    def nested_pause_reply_clock(self, offset):
+        read_reply = self.agent._read_rpc_reply
+        clock = native.time
+        local = threading.local()
+
+        def monotonic():
+            return local.sample if hasattr(local, "sample") else clock.monotonic()
+
+        with ExitStack() as scope:
+            scope.enter_context(patch.object(native, "time", SimpleNamespace(monotonic=monotonic)))
+
+            def observe(response, request_id, validator, budget, **options):
+                change = budget.cancel
+                if (
+                    isinstance(change, lease_control.LeaseChange)
+                    and change.command == "pause"
+                    and change.join is not None
+                    and response["ok"]
+                ):
+                    check_time = budget.check_time
+                    sample = budget.deadline + offset
+
+                    def check():
+                        local.sample = sample
+                        try:
+                            return check_time()
+                        finally:
+                            del local.sample
+
+                    scope.enter_context(patch.object(budget, "check_time", check))
+                return read_reply(response, request_id, validator, budget, **options)
+
+            scope.enter_context(patch.object(self.agent, "_read_rpc_reply", observe))
+            yield
+
+    def resume_with_pause_reply(self, offset, *, frozen_at):
         self.runtime._active[self.run_id].plan["limits"]["activeMs"] = 100
         pauses = []
 
         def resume(params):
             self.agent._resume(params)
             self.case.elapsed[0] = 0.05
-            pauses.append(self.lease.command("pause"))
+            with self.nested_pause_reply_clock(offset):
+                pauses.append(self.lease.command("pause"))
             self.agent.pause.assert_called_once()
             self.assertFalse(pauses[0].done())
+            self.assertEqual(self.runtime._operating[self.run_id].frozen_at, frozen_at)
             self.case.elapsed[0] = 0.2
             self.runtime.tick()
             return self.agent.lease_status.return_value
 
         self.agent.resume.side_effect = resume
         self.agent.pause.side_effect = self.publish_pause
-        result = self.lease.command("resume").result(timeout=3)
+        return self.lease.command("resume"), pauses
+
+    def test_waiting_for_the_other_reply_does_not_charge_a_verified_pause(self):
+        resume, pauses = self.resume_with_pause_reply(-0.001, frozen_at=0.05)
+        result = resume.result(timeout=3)
         paused = pauses[0].result(timeout=3)
         for response in (result, paused):
             self.assertEqual(response["state"], "paused")
@@ -632,6 +680,23 @@ class ResumeBoundaryTests(unittest.TestCase):
         self.assertNotIn(self.run_id, self.runtime._cleanup_goals)
         self.assert_active_ms(50)
         self.assert_advanced()
+
+    def test_expired_pause_reply_does_not_freeze_active_time_or_repeat_input(self):
+        resume, pauses = self.resume_with_pause_reply(0.001, frozen_at=None)
+        with self.assertRaises(DeskWeaveError) as changed:
+            resume.result(timeout=3)
+        self.assertEqual(changed.exception.code, "REVISION_CONFLICT")
+        with self.assertRaises(DeskWeaveError) as expired:
+            pauses[0].result(timeout=3)
+        self.assertEqual(expired.exception.code, "DEADLINE_EXCEEDED")
+        snapshot = self.lease.state()
+        self.assertEqual((snapshot["state"], snapshot["cleanup"]), ("stopping", "pending"))
+        self.assertEqual(self.runtime._cleanup_goals[self.run_id], "failed")
+        self.agent.acquire.assert_called_once()
+        self.agent.resume.assert_called_once()
+        self.agent.send.assert_not_called()
+        with self.case.workspace.transaction() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM effect_intent").fetchone()[0], 1)
 
     @staticmethod
     def native_error(code):
