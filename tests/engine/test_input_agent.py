@@ -17,13 +17,13 @@ from tests.engine.test_settings import batch, change
 
 
 @contextmanager
-def _observe_lease_renewal(agent, task_type):
+def _observe_lease_renewal(agent, task_type, is_observed):
     renew, remaining, check = task_type._renew, task_type.remaining, task_type._check
     lease_renew, read_reply = agent.lease_renew, agent._read_rpc_reply
     worker, observations = local(), {}
 
     def observe_renew(task):
-        if task.agent is not agent:
+        if task.agent is not agent or not is_observed(task):
             return renew(task)
         sample = SimpleNamespace(
             calls=0, verified_returns=0, phase="unobserved", call_error=None, reply_error=None
@@ -139,10 +139,23 @@ class InputAgentTests(EngineCase):
     def _submit_with_lease_evidence(self, agent, writes, params, request_id):
         from deskweave.engine.input_task import InputTask
 
+        jobs, session = self.engine.inputs, self.editor
+        admit = jobs._admit
         run_input, finish, release = agent._run_input, InputTask.finish, InputTask._release
         segment = {"calls": 0, "returns": 0, "refusal_replies": 0, "not_admitted_replies": 0}
-        segment_attempt = segment_error = None
+        observed_task = segment_error = None
         finish_errors = release_check = renewal_boundary = "unobserved"
+
+        def observe_admit(task, deadline, current, submitted_id, intent, payload):
+            nonlocal observed_task
+            if (
+                observed_task is None
+                and submitted_id == request_id
+                and task.agent is agent
+                and task.session is session
+            ):
+                observed_task = task
+            return admit(task, deadline, current, submitted_id, intent, payload)
 
         def error_code(error):
             if error is None:
@@ -158,11 +171,15 @@ class InputAgentTests(EngineCase):
             return "other"
 
         def observe_input(method, params, budget, attempt):
-            nonlocal segment_attempt, segment_error
-            if method != "segment.submit":
+            nonlocal segment_error
+            if (
+                method != "segment.submit"
+                or observed_task is None
+                or attempt is not observed_task.segment_write
+            ):
                 return run_input(method, params, budget, attempt)
             segment["calls"] += 1
-            segment_attempt, segment_error = attempt, None
+            segment_error = None
             try:
                 result = run_input(method, params, budget, attempt)
             except Exception as error:
@@ -176,7 +193,7 @@ class InputAgentTests(EngineCase):
 
         def observe_finish(task, error, **options):
             nonlocal finish_errors, renewal_boundary
-            if task.agent is agent and task.segment_write is segment_attempt:
+            if task is observed_task:
                 renewal = task._failure
                 renewal_boundary = describe_renewal(task, error)
                 finish_errors = {
@@ -190,12 +207,19 @@ class InputAgentTests(EngineCase):
         def observe_release(task):
             nonlocal release_check
             outcome = release(task)
-            if task.agent is agent and outcome in {"succeeded", "notRequired", "pending", "failed"}:
+            if task is observed_task and outcome in {
+                "succeeded",
+                "notRequired",
+                "pending",
+                "failed",
+            }:
                 release_check = outcome
             return outcome
 
+        renewal_scope = _observe_lease_renewal(agent, InputTask, lambda task: task is observed_task)
         with (
-            _observe_lease_renewal(agent, InputTask) as describe_renewal,
+            renewal_scope as describe_renewal,
+            patch.object(jobs, "_admit", observe_admit),
             patch.object(agent, "_run_input", observe_input),
             patch.object(InputTask, "finish", observe_finish),
             patch.object(InputTask, "_release", observe_release),
@@ -209,12 +233,15 @@ class InputAgentTests(EngineCase):
                 name: sum(method == name for method, _ in writes)
                 for name in ("lease.acquire", "segment.submit", "lease.release")
             }
-            observed_error = (
-                error_code(segment_error) if segment_attempt is not None else "unobserved"
-            )
+            segment_rpc = "unobserved"
+            if segment["calls"]:
+                segment_rpc = segment
+            elif finish_errors != "unobserved":
+                segment_rpc = {"calls": 0}
+            observed_error = error_code(segment_error) if segment["calls"] else "unobserved"
             detail = (
                 f"LEASE_EXPIRED; submit_accepted={job['accepted'] is True}; "
-                f"segment_rpc={segment}; observed_channel={channel}; "
+                f"segment_rpc={segment_rpc}; observed_channel={channel}; "
                 f"release_check={release_check}; segment_error={observed_error}; "
                 f"finish_errors={finish_errors}; renewal_boundary={renewal_boundary}"
             )
