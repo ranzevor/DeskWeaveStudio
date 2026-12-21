@@ -1120,25 +1120,19 @@ class NativeCase(unittest.TestCase):
                 client, "workflow.read", {"workflowId": identity, "revision": revision}, "read"
             )
             self.assertTrue(read["definition"] == definition, "已保存定义不等于原封存模型。")
-            history = success(
-                client, "workflow.revisions", {"workflowId": identity}, "history"
-            )
+            history = success(client, "workflow.revisions", {"workflowId": identity}, "history")
             self.assertTrue(
                 history["headRevision"] == revision
                 and [item["revision"] for item in history["items"]] == [revision],
                 "正式版本目录未保留唯一原保存版本。",
             )
-            success(
-                client, "query.close", {"snapshotId": history["snapshotId"]}, "close-history"
-            )
+            success(client, "query.close", {"snapshotId": history["snapshotId"]}, "close-history")
             catalog = success(client, "workspace.catalog", {"kind": "workflow"}, "catalog")
             self.assertTrue(
                 [item["id"] for item in catalog["items"]] == [identity],
                 "工作空间目录未保留唯一原流程。",
             )
-            success(
-                client, "query.close", {"snapshotId": catalog["snapshotId"]}, "close-catalog"
-            )
+            success(client, "query.close", {"snapshotId": catalog["snapshotId"]}, "close-catalog")
 
     def start_waiting_run(self, client, engine):
         from tests.engine.test_runs import definition
