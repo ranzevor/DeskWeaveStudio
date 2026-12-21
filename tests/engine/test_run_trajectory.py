@@ -94,7 +94,11 @@ class TrajectoryAssetReadTests(EngineCase):
             patch.object(agent, "upload_trajectory", side_effect=refuse_upload)
         )
         submit = self.enterContext(
-            patch.object(agent, "segment_submit", side_effect=AssertionError("未上传的轨迹不能提交。"))
+            patch.object(
+                agent,
+                "segment_submit",
+                side_effect=AssertionError("未上传的轨迹不能提交。"),
+            )
         )
 
         def finish(run_id, revision):
