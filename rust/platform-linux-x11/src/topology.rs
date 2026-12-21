@@ -42,6 +42,12 @@ fn rotation(bits: u16) -> Result<Rotation, PlatformError> {
     }
 }
 
+fn has_xwayland_output_prefix(name: &[u8]) -> bool {
+    const PREFIX: &[u8] = b"XWAYLAND";
+    name.get(..PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+}
+
 // XRandR output IDs identify native output objects for the lifetime of the X server.
 // Include the endpoint identity and available EDID to distinguish replacements on
 // the same connector when the server supplies monitor identity data.
@@ -51,7 +57,13 @@ fn make_topology(
     crtcs: &BTreeMap<u32, Crtc>,
     primary: Option<u32>,
 ) -> Result<DisplayLocalTopology, PlatformError> {
-    if outputs.is_empty() || outputs.len() > 64 || crtcs.is_empty() {
+    if outputs.is_empty() {
+        return Err(PlatformError::new(
+            "NO_ACTIVE_DISPLAYS",
+            "当前 X11 会话没有活动显示区域。",
+        ));
+    }
+    if outputs.len() > 64 || crtcs.is_empty() {
         return Err(unavailable());
     }
     let primary = primary.filter(|id| outputs.iter().any(|output| output.id == *id));
@@ -165,6 +177,19 @@ fn make_topology(
     Ok(topology)
 }
 
+fn make_verified_topology(
+    endpoint: X11SocketIdentity,
+    outputs: Vec<Output>,
+    crtcs: &BTreeMap<u32, Crtc>,
+    primary: Option<u32>,
+    inactive_xwayland: bool,
+) -> Result<DisplayLocalTopology, PlatformError> {
+    if outputs.is_empty() && inactive_xwayland {
+        return Err(unavailable());
+    }
+    make_topology(endpoint, outputs, crtcs, primary)
+}
+
 #[cfg(target_os = "linux")]
 mod native {
     use std::collections::BTreeMap;
@@ -174,7 +199,10 @@ mod native {
     use x11rb::protocol::randr::{self, ConnectionExt as _};
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
 
-    use super::{Crtc, Output, make_topology, rotation, unavailable, unsupported};
+    use super::{
+        Crtc, Output, has_xwayland_output_prefix, make_verified_topology, rotation, unavailable,
+        unsupported,
+    };
     use crate::{X11Display, connection, x11_socket_path_identity};
 
     fn identity_transform(t: &x11rb::protocol::render::Transform) -> bool {
@@ -225,7 +253,8 @@ mod native {
             .map_err(|_| unavailable())?
             .reply()
             .map_err(|_| unavailable())?;
-        if resources.outputs.is_empty() || resources.outputs.len() > 64 {
+        // A zero-output reply still goes through the final configuration check.
+        if resources.outputs.len() > 64 {
             return Err(unavailable());
         }
         let primary = connection
@@ -241,6 +270,7 @@ mod native {
             .map_err(|_| unavailable())?
             .atom;
         let mut outputs = Vec::new();
+        let mut inactive_xwayland = false;
         for id in &resources.outputs {
             probe.check()?;
             let info = connection
@@ -252,13 +282,14 @@ mod native {
                 return Err(unavailable());
             }
             if info.crtc == 0 {
+                inactive_xwayland |= has_xwayland_output_prefix(&info.name);
                 continue;
             }
             if info.connection == randr::Connection::DISCONNECTED {
                 return Err(unavailable());
             }
             let name = String::from_utf8(info.name).map_err(|_| unsupported())?;
-            if name.to_ascii_uppercase().starts_with("XWAYLAND") {
+            if has_xwayland_output_prefix(name.as_bytes()) {
                 return Err(unsupported());
             }
             let edid = if edid_atom != 0 {
@@ -350,16 +381,18 @@ mod native {
             || resources.outputs != after.outputs
             || resources.crtcs != after.crtcs
             || primary != after_primary
+            || (outputs.is_empty() && primary != 0 && !resources.outputs.contains(&primary))
             || x11_socket_path_identity(&path) != Some(display.endpoint)
         {
             return Err(unavailable());
         }
         probe.check()?;
-        make_topology(
+        make_verified_topology(
             display.endpoint,
             outputs,
             &crtcs,
             (primary != 0).then_some(primary),
+            inactive_xwayland,
         )
     }
 }
@@ -495,6 +528,42 @@ mod tests {
     }
 
     #[test]
+    fn distinguishes_no_active_displays_from_missing_crtc_data() {
+        let crtcs = BTreeMap::new();
+        assert_eq!(
+            make_topology(endpoint(), Vec::new(), &crtcs, None)
+                .unwrap_err()
+                .code,
+            "NO_ACTIVE_DISPLAYS"
+        );
+        assert_eq!(
+            make_topology(endpoint(), vec![output(1, "DP-1", 10, None)], &crtcs, None)
+                .unwrap_err()
+                .code,
+            "SESSION_UNAVAILABLE"
+        );
+    }
+
+    #[test]
+    fn inactive_legacy_xwayland_output_is_not_confirmed_display_absence() {
+        let crtcs = BTreeMap::new();
+        for (name, expected) in [
+            (b"xWaYlAnD0".as_slice(), "SESSION_UNAVAILABLE"),
+            (b"HDMI-A-\xff".as_slice(), "NO_ACTIVE_DISPLAYS"),
+        ] {
+            let error = make_verified_topology(
+                endpoint(),
+                Vec::new(),
+                &crtcs,
+                None,
+                has_xwayland_output_prefix(name),
+            )
+            .unwrap_err();
+            assert_eq!(error.code, expected);
+        }
+    }
+
+    #[test]
     fn rejects_reflections_missing_crtcs_and_duplicate_outputs() {
         for invalid in [0, 3, 16, 17, 32, 40] {
             assert!(rotation(invalid).is_err());
@@ -509,8 +578,11 @@ mod tests {
                 rotation: Rotation::Deg0,
             },
         )]);
-        assert!(
-            make_topology(endpoint(), vec![output(1, "DP-1", 99, None)], &crtcs, None).is_err()
+        assert_eq!(
+            make_topology(endpoint(), vec![output(1, "DP-1", 99, None)], &crtcs, None)
+                .unwrap_err()
+                .code,
+            "SESSION_UNAVAILABLE"
         );
         assert!(
             make_topology(

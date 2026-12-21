@@ -183,6 +183,40 @@ class RuntimeTests(EngineCase):
         self.elapsed[0] = 101.01
         self.assertEqual(self.result(run)["state"], "succeeded")
 
+    def test_wait_result_uses_completed_active_milliseconds(self):
+        cases = ((1, 1.001, 1), (0, 1.0, 0), (1, 1.125, 125))
+        for index, (duration_ms, done_at, expected_ms) in enumerate(cases):
+            with self.subTest(duration_ms=duration_ms, done_at=done_at):
+                start = index * 4.0
+                self.elapsed[0] = start
+                run = self.start(
+                    flow(
+                        f"wait-timing-{index}",
+                        [
+                            node("first", "time.wait", {"durationMs": 1000}, next="measure"),
+                            node("measure", "time.wait", {"durationMs": duration_ms}, next="done"),
+                            node(
+                                "done",
+                                "flow.return",
+                                {"values": {"elapsed": path("prev", "elapsedActiveMs")}},
+                            ),
+                        ],
+                    )
+                )
+                self.runtime.pump()
+                self.elapsed[0] = start + 1.0
+                self.runtime.pump()
+                if duration_ms:
+                    self.elapsed[0] = start + 1.0005
+                    self.runtime.pump()
+                    self.assertEqual(
+                        self.runtime.read_state(run, access=self.access)["state"], "running"
+                    )
+                self.elapsed[0] = start + done_at
+                result = self.result(run)
+                self.assertEqual(result["state"], "succeeded")
+                self.assertEqual(result["output"]["value"], {"elapsed": expected_ms})
+
     def test_synchronous_call_defaults_and_isolated_locals(self):
         child = self.child(
             flow(
@@ -362,6 +396,54 @@ class RuntimeTests(EngineCase):
             self.result(run)["output"]["value"],
             {"count": 3, "result": {"iterations": 3, "lastOutput": {"index": 2}}},
         )
+
+    def test_zero_repeat_uses_exact_parent_deadline(self):
+        child = self.child(
+            flow("child", [node("done", "flow.return", {"values": {"childRan": True}})])
+        )
+        cases = (
+            ("repeatBefore", 0.9985, "succeeded"),
+            ("repeatFractional", 0.9995, "succeeded"),
+            ("repeatExpired", 1.0, "failed"),
+        )
+        for index, (identity, active, state) in enumerate(cases):
+            with self.subTest(active_ms=active * 1000):
+                started = self.elapsed[0] = index * 2.0
+                root = flow(
+                    identity,
+                    [
+                        node("wait", "time.wait", {"durationMs": 998}, next="zero"),
+                        node(
+                            "zero",
+                            "flow.repeat",
+                            {"workflow": "child", "inputs": {}, "count": 0},
+                            next="done",
+                        ),
+                        node(
+                            "done",
+                            "flow.return",
+                            {
+                                "values": {
+                                    "iterations": path("prev", "iterations"),
+                                    "lastOutput": path("prev", "lastOutput"),
+                                },
+                            },
+                        ),
+                    ],
+                    resources={"child": {"kind": "workflow"}},
+                )
+                root["limits"]["activeMs"] = 1000
+                run = self.start(root, {"child": child})
+                self.runtime.pump()
+                self.elapsed[0] = started + active
+                result = self.result(run)
+                self.assertEqual(result["state"], state, result)
+                if state == "succeeded":
+                    self.assertEqual(
+                        result["output"]["value"], {"iterations": 0, "lastOutput": None}
+                    )
+                else:
+                    self.assertEqual(result["error"]["code"], "LIMIT_EXCEEDED")
 
     def test_loop_break_and_until(self):
         child = self.child(
