@@ -36,21 +36,52 @@ class InputAgentTests(EngineCase):
     def _submit_with_lease_evidence(self, agent, writes, params, request_id):
         from deskweave.engine.input_task import InputTask
 
-        run_input, release = agent._run_input, InputTask._release
+        run_input, finish, release = agent._run_input, InputTask.finish, InputTask._release
         segment = {"calls": 0, "returns": 0, "refusal_replies": 0, "not_admitted_replies": 0}
-        release_check = "unobserved"
+        segment_attempt = segment_error = None
+        finish_errors = release_check = "unobserved"
+
+        def error_code(error):
+            if error is None:
+                return "none"
+            if isinstance(error, DeskWeaveError) and error.code in {
+                "CANCELLED",
+                "DEADLINE_EXCEEDED",
+                "LEASE_EXPIRED",
+                "SESSION_UNAVAILABLE",
+                "TRANSPORT_CLOSED",
+            }:
+                return error.code
+            return "other"
 
         def observe_input(method, params, budget, attempt):
+            nonlocal segment_attempt, segment_error
             if method != "segment.submit":
                 return run_input(method, params, budget, attempt)
             segment["calls"] += 1
+            segment_attempt, segment_error = attempt, None
             try:
                 result = run_input(method, params, budget, attempt)
+            except Exception as error:
+                segment_error = error
+                raise
             finally:
                 segment["refusal_replies"] += int(attempt.refusal is not None)
                 segment["not_admitted_replies"] += int(attempt.not_admitted)
             segment["returns"] += 1
             return result
+
+        def observe_finish(task, error, **options):
+            nonlocal finish_errors
+            if task.agent is agent and task.segment_write is segment_attempt:
+                renewal = task._failure
+                finish_errors = {
+                    "error": error_code(error),
+                    "renew_worker_error": error_code(renewal),
+                    "is_renew_worker_error": error is not None and error is renewal,
+                    "is_segment_error": error is not None and error is segment_error,
+                }
+            return finish(task, error, **options)
 
         def observe_release(task):
             nonlocal release_check
@@ -61,6 +92,7 @@ class InputAgentTests(EngineCase):
 
         with (
             patch.object(agent, "_run_input", observe_input),
+            patch.object(InputTask, "finish", observe_finish),
             patch.object(InputTask, "_release", observe_release),
         ):
             job = self.success("input.submit", params, request_id=request_id)
@@ -72,9 +104,14 @@ class InputAgentTests(EngineCase):
                 name: sum(method == name for method, _ in writes)
                 for name in ("lease.acquire", "segment.submit", "lease.release")
             }
+            observed_error = (
+                error_code(segment_error) if segment_attempt is not None else "unobserved"
+            )
             detail = (
                 f"LEASE_EXPIRED; submit_accepted={job['accepted'] is True}; "
-                f"segment_rpc={segment}; observed_channel={channel}; release_check={release_check}"
+                f"segment_rpc={segment}; observed_channel={channel}; "
+                f"release_check={release_check}; segment_error={observed_error}; "
+                f"finish_errors={finish_errors}"
             )
         self.assertEqual(final["state"], "succeeded", detail)
         return job, final
