@@ -2237,6 +2237,110 @@ class RuntimeTests(EngineCase):
         self.elapsed[0] += 0.011
         self.assertEqual(self.result(run)["output"]["value"], {"reason": "limit", "count": 0})
 
+    def test_loop_timeout_keeps_late_nested_writes_out_of_recovery(self):
+        leaf = self.child(
+            flow(
+                "timedWrite",
+                [
+                    node("wait", "time.wait", {"durationMs": 125}, next="write"),
+                    node(
+                        "write",
+                        "data.assign",
+                        {
+                            "scope": "run",
+                            "name": "count",
+                            "value": operation("add", path("run", "count"), 1),
+                        },
+                        next="done",
+                    ),
+                    node("done", "flow.return", {"values": {}}),
+                ],
+            )
+        )
+        body = flow(
+            "timedBody",
+            [node("call", "flow.call", {"workflow": "leaf", "inputs": {}, "mode": "wait"})],
+            resources={"leaf": {"kind": "workflow"}},
+        )
+        body_ref = {
+            "kind": "workflow",
+            "workflowId": body["id"],
+            "revision": self.save_flow(body, {"leaf": leaf}),
+        }
+        for index, expires_during_step in enumerate((False, True)):
+            with self.subTest(expires_during_step=expires_during_step):
+                started = self.elapsed[0] = index * 2.0
+                run = self.start(
+                    flow(
+                        f"loopLateWrite{index}",
+                        [
+                            node(
+                                "loop",
+                                "flow.loop",
+                                {
+                                    "workflow": "body",
+                                    "inputs": {},
+                                    "mode": "while",
+                                    "condition": True,
+                                    "maxIterations": 3,
+                                    "timeoutMs": 1000,
+                                },
+                                error="recover",
+                            ),
+                            node(
+                                "recover",
+                                "flow.return",
+                                {
+                                    "values": {
+                                        "error": path("prev", "error", "code"),
+                                        "iterations": path(
+                                            "prev", "error", "details", "iterations"
+                                        ),
+                                        "count": path("run", "count"),
+                                    }
+                                },
+                            ),
+                        ],
+                        resources={"body": {"kind": "workflow"}},
+                        runVariables={"count": 0},
+                    ),
+                    {"body": body_ref},
+                )
+                self.runtime.pump()
+                self.elapsed[0] = started + 0.125
+                self.runtime.pump()
+                self.elapsed[0] = started + 0.25
+                self.assertTrue(self.runtime.tick())
+                if expires_during_step:
+                    step = self.runtime.kernel.step
+
+                    def expire_before_commit(*args, step=step, started=started):
+                        change = step(*args)
+                        self.elapsed[0] = started + 1.0
+                        return change
+
+                    with patch.object(
+                        self.runtime.kernel, "step", side_effect=expire_before_commit
+                    ):
+                        self.assertTrue(self.runtime.tick())
+                else:
+                    self.elapsed[0] = started + 1.0
+                result = self.result(run)
+                self.assertEqual(result["state"], "succeeded", result)
+                self.assertEqual(
+                    result["output"]["value"], {"error": "LOOP_LIMIT", "iterations": 1, "count": 1}
+                )
+                with self.workspace.transaction() as connection:
+                    states = [
+                        row[0]
+                        for row in connection.execute(
+                            "SELECT state FROM frame WHERE run_id=? AND parent_id IS NOT NULL "
+                            "ORDER BY sequence",
+                            (run,),
+                        )
+                    ]
+                self.assertEqual(states, ["succeeded", "succeeded", "cancelled", "cancelled"])
+
     def test_loop_timeout_counts_already_completed_iteration_once(self):
         child = self.child(
             flow("completedBody", [node("done", "flow.return", {"values": {"x": 1}})])
