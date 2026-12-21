@@ -162,7 +162,62 @@ fn install_shortcut_retry_signal() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(all(target_os = "macos", feature = "test-authority", debug_assertions))]
+fn test_latch_socket() -> Option<std::os::unix::net::UnixDatagram> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::net::UnixDatagram;
+
+    let mut args = std::env::args_os().skip(1);
+    if args.next()? != "--test-native-emergency-hotkey" {
+        return None;
+    }
+    let arg = args.next()?;
+    let inherited: libc::c_int = arg
+        .to_str()?
+        .strip_prefix("--test-latch-fd=")?
+        .parse()
+        .ok()?;
+    if inherited < 3 || args.next().is_some() {
+        return None;
+    }
+
+    // SAFETY: fcntl checks the inherited descriptor and returns a fresh descriptor.
+    let fd = unsafe { libc::fcntl(inherited, libc::F_DUPFD_CLOEXEC, 3) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: the successful duplication transferred ownership of this descriptor.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut kind: libc::c_int = 0;
+    let mut size = std::mem::size_of_val(&kind) as libc::socklen_t;
+    // SAFETY: both output buffers are live and sized for the socket type query.
+    let result = unsafe {
+        libc::getsockopt(
+            owned.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&raw mut kind).cast(),
+            &raw mut size,
+        )
+    };
+    if result != 0 || kind != libc::SOCK_DGRAM {
+        return None;
+    }
+    let socket = UnixDatagram::from(owned);
+    if !socket.local_addr().ok()?.is_unnamed() || !socket.peer_addr().ok()?.is_unnamed() {
+        return None;
+    }
+
+    // SAFETY: the fixture descriptor is open; keep it out of later execs.
+    if unsafe { libc::fcntl(inherited, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return None;
+    }
+    Some(socket)
+}
+
 fn run() -> io::Result<()> {
+    #[cfg(all(target_os = "macos", feature = "test-authority", debug_assertions))]
+    let test_latch_socket = test_latch_socket();
     #[cfg(target_os = "linux")]
     install_shortcut_retry_signal()?;
     let verification_key = verification_key()?;
@@ -290,10 +345,22 @@ fn run() -> io::Result<()> {
         desktop,
         native_emergency_hotkey,
     };
+    #[cfg(all(target_os = "macos", feature = "test-authority", debug_assertions))]
+    if test_latch_socket.is_some() {
+        deskweave_platform_api::emergency::test_latch_evidence::enable();
+    }
     let result = server::run(channel, initial_session, listener, config, stop);
     drop(scope);
     result?;
-    owner.unlock()
+    owner.unlock()?;
+
+    #[cfg(all(target_os = "macos", feature = "test-authority", debug_assertions))]
+    if let Some(socket) = test_latch_socket
+        && socket.set_nonblocking(true).is_ok()
+    {
+        let _ = socket.send(&deskweave_platform_api::emergency::test_latch_evidence::frame());
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
