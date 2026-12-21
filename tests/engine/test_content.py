@@ -1,5 +1,7 @@
 import base64
 import hashlib
+import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
 from unittest.mock import Mock, patch
@@ -425,6 +427,38 @@ class ContentTests(ContentCase):
                 params = self.save_params(reference, identity, base)
                 encoded = dumps(params)
                 request_id = "recover-storage-" + identity
+
+                if base is not None:
+                    database = self.directory / "data" / "workspace.db"
+                    with (
+                        closing(sqlite3.connect(database)) as blocker,
+                        patch("deskweave.adapters.workspace.time") as timer,
+                    ):
+                        blocker.execute("BEGIN IMMEDIATE")
+                        waits = []
+                        timer.perf_counter.side_effect = lambda waits=waits: sum(waits)
+                        timer.sleep.side_effect = waits.append
+                        busy = self.request("workflow.save", params, request_id=request_id)
+                        blocker.rollback()
+                    self.assertFalse(busy["ok"], busy)
+                    self.assertEqual(
+                        busy["error"],
+                        {
+                            "code": "STORAGE_UNAVAILABLE",
+                            "message": "工作空间数据库暂时被占用，请稍后查询原保存请求。",
+                            "retry": "afterQuery",
+                        },
+                    )
+                    status = self.success("request.status", {"requestId": request_id})
+                    self.assertEqual((status["state"], status["result"]), ("notReceived", None))
+                    history = self.success("workflow.revisions", {"workflowId": identity})
+                    self.assertEqual(history["headRevision"], base)
+                    self.assertEqual(len(history["items"]), 1)
+                    prior = self.success(
+                        "workflow.read", {"workflowId": identity, "revision": base}
+                    )
+                    self.assertEqual(prior["definition"], workflow())
+
                 with patch.object(
                     self.workspace, "_atomic_write", side_effect=OSError("disk full")
                 ):
@@ -442,6 +476,10 @@ class ContentTests(ContentCase):
                 )
                 status = self.success("request.status", {"requestId": request_id})
                 self.assertEqual((status["state"], status["result"]), ("finished", saved))
+                other = self.success(
+                    "request.status", {"requestId": request_id}, session=self.remote
+                )
+                self.assertEqual((other["state"], other["result"]), ("notReceived", None))
                 history = self.success("workflow.revisions", {"workflowId": identity})
                 self.assertEqual(history["headRevision"], saved["revision"])
                 self.assertEqual(len(history["items"]), 2 if base else 1)
