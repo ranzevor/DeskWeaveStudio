@@ -300,11 +300,9 @@ fn displays(probe: &ProbeDeadline) -> Result<Vec<RawDisplay>, PlatformError> {
     probe.check()?;
     let status = unsafe { CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
     probe.check()?;
-    if status != 0 || count == 0 || count >= ids.len() as u32 {
-        return Err(invalid_geometry());
-    }
+    let listed = super::online_display_ids(status, count, &ids)?;
     let mut active = Vec::new();
-    for &id in &ids[..count as usize] {
+    for &id in listed {
         probe.check()?;
         let mirror = unsafe { CGDisplayMirrorsDisplay(id) };
         let is_active = unsafe { CGDisplayIsActive(id) } != 0;
@@ -353,14 +351,19 @@ impl Tracker {
                 if revision != watch.revision(probe)? || session_before != session(probe)? {
                     return Err(changed());
                 }
-                return Ok(topology);
+                return Ok(Some(topology));
             }
             let raw = displays(probe)?;
             if revision != watch.revision(probe)? || session_before != session(probe)? {
                 return Err(changed());
             }
-            let topology = self.observe(expected, session_before, revision, raw)?;
-            *current = expected.saturating_add(1);
+            let topology = if raw.is_empty() {
+                None
+            } else {
+                let topology = self.observe(expected, session_before, revision, raw)?;
+                *current = expected.saturating_add(1);
+                Some(topology)
+            };
             if revision != watch.revision(probe)? {
                 return Err(changed());
             }
