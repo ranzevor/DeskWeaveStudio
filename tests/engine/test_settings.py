@@ -2,10 +2,11 @@ import sqlite3
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from deskweave.adapters.backup import backup_workspace
 from deskweave.adapters.receipts import find_receipt
+from deskweave.adapters.runtime_settings import read_settings_state
 from deskweave.adapters.workspace import Workspace
 from deskweave.contracts import validate
 from deskweave.domain.settings import Settings
@@ -28,6 +29,36 @@ def batch(snapshot, *updates):
         "expectedBaseVersion": snapshot["baseVersion"],
         "updates": list(updates),
     }
+
+
+class SettingsStorageTests(unittest.TestCase):
+    def test_read_identifies_invalid_persisted_runtime_settings(self):
+        cases = (
+            ((1, 3, None, None, 2), "设置版本或重启版本超出有效范围，或重启版本早于设置版本"),
+            ((1, 0, 16, None, 0), "初始设置版本不能含有覆盖值"),
+            ((1, 1, 129, None, 1), "排队上限（runtime.maxQueuedRuns）必须是 0 到 128 的整数"),
+            (
+                (1, 1, None, "unknown", 1),
+                "接管策略（runtime.interruptPolicy）必须为 pause 或 ignore",
+            ),
+        )
+        db = Mock(spec=sqlite3.Connection)
+        for row, reason in cases:
+            with self.subTest(reason=reason):
+                db.execute.return_value.fetchall.return_value = [row]
+                with self.assertRaises(DeskWeaveError) as raised:
+                    read_settings_state(db)
+                self.assertEqual(
+                    raised.exception.as_dict(),
+                    {
+                        "code": "STORAGE_CORRUPT",
+                        "message": (
+                            f"工作空间运行设置损坏：{reason}。"
+                            "请保留原工作空间；有完整备份时，可恢复到新目录。"
+                        ),
+                        "retry": "never",
+                    },
+                )
 
 
 class SettingsReadTests(EngineCase):
