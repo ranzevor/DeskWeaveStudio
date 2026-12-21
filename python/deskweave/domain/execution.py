@@ -205,6 +205,7 @@ class Frame:
     signal: str | None = None
     signal_owner: str | None = None
     visit: int = 0
+    loop_timeout: tuple[float, str, str] | None = None
 
     @property
     def sensitive(self):
