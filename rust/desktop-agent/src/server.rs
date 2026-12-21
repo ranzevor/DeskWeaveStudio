@@ -8465,15 +8465,18 @@ mod tests {
 
     #[test]
     fn zero_delay_segment_enforces_deadline() {
-        use deskweave_platform_api::{NativeInputAction, SegmentState, compute_segment_payload_hash};
+        use deskweave_platform_api::{
+            NativeInputAction, SegmentState, compute_segment_payload_hash,
+        };
 
         let (base_topo, caps) = macos_topology_and_caps();
         let scripted = Arc::new(ScriptedDesktop::new(caps, Ok(base_topo)));
         let leases = Arc::new(LeaseCoordinator::new());
         let ctx_2 = make_ctx("sess-2", "ws-2");
-        scripted
-            .inner
-            .register_grant("grant-rebind-2", target_desc("rebind-tok", "2099-01-01T00:00:00Z"));
+        scripted.inner.register_grant(
+            "grant-rebind-2",
+            target_desc("rebind-tok", "2099-01-01T00:00:00Z"),
+        );
         let bound = leases
             .handle_target_bind(
                 &json_obj(json!({"selectionGrant": "grant-rebind-2"})),

@@ -11151,7 +11151,11 @@ mod tests {
             target_version: "1".to_owned(),
             expires_at: "2099-01-01T00:00:00Z".to_owned(),
         };
-        for grant in ["grant-rebind-a", "grant-rebind-before", "grant-rebind-after"] {
+        for grant in [
+            "grant-rebind-a",
+            "grant-rebind-before",
+            "grant-rebind-after",
+        ] {
             desktop.register_grant(grant, descriptor.clone());
         }
         let bind = |grant: &str, ctx: &SessionContext| {
@@ -11176,7 +11180,10 @@ mod tests {
         let rebound = bind("grant-rebind-after", &ctx_b).unwrap();
         assert_eq!(rebound.target_token, token);
         let state = leases.state.lock().unwrap();
-        assert_eq!(state.bound_targets[token].owner_workspace, ctx_b.workspace_id);
+        assert_eq!(
+            state.bound_targets[token].owner_workspace,
+            ctx_b.workspace_id
+        );
     }
 
     #[test]
