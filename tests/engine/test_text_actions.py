@@ -530,6 +530,7 @@ class TextActionTests(EngineCase):
     def test_spent_lease_wait_does_not_turn_into_an_immediate_acquisition(self):
         encoded, written = self.delay_encoded_window_request("lease.acquire")
         self.elapsed[0] = 57.9
+        self.use_synthetic_transport_clock()
         self.start()
         self.finish("failed")
         self.assertEqual(len(encoded), 1)
