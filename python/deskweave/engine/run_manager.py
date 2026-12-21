@@ -59,6 +59,7 @@ class RunManager:
             before_tick=self._advance,
             control_handler=self._control_pending,
             signal_handler=self._signal_pending,
+            signal_scope=self._known.keys(),
             on_publish=self._published,
             emergency_handler=self._emergency_pending,
             terminal_guard=lambda run, state: self.emergency.terminal_guard(run, state),
@@ -139,8 +140,9 @@ class RunManager:
         with self._guard:
             if run_id not in self._known:
                 entry = PendingRun(access, detached)
-                self._known[run_id] = entry
-                self._pending[run_id] = entry
+                with self.runtime._condition:
+                    self._known[run_id] = entry
+                    self._pending[run_id] = entry
                 self.emergency.register(run_id, ticket, access.revalidate)
                 self.busy.set()
         self.runtime.wake()
@@ -149,8 +151,10 @@ class RunManager:
         with self._guard:
             self.control.end_pause(run_id)
             self.emergency.remove(run_id)
-            self.runtime.forget_emergency(run_id)
-            self._known.pop(run_id, None)
+            with self.runtime._condition:
+                self.runtime.forget_emergency(run_id)
+                self.runtime._signals.pop(run_id, None)
+                self._known.pop(run_id, None)
             self._pending.pop(run_id, None)
             if not self._known:
                 self.busy.clear()
@@ -347,8 +351,7 @@ class RunManager:
                 for key, entry in self._known.items()
                 if entry.access.client_id == client_id and not entry.detached
             ]
-        for run_id in selected:
-            self.runtime.signal(run_id, "pause")
+        self.runtime._enqueue_signals(selected, "pause")
 
     def revoke_client(self, client_id, authorization_version=None):
         with self._guard:
@@ -362,8 +365,7 @@ class RunManager:
                 )
             ]
             self.emergency.revoke(selected)
-        for run_id in selected:
-            self.runtime.signal(run_id, "stop")
+        self.runtime._enqueue_signals(selected, "stop")
 
     def begin_close(self):
         """Stop scheduler and lease admission before any blocking cleanup."""

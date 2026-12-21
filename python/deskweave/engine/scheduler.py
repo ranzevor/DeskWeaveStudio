@@ -55,6 +55,7 @@ class Runtime:
         control_handler=None,
         on_publish=None,
         signal_handler=None,
+        signal_scope=None,
         emergency_handler=None,
         terminal_guard=None,
         terminal_cleanup=lambda run: None,
@@ -63,6 +64,7 @@ class Runtime:
         self.workspace, self.clock, self.max_runs = workspace, clock, max_runs
         self.ports = ports
         self.signal_handler = signal_handler
+        self._signal_scope = signal_scope
         self.emergency_handler = emergency_handler
         self.terminal_guard = terminal_guard
         self.terminal_cleanup = terminal_cleanup
@@ -444,17 +446,30 @@ class Runtime:
                 self._emergency_queue.pop(run_id, None)
 
     def signal(self, run_id, command):
+        self._enqueue_signals((run_id,), command)
+
+    def _enqueue_signals(self, run_ids, command):
         if command not in {"pause", "stop"}:
             raise ValueError("运行生命周期信号无效。")
         with self._condition:
-            if self._closing or run_id in self._emergencies:
+            if self._closing:
                 return
-            if run_id not in self._signals and len(self._signals) >= 64:
-                raise DeskWeaveError("LIMIT_EXCEEDED", "运行生命周期信号数量超过限制。")
-            self._input_permits.pop(run_id, None)
-            if self._signals.get(run_id) != "stop":
-                self._signals[run_id] = command
-            self._condition.notify()
+            queued = False
+            for run_id in run_ids:
+                if run_id in self._emergencies:
+                    continue
+                if self._signal_scope is not None:
+                    # The manager changes admitted keys under this same condition.
+                    if run_id not in self._signal_scope:
+                        continue
+                elif run_id not in self._signals and len(self._signals) >= 64:
+                    raise DeskWeaveError("LIMIT_EXCEEDED", "运行生命周期信号数量超过限制。")
+                self._input_permits.pop(run_id, None)
+                if self._signals.get(run_id) != "stop":
+                    self._signals[run_id] = command
+                queued = True
+            if queued:
+                self._condition.notify()
 
     def _can_control(self, run_id, command):
         operation = self._operating.get(run_id)
