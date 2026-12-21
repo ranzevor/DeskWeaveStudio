@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import secrets
 import sqlite3
 import sys
@@ -11,7 +12,7 @@ import uuid
 from collections.abc import Callable
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
@@ -56,6 +57,38 @@ from deskweave.engine.run_targets import (
 from deskweave.engine.run_text import TextInputs
 from deskweave.errors import DeskWeaveError
 from deskweave.json import MAX_FRAME, digest, dumps, loads
+
+
+def _workflow_save_storage_message(error: OSError | sqlite3.Error) -> str | None:
+    system_code = error.errno if isinstance(error, OSError) else None
+    database_code = (getattr(error, "sqlite_errorcode", 0) or 0) & 0xFF
+    if (
+        system_code in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC))
+        or database_code == sqlite3.SQLITE_FULL
+    ):
+        return "工作空间存储空间不足，请检查可用空间和配额，再查询原保存请求。"
+    if system_code in (errno.EACCES, errno.EPERM) or database_code in (
+        sqlite3.SQLITE_PERM,
+        sqlite3.SQLITE_READONLY,
+    ):
+        return "工作空间存储访问受限，请检查文件和目录权限，再查询原保存请求。"
+    if database_code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return "工作空间数据库暂时被占用，请稍后查询原保存请求。"
+    return None
+
+
+@contextmanager
+def _workflow_save_storage_errors(workspace: Workspace):
+    try:
+        yield
+    except (OSError, sqlite3.Error) as error:
+        message = _workflow_save_storage_message(error)
+        if message is None:
+            raise
+        if isinstance(error, sqlite3.Error):
+            # Retain the outer budget's authorization and deadline check before translation.
+            workspace.check_deadline()
+        raise DeskWeaveError("STORAGE_UNAVAILABLE", message, retry="afterQuery") from error
 
 
 def _engine_version() -> str:
@@ -925,7 +958,8 @@ class Engine:
         request_params = None
         if "modelRef" in params:
             self._require_content(session)
-            receipt = self.workspace.save_receipt(session.client_id, request_id, params)
+            with _workflow_save_storage_errors(self.workspace):
+                receipt = self.workspace.save_receipt(session.client_id, request_id, params)
             if receipt is not None:
                 return receipt
             item = self.contents.resource(session.id, params["modelRef"]["resourceId"])
@@ -940,16 +974,17 @@ class Engine:
         )
         if diagnostics:
             raise DeskWeaveError("INVALID_WORKFLOW", "流程存在结构或连接错误，请先校验流程。")
-        return self.workspace.save(
-            session.client_id,
-            request_id,
-            params,
-            request_params=request_params,
-            authorize_workflow=lambda identity: self._authorize_dependency_workflow(
-                session, identity
-            ),
-            authorize_asset=lambda: self._authorize_asset(session),
-        )
+        with _workflow_save_storage_errors(self.workspace):
+            return self.workspace.save(
+                session.client_id,
+                request_id,
+                params,
+                request_params=request_params,
+                authorize_workflow=lambda identity: self._authorize_dependency_workflow(
+                    session, identity
+                ),
+                authorize_asset=lambda: self._authorize_asset(session),
+            )
 
     def _read(self, session, params, _request_id):
         mode = params["contentMode"]
