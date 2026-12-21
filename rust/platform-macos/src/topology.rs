@@ -34,6 +34,13 @@ fn invalid_geometry() -> PlatformError {
     )
 }
 
+fn online_display_ids(status: i32, count: u32, ids: &[u32]) -> Result<&[u32], PlatformError> {
+    if status != 0 || count >= ids.len() as u32 {
+        return Err(invalid_geometry());
+    }
+    Ok(&ids[..count as usize])
+}
+
 fn rotation(degrees: f64) -> Result<Rotation, PlatformError> {
     if !degrees.is_finite() {
         return Err(invalid_geometry());
@@ -200,23 +207,52 @@ impl Tracker {
         }
     }
 
+    // None is a successful native observation with no active displays.
     // A caller's timeout or cancellation is not evidence of a desktop change.
     pub(super) fn read_observation(
         &self,
         probe: &ProbeDeadline,
-        read: impl FnOnce(u64, &mut u64) -> Result<DisplayTopology, PlatformError>,
+        read: impl FnOnce(u64, &mut u64) -> Result<Option<DisplayTopology>, PlatformError>,
     ) -> Result<DisplayTopology, PlatformError> {
         probe.check()?;
         let expected = self.revision();
         let mut current = expected;
-        let result = read(expected, &mut current).and_then(|topology| {
-            probe.check()?;
-            Ok(topology)
-        });
+        let result = match read(expected, &mut current) {
+            Ok(Some(topology)) => probe.check().map(|()| topology),
+            Ok(None) => {
+                self.record_empty_observation(expected, probe)?;
+                return Err(PlatformError::new(
+                    "NO_ACTIVE_DISPLAYS",
+                    "当前 macOS 会话没有活动显示区域。",
+                ));
+            }
+            Err(error) => Err(error),
+        };
         if result.is_err() && probe.check().is_ok() {
             self.invalidate_if_current(current);
         }
         result
+    }
+
+    fn record_empty_observation(
+        &self,
+        expected: u64,
+        probe: &ProbeDeadline,
+    ) -> Result<(), PlatformError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        probe.check()?;
+        if expected == u64::MAX || state.invalidation != expected {
+            return Err(PlatformError::new(
+                "DISPLAY_TOPOLOGY_CHANGED",
+                "显示拓扑查询期间会话已失效。",
+            ));
+        }
+        state.invalidation += 1;
+        state.last = None;
+        Ok(())
     }
 
     pub(super) fn if_current<T>(
@@ -317,6 +353,20 @@ mod native;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn online_display_ids_use_the_reported_count() {
+        let ids = [11_u32, 12];
+        assert!(online_display_ids(0, 0, &ids).unwrap().is_empty());
+        assert_eq!(online_display_ids(0, 1, &ids).unwrap(), &[11]);
+        let capacity = ids.len() as u32;
+        for (status, count) in [(1, 0), (0, capacity), (0, capacity + 1)] {
+            assert_eq!(
+                online_display_ids(status, count, &ids).unwrap_err().code,
+                "CAPABILITY_NOT_IMPLEMENTED"
+            );
+        }
+    }
 
     fn display(id: &str, x: f64, y: f64, rotation: f64) -> RawDisplay {
         RawDisplay {
@@ -448,6 +498,52 @@ mod tests {
                 .version()
                 > initial.version()
         );
+    }
+
+    #[test]
+    fn verified_empty_observations_require_current_fence_and_budget() {
+        use deskweave_platform_api::ProbeCancel;
+
+        let tracker = Tracker::default();
+        let probe = ProbeDeadline::unlimited();
+        let raw = || vec![display("main", 0.0, 0.0, 0.0)];
+        let initial = tracker
+            .read_observation(&probe, |expected, current| {
+                let layout = tracker.observe(expected, 1, 1, raw())?;
+                *current = expected + 1;
+                Ok(Some(layout))
+            })
+            .unwrap();
+        let before_empty = tracker.revision();
+        let empty = tracker
+            .read_observation(&probe, |_, _| Ok(None))
+            .unwrap_err();
+        assert_eq!(empty.code, "NO_ACTIVE_DISPLAYS");
+        assert_eq!(tracker.revision(), before_empty + 1);
+        assert!(tracker.if_current(Some(initial.version()), || ()).is_none());
+
+        let mut newer = None;
+        let stale = tracker
+            .read_observation(&probe, |expected, _| {
+                newer = Some(tracker.observe(expected, 1, 1, raw())?.version());
+                Ok(None)
+            })
+            .unwrap_err();
+        assert_eq!(stale.code, "DISPLAY_TOPOLOGY_CHANGED");
+        let newer = newer.unwrap();
+        assert!(newer > initial.version());
+        assert_eq!(tracker.if_current(Some(newer), || ()), Some(()));
+
+        let cancel = ProbeCancel::new();
+        let during = ProbeDeadline::new(None, Some(cancel.clone()));
+        let cancelled = tracker
+            .read_observation(&during, |_, _| {
+                cancel.cancel();
+                Ok(None)
+            })
+            .unwrap_err();
+        assert_eq!(cancelled.code, "SESSION_UNAVAILABLE");
+        assert_eq!(tracker.if_current(Some(newer), || ()), Some(()));
     }
 
     #[test]
