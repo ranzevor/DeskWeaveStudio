@@ -543,16 +543,18 @@ impl WindowsBackend {
             )
             .with_retry("afterQuery"));
         }
-        let mut observed = match result {
-            Ok(topology) => topology,
+        match result {
+            Ok(ref topology) => {
+                if let Err(error) = topology.validate() {
+                    self.invalidate_topology();
+                    return Err(error);
+                }
+            }
+            Err(ref error) if error.code == "NO_ACTIVE_DISPLAYS" => {}
             Err(error) => {
                 self.invalidate_topology();
                 return Err(error);
             }
-        };
-        if let Err(error) = observed.validate() {
-            self.invalidate_topology();
-            return Err(error);
         }
         let mut topology = self
             .topology_state
@@ -571,6 +573,16 @@ impl WindowsBackend {
                     .with_retry("afterQuery"),
             );
         }
+        let mut observed = match result {
+            Ok(topology) => topology,
+            Err(empty) => {
+                if topology.valid {
+                    topology.valid = false;
+                    state.generation = state.generation.saturating_add(1).min(MAX_SAFE_INT);
+                }
+                return Err(empty);
+            }
+        };
         let changed = topology.last.as_ref().is_none_or(|last| {
             !topology.valid
                 || topology.session_generation != current
@@ -994,9 +1006,23 @@ mod tests {
         assert_eq!(unavailable.topology_version, None);
         *current.lock().unwrap() = Ok(synthetic_topology(2560));
         assert_eq!(backend.topology().unwrap().version(), 3);
-        assert!(backend.capabilities().generation > unavailable.generation);
-        backend.invalidate();
+        let restored = backend.capabilities();
+        assert!(restored.generation > unavailable.generation);
+
+        *current.lock().unwrap() = Err(PlatformError::new(
+            "NO_ACTIVE_DISPLAYS",
+            "合成显示配置为空。",
+        ));
+        assert_eq!(backend.topology().unwrap_err().code, "NO_ACTIVE_DISPLAYS");
+        let empty = backend.capabilities();
+        assert_eq!(empty.topology_version, None);
+        assert_eq!(empty.topology_coverage, TopologyCoverage::Unknown);
+        assert_eq!(empty.generation, restored.generation + 1);
+        assert_eq!(backend.capabilities().generation, empty.generation);
+        *current.lock().unwrap() = Ok(synthetic_topology(2560));
         assert_eq!(backend.topology().unwrap().version(), 4);
+        backend.invalidate();
+        assert_eq!(backend.topology().unwrap().version(), 5);
     }
 
     #[test]
@@ -1007,17 +1033,26 @@ mod tests {
             desktop_name: Some("Default".to_owned()),
         }));
         let session_reader = Arc::clone(&facts);
-        let session_switcher = Arc::clone(&facts);
         let mut backend = WindowsBackend::with_probe(PlatformArch::X64, move || {
             session_reader.lock().unwrap().clone()
         });
-        backend.topology_probe = Some(Arc::new(move |probe| {
-            probe.check()?;
-            session_switcher.lock().unwrap().interactive_session = false;
-            Ok(synthetic_topology(1920))
-        }));
-        assert_eq!(backend.topology().unwrap_err().code, "SESSION_UNAVAILABLE");
-        assert_eq!(backend.capabilities().topology_version, None);
+        for result in [
+            Ok(synthetic_topology(1920)),
+            Err(PlatformError::new(
+                "NO_ACTIVE_DISPLAYS",
+                "合成显示配置为空。",
+            )),
+        ] {
+            facts.lock().unwrap().interactive_session = true;
+            let session_switcher = Arc::clone(&facts);
+            backend.topology_probe = Some(Arc::new(move |probe| {
+                probe.check()?;
+                session_switcher.lock().unwrap().interactive_session = false;
+                result.clone()
+            }));
+            assert_eq!(backend.topology().unwrap_err().code, "SESSION_UNAVAILABLE");
+            assert_eq!(backend.capabilities().topology_version, None);
+        }
     }
 
     #[test]
@@ -1049,6 +1084,10 @@ mod tests {
                 while !*released {
                     released = changed.wait(released).unwrap();
                 }
+                return Err(PlatformError::new(
+                    "NO_ACTIVE_DISPLAYS",
+                    "合成显示配置为空。",
+                ));
             }
             Ok(synthetic_topology(1920))
         }));
