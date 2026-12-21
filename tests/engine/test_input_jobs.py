@@ -463,7 +463,15 @@ class DisplayInputTests(EngineCase):
         self.denied("RESOURCE_DENIED", "input.submit", display_click(token, "main", 0, 0, "main"))
         params = display_click(token, "left", 1919.5, 1079.25, "left")
         job = self.success("input.submit", params, request_id="once")
-        self.assertEqual(wait_for(self, job)["state"], "succeeded")
+        status = wait_for(self, job)
+        self.assertEqual(
+            status["state"],
+            "succeeded",
+            f"operation error code={(status.get('error') or {}).get('code')}; "
+            f"agent calls: acquire={self.agent.acquire.call_count}, "
+            f"send={self.agent.send.call_count}, query={self.agent.query.call_count}, "
+            f"release={self.agent.release.call_count}",
+        )
         self.agent.acquire.assert_called_once()
         self.agent.send.assert_called_once()
         write = self.agent.send.call_args.args[0]

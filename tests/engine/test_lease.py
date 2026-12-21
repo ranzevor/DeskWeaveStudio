@@ -3535,7 +3535,9 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         stop_renewing = threading.Event()
         renewal = None
         renewal_errors = []
-        last_renewal_started = None
+        renewal_trace = (None, None)
+        foreground_renewal = None
+        down_started = None
         try:
             first = engine_a.start_desktop_agent(
                 self.local,
@@ -3576,12 +3578,16 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             renewal_interval = acq_a["expiresInMs"] / 4000
 
             def _keep_lease_alive():
-                nonlocal last_renewal_started
+                nonlocal renewal_trace
                 while not stop_renewing.is_set():
                     started = time.monotonic()
+                    last_confirmed = renewal_trace[1]
+                    renewal_trace = ((started, None, "pending"), last_confirmed)
                     try:
                         first.lease_renew(lease_a, gen_a, cancel=stop_renewing)
                     except Exception as error:
+                        outcome = error.code if isinstance(error, DeskWeaveError) else "failed"
+                        renewal_trace = ((started, time.monotonic(), outcome), last_confirmed)
                         if stop_renewing.is_set():
                             return
                         # A concurrent pause can cancel the probe, and native probes share slots.
@@ -3592,7 +3598,8 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                             renewal_errors.append(error)
                             return
                     else:
-                        last_renewal_started = started
+                        confirmed = (started, time.monotonic(), "confirmed")
+                        renewal_trace = (confirmed, confirmed)
                     # The server extends the lease before the client receives the reply.
                     stop_renewing.wait(max(0, started + renewal_interval - time.monotonic()))
 
@@ -3610,7 +3617,9 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             self.assertEqual(cross_status.exception.code, "ACCESS_DENIED")
 
             # 3. Engine A renews lease and submits smooth pointer.move, chord, and keyboard.down.
+            foreground_started = time.monotonic()
             renewed = first.lease_renew(lease_a, gen_a)
+            foreground_renewal = (foreground_started, time.monotonic(), "confirmed")
             self.assertEqual(renewed["leaseId"], lease_a)
             self.assertEqual(renewed["generation"], gen_a)
 
@@ -3671,6 +3680,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                 "on": {},
             }
             down_hash = compute_segment_payload_hash("target-win-a", op_down)
+            down_started = time.monotonic()
             seg_down = first.segment_submit(
                 lease_a,
                 gen_a,
@@ -3679,6 +3689,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                 op_down,
                 payload_hash=down_hash,
             )
+            down_started = None
             self.assertEqual(seg_down["state"], "sent")
 
             seg_replay = first.segment_submit(
@@ -4054,12 +4065,27 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                 second.lease_acquire("run-locked", ["target-win-b"], wait_ms=0)
             self.assertEqual(locked.exception.code, "RESOURCE_DENIED")
         except DeskWeaveError as error:
-            if error.code == "LEASE_EXPIRED":
-                if last_renewal_started is not None:
-                    age = time.monotonic() - last_renewal_started
-                    error.add_note(f"Last confirmed background renewal started {age:.3f}s ago.")
-                if renewal_errors:
-                    error.add_note(f"Background renewal failed: {renewal_errors[0]!r}")
+            if error.code == "LEASE_EXPIRED" or down_started is not None:
+                latest, confirmed = renewal_trace
+                caught = time.monotonic()
+
+                def offsets(sample):
+                    if sample is None:
+                        return None
+                    started, ended, outcome = sample
+                    return (
+                        round((started - caught) * 1000),
+                        None if ended is None else round((ended - caught) * 1000),
+                        outcome,
+                    )
+
+                down_ms = None if down_started is None else round((down_started - caught) * 1000)
+                error.add_note(
+                    f"{error.code}: client offsets from catch (ms; start, end, outcome); "
+                    f"last background attempt={offsets(latest)}; "
+                    f"last background confirmation={offsets(confirmed)}; "
+                    f"foreground renew={offsets(foreground_renewal)}; seg_down start={down_ms}"
+                )
             raise
         finally:
             stop_renewing.set()
