@@ -3313,8 +3313,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         except AssertionError as failure:
             if binding_status is not None:
                 failure.add_note(
-                    "macOS bind reads (first/second; phase, generation, state): "
-                    f"{binding_status}"
+                    f"macOS bind reads (first/second; phase, generation, state): {binding_status}"
                 )
             raise
 
