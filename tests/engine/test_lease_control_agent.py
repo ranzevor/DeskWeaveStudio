@@ -1,9 +1,10 @@
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from threading import Event
 from unittest.mock import Mock, patch
 
 from deskweave.domain.execution_control import compute_segment_payload_hash
+from deskweave.errors import DeskWeaveError
 from deskweave.json import digest
 from tests.engine import test_run_emergency_agent as emergency
 from tests.engine.test_service import EngineCase
@@ -33,6 +34,78 @@ def dispatches(client):
 
     with patch.object(client, "_exchange_frame", observe):
         yield writes
+
+
+@contextmanager
+def _idle_pause_failure_note(client, other):
+    abort, close, process = client._abort, client.close, client._process
+    first = {}
+    phase = ("setup", time.monotonic())
+
+    def mark(name):
+        nonlocal phase
+        phase = (name, time.monotonic())
+
+    def category(error):
+        if isinstance(error, DeskWeaveError):
+            code = error.code
+            safe = {
+                "ACCESS_DENIED",
+                "AUTHENTICATION_FAILED",
+                "CANCELLED",
+                "DEADLINE_EXCEEDED",
+                "INTERNAL_ERROR",
+                "INVALID_ARGUMENT",
+                "RESOURCE_DENIED",
+                "TRANSPORT_CLOSED",
+                "TRANSPORT_TRUNCATED",
+            }
+            return code if type(code) is str and code in safe else "DeskWeaveError"
+        if error is None:
+            return "none"
+        return "OSError" if isinstance(error, OSError) else "other"
+
+    def remember(operation, error=None):
+        with suppress(Exception):
+            if not first and not client._stopping.is_set():
+                name, since = phase
+                entry = (operation, category(error), name, int((time.monotonic() - since) * 1000))
+                first.setdefault("entry", entry)
+
+    def observe_abort(error):
+        remember("abort", error)
+        return abort(error)
+
+    def observe_close():
+        remember("close")
+        return close()
+
+    with (
+        patch.object(client, "_abort", observe_abort),
+        patch.object(client, "close", observe_close),
+    ):
+        try:
+            yield mark
+        except DeskWeaveError as error:
+            if phase[0] == "pause" and error.code == "TRANSPORT_CLOSED":
+                with suppress(Exception):
+                    phase_ms = int((time.monotonic() - phase[1]) * 1000)
+                    stopping = client._stopping.is_set()
+                    session_present = client.session is not None
+                    fatal = category(getattr(client, "_fatal_error", None))
+                    other_lost = other.connection_lost
+                    process_state = "unavailable"
+                    with suppress(OSError):
+                        if process is not None:
+                            code = process.poll()
+                            process_state = "running" if code is None else f"exit:{code}"
+                    error.add_note(
+                        f"Idle pause: scope_first={first.get('entry', 'unobserved')}; "
+                        f"pause_ms={phase_ms}; stopping={stopping}; "
+                        f"session_present={session_present}; latched={fatal}; "
+                        f"process={process_state}; other_lost={other_lost}"
+                    )
+            raise
 
 
 class LeaseControlAgentTests(EngineCase):
@@ -115,13 +188,18 @@ class LeaseControlAgentTests(EngineCase):
                 self.assertEqual(renewed[field], lease[field])
 
     def test_idle_pause_renews_and_resumes_the_same_lease_once(self):
-        with self._desktop() as (client, _other):
+        with (
+            self._desktop() as (client, other),
+            _idle_pause_failure_note(client, other) as mark,
+        ):
             accepted, queued = self._start_waiting_runs()
             run = accepted["runId"]
             target = client.target_bind("test-grant-win-a")["targetToken"]
             lease = client.lease_acquire(run, [target])
             with dispatches(client) as writes:
+                mark("pause")
                 paused, checkpoint = self.pause(client, lease, [])
+                mark("after-pause")
                 self.assertIsNone(checkpoint["cursor"])
                 self.check_heartbeats(client, lease)
                 params = control(paused)
