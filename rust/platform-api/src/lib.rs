@@ -944,6 +944,73 @@ mod tests {
     }
 
     #[test]
+    fn input_operation_expansion_keeps_zero_and_one_millisecond_motion_distinct() {
+        let point = |x, y| {
+            serde_json::json!({"kind": "point", "space": "desktopPhysical", "x": x, "y": y})
+        };
+        let expand = |action, params| {
+            let operation = serde_json::json!({
+                "id": "motionEdge",
+                "title": "指针运动时长边界",
+                "action": action,
+                "params": params,
+                "on": {}
+            });
+            expand_input_operation(&operation, None, None, None).unwrap()
+        };
+        let event = |delay_before_us, action| AtomicInputEvent {
+            delay_before_us,
+            action,
+        };
+        let move_to = |x, y| NativeInputAction::PointerMovePhysical(PhysicalPoint { x, y });
+        let delta = |dx, dy| NativeInputAction::PointerDelta { dx, dy };
+        let relative = |duration_ms| {
+            expand(
+                "pointer.delta",
+                serde_json::json!({"target": "main", "dx": -3, "dy": 5, "durationMs": duration_ms}),
+            )
+        };
+
+        assert_eq!(
+            expand(
+                "pointer.move",
+                serde_json::json!({"target": "main", "position": point(14, 26), "durationMs": 0}),
+            ),
+            vec![event(0, move_to(14, 26))]
+        );
+        assert_eq!(relative(0), vec![event(0, delta(-3.0, 5.0))]);
+        assert_eq!(
+            expand(
+                "pointer.drag",
+                serde_json::json!({
+                    "target": "main",
+                    "from": point(10, 20),
+                    "to": point(14, 26),
+                    "button": "left",
+                    "durationMs": 1
+                }),
+            ),
+            vec![
+                event(0, move_to(10, 20)),
+                event(0, NativeInputAction::PointerButtonDown(PointerButton::Left)),
+                event(500, move_to(12, 23)),
+                event(500, move_to(14, 26)),
+                event(0, NativeInputAction::PointerButtonUp(PointerButton::Left)),
+            ]
+        );
+        let short = relative(1);
+        assert_eq!(short.len(), 2);
+        let total = short.into_iter().fold((0.0, 0.0), |(x, y), event| {
+            assert_eq!(event.delay_before_us, 500);
+            let NativeInputAction::PointerDelta { dx, dy } = event.action else {
+                panic!("expected PointerDelta");
+            };
+            (x + dx, y + dy)
+        });
+        assert_eq!(total, (-3.0, 5.0));
+    }
+
+    #[test]
     fn cross_display_and_mixed_space_smooth_motion_resolve_or_reject_upfront() {
         let mac_topo: DisplayTopology = load_json("macos-topology.json").unwrap();
         let cross_drag_op = serde_json::json!({
