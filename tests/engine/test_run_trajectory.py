@@ -8,13 +8,162 @@ from deskweave.adapters.assets import Assets
 from deskweave.adapters.runs import RunStore
 from deskweave.domain.execution_control import compute_segment_payload_hash
 from deskweave.errors import DeskWeaveError
-from deskweave.json import dumps
-from tests.engine import test_assets, test_lease_control_agent, test_run_text_agent
+from deskweave.json import dumps, loads
+from tests.engine import (
+    test_assets,
+    test_lease_control_agent,
+    test_run_text_agent,
+    test_text_actions,
+)
 from tests.engine.test_lease_control_agent import control
-from tests.engine.test_run_text import RIGHTS
+from tests.engine.test_run_text import RIGHTS, SyntheticAgent
 from tests.engine.test_run_text_agent import transmitted_inputs
 from tests.engine.test_runtime import flow, node, path
 from tests.engine.test_service import EngineCase
+
+
+class TrajectoryAssetReadTests(EngineCase):
+    make_engine = test_text_actions.TextActionTests.make_engine
+
+    def tearDown(self):
+        try:
+            self.engine.close()
+        finally:
+            super().tearDown()
+
+    def test_accepted_runs_read_their_bound_trajectory_versions_after_an_update(self):
+        runtime, monitor = self.engine.runs.runtime, self.engine.runs.emergency
+        self.enterContext(patch.object(monitor, "_start"))
+        agent = self.engine._desktop_agent = SyntheticAgent(self.engine, self.engine.clock)
+        self.editor = self.engine.open_session(
+            "trajectory-reader", RIGHTS | {"asset.read"}, local=True
+        )
+        target = self.success("target.select", {"selectionGrant": "synthetic-selection"})
+        assets = Assets(self.workspace)
+        value = flow(
+            "read-stroke",
+            [
+                node("hold", "time.wait", {"durationMs": 0}, next="play"),
+                node(
+                    "play",
+                    "input.trajectory",
+                    {
+                        "target": "editor",
+                        "trajectory": "stroke",
+                        "displayMapping": {"mode": "original"},
+                    },
+                ),
+            ],
+            targets={"editor": {"kind": "window", "required": True}},
+            resources={"stroke": {"kind": "trajectory"}},
+        )
+
+        def save(x, *, base=None, expected_version=None):
+            asset = assets.put(
+                "line",
+                "线条",
+                "trajectory",
+                io.BytesIO(dumps(test_assets.trajectory(x))),
+                expected_version=expected_version,
+            )
+            saved = self.success(
+                "workflow.save",
+                {
+                    "workflowId": value["id"],
+                    "draftVersion": 1 if base is None else 2,
+                    "baseRevision": base,
+                    "definition": value,
+                    "dependencies": {"stroke": test_assets.AssetsTests.binding(asset)},
+                },
+            )
+            return asset["assetVersion"], saved["revision"]
+
+        observed = []
+
+        def refuse_upload(data, **_options):
+            observed.append(
+                tuple(
+                    (event["x"], event["y"])
+                    for event in loads(data)["events"]
+                    if event["kind"] == "pointer.move"
+                )
+            )
+            raise DeskWeaveError("METHOD_UNAVAILABLE", "合成观察不执行轨迹上传。")
+
+        upload = self.enterContext(
+            patch.object(agent, "upload_trajectory", side_effect=refuse_upload)
+        )
+        submit = self.enterContext(
+            patch.object(agent, "segment_submit", side_effect=AssertionError("未上传的轨迹不能提交。"))
+        )
+
+        def finish(run_id, revision):
+            runtime.pump()
+            monitor._poll()  # Release the existing synthetic lease.
+            monitor._poll()  # Confirm the release through the normal observer.
+            runtime.pump()
+            snapshot = self.success("run.snapshot", {"runId": run_id})
+            self.assertEqual((snapshot["revision"], snapshot["state"]), (revision, "failed"))
+            self.assertEqual((snapshot["cleanup"], snapshot["effectCount"]), ("notRequired", 0))
+            state = runtime.read_state(run_id, access=self.engine.run_access(self.editor))
+            self.assertEqual(state["error"]["code"], "METHOD_UNAVAILABLE")
+
+        first, old_revision = save(1)
+        old_params = {
+            "workflowId": value["id"],
+            "revision": old_revision,
+            "targets": {"editor": target["targetToken"]},
+            "inputs": {},
+            "detached": False,
+        }
+        old = self.success("run.start", old_params, request_id="read-old")
+        self.assertEqual((old["accepted"], old["state"]), (True, "queued"))
+        monitor._poll()
+        for _ in range(3):  # Attach, start, then publish the waiting frame.
+            self.assertTrue(runtime.tick())
+        waiting = self.success("run.snapshot", {"runId": old["runId"]})
+        self.assertEqual((waiting["state"], waiting["revision"]), ("running", old_revision))
+        page = self.success(
+            "query.read",
+            {"collectionId": waiting["framesQuery"]["collectionId"], "kind": "runFrames"},
+        )
+        self.assertEqual(len(page["items"]), 1)
+        frame = page["items"][0]["value"]
+        self.assertEqual(
+            (frame["parentId"], frame["nodeId"], frame["state"], frame["revision"]),
+            (None, "hold", "waiting", old_revision),
+        )
+        upload.assert_not_called()
+
+        second, new_revision = save(9, base=old_revision, expected_version=first)
+        self.assertNotEqual(second, first)
+        self.assertNotEqual(new_revision, old_revision)
+        finish(old["runId"], old_revision)
+        self.assertEqual(observed, [((1, 2), (2, 3))])
+
+        new_params = old_params | {"revision": new_revision}
+        new = self.success("run.start", new_params, request_id="read-new")
+        self.assertEqual((new["accepted"], new["state"]), (True, "queued"))
+        self.assertNotEqual(new["runId"], old["runId"])
+        monitor._poll()
+        finish(new["runId"], new_revision)
+        self.assertEqual(observed, [((1, 2), (2, 3)), ((9, 2), (10, 3))])
+
+        original_read = Assets.read_window_trajectory
+        with patch.object(
+            Assets, "read_window_trajectory", autospec=True, side_effect=original_read
+        ) as read_trajectory:
+            for request_id, params, accepted in (
+                ("read-old", old_params, old),
+                ("read-new", new_params, new),
+            ):
+                status = self.success("request.status", {"requestId": request_id})
+                self.assertEqual((status["state"], status["result"]), ("finished", accepted))
+                self.assertEqual(self.success("run.start", params, request_id=request_id), accepted)
+            self.assertEqual(runtime.pump(), 0)
+            read_trajectory.assert_not_called()
+        self.assertEqual(upload.call_count, 2)
+        submit.assert_not_called()
 
 
 class TrajectoryRunTests(EngineCase):
