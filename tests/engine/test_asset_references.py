@@ -133,6 +133,57 @@ class AssetReferenceTests(EngineCase):
         reply = self.request("asset.references", {**params, "cursor": cursor})
         self.assertEqual(reply["error"]["code"], "CURSOR_EXPIRED")
 
+    def test_reusing_an_asset_name_keeps_revision_and_run_on_the_original_asset(self):
+        name, new_name = "线条", "改名线条"
+        asset = self.asset("original", name)
+        asset_id, version = asset["assetId"], asset["assetVersion"]
+        workflow = test_runs.definition("uses-original")
+        workflow["resources"] = {"line": {"kind": "trajectory"}}
+        start = self.saved(workflow, {"line": self.binding(asset)})
+        accepted = self.success("run.start", start)
+        self.assertTrue(accepted["accepted"])
+
+        renamed = self.asset(asset_id, new_name, base=version)
+        replacement = self.asset("replacement", name, x=9)
+
+        original = self.references(assetId=asset_id)
+        self.assertEqual(
+            (original["assetId"], original["currentVersion"], original["versionCount"]),
+            (asset_id, renamed["assetVersion"], 2),
+        )
+        self.assertCountEqual(
+            [
+                (row["ownerKind"], row["ownerId"], row["assetVersion"])
+                for row in original["references"]
+                if row["ownerKind"] in {"revision", "run"}
+            ],
+            [("revision", start["revision"], version), ("run", accepted["runId"], version)],
+        )
+        reused = self.references(assetId=replacement["assetId"])
+        self.assertEqual(
+            (reused["assetId"], reused["currentVersion"], reused["totalReferences"]),
+            (replacement["assetId"], replacement["assetVersion"], 0),
+        )
+        stored = self.success(
+            "workflow.read", {"workflowId": start["workflowId"], "revision": start["revision"]}
+        )
+        binding = stored["dependencies"]["line"]
+        self.assertEqual((binding["assetId"], binding["assetVersion"]), (asset_id, version))
+
+        catalog = self.success("workspace.catalog", {"kind": "asset", "order": "nameAsc"})
+        self.assertCountEqual(
+            catalog["items"],
+            [
+                {"id": asset_id, "name": new_name, "version": renamed["assetVersion"]},
+                {
+                    "id": replacement["assetId"],
+                    "name": name,
+                    "version": replacement["assetVersion"],
+                },
+            ],
+        )
+        self.success("query.close", {"snapshotId": catalog["snapshotId"]})
+
     def test_run_and_frame_names_require_access_to_the_run_dependency_graph(self):
         asset = self.asset()
         child = self.saved(test_runs.definition("child"))
