@@ -50,6 +50,7 @@ class Registry:
         self.closing = set()
         self.retry_authority = False
         self.active_users = 0
+        self._activity_generation = 0
         self.accepting = True
         self.on_forget = lambda _client: None
         self.lock = threading.RLock()
@@ -350,6 +351,7 @@ class Registry:
                 return None
             peer.users += 1
             self.active_users += 1
+            self._activity_generation += 1
             return peer
 
     def release_peer(self, peer):
@@ -357,9 +359,17 @@ class Registry:
             peer.users -= 1
             self.active_users -= 1
 
-    def stop_when_idle(self):
+    def activity(self):
         with self.lock:
-            if self.active_users or not self.authority.engine.begin_idle_shutdown():
+            return self.active_users, self._activity_generation
+
+    def stop_when_idle(self, observed_generation):
+        with self.lock:
+            if (
+                self.active_users
+                or self._activity_generation != observed_generation
+                or not self.authority.engine.begin_idle_shutdown()
+            ):
                 return False
             self.accepting = False
             return True
