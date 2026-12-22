@@ -617,10 +617,67 @@ class SharedStateCase(unittest.TestCase):
 
     def test_last_activity_and_new_admission_share_exit_barrier(self):
         peer = self.registry.acquire_peer(self.parent.identity.process_id)
-        self.assertFalse(self.registry.stop_when_idle())
+        _, generation = self.registry.activity()
+        self.assertFalse(self.registry.stop_when_idle(generation))
         self.registry.release_peer(peer)
-        self.assertTrue(self.registry.stop_when_idle())
+        self.assertTrue(self.registry.stop_when_idle(generation))
         self.assertIsNone(self.registry.acquire_peer(self.parent.identity.process_id))
+
+    def test_short_admissions_restart_the_full_idle_grace(self):
+        from deskweave.process._worker import Admission
+
+        runtime = self.runtime
+        pid = self.parent.identity.process_id
+        runtime.config["idleGrace"] = 2.0
+        runtime.visible.set()
+        times = iter((*range(100, 107), 106.5))
+        decisions = []
+        activity = self.registry.activity
+        stop_when_idle = self.registry.stop_when_idle
+
+        def close_starting_host(channel, admission, record):
+            runtime.claimed(record, channel)
+            self.assertEqual(runtime.finish_host(channel, record, admission), [])
+
+        def short_business_connection(*, end_at=None):
+            runtime.capacity.acquire()
+            admission = Admission(self.registry)
+            self.assertIsNotNone(admission.get(pid))
+            if end_at is not None:
+                self.clock[0] = end_at
+            self.assertEqual(runtime.finish_connection(Mock(), admission), [])
+
+        def tick(_timeout):
+            self.clock[0] = next(times)
+            if self.clock[0] == 101:
+                short_business_connection()
+            elif self.clock[0] == 105:
+                self.assertIsNone(Admission(self.registry).get(pid + 1000))
+            return False
+
+        def observe_activity():
+            if self.clock[0] == 104:
+                short_business_connection(end_at=104.5)
+            return activity()
+
+        def settle(*args):
+            decisions.append(self.clock[0])
+            if self.clock[0] == 103:
+                short_business_connection()
+            return stop_when_idle(*args)
+
+        with (
+            patch("deskweave.coordination.server.sys", SimpleNamespace(stderr=Mock())),
+            patch.object(runtime, "start"),
+            patch.object(runtime, "start_host", side_effect=close_starting_host),
+            patch.object(runtime, "close"),
+            patch.object(runtime.cancel, "wait", side_effect=tick),
+            patch.object(self.registry, "activity", side_effect=observe_activity),
+            patch.object(self.registry, "stop_when_idle", side_effect=settle),
+        ):
+            self.assertEqual(runtime.run(Mock()), 0)
+        self.assertEqual(decisions, [103, 106.5])
+        self.assertIsNone(self.registry.acquire_peer(pid))
 
     def test_business_close_failure_retains_activity_and_capacity(self):
         from deskweave.process._worker import Admission
@@ -631,8 +688,9 @@ class SharedStateCase(unittest.TestCase):
         channel.close.side_effect = [OSError("temporary business close"), None]
         self.runtime.capacity.acquire()
         self.assertEqual(len(self.runtime.finish_connection(channel, admission)), 1)
-        self.assertEqual(self.registry.active_users, 1)
-        self.assertFalse(self.registry.stop_when_idle())
+        users, generation = self.registry.activity()
+        self.assertEqual(users, 1)
+        self.assertFalse(self.registry.stop_when_idle(generation))
         self.assertEqual(self.runtime.retry_connections(), [])
         self.assertEqual(self.registry.active_users, 0)
         self.assertEqual(self.runtime.failed_channels, {})
