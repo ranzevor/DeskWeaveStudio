@@ -787,7 +787,7 @@ class SharedRuntime(Runtime):
         except BaseException:
             self.finish_host(control, self.root, admission)
             raise
-        idle_since = None
+        idle_since = idle_generation = None
         try:
             while not self.cancel.wait(0.1):
                 with self.guard:
@@ -798,23 +798,18 @@ class SharedRuntime(Runtime):
                         self.record_failure(BaseExceptionGroup("宿主资源释放失败。", errors))
                     self.cleanup_reported = bool(errors)
                     self.observe_publication()
-                    now = self.authority.now()
                     if not self.published.is_set() and time.monotonic() >= self.config["deadline"]:
                         break
-                    active = (
-                        self.registry.active_users
-                        or self.pending_count
-                        or self.authority.engine.has_work
-                    )
-                    if active:
+                    users, generation = self.registry.activity()
+                    if users or self.pending_count or self.authority.engine.has_work:
                         idle_since = None
-                    elif idle_since is None:
-                        idle_since = now
-                    elif (
-                        now - idle_since >= self.config["idleGrace"]
-                        and self.registry.stop_when_idle()
-                    ):
-                        break
+                        continue
+                    now = self.authority.now()
+                    if idle_since is None or generation != idle_generation:
+                        idle_since, idle_generation = now, generation
+                    elif now - idle_since >= self.config["idleGrace"]:
+                        if self.registry.stop_when_idle(generation):
+                            break
         finally:
             self.close()
         return 1 if self.failures else 0
