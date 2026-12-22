@@ -504,6 +504,52 @@ else:
             self.assertEqual(result["error"]["code"], "ACCESS_DENIED")
         self.success("workspace.catalog", {"kind": "workflow"}, session=self.remote)
 
+    def test_revision_cursor_does_not_survive_reader_revocation(self):
+        first = self.save()
+        second = self.save(workflow(name="第二版"), first["revision"])
+        method = "workflow.revisions"
+        scope = {"workflowId": "hello", "pageSize": 1}
+        permissions = {"workflow.read"}
+        reader = self.engine.open_session("history-reader", permissions, authorization_version=1)
+        original = self.success(method, scope, session=reader)
+        self.assertEqual(original["headRevision"], second["revision"])
+        self.assertIsNotNone(original["nextCursor"])
+        old_cursor = {**scope, "cursor": original["nextCursor"]}
+        original_tail = self.success(method, old_cursor, session=reader)
+        self.assertCountEqual(
+            [item["revision"] for item in original["items"] + original_tail["items"]],
+            [first["revision"], second["revision"]],
+        )
+        other = self.success(method, scope, session=self.remote)
+        self.assertIsNotNone(other["nextCursor"])
+
+        self.engine.revoke_client(reader.client_id)
+        denied = self.request(method, old_cursor, session=reader)
+        self.assertEqual(denied["error"]["code"], "ACCESS_DENIED")
+        successor = self.engine.open_session(reader.client_id, permissions, authorization_version=2)
+        stale = self.request(method, old_cursor, session=successor)
+        self.assertEqual(stale["error"]["code"], "CURSOR_EXPIRED")
+        retained = self.success(
+            method, {**scope, "cursor": other["nextCursor"]}, session=self.remote
+        )
+        self.assertEqual(retained["snapshotId"], other["snapshotId"])
+        self.assertEqual(retained["items"], original_tail["items"])
+
+        fresh = self.success(method, scope, session=successor)
+        self.assertNotEqual(fresh["snapshotId"], original["snapshotId"])
+        self.assertEqual(fresh["headRevision"], second["revision"])
+        self.assertEqual(fresh["items"], original["items"])
+        self.assertIsNotNone(fresh["nextCursor"])
+        cursor = {**scope, "cursor": fresh["nextCursor"]}
+        tail = self.success(method, cursor, session=successor)
+        self.assertEqual(tail["snapshotId"], fresh["snapshotId"])
+        self.assertEqual(tail["items"], original_tail["items"])
+        self.assertIsNone(tail["nextCursor"])
+        closed = self.success("query.close", {"snapshotId": fresh["snapshotId"]}, session=successor)
+        self.assertTrue(closed["closed"])
+        stale = self.request(method, cursor, session=successor)
+        self.assertEqual(stale["error"]["code"], "CURSOR_EXPIRED")
+
     def test_engine_close_releases_workspace(self):
         self.engine.close()
         self.engine.close()
