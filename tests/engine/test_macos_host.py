@@ -401,10 +401,40 @@ class MacHostExchangeTests(MacEmergencyFixture):
 
     def test_lost_receipt_is_uncertain_and_query_is_scoped_to_the_original_agent(self):
         bound = self.window_host()
+        dispatches_before = len(self.deadlines)
+        sends_before = self.channel.send.call_count
+        writes_before = len(self.writes)
+        register = self.agent.register_emergency_confirmation
+        redeem = self.agent.redeem_emergency_confirmation
+        register_before, redeem_before = register.call_count, redeem.call_count
         self.lose_receipt = True
         with self.assertRaises(DeskWeaveError) as caught:
             bound.confirm_rearm(12)
-        self.assertEqual(caught.exception.code, "EFFECT_UNCERTAIN")
+        try:
+            self.assertEqual(caught.exception.code, "EFFECT_UNCERTAIN")
+        except AssertionError as failure:
+            error = caught.exception
+            if error.code == "DEADLINE_EXCEEDED":
+                failure_type = (
+                    "remote_failure" if isinstance(error, RemoteFailure) else "deskweave_error"
+                )
+                submit_seen = any(
+                    sent.args
+                    and type(sent.args[0]) is dict
+                    and sent.args[0].get("windowCommand") == "submit"
+                    for sent in self.channel.send.call_args_list[sends_before:]
+                )
+                observed_writes = self.writes[writes_before:]
+                failure.add_note(
+                    f"Mac host lost-receipt case: failure_type={failure_type}, "
+                    f"dispatch_call_prepared={len(self.deadlines) > dispatches_before}, "
+                    f"register_mock_called={register.call_count > register_before}, "
+                    f"redeem_mock_called={redeem.call_count > redeem_before}, "
+                    f"register_fake_write={'register' in observed_writes}, "
+                    f"redeem_fake_write={'redeem' in observed_writes}, "
+                    f"submit_mock_called={submit_seen}"
+                )
+            raise
         self.assertEqual(caught.exception.retry, "afterQuery")
         self.assertEqual(caught.exception.details, {"agentEpoch": self.agent.epoch})
         self.assertEqual(self.writes, ["register", "redeem"])
