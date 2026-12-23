@@ -143,7 +143,7 @@ async page=>{
  for(const [key,message] of [['candidateChannel','更新信息所属通道'],['packageChannel','安装包所属通道']]){
   await page.evaluate(key=>{window.DW_DESIGN_STATE.completion.update[key]='stable';},key);
   await click('update-verify');
-  await assert('预览通道拒绝稳定版来源材料',message=>{
+  await assert('预览通道拒绝稳定版来源材料：'+message,message=>{
    const u=window.DW_DESIGN_STATE.completion.update;
    return u.state==='failed'&&u.verifiedStamp===null&&u.result===null&&u.error.includes(message);
   },message);
@@ -170,7 +170,7 @@ async page=>{
    return previous;
   },key);
   await field('update-channel').selectOption({label:'预览版'});
-  await assert('拒绝重复选择无效预览候选并保留原稳定通道',message=>{
+  await assert('保留原稳定通道：'+message,message=>{
    const u=window.DW_DESIGN_STATE.completion.update,select=document.querySelector('[data-cp-field="update-channel"]');
    return u.channel==='stable'&&u.candidateChannel==='stable'&&u.packageChannel==='stable'&&
     u.state==='preparing'&&!!u.result?.prepared&&!!u.verifiedStamp&&u.error.includes(message)&&
@@ -182,7 +182,7 @@ async page=>{
   await render('update-trust');
   await page.evaluate(key=>{window.DW_DESIGN_STATE.completion.update[key]=false;},key);
   await click('update-verify');
-  await assert('发布者校验分别拒绝不受信密钥与轮换失败',message=>{
+  await assert('发布者校验拒绝：'+message,message=>{
    const u=window.DW_DESIGN_STATE.completion.update;
    return !u.result&&!u.verifiedStamp&&u.error.includes(message);
   },message);
@@ -226,7 +226,7 @@ async page=>{
    else u[key]=value;
    window.DW_PROTOTYPE.go('update-downgrade');
   },[key,value]);
-  await assert('直接刷新清除失效的降级准备',message=>{
+  await assert('直接刷新清除失效的降级准备：'+message,message=>{
    const u=window.DW_DESIGN_STATE.completion.update;
    return u.state==='failed'&&u.result===null&&u.downgradePlan===null&&u.verifiedStamp===null&&
     !u.allowDowngrade&&!u.localConfirmed&&u.error.includes(message)&&
