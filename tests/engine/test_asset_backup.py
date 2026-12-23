@@ -1,17 +1,20 @@
 """A live full-workspace backup protects just the versions it can still copy."""
 
+import base64
 import io
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from unittest.mock import patch
 
 from deskweave.adapters import backup
 from deskweave.adapters.assets import Assets
 from deskweave.adapters.workspace import Workspace
+from deskweave.engine.service import Engine
 from deskweave.json import dumps
 from tests.engine.test_assets import trajectory
 from tests.engine.test_backup_jobs import BackupCase
+from tests.engine.test_service import EngineCase
 
 
 class AssetBackupTests(BackupCase):
@@ -154,3 +157,71 @@ class AssetBackupTests(BackupCase):
         backup.restore_workspace(self.target, restored)
         with Workspace(restored) as ws:
             self.assertEqual(Assets(ws).read_range(head, 0, 4096)[1], dumps(trajectory()))
+
+    def test_restore_of_pre_deletion_backup_keeps_versions_after_name_reuse(self):
+        self.editor = self.engine.open_session(
+            "owner", self.permissions, local=True, capabilities={"contentRefsV1"}
+        )
+
+        def catalog(call):
+            page = call("workspace.catalog", {"kind": "asset", "order": "nameAsc"})
+            call("query.close", {"snapshotId": page["snapshotId"]})
+            return [(item["id"], item["name"], item["version"]) for item in page["items"]]
+
+        def read_asset(call, asset):
+            ref = call(
+                "asset.read",
+                {"assetVersion": asset["assetVersion"], "offset": 0, "length": asset["length"]},
+            )
+            resource = {"resourceId": ref["resourceId"]}
+            page = call("resource.read", {**resource, "offset": 0, "length": ref["length"]})
+            call("content.discard", resource)
+            return base64.b64decode(page["chunk"], validate=True)
+
+        assets = Assets(self.workspace)
+        name = "合成轨迹"
+        first_data, head_data, replacement_data = (dumps(trajectory(x)) for x in (1, 4, 9))
+        first = assets.put("track", name, "trajectory", io.BytesIO(first_data))
+        head = assets.put(
+            "track",
+            name,
+            "trajectory",
+            io.BytesIO(head_data),
+            expected_version=first["assetVersion"],
+        )
+        operation = self.start()["operationId"]
+        self.idle()
+        self.assertEqual(self.get(operation)["state"], "succeeded")
+        removal = self.deletion(head["assetVersion"])
+        removed = self.success("asset.delete", removal, request_id="drop")
+        self.assertEqual(removed["removedVersionCount"], 2)
+        replacement = assets.put("replacement", name, "trajectory", io.BytesIO(replacement_data))
+
+        restored = self.root / "restored"
+        self.assertFalse(backup.restore_workspace(self.target, restored)["opened"])
+        with Workspace(restored) as workspace, closing(Engine(workspace, threaded=False)) as engine:
+            self.assertEqual(workspace.id, self.workspace.id)
+            copy = EngineCase()
+            copy.workspace, copy.engine = workspace, engine
+            copy.editor = engine.open_session(
+                "owner", self.permissions, local=True, capabilities={"contentRefsV1"}
+            )
+            status = copy.success("request.status", {"requestId": "drop"})
+            self.assertEqual((status["state"], status["result"]), ("notReceived", None))
+            self.assertEqual(catalog(copy.success), [("track", name, head["assetVersion"])])
+            for asset, raw in ((first, first_data), (head, head_data)):
+                with self.subTest(version=asset["assetVersion"]):
+                    refs = copy.success("asset.references", {"assetVersion": asset["assetVersion"]})
+                    self.assertEqual(
+                        (refs["assetId"], refs["currentVersion"], refs["versionCount"]),
+                        ("track", head["assetVersion"], 2),
+                    )
+                    copy.success("query.close", {"snapshotId": refs["snapshotId"]})
+                    self.assertEqual(read_asset(copy.success, asset), raw)
+
+        status = self.status("drop")
+        self.assertEqual((status["state"], status["result"]), ("finished", removed))
+        self.assertEqual(
+            catalog(self.success), [("replacement", name, replacement["assetVersion"])]
+        )
+        self.assertEqual(read_asset(self.success, replacement), replacement_data)
