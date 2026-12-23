@@ -3519,7 +3519,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
 
             takeover = "emergency.takeover.complete"
 
-            def confirmation_attempt(purpose):
+            def confirmation_attempt(purpose, *, retry_marks=None):
                 grant = None
                 waiting_for_hotkey = False
 
@@ -3529,11 +3529,15 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                         if self._native_shortcut_status(client)["state"] != "available":
                             return None
                         waiting_for_hotkey = False
+                        if retry_marks is not None:
+                            retry_marks["shortcut_ready"] += 1
+                    challenge_stage = "register"
                     try:
                         if grant is None:
                             grant = client.register_emergency_confirmation(
                                 purpose, generation, **origin
                             )
+                        challenge_stage = "redeem"
                         try:
                             client.redeem_emergency_confirmation(
                                 purpose, generation, grant, **origin
@@ -3561,6 +3565,8 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                         locked, generation = latest, latest["generation"]
                         grant = None
                         waiting_for_hotkey = True
+                        if retry_marks is not None:
+                            retry_marks[challenge_stage] += 1
                         return None
                     self.fail("人工接管确认不应成功。")
 
@@ -3608,13 +3614,29 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                             expect_denial("RESOURCE_DENIED", "按下", marker)
                         prompt.set("请松开键鼠")
                         expect_denial("CAPABILITY_NOT_IMPLEMENTED", "同一时刻")
+            before_rearm_generation = locked["generation"]
+            rearm_retry_marks = {"register": 0, "redeem": 0, "shortcut_ready": 0}
             blocked = self._wait_for_hotkey_test(
-                confirmation_attempt(rearm),
+                confirmation_attempt(rearm, retry_marks=rearm_retry_marks),
                 lambda error: error is not None,
                 timeout=5 if automatic else 25,
             )
             self.assertEqual(blocked.code, "RESOURCE_DENIED")
-            self.assertEqual(client.emergency_status(), locked)
+            after_rearm = client.emergency_status()
+            try:
+                self.assertEqual(after_rearm, locked)
+            except AssertionError as failure:
+                if after_rearm["generation"] != locked["generation"]:
+                    failure.add_note(
+                        "Manual takeover final rearm status: "
+                        f"start_generation={before_rearm_generation}; "
+                        f"compared_generation={locked['generation']}; "
+                        f"observed_generation={after_rearm['generation']}; "
+                        f"validated_stale_register={rearm_retry_marks['register']}; "
+                        f"validated_stale_redeem={rearm_retry_marks['redeem']}; "
+                        f"shortcut_ready_after_retry={rearm_retry_marks['shortcut_ready']}"
+                    )
+                raise
             self.assertEqual(client.lease_status(lease), previous)
             self.assertEqual(client.segment_status(segment, payload_hash), receipt)
 
