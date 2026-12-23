@@ -434,6 +434,44 @@ class MacEmergencyTests(MacEmergencyFixture):
                     self.assertEqual(refused, [] if boundary == "signature" else [True])
                     self.assertEqual(threads, [threading.main_thread()] * 2)
 
+    def _assert_window_close_refusal(self, binding, wrote, refused, threads):
+        expiries = []
+        reported = None
+        check_time = Budget.check_time
+
+        def observe(budget):
+            try:
+                return check_time(budget)
+            except DeskWeaveError as error:
+                if error.code == "DEADLINE_EXCEEDED":
+                    interval = budget.initial_interval
+                    role = {30: "host", 5: "send"}.get(interval[1]) if interval else None
+                    if role is not None:
+                        expiries.append((error, role))
+                raise
+
+        def confirm(generation):
+            nonlocal reported
+            try:
+                return binding.confirm_rearm(generation)
+            except DeskWeaveError as error:
+                reported = error
+                raise
+
+        try:
+            with patch.object(Budget, "check_time", observe):
+                self.assert_error("RESOURCE_DENIED", confirm, 12)
+        except AssertionError as failure:
+            if reported is not None and reported.code == "DEADLINE_EXCEEDED":
+                role = next((kind for error, kind in expiries if error is reported), "unobserved")
+                failure.add_note(
+                    f"Rearm redeem/window-close case: budget={role}, "
+                    f"register_fixture_write={'register' in wrote}, "
+                    f"redeem_fixture_write={'redeem' in wrote}, "
+                    f"guard_refused={any(refused)}, appkit_dispatches={len(threads)}"
+                )
+            raise
+
     def test_appkit_window_close_or_switch_dispatched_before_each_guarded_write(self):
         for stage in ("register", "redeem"):
             for name in (
@@ -451,7 +489,10 @@ class MacEmergencyTests(MacEmergencyFixture):
                     wrote, refused, threads = self._queue_during_send(
                         stage, "appkit", lambda _lock, notify=invalidate: notify(None)
                     )
-                    self.assert_error("RESOURCE_DENIED", binding.confirm_rearm, 12)
+                    if stage == "redeem" and name is self.kit.NSWindowWillCloseNotification:
+                        self._assert_window_close_refusal(binding, wrote, refused, threads)
+                    else:
+                        self.assert_error("RESOURCE_DENIED", binding.confirm_rearm, 12)
                     self.assertEqual(wrote, [] if stage == "register" else ["register"])
                     self.assertEqual(refused, [True])
                     self.assertEqual(threads, [threading.main_thread()] * 2)
