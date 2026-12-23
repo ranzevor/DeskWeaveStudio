@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import errno
-
 from deskweave.adapters.content import MAX_CONTENT
 from deskweave.adapters.draft_storage import draft_summary
 from deskweave.adapters.receipts import find_receipt, replay_receipt, write_receipt
@@ -158,23 +156,8 @@ def _check_model(previous, params, model_hash):
         raise _invalid()
 
 
-def _publish_content(put, value, check):
-    try:
-        return put(value)
-    except OSError as error:
-        if error.errno == errno.ENOSPC:
-            message = "草稿存储空间不足，请释放工作空间所在磁盘的空间。"
-        elif error.errno in (errno.EACCES, errno.EPERM):
-            message = "草稿存储访问被拒，请检查工作空间目录和文件的读取及写入权限。"
-        elif error.errno == errno.EROFS:
-            message = "草稿存储所在的文件系统为只读，请确认工作空间所在位置可写。"
-        else:
-            raise
-        check()
-        raise DeskWeaveError("STORAGE_UNAVAILABLE", message, retry="afterQuery") from error
-
-
-def _prepare(doc, params, previous):
+def _prepare(doc, params, previous, attempt):
+    attempt.phase = "validation"
     workspace = doc.workspace
     check = workspace.check_deadline
     source = params["source"]
@@ -201,10 +184,14 @@ def _prepare(doc, params, previous):
     encoded = dumps(model, max_bytes=MAX_CONTENT, checkpoint=check) if model is not None else None
     if encoded is not None and len(encoded) + len(raw) > MAX_CONTENT:
         raise DeskWeaveError("LIMIT_EXCEEDED", "草稿原文与模型合计超过 32 MiB。")
-    model_hash = (
-        _publish_content(workspace._put_bytes, encoded, check) if encoded is not None else None
-    )
+    attempt.phase = "modelObject"
+    model_hash = workspace._put_bytes(encoded) if encoded is not None else None
+    attempt.phase = "validation"
     _check_model(previous, params, model_hash)
+    attempt.phase = "sourceObject"
+    source_hash = workspace._put_bytes(raw)
+    attempt.phase = "diagnosticsObject"
+    diagnostics_hash = workspace._put_object(diagnostics)
     return (
         {
             "workflow_id": doc.workflow_id,
@@ -213,11 +200,11 @@ def _prepare(doc, params, previous):
             "authorization_version": doc.session.authorization_version,
             "base_revision": params["baseRevision"],
             "edit_version": params["editVersion"],
-            "source_hash": _publish_content(workspace._put_bytes, raw, check),
+            "source_hash": source_hash,
             "model_hash": model_hash,
             "model_edit_version": params["modelEditVersion"],
             "validation_state": state,
-            "diagnostics_hash": _publish_content(workspace._put_object, diagnostics, check),
+            "diagnostics_hash": diagnostics_hash,
         },
         assets,
         revisions,
@@ -285,24 +272,34 @@ def _discard(db, doc, row, request_id, timestamp):
     }
 
 
-def modify(doc, method, params, request_id, response):
+def modify(doc, method, params, request_id, response, *, attempt=None):
     if params["editorId"] != doc.editor_id or doc.read_only:
         raise denied()
     workspace = doc.workspace
     owner = doc.session.client_id
-    payload = digest({"method": method, "params": params}, checkpoint=workspace.check_deadline)
     writing = method == "draft.write"
+    payload = (
+        attempt.payload
+        if attempt is not None
+        else digest({"method": method, "params": params}, checkpoint=workspace.check_deadline)
+    )
     # Resolve a retry before touching expired upload handles. The original
     # descriptors are a receipt, not an authorization to read an older draft.
     with workspace.transaction() as db:
         original = find_receipt(db, owner, request_id)
         if original is not None:
+            if attempt is not None:
+                return response(attempt._match(original)), {}
             replay_receipt(original, method, payload, workspace.check_deadline)
             return response(_receipt(doc, original)), {}
+        if attempt is not None:
+            attempt.receipt_check = "absent"
         previous = _expected(db, doc, params, writing=writing)
-    prepared = _prepare(doc, params, previous) if writing else None
+    prepared = _prepare(doc, params, previous, attempt) if writing else None
 
     def confirmed(db):
+        if attempt is not None:
+            return attempt.confirmed_commit(db)
         row = find_receipt(db, owner, request_id)
         return (
             row is not None
@@ -311,9 +308,19 @@ def modify(doc, method, params, request_id, response):
             and loads(row["result"]) == saved
         )
 
-    with workspace.transaction(isolated=True, confirm_commit=confirmed) as db:
+    if attempt is not None:
+        attempt.phase = "writeTransaction"
+    with workspace.transaction(
+        isolated=True,
+        confirm_commit=confirmed,
+        before_commit=attempt.before_commit if attempt is not None else None,
+    ) as db:
+        if attempt is not None:
+            attempt.write_evidence = "commitBoundaryNotReached"
         original = find_receipt(db, owner, request_id)
         if original is not None:
+            if attempt is not None:
+                return response(attempt._match(original)), {}
             replay_receipt(original, method, payload, workspace.check_deadline)
             return response(_receipt(doc, original)), {}
         row = _expected(db, doc, params, writing=writing)
@@ -322,6 +329,9 @@ def modify(doc, method, params, request_id, response):
             record = _store(db, doc, prepared, timestamp)
             result, handles = doc.snapshot(record)
             saved = {**draft_summary(record), "snapshot": result}
+            if attempt is not None:
+                attempt.saved = saved
+                attempt.handles = handles
         else:
             result = saved = _discard(db, doc, row, request_id, timestamp)
             handles = {}
@@ -339,4 +349,7 @@ def modify(doc, method, params, request_id, response):
             result=saved,
             created_at=timestamp,
         )
+    if attempt is not None:
+        if not attempt.confirmed:
+            attempt.write_evidence = "commitReturned"
     return reply, handles
