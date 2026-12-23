@@ -260,6 +260,8 @@ class Workspace:
                 "TEXT NOT NULL, name_key TEXT NOT NULL DEFAULT '', valid_until "
                 "INTEGER)",
                 "CREATE INDEX IF NOT EXISTS revision_workflow ON revision(workflow_id, sequence)",
+                "CREATE INDEX IF NOT EXISTS revision_workflow_created "
+                "ON revision(workflow_id,created_at DESC,id COLLATE BINARY DESC)",
                 "CREATE TABLE IF NOT EXISTS command_receipt (client_id TEXT NOT"
                 " NULL, request_id TEXT NOT NULL, method TEXT NOT NULL, "
                 "subject_id TEXT NOT NULL, subject_kind TEXT NOT NULL DEFAULT 'workflow', "
@@ -420,19 +422,20 @@ class Workspace:
 
     @staticmethod
     def revision_rows(connection, source, position, limit):
+        sql = (
+            "SELECT id,parent_id,name,created_at,definition_hash FROM revision "
+            "INDEXED BY revision_workflow_created WHERE workflow_id=? AND sequence<=?"
+        )
+        arguments = [source["workflowId"], source["watermark"]]
+        if position is not None:
+            sql += " AND (created_at,id)<(?,?)"
+            arguments.extend(position)
         rows = connection.execute(
-            "SELECT * FROM revision WHERE workflow_id=? AND sequence<=? AND sequence<? "
-            "ORDER BY sequence DESC LIMIT ?",
-            (
-                source["workflowId"],
-                source["watermark"],
-                source["watermark"] + 1 if position is None else position,
-                limit,
-            ),
+            sql + " ORDER BY created_at DESC,id DESC LIMIT ?", (*arguments, limit)
         )
         for row in rows:
             yield (
-                row["sequence"],
+                [row["created_at"], row["id"]],
                 {
                     "revision": row["id"],
                     "parentRevision": row["parent_id"],

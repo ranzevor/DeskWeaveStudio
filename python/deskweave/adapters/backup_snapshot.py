@@ -94,7 +94,7 @@ def _reference_structure(legacy_operations):
         return expected, migrated
 
 
-def _check_structure(db, version):
+def _check_structure(db, version, *, allow_missing_revision_history_index=False):
     expected, migrated_receipt = _reference_structure(10 <= version < 14)
     if version < 15:
         omit = {"workspace_settings"}
@@ -108,6 +108,13 @@ def _check_structure(db, version):
             omit.update(("pause_record", "resume_plan"))
         expected = {key: item for key, item in expected.items() if item[0] not in omit}
     actual = _structure(db)
+    history_index = ("index", "revision_workflow_created")
+    if allow_missing_revision_history_index and not any(
+        name.isascii() and name.lower() == history_index[1] for _, name in actual
+    ):
+        # The writable workspace creates this lookup index when opened.
+        expected = expected.copy()
+        del expected[history_index]
     receipt = ("table", "command_receipt")
     if actual.get(receipt) == migrated_receipt:
         actual[receipt] = expected[receipt]
@@ -299,7 +306,9 @@ def checked_snapshot(path, workspace_id, checkpoint, *, manifest_version=None):
             version = _check_version(db, manifest_version)
             check_versioned_schema(db)
             initialize_run_leases(db)  # All supported formats only validate the existing table.
-            _check_structure(db, version)
+            _check_structure(
+                db, version, allow_missing_revision_history_index=manifest_version is not None
+            )
             if (
                 db.execute("PRAGMA integrity_check(1)").fetchone() != ("ok",)
                 or db.execute("PRAGMA foreign_key_check").fetchone() is not None
