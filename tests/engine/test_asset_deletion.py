@@ -226,6 +226,79 @@ class AssetDeletionTests(EngineCase):
             session=other,
         )
 
+    def test_reference_cursor_survives_released_reads_and_asset_name_reuse(self):
+        name = "续页轨迹"
+        first = self.asset(name=name)
+        head = self.asset(name=name, x=2, base=first["assetVersion"])
+        versions = [item["assetVersion"] for item in (first, head)]
+        handles = [
+            self.success("asset.read", {"assetVersion": version, "offset": 0, "length": 20})[
+                "resourceId"
+            ]
+            for version in versions
+        ]
+        scope = {"assetId": head["assetId"], "pageSize": 1}
+        page = self.success("asset.references", scope)
+        self.assertEqual(page["currentVersion"], head["assetVersion"])
+        self.assertEqual(
+            (page["versionCount"], page["totalReferences"], page["hiddenReferences"]),
+            (2, 2, 0),
+        )
+        self.assertEqual(len(page["references"]), 1)
+        self.assertIsNotNone(page["nextCursor"])
+        continuation = {**scope, "cursor": page["nextCursor"]}
+
+        self.success("content.discard", {"resourceId": handles[0]})
+        removal = self.removal(head)
+        self.denied("ASSET_REFERENCED", "asset.delete", removal)
+        self.success("content.discard", {"resourceId": handles[1]})
+        deleted = self.success("asset.delete", removal)
+        self.assertEqual(
+            (deleted["deleted"], deleted["removedVersionCount"], deleted["contentCleanup"]),
+            (True, 2, "deferred"),
+        )
+        replacement = self.asset("replacement", name=name, x=3)
+        replacement_id = replacement["assetId"]
+        self.assertNotEqual(replacement_id, head["assetId"])
+        self.denied("ASSET_NOT_FOUND", "asset.references", scope)
+        fresh = self.success("asset.references", {"assetId": replacement_id})
+        self.assertEqual(fresh["assetId"], replacement_id)
+        self.assertEqual(fresh["currentVersion"], replacement["assetVersion"])
+        self.assertEqual(
+            (fresh["versionCount"], fresh["totalReferences"], fresh["references"]), (1, 0, [])
+        )
+
+        replacement_cursor = {**continuation, "assetId": replacement_id}
+        self.denied("CURSOR_EXPIRED", "asset.references", replacement_cursor)
+        other = self.engine.open_session("owner", {"asset.read"})
+        self.denied("CURSOR_EXPIRED", "asset.references", continuation, session=other)
+        last = self.success("asset.references", continuation)
+        for field in (
+            "assetId",
+            "snapshotId",
+            "snapshotAt",
+            "expiresAt",
+            "currentVersion",
+            "versionCount",
+            "totalReferences",
+            "hiddenReferences",
+        ):
+            self.assertEqual(last[field], page[field])
+        self.assertEqual(last["assetId"], head["assetId"])
+        self.assertEqual(len(last["references"]), 1)
+        self.assertIsNone(last["nextCursor"])
+        references = page["references"] + last["references"]
+        self.assertCountEqual(
+            [(item["ownerKind"], item["assetVersion"]) for item in references],
+            [("resourceHandle", version) for version in versions],
+        )
+        for handle in handles:
+            params = {"resourceId": handle, "offset": 0, "length": 1}
+            self.denied("RESOURCE_NOT_FOUND", "resource.read", params)
+        self.success("query.close", {"snapshotId": page["snapshotId"]})
+        self.denied("CURSOR_EXPIRED", "asset.references", continuation)
+        self.success("query.close", {"snapshotId": fresh["snapshotId"]})
+
     def test_replay_requires_both_permissions_original_client_and_authorization_version(self):
         params = self.removal(self.asset())
         status = {"requestId": "remove"}
