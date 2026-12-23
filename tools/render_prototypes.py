@@ -38,11 +38,54 @@ def _missing_execution_view_report(stdout):
     if not isinstance(error, str):
         return None
     match = re.fullmatch(
-        r"Error: (Missing view execution-extra; views-config-extra\.js requestfailed=(?:observed|unobserved)"
-        r" http=(?:[1-5][0-9]{2}|unobserved); pageerror-since-navigation=(?:observed|unobserved))",
+        r"Error: (Missing view execution-extra; views-config-extra\.js request-record=([a-z-]+)"
+        r" requestfailed=([a-z-]+) http=([a-z-]+|[1-5][0-9]{2});"
+        r" pageerror-since-navigation=([a-z-]+))",
         error.partition("\n")[0],
     )
-    return match.group(1) if match else None
+    if not match:
+        return None
+    report, request_record, request_failed, http, page_error = match.groups()
+    if page_error not in {
+        "page-error-records-present",
+        "page-error-records-absent",
+        "page-error-history-invalid",
+        "page-error-history-read-failed",
+    }:
+        return None
+    if request_record in {
+        "script-location-resolution-failed",
+        "request-history-read-failed",
+        "request-history-invalid",
+        "script-match-read-failed",
+        "script-record-absent",
+        "script-record-repeated",
+        "script-record-not-main-frame",
+        "script-frame-read-failed",
+    }:
+        if request_failed != "not-read-no-unique-main-request" or http != request_failed:
+            return None
+    elif request_record == "unique-main-script-record":
+        if request_failed == "failure-record-invalid":
+            if http != "not-read-invalid-failure-record":
+                return None
+        elif request_failed == "failure-record-read-failed":
+            if http != "not-read-failure-read-failed":
+                return None
+        elif request_failed in {"failure-record-present", "failure-record-absent"}:
+            if not re.fullmatch(r"[1-5][0-9]{2}", http) and http not in {
+                "response-record-read-failed",
+                "response-record-absent",
+                "response-record-invalid",
+                "http-status-invalid",
+                "http-status-read-failed",
+            }:
+                return None
+        else:
+            return None
+    else:
+        return None
+    return report
 
 
 def check_interaction_outputs(value, *, suite="all"):
