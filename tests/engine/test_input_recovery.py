@@ -189,26 +189,69 @@ class InputRecoveryTests(EngineCase):
         self.assertEqual(self.get(row)["state"], "succeeded")
 
     def test_cancelled_before_dispatch_survives_a_late_release_and_restart(self):
+        from deskweave.contracts import validate
+
         self.reopen()
         token = self.success("target.select", {"selectionGrant": "picker"})["targetToken"]
         exchange = self.agent._exchange_frame
+        observed = {"entered": False, "request_status": "unobserved", "cancel": "unobserved"}
+
+        def safe_state(reply):
+            state = reply.get("state")
+            if state in ("accepted", "finished", "notReceived", "cancelling", "uncertain"):
+                return state
+            if state in ("queued", "running", "cancelled", "failed", "succeeded"):
+                return state
+            return "unobserved" if state is None else "other"
+
+        def failure_detail(phase, reply):
+            error = reply.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            if code not in (
+                "CANCELLED",
+                "DEADLINE_EXCEEDED",
+                "EFFECT_UNCERTAIN",
+                "LEASE_EXPIRED",
+                "PROCESS_INTERRUPTED",
+            ):
+                code = "none" if code is None else "other"
+            calls = {
+                name: getattr(self.agent, name).call_count
+                for name in ("acquire", "release", "lease_status", "query", "send")
+            }
+            return (
+                f"{phase}: state={safe_state(reply)}, code={code}; "
+                f"cancel_callback={observed}; fixture_calls={calls}"
+            )
 
         def cancel(key, request, **options):
             if request["method"] == "segment.submit":
+                observed["entered"] = True
                 status = self.success("request.status", {"requestId": "cancel-before"})
-                self.success("operation.cancel", {"operationId": status["operationId"]})
+                observed["request_status"] = safe_state(status)
+                cancelled = self.success("operation.cancel", {"operationId": status["operationId"]})
+                observed["cancel"] = safe_state(cancelled)
             return exchange(key, request, **options)
 
         self.agent._exchange_frame = cancel
         self.agent.lease_status.side_effect = lambda *args, **kwargs: PENDING
-        job = self.success("input.submit", submit(token), request_id="cancel-before")
+        admission = self.request("input.submit", submit(token), request_id="cancel-before")
+        self.assertTrue(
+            admission["ok"], None if admission["ok"] else failure_detail("admission", admission)
+        )
+        validate("urn:deskweave:message:1", admission)
+        job = admission["result"]
         self.assertEqual(wait_for(self, job)["state"], "uncertain")
         self.agent.send.assert_not_called()
         self.agent.query.assert_not_called()
         self.agent.release.assert_called_once()
         self.reopen()
         result = self.success("operation.get", {"operationId": job["operationId"]})
-        self.assertEqual(result["state"], "cancelled")
+        self.assertEqual(
+            result["state"],
+            "cancelled",
+            None if result["state"] == "cancelled" else failure_detail("after_reopen", result),
+        )
         self.agent.lease_status.assert_called_once()
         self.agent.query.assert_not_called()
         self.agent.send.assert_not_called()
