@@ -971,6 +971,41 @@ class DesktopTopologyTests(EngineCase):
             self.query.return_value = bad
             self.assertEqual(self.read()["error"]["code"], "INTERNAL_ERROR")
 
+    def test_unavailable_topology_does_not_reuse_the_previous_snapshot(self):
+        main, left = self.topology["displays"]
+        main = main | {
+            "pixelSize": {"width": 1440, "height": 2160},
+            "layoutBounds": {"x": 0, "y": 0, "width": 960, "height": 1440},
+            "rotation": 90,
+            "pixelToNative": [2 / 3, 0, 0, 2 / 3, 0, 0],
+        }
+        before = self.topology | {"displays": [main, left]}
+        mirror = main | {"outputNames": [*main["outputNames"], "合成镜像输出"]}
+        after = before | {
+            "version": before["version"] + 1,
+            "displays": [mirror, left],
+        }
+        self.query.side_effect = (
+            copy.deepcopy(before),
+            DeskWeaveError("SESSION_UNAVAILABLE", "当前显示区域不可用。"),
+            copy.deepcopy(after),
+        )
+
+        self.assertEqual(self.success("desktop.topology", {}, session=self.reader), before)
+        request_id = "topology-unavailable"
+        refused = self.read(request_id=request_id)
+        self.assertFalse(refused["ok"], refused)
+        self.assertEqual(refused["error"]["code"], "SESSION_UNAVAILABLE")
+        self.assertNotIn("result", refused)
+        self.assertEqual(self.success("desktop.topology", {}, session=self.reader), after)
+        self.assertEqual(self.query.call_count, 3)
+
+        status = self.success("request.status", {"requestId": request_id}, session=self.reader)
+        self.assertEqual(
+            (status["state"], status["operationId"], status["result"]),
+            ("notReceived", None, None),
+        )
+
     def test_read_needs_no_engine_lock_or_workspace_writer_and_leaves_no_receipt(self):
         with ThreadPoolExecutor(max_workers=1) as pool, self.engine._mutex, self.workspace._mutex:
             result = pool.submit(self.read, request_id="read-only").result(timeout=3)
