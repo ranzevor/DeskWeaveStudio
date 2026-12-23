@@ -121,11 +121,120 @@ async page=>{
  await render('mcp-token-query');await click('token-next');await assert('令牌分页读取后续成员',()=>window.DW_DESIGN_STATE.completion.tokenQuery.page===1);await field('token-filter').selectOption({label:'已到期'});await assert('令牌按状态筛选重置分页',()=>{const q=window.DW_DESIGN_STATE.completion.tokenQuery;return q.page===0&&q.filter==='已到期';});
  await assert('令牌能力使用中文名称且保留读写区别',()=>[...document.querySelectorAll('.cp-page td')].every(e=>!e.textContent.includes('workflow.read')&&!e.textContent.includes('asset.read')));
  await collect('令牌元数据页','bridge-management.schema.json#/$defs/tokenPage',()=>{const q=window.DW_DESIGN_STATE.completion.tokenQuery;return {items:q.items.filter(t=>t.state==='expired'),nextCursor:null,snapshotAt:q.snapshotAt};});
- await render('update-trust');await assert('尚未校验更新时不显示通过结论',()=>[...document.querySelectorAll('.cp-panel')[1].querySelectorAll('tbody tr td:last-child')].every(e=>e.textContent==='待校验'));await click('update-verify');await assert('成功校验后才显示各检查通过',()=>[...document.querySelectorAll('.cp-panel')[1].querySelectorAll('tbody tr td:last-child')].every(e=>e.textContent==='通过'));
+ await render('update-trust');await assert('本次更新校验未执行时不显示通过结论',()=>{const rows=[...document.querySelectorAll('.cp-panel')[1].querySelectorAll('tbody tr td:last-child')];return rows.length===3&&rows.every(e=>e.textContent==='本次校验未执行');});await click('update-verify');await assert('成功校验后才显示各检查通过',()=>{const rows=[...document.querySelectorAll('.cp-panel')[1].querySelectorAll('tbody tr td:last-child')];return rows.length===3&&rows.every(e=>e.textContent==='通过');});
  await render('update-verification-failed');await click('update-verify');await assert('无效更新包禁止安装准备',()=>{const u=window.DW_DESIGN_STATE.completion.update;return !u.result&&!!u.error;});await click('update-pick');await click('update-verify');await click('update-prepare');await assert('有效更新校验后才能进入安装准备',()=>window.DW_DESIGN_STATE.completion.update.result.prepared);
  for(const [key,value,name]of [['revoked',true,'吊销'],['metadataExpiresAt',0,'过期'],['targetSha256','0'.repeat(64),'目标改变'],['rootVersion',99,'信任根改变']]){await render('update-trust');await click('update-verify');await click('update-prepare');await page.evaluate(([key,value])=>window.DW_DESIGN_STATE.completion.update[key]=value,[key,value]);await click('update-prepare');await assert('已准备更新在'+name+'后失效',()=>{const u=window.DW_DESIGN_STATE.completion.update;return !u.result&&!!u.error;});}
- await render('update-trust');await click('update-verify');await field('update-channel').selectOption({label:'预览版'});await assert('更新通道切换使原验证失效',()=>{const u=window.DW_DESIGN_STATE.completion.update;return u.state==='ready'&&u.result===null&&u.channel==='preview';});
+ await render('update-trust');await click('update-verify');await click('update-prepare');
+ const selectedUpdate=await page.evaluate(()=>{const u=window.DW_DESIGN_STATE.completion.update;return [u.installedVersion,u.highestSequence,u.candidateVersion];});
+ await field('update-channel').selectOption({label:'预览版'});
+ await assert('切换通道使原验证和安装准备失效',old=>{
+  const u=window.DW_DESIGN_STATE.completion.update;
+  const panels=document.querySelectorAll('.cp-panel');
+  const statusRows=[...panels[1].querySelectorAll('tbody tr td:last-child')];
+  const checks=[...panels[0].querySelectorAll('tbody tr')].filter(row=>['发布者验证','安装包完整性'].includes(row.firstElementChild.textContent));
+  return u.state==='ready'&&u.result===null&&u.verifiedStamp===null&&u.downgradePlan===null&&u.channel==='preview'&&
+   u.installedVersion===old[0]&&u.highestSequence===old[1]&&
+   u.candidateChannel==='preview'&&u.packageChannel==='preview'&&u.candidateVersion!==old[2]&&
+   statusRows.length===3&&statusRows.every(e=>e.textContent==='本次校验未执行')&&
+   checks.length===2&&checks.every(row=>row.lastElementChild.textContent==='本次校验未执行')&&
+   !document.querySelector('[data-go="update-preparing"]');
+ },selectedUpdate);
+ await click('update-prepare');await assert('新通道拒绝沿用原校验进入安装准备',()=>!window.DW_DESIGN_STATE.completion.update.result);
+ for(const [key,message] of [['candidateChannel','更新信息所属通道'],['packageChannel','安装包所属通道']]){
+  await page.evaluate(key=>{window.DW_DESIGN_STATE.completion.update[key]='stable';},key);
+  await click('update-verify');
+  await assert('预览通道拒绝稳定版来源材料：'+message,message=>{
+   const u=window.DW_DESIGN_STATE.completion.update;
+   return u.state==='failed'&&u.verifiedStamp===null&&u.result===null&&u.error.includes(message);
+  },message);
+  await page.evaluate(key=>{window.DW_DESIGN_STATE.completion.update[key]='preview';},key);
+ }
+ await click('update-verify');await assert('新通道本次校验通过才显示通过结论',()=>{const rows=[...document.querySelectorAll('.cp-panel')[1].querySelectorAll('tbody tr td:last-child')];return rows.length===3&&rows.every(e=>e.textContent==='通过');});
+ await field('update-channel').selectOption({label:'稳定版'});
+ await assert('切回稳定通道恢复稳定候选并要求本次校验',old=>{
+  const u=window.DW_DESIGN_STATE.completion.update;
+  const rows=[...document.querySelectorAll('.cp-panel')[1].querySelectorAll('tbody tr td:last-child')];
+  return u.channel==='stable'&&u.candidateChannel==='stable'&&u.packageChannel==='stable'&&u.candidateVersion===old[2]&&
+   u.highestSequence===old[1]&&u.verifiedStamp===null&&u.result===null&&rows.length===3&&rows.every(e=>e.textContent==='本次校验未执行');
+ },selectedUpdate);
+ await click('update-verify');await click('update-prepare');
+ for(const [key,message] of [
+  ['missing','所选通道的测试候选未登记'],
+  ['candidateChannel','所选候选的更新信息通道不符'],
+  ['packageChannel','所选候选的安装包通道不符']
+ ]){
+  const previous=await page.evaluate(key=>{
+   const u=window.DW_DESIGN_STATE.completion.update,previous=JSON.parse(JSON.stringify(u.channelCandidates.preview));
+   if(key==='missing')u.channelCandidates.preview=null;
+   else u.channelCandidates.preview[key]='stable';
+   return previous;
+  },key);
+  await field('update-channel').selectOption({label:'预览版'});
+  await assert('保留原稳定通道：'+message,message=>{
+   const u=window.DW_DESIGN_STATE.completion.update,select=document.querySelector('[data-cp-field="update-channel"]');
+   return u.channel==='stable'&&u.candidateChannel==='stable'&&u.packageChannel==='stable'&&
+    u.state==='preparing'&&!!u.result?.prepared&&!!u.verifiedStamp&&u.error.includes(message)&&
+    select.value==='稳定版'&&document.activeElement===select;
+  },message);
+  await page.evaluate(previous=>{window.DW_DESIGN_STATE.completion.update.channelCandidates.preview=previous;},previous);
+ }
+ for(const [key,message] of [['keyTrusted','签名密钥不在当前受信集合'],['rotationVerified','轮换校验未通过']]){
+  await render('update-trust');
+  await page.evaluate(key=>{window.DW_DESIGN_STATE.completion.update[key]=false;},key);
+  await click('update-verify');
+  await assert('发布者校验拒绝：'+message,message=>{
+   const u=window.DW_DESIGN_STATE.completion.update;
+   return !u.result&&!u.verifiedStamp&&u.error.includes(message);
+  },message);
+ }
+ await render('update-downgrade');await field('update-downgrade').check();await field('update-local').check();await click('update-verify');
+ await assert('同一候选首次校验保留本机选择',()=>document.querySelector('[data-cp-field="update-downgrade"]').checked&&document.querySelector('[data-cp-field="update-local"]').checked);
  await render('update-downgrade');await click('update-verify');await click('update-prepare');await assert('人工降级需要独立本地确认',()=>!window.DW_DESIGN_STATE.completion.update.result);await field('update-downgrade').check();await field('update-local').check();await click('update-prepare');await assert('降级计划绑定制品和信任版本并保留最高序号',()=>{const u=window.DW_DESIGN_STATE.completion.update,p=u.result?.plan;return !!p&&p.targetSha256===u.targetSha256&&p.rootVersion===u.rootVersion&&p.revocationsVersion===u.revocationsVersion&&u.highestSequence>=202;});
+ const originalDowngrade=await page.evaluate(()=>{const u=window.DW_DESIGN_STATE.completion.update;return [u.installedVersion,u.highestSequence];});
+ await click('update-pick');
+ await assert('重新选择安装包清除原校验、计划和本机确认',old=>{
+  const u=window.DW_DESIGN_STATE.completion.update;
+  return u.state==='ready'&&u.verifiedStamp===null&&u.downgradePlan===null&&u.result===null&&!u.allowDowngrade&&!u.localConfirmed&&
+   u.installedVersion===old[0]&&u.highestSequence===old[1]&&
+   !document.querySelector('[data-cp-field="update-downgrade"]').checked&&!document.querySelector('[data-cp-field="update-local"]').checked&&
+   !document.querySelector('[data-go="update-preparing"]');
+ },originalDowngrade);
+ await click('update-prepare');await assert('重新选择的包须独立校验才可准备',()=>!window.DW_DESIGN_STATE.completion.update.result);
+ await click('update-verify');await click('update-prepare');await assert('新包校验不替代降级本机确认',()=>!window.DW_DESIGN_STATE.completion.update.result);
+ await field('update-downgrade').check();await field('update-local').check();await click('update-prepare');
+ await assert('当前新包在独立确认后形成新的降级计划',()=>{
+  const u=window.DW_DESIGN_STATE.completion.update;
+  return !!u.result?.plan&&u.result.plan.targetVersion===u.candidateVersion&&u.result.plan.channel===u.channel;
+ });
+ for(const [key,value,message] of [
+  ['installedVersion','0.2.2','安装包或所选版本已改变'],
+  ['revoked',true,'此更新包已撤回'],
+  ['metadataExpiresAt',0,'更新信息已过期'],
+  ['packageValid',false,'更新包校验失败'],
+  ['downgradePlanExpiresAt',0,'降级确认已过期']
+ ]){
+  await render('update-downgrade');await click('update-verify');
+  await field('update-downgrade').check();await field('update-local').check();await click('update-prepare');
+  const prepared=await page.evaluate(()=>{
+   const u=window.DW_DESIGN_STATE.completion.update;
+   return !!(u.result?.plan&&u.downgradePlan&&u.verifiedStamp&&u.allowDowngrade&&u.localConfirmed);
+  });
+  if(!prepared)throw Error('原降级准备未完成');
+  await page.evaluate(([key,value])=>{
+   const u=window.DW_DESIGN_STATE.completion.update;
+   if(key==='downgradePlanExpiresAt')u.downgradePlan.expiresAt=value;
+   else u[key]=value;
+   window.DW_PROTOTYPE.go('update-downgrade');
+  },[key,value]);
+  await assert('直接刷新清除失效的降级准备：'+message,message=>{
+   const u=window.DW_DESIGN_STATE.completion.update;
+   return u.state==='failed'&&u.result===null&&u.downgradePlan===null&&u.verifiedStamp===null&&
+    !u.allowDowngrade&&!u.localConfirmed&&u.error.includes(message)&&
+    !document.querySelector('[data-cp-field="update-downgrade"]').checked&&
+    !document.querySelector('[data-cp-field="update-local"]').checked&&
+    !document.querySelector('[data-go="update-preparing"]');
+  },message);
+ }
  await page.locator('.review-link[data-screen="expression-builder"]').click();await page.waitForFunction(()=>window.DW_READY==='expression-builder');
  await page.evaluate(()=>{location.hash='capture-keyboard';});await page.waitForFunction(()=>window.DW_READY==='capture-keyboard');
  await page.goBack();await page.waitForFunction(()=>window.DW_READY==='expression-builder');
