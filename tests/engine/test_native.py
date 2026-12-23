@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -1008,6 +1008,131 @@ class NativeCase(unittest.TestCase):
         result = client.call(method, params, request_id=request, timeout=10)
         self.assertTrue(result["ok"], result)
         return result["result"]
+
+    def test_model_save_recovers_after_save_and_status_replies_are_lost(self):
+        authority = self.authority()
+        requester = authority.authorize(
+            ConnectionPolicy({"workflow.read", "workflow.write"}, local=True), lifetime=60
+        )
+        withheld = []
+
+        @contextmanager
+        def connect_host(lost_reply=None):
+            channel, server, _ = self.pair()
+            ticket = authority.issue(requester, server.peer)
+            send = server.send
+
+            def send_reply(value, **options):
+                if value.get("kind") == "response" and value.get("replyTo") == lost_reply:
+                    self.assertTrue(value["ok"], "预期 Engine 已成功生成应答。")
+                    withheld.append(value["result"])
+                    raise DeskWeaveError("TRANSPORT_CLOSED", "测试连接在应答写入前关闭。")
+                return send(value, **options)
+
+            intercept = patch.object(server, "send", send_reply) if lost_reply else nullcontext()
+            with intercept:
+                results, worker = self.worker(lambda: serve_connection(server, authority))
+                try:
+                    with NativeClient(channel, ticket) as client:
+                        yield client
+                finally:
+                    try:
+                        channel.close()
+                    finally:
+                        worker.join(5)
+            self.assertFalse(worker.is_alive())
+            ok, error = results.get_nowait()
+            self.assertTrue(
+                not ok and isinstance(error, DeskWeaveError) and error.code == "TRANSPORT_CLOSED",
+                "服务线程未按传输关闭收尾。",
+            )
+
+        def success(client, method, params, request_id):
+            reply = client.call(method, params, request_id=request_id, timeout=10)
+            self.assertTrue(reply["ok"], "原生业务调用未返回成功应答。")
+            return reply["result"]
+
+        definition = json.loads(
+            (Path(__file__).parents[2] / "examples/workflows/hello.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        data = json.dumps({"definition": definition, "dependencies": {}}).encode("utf-8")
+        checksum = hashlib.sha256(data).hexdigest()
+        original = {"requestId": "model-save"}
+        with connect_host("model-save") as client:
+            upload = success(
+                client,
+                "content.begin",
+                {
+                    "purpose": "workflowModel",
+                    "mediaType": "application/json",
+                    "length": len(data),
+                    "sha256": checksum,
+                },
+                "model-begin",
+            )["uploadId"]
+            success(
+                client,
+                "content.write",
+                {
+                    "uploadId": upload,
+                    "offset": 0,
+                    "chunk": base64.b64encode(data).decode("ascii"),
+                    "chunkSha256": checksum,
+                },
+                "model-write",
+            )
+            seal = success(client, "content.seal", {"uploadId": upload}, "model-seal")
+            params = {
+                "workflowId": definition["id"],
+                "draftVersion": 1,
+                "baseRevision": None,
+                "modelRef": seal["reference"],
+            }
+            self.error(
+                "TRANSPORT_CLOSED",
+                lambda: client.call("workflow.save", params, request_id="model-save"),
+            )
+        self.assertTrue(len(withheld) == 1, "没有观察到唯一原保存应答。")
+
+        with connect_host("first-status") as client:
+            self.error(
+                "TRANSPORT_CLOSED",
+                lambda: client.call("request.status", original, request_id="first-status"),
+            )
+        self.assertTrue(len(withheld) == 2, "没有另外观察到首次查询应答。")
+
+        with connect_host() as client:
+            status = success(client, "request.status", original, "recover-status")
+            self.assertTrue(
+                status["state"] == "finished" and status["operationId"] is None,
+                "原保存尚未核定为同步完成。",
+            )
+            self.assertTrue(status == withheld[1], "重新查询没有返回同一原请求状态。")
+            saved = status["result"]
+            self.assertTrue(saved == withheld[0], "查询没有返回同一原保存结果。")
+            replay = success(client, "workflow.save", params, "model-save")
+            self.assertTrue(replay == saved, "同键同参没有返回原保存结果。")
+
+            identity, revision = definition["id"], saved["revision"]
+            read = success(
+                client, "workflow.read", {"workflowId": identity, "revision": revision}, "read"
+            )
+            self.assertTrue(read["definition"] == definition, "已保存定义不等于原封存模型。")
+            history = success(client, "workflow.revisions", {"workflowId": identity}, "history")
+            self.assertTrue(
+                history["headRevision"] == revision
+                and [item["revision"] for item in history["items"]] == [revision],
+                "正式版本目录未保留唯一原保存版本。",
+            )
+            success(client, "query.close", {"snapshotId": history["snapshotId"]}, "close-history")
+            catalog = success(client, "workspace.catalog", {"kind": "workflow"}, "catalog")
+            self.assertTrue(
+                [item["id"] for item in catalog["items"]] == [identity],
+                "工作空间目录未保留唯一原流程。",
+            )
+            success(client, "query.close", {"snapshotId": catalog["snapshotId"]}, "close-catalog")
 
     def start_waiting_run(self, client, engine):
         from tests.engine.test_runs import definition
