@@ -49,7 +49,18 @@ class XvfbDisplay:
             finally:
                 os.close(write_fd)
             if not select.select([read_fd], [], [], 10)[0]:
-                raise AssertionError("Xvfb did not report a private display")
+                failure = AssertionError("Xvfb did not report a private display")
+                if sys.platform == "linux" and hasattr(os, "waitid"):
+                    try:
+                        observed = os.waitid(
+                            os.P_PID, self.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT
+                        )
+                    except (OSError, NotImplementedError):
+                        pass
+                    else:
+                        state = "no exit reported" if observed is None else "exited"
+                        failure.add_note(f"Xvfb child observed after readiness timeout: {state}")
+                raise failure
             number = os.read(read_fd, 32).strip()
             if not number.isdigit():
                 raise AssertionError(f"Xvfb failed to start (exit={self.process.poll()})")
