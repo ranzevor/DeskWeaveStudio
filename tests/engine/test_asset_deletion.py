@@ -398,6 +398,45 @@ class AssetDeletionTests(EngineCase):
         self.now[0] -= 10
         self.denied("CURSOR_EXPIRED", "workspace.catalog", cursor)
 
+    def test_revoking_catalog_reader_releases_unread_asset_pins(self):
+        first = self.asset("a", "a")
+        blocked = self.asset("b", "b")
+        last = self.asset("c", "c")
+        scope = {"kind": "asset", "order": "nameAsc", "pageSize": 1}
+        permissions = {"asset.read"}
+        reader = self.engine.open_session("catalog-reader", permissions, authorization_version=1)
+        page = self.success("workspace.catalog", scope, session=reader)
+        self.assertEqual(
+            page["items"], [{"id": "a", "name": "a", "version": first["assetVersion"]}]
+        )
+        self.assertIsNotNone(page["nextCursor"])
+        original = {**scope, "cursor": page["nextCursor"]}
+        removal = self.removal(blocked)
+        self.denied("ASSET_REFERENCED", "asset.delete", removal, session=self.editor)
+
+        self.engine.revoke_client(reader.client_id)
+        self.denied("ACCESS_DENIED", "workspace.catalog", original, session=reader)
+        self.denied(
+            "ACCESS_DENIED", "query.close", {"snapshotId": page["snapshotId"]}, session=reader
+        )
+        successor = self.engine.open_session(reader.client_id, permissions, authorization_version=2)
+        self.assertNotEqual(successor.id, reader.id)
+        self.denied("CURSOR_EXPIRED", "workspace.catalog", original, session=successor)
+        self.assertTrue(self.success("asset.delete", removal, session=self.editor)["deleted"])
+
+        fresh = self.success("workspace.catalog", scope, session=successor)
+        self.assertNotEqual(fresh["snapshotId"], page["snapshotId"])
+        self.assertEqual(fresh["items"], page["items"])
+        self.assertIsNotNone(fresh["nextCursor"])
+        following = {**scope, "cursor": fresh["nextCursor"]}
+        tail = self.success("workspace.catalog", following, session=successor)
+        self.assertEqual(tail["items"], [{"id": "c", "name": "c", "version": last["assetVersion"]}])
+        self.assertEqual(tail["snapshotId"], fresh["snapshotId"])
+        self.assertIsNone(tail["nextCursor"])
+        close = {"snapshotId": fresh["snapshotId"]}
+        self.assertTrue(self.success("query.close", close, session=successor)["closed"])
+        self.denied("CURSOR_EXPIRED", "workspace.catalog", following, session=successor)
+
     def test_receipt_write_failure_rolls_back_versions_name_and_tombstone(self):
         item = self.asset()
         params = self.removal(item)
