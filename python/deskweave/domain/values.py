@@ -139,7 +139,9 @@ def evaluate_value(
 
     def bounded_text(item):
         if item.text_size > _MAX_TEXT_BYTES:
-            error = DeskWeaveError("LIMIT_EXCEEDED", "JSON 文本超过大小限制。")
+            error = DeskWeaveError(
+                "LIMIT_EXCEEDED", f"表达式使用的单个文本超过 {_MAX_TEXT_BYTES} UTF-8 字节上限。"
+            )
             error.sensitive = item.sensitive
             raise error
         return item
