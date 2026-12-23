@@ -620,6 +620,152 @@ class DesktopAgentTests(unittest.TestCase):
             engine_b.close()
         self.assertEqual(process.wait(timeout=5), 0)
 
+    def test_public_input_submit_has_one_winner_across_workspaces(self):
+        from queue import SimpleQueue
+
+        from deskweave.engine.input_task import InputTask
+        from tests.engine.test_input_jobs import submit
+        from tests.engine.test_run_text_agent import transmitted_inputs
+
+        def open_client(name):
+            workspace = self.stack.enter_context(Workspace(self.root / name, create=True))
+            engine = Engine(workspace, clock=lambda: 1_800_000_000.0, monotonic=lambda: 0.0)
+            self.stack.callback(engine.close)
+            session = engine.open_session(name, {"desktop.input"}, local=True)
+
+            def request(method, params, *, request_id=None, ok=True):
+                reply = engine.dispatch(
+                    session.id,
+                    {
+                        "protocolVersion": "1.0",
+                        "kind": "request",
+                        "id": request_id or secrets.token_hex(16),
+                        "session": session.id,
+                        "workspace": workspace.id,
+                        "method": method,
+                        "deadlineMs": 30000,
+                        "params": params,
+                    },
+                )
+                self.assertEqual(reply["ok"], ok, (method, (reply.get("error") or {}).get("code")))
+                return reply["result" if ok else "error"]
+
+            return engine, request
+
+        def assert_finished(request, peer, task, job, request_id, intent, writes, previous=()):
+            self.assertEqual(task.identity, job["operationId"])
+            self.assertTrue(task.done.wait(5))
+            final = request("operation.get", {"operationId": job["operationId"]})
+            self.assertEqual(final["state"], "succeeded", (final["error"] or {}).get("code"))
+            self.assertEqual(final["result"]["intentId"], intent)
+            receipt = final["result"]["receipt"]
+            self.assertEqual(receipt["state"], "sent")
+            status = request("request.status", {"requestId": request_id})
+            self.assertEqual((status["state"], status["result"]), ("finished", job))
+            self.assertEqual(
+                [method for method, _ in writes],
+                [*previous, "lease.acquire", "segment.submit", "lease.release"],
+            )
+            segment = writes[-2][1]
+            key = {k: segment[k] for k in ("leaseId", "generation", "segmentId", "payloadHash")}
+            self.assertEqual(peer.call("segment.status", key), receipt)
+            lease = peer.lease_status(segment["leaseId"])
+            self.assertEqual(
+                (lease["state"], lease["reason"], lease["cleanup"]),
+                ("released", "finished", "notRequired"),
+            )
+
+        process = None
+
+        def reap():
+            if process is not None:
+                self.assertEqual(process.wait(timeout=5), 0)
+
+        self.stack.callback(reap)
+        self.stack.enter_context(
+            _agent_fixture_mode(self.agent_installation, "--test-workspace-contention")
+        )
+        engine_a, a = open_client("workspace-a")
+        engine_b, b = open_client("workspace-b")
+        first = self._start_with_engine(engine_a)
+        process = first._process
+        second = self._start_with_engine(engine_b)
+        self.assertEqual((first.created, second.created), (True, False))
+        self.assertEqual((first.pid, first.epoch), (second.pid, second.epoch))
+        self.assertNotEqual(first.session, second.session)
+        self.assertEqual(first.workspace_id, engine_a.workspace.id)
+        self.assertEqual(second.workspace_id, engine_b.workspace.id)
+        self.assertNotEqual(first.workspace_id, second.workspace_id)
+        target_a = a("target.select", {"selectionGrant": "contention-grant-window-a"})
+        target_b = b("target.select", {"selectionGrant": "contention-grant-window-b"})
+        self.assertEqual((target_a["kind"], target_b["kind"]), ("window", "window"))
+        self.assertNotEqual(target_a["targetToken"], target_b["targetToken"])
+        win = submit(target_a["targetToken"], intent="intent-a", text="a", intervalMs=0)
+        busy = submit(target_b["targetToken"], intent="intent-b-busy", text="b", intervalMs=0)
+        old_request = {"requestId": "input-b-busy"}
+        workers, proceed = SimpleQueue(), threading.Event()
+        dispatch = InputTask._dispatch
+
+        def before_dispatch(task):
+            if task.engine in (engine_a, engine_b):
+                workers.put(task)
+            if task.engine is engine_a:
+                proceed.wait()
+            return dispatch(task)
+
+        with (
+            patch.object(InputTask, "_dispatch", before_dispatch),
+            transmitted_inputs(first) as first_writes,
+            transmitted_inputs(second) as second_writes,
+        ):
+            try:
+                job = a("input.submit", win, request_id="input-a")
+                self.assertEqual((job["accepted"], job["state"]), (True, "running"))
+                task = workers.get(timeout=5)
+                self.assertIs(task.engine, engine_a)
+                self.assertEqual(task.identity, job["operationId"])
+                refusal = b("input.submit", busy, request_id="input-b-busy", ok=False)
+                self.assertEqual((refusal["code"], refusal["retry"]), ("DESKTOP_BUSY", "never"))
+                original = b("request.status", old_request)
+                self.assertEqual(original["state"], "finished")
+                self.assertEqual(
+                    original["result"],
+                    {"accepted": False, "code": "DESKTOP_BUSY", "retry": "never"},
+                )
+                self.assertEqual([method for method, _ in first_writes], ["lease.acquire"])
+                self.assertEqual(
+                    [(method, payload.get("waitMs")) for method, payload in second_writes],
+                    [("lease.acquire", 0)],
+                )
+            finally:
+                proceed.set()
+
+            assert_finished(a, first, task, job, "input-a", win["intentId"], first_writes)
+            self.assertEqual(b("input.submit", busy, request_id="input-b-busy", ok=False), refusal)
+            self.assertEqual(b("request.status", old_request), original)
+            rejected = b("operation.get", {"operationId": original["operationId"]})
+            self.assertEqual(
+                (rejected["state"], rejected["error"]["code"]), ("failed", "DESKTOP_BUSY")
+            )
+            self.assertEqual([method for method, _ in second_writes], ["lease.acquire"])
+
+            fresh = busy | {"intentId": "intent-b-new"}
+            job = b("input.submit", fresh, request_id="input-b-new")
+            self.assertEqual((job["accepted"], job["state"]), (True, "running"))
+            self.assertNotEqual(job["operationId"], original["operationId"])
+            task = workers.get(timeout=5)
+            self.assertIs(task.engine, engine_b)
+            assert_finished(
+                b,
+                second,
+                task,
+                job,
+                "input-b-new",
+                fresh["intentId"],
+                second_writes,
+                ("lease.acquire",),
+            )
+
     def test_reattach_within_idle_grace_cancels_exit(self):
         engine_a = Engine(Workspace(self.root / "workspace-a", create=True))
         engine_b = Engine(Workspace(self.root / "workspace-b", create=True))
