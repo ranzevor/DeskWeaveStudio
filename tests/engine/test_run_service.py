@@ -1108,6 +1108,115 @@ class RunPublicTests(EngineCase):
         self.assertEqual(page["items"][0]["value"]["state"], "succeeded")
         self.assertEqual(current["state"], "succeeded")
 
+    def test_waiting_run_keeps_its_asset_binding_when_the_head_changes(self):
+        import io
+
+        from deskweave.adapters.assets import Assets
+        from deskweave.json import dumps
+        from tests.engine import test_assets
+
+        runner = self.engine.open_session(
+            "asset-runner",
+            {"asset.read", "run.execute", "run.read", "workflow.read", "workflow.write"},
+        )
+        assets = Assets(self.workspace)
+        value = flow(
+            "asset-pin",
+            [
+                node("hold", "time.wait", {"durationMs": 1000}, next="done"),
+                node("done", "flow.return", {"values": {"ok": True}}),
+            ],
+            resources={"stroke": {"kind": "trajectory"}},
+        )
+
+        def save_revision(asset, *, base=None, draft_version=1):
+            return self.success(
+                "workflow.save",
+                {
+                    "workflowId": value["id"],
+                    "draftVersion": draft_version,
+                    "baseRevision": base,
+                    "definition": value,
+                    "dependencies": {"stroke": test_assets.AssetsTests.binding(asset)},
+                },
+                session=runner,
+            )["revision"]
+
+        def root_frame(snapshot):
+            page = self.success(
+                "query.read",
+                {"collectionId": snapshot["framesQuery"]["collectionId"], "kind": "runFrames"},
+                session=self.remote,
+            )
+            self.assertEqual(len(page["items"]), 1)
+            return page["items"][0]["value"]
+
+        first = assets.put(
+            "line", "合成轨迹", "trajectory", io.BytesIO(dumps(test_assets.trajectory()))
+        )
+        old_revision = save_revision(first)
+        params = {
+            "workflowId": value["id"],
+            "revision": old_revision,
+            "inputs": {},
+            "targets": {},
+            "detached": False,
+        }
+        old = self.success("run.start", params, request_id="pin-old", session=runner)
+        self.assertEqual((old["accepted"], old["state"]), (True, "queued"))
+        self.engine.runs.runtime.pump()
+        waiting = self.snapshot(old["runId"])
+        self.assertEqual((waiting["revision"], waiting["state"]), (old_revision, "running"))
+        frame = root_frame(waiting)
+        self.assertEqual(
+            (frame["parentId"], frame["nodeId"], frame["state"], frame["revision"]),
+            (None, "hold", "waiting", old_revision),
+        )
+
+        second = assets.put(
+            "line",
+            "合成轨迹",
+            "trajectory",
+            io.BytesIO(dumps(test_assets.trajectory(9))),
+            expected_version=first["assetVersion"],
+        )
+        self.assertNotEqual(second["assetVersion"], first["assetVersion"])
+        new_revision = save_revision(second, base=old_revision, draft_version=2)
+        self.assertNotEqual(new_revision, old_revision)
+        new = self.success(
+            "run.start", params | {"revision": new_revision}, request_id="pin-new", session=runner
+        )
+        self.assertTrue(new["accepted"])
+        self.assertNotEqual(new["runId"], old["runId"])
+
+        receipt = self.success("request.status", {"requestId": "pin-old"}, session=runner)
+        self.assertEqual((receipt["state"], receipt["result"]), ("finished", old))
+        replay = self.success("run.start", params, request_id="pin-old", session=runner)
+        self.assertEqual(replay, old)
+
+        unchanged = self.snapshot(old["runId"])
+        self.assertEqual((unchanged["revision"], unchanged["state"]), (old_revision, "running"))
+        self.assertEqual(root_frame(unchanged), frame)
+        queued = self.snapshot(new["runId"])
+        self.assertEqual((queued["revision"], queued["state"]), (new_revision, "queued"))
+
+        references = self.success("asset.references", {"assetId": first["assetId"]}, session=runner)
+        self.assertEqual(
+            (references["currentVersion"], references["versionCount"]),
+            (second["assetVersion"], 2),
+        )
+        self.assertCountEqual(
+            [
+                (ref["ownerKind"], ref["ownerId"], ref["assetVersion"])
+                for ref in references["references"]
+                if ref["ownerKind"] == "run"
+            ],
+            [
+                ("run", old["runId"], first["assetVersion"]),
+                ("run", new["runId"], second["assetVersion"]),
+            ],
+        )
+
     def test_variables_snapshot_redaction_and_private_resources(self):
         value = definition()
         value["variables"] = {"a": "x" * 5000, "b": 1, "c": 2}
