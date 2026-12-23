@@ -235,6 +235,56 @@ class DraftTests(EngineCase):
         with self.assertRaises(DeskWeaveError):
             self.engine.open_document(self.editor, "hello", editor_id=identity)
 
+    def test_successor_reads_the_original_receipt_after_committing_a_newer_edit(self):
+        first_session = self.editor
+        with self.engine.open_document(first_session, "hello") as first:
+            editor_id = first.editor_id
+            original = self.call(
+                first,
+                "draft.write",
+                edit(first, self.model["source"], model=self.model, model_version=1),
+                "first-edit",
+            )
+        self.engine.close_session(first_session.id)
+
+        second_session = self.connect(first_session.client_id, first_session.authorization_version)
+        self.assertNotEqual(second_session.id, first_session.id)
+        text = '{\r\n  "name": "未完成的编辑🧵'
+        with self.engine.open_document(second_session, "hello", editor_id=editor_id) as second:
+            updated = self.call(
+                second,
+                "draft.write",
+                edit(second, text, 2, 1, model=self.model, model_version=1),
+                "second-edit",
+            )
+            self.assertEqual(updated["editVersion"], 2)
+
+            status = self.call(second, "request.status", {"requestId": "first-edit"})
+            self.assertEqual(
+                status,
+                {
+                    "requestId": "first-edit",
+                    "state": "finished",
+                    "operationId": None,
+                    "result": original,
+                },
+            )
+            self.assertEqual(status["result"]["editVersion"], 1)
+            self.call(
+                second,
+                "draft.write",
+                edit(second, "{", 3, 1, model=self.model, model_version=1),
+                "stale-edit",
+                error="REVISION_CONFLICT",
+            )
+
+            (item,) = self.page(second, editor_id)["items"]
+            self.assertEqual((item["editVersion"], item["modelEditVersion"]), (2, 1))
+            self.assertEqual(second.read(item["sourceResource"]["resourceId"]), text.encode())
+            self.assertEqual(
+                loads(second.read(item["lastValidModelResource"]["resourceId"])), self.model
+            )
+
     def test_only_fixed_child_references_can_be_recovered_and_scope_is_rechecked(self):
         child = workflow("child")
         revision = self.save(child)["revision"]
