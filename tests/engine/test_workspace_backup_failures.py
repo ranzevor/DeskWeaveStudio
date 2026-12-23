@@ -718,6 +718,46 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
                 self.assertFalse((target / marker).exists())
                 self.assert_original()
 
+    def test_manifest_readback_failure_without_a_job_keeps_storage_error(self):
+        write = Directory.write
+        for operation, source, target, marker in self.operations():
+            with self.subTest(operation=operation.__name__):
+                readbacks = []
+
+                def fail(directory, name, data, *, marker=marker, readbacks=readbacks, **options):
+                    if name != marker:
+                        return write(directory, name, data, **options)
+                    self.assertIsNone(options.get("on_pre_replace_readback_error"))
+                    guard = options["commit_guard"]
+
+                    @contextmanager
+                    def unreadable(temporary):
+                        with (
+                            guard(temporary),
+                            patch(
+                                "deskweave.coordination.directory.read_bounded",
+                                side_effect=OSError(errno.EIO, "synthetic marker readback failure"),
+                            ) as readback,
+                        ):
+                            readbacks.append(readback)
+                            yield
+
+                    options["commit_guard"] = unreadable
+                    return write(directory, name, data, **options)
+
+                with (
+                    patch.object(Directory, "write", fail),
+                    self.assertRaises(DeskWeaveError) as raised,
+                ):
+                    operation(source, target)
+                self.assertEqual(
+                    (raised.exception.code, raised.exception.retry), ("STORAGE_ERROR", "never")
+                )
+                self.assertEqual(len(readbacks), 1)
+                readbacks[0].assert_called_once()
+                self.assertFalse((target / marker).exists())
+                self.assert_original()
+
     def test_waiting_for_another_manifest_is_cancellable_without_blocking_writers(self):
         publishing, finish = threading.Event(), threading.Event()
         waiting, cancel = threading.Event(), threading.Event()

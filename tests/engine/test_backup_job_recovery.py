@@ -1,3 +1,4 @@
+import errno
 import os
 import sqlite3
 import subprocess
@@ -13,6 +14,7 @@ from unittest.mock import patch
 from deskweave.adapters import backup
 from deskweave.adapters.backup_files import Layout
 from deskweave.adapters.workspace import Workspace
+from deskweave.coordination.directory import Directory, backend
 from deskweave.engine.backup_task import BackupTask
 from deskweave.engine.service import Engine
 from deskweave.errors import DeskWeaveError
@@ -286,6 +288,100 @@ class BackupRecoveryTests(BackupCase):
 
     def test_prepared_cancel_lost_ack_and_persistent_read_failure_block_publication(self):
         self.check_prepared_cancel(persistent=True)
+
+    def test_manifest_readback_failure_requires_original_error_and_normal_cleanup(self):
+        source = self.save()
+        for failure in ("readback", "cleanup", "close"):
+            with self.subTest(failure=failure):
+                self.check_manifest_readback_failure(failure)
+        loaded = self.success(
+            "workflow.read", {"workflowId": "hello", "revision": source["revision"]}
+        )
+        self.assertEqual(loaded["definition"]["name"], "问候")
+
+    def check_manifest_readback_failure(self, failure):
+        key = f"readback-{failure}"
+        target = self.root / key
+        params = self.selection(target)
+        publication = BackupTask.publication
+        remove_pending = Directory.remove_pending
+        close = Directory.close
+        replace = backend.Directory.replace
+        readbacks, replacements, cleaned = [], [], []
+        cleanup_errors, close_errors = [], []
+
+        @contextmanager
+        def unreadable(task):
+            with (
+                publication(task),
+                patch(
+                    "deskweave.coordination.directory.read_bounded",
+                    side_effect=OSError(errno.EIO, "synthetic manifest readback failure"),
+                ) as readback,
+            ):
+                readbacks.append(readback)
+                yield
+
+        def cleanup(directory, stream):
+            if directory.path != target:
+                return remove_pending(directory, stream)
+            if failure == "cleanup" and not cleanup_errors:
+                cleanup_errors.append(True)
+                raise OSError(errno.EIO, "synthetic temporary cleanup failure")
+            remove_pending(directory, stream)
+            cleaned.append(True)
+
+        def close_output(directory):
+            close(directory)
+            if failure == "close" and directory.path == target and not close_errors:
+                close_errors.append(True)
+                raise OSError(errno.EIO, "synthetic output close failure")
+
+        def observe_replace(directory, stream, old, new, **options):
+            if new == "manifest.json":
+                replacements.append(new)
+            return replace(directory, stream, old, new, **options)
+
+        with (
+            patch.object(BackupTask, "publication", unreadable),
+            patch.object(Directory, "remove_pending", cleanup),
+            patch.object(Directory, "close", close_output),
+            patch.object(backend.Directory, "replace", observe_replace),
+            patch.object(backup, "backup_workspace", wraps=backup.backup_workspace) as copier,
+        ):
+            accepted = self.start(params, key)
+            self.idle()
+            operation = accepted["operationId"]
+            self.assertEqual(len(readbacks), 1)
+            readbacks[0].assert_called_once()
+            self.assertEqual(len(cleanup_errors), int(failure == "cleanup"))
+            self.assertEqual(len(close_errors), int(failure == "close"))
+            self.assertEqual(cleaned, [True])
+            self.assertEqual(replacements, [])
+            self.assertTrue((target / "data/workspace.db").is_file())
+            self.assertFalse((target / "manifest.json").exists())
+            result = self.get(operation)
+            state = "failed" if failure == "readback" else "uncertain"
+            self.assertEqual((result["state"], result["result"]), (state, None))
+            self.assertEqual(
+                (result["error"]["code"], result["error"]["retry"]),
+                ("STORAGE_ERROR", "never")
+                if failure == "readback"
+                else ("EFFECT_UNCERTAIN", "afterQuery"),
+            )
+            self.assertNotIn("synthetic", result["error"]["message"])
+            self.assertEqual(
+                self.status(key),
+                {
+                    "requestId": key,
+                    "operationId": operation,
+                    "state": "finished" if failure == "readback" else "uncertain",
+                    "result": accepted,
+                },
+            )
+            self.assertEqual(self.start(params, key), accepted)
+            copier.assert_called_once()
+        self.assertEqual(self.history(operation), ["queued", "running", "running", state])
 
     def uncertain(self):
         original = BackupTask.publication
