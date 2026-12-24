@@ -990,7 +990,9 @@ class Engine:
         mode = params["contentMode"]
         if mode == "resource":
             self._require_content(session)
-        result = self.workspace.read(params["workflowId"], params["revision"])
+        result = self.workspace.read(
+            params["workflowId"], params["revision"], describe_missing=True
+        )
         Dependencies(
             self.workspace,
             lambda identity: self._authorize_dependency_workflow(session, identity),

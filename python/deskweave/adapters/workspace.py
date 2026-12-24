@@ -860,13 +860,23 @@ class Workspace:
                 )
             return result
 
-    def read(self, workflow_id: str, revision: str) -> dict:
+    def read(self, workflow_id: str, revision: str, *, describe_missing=False) -> dict:
+        missing_message = "流程版本不存在。"
         with self.transaction() as connection:
             row = connection.execute(
                 "SELECT * FROM revision WHERE workflow_id=? AND id=?", (workflow_id, revision)
             ).fetchone()
+            if row is None and describe_missing:
+                registered = connection.execute(
+                    "SELECT 1 FROM workflow WHERE id=?", (workflow_id,)
+                ).fetchone()
+                missing_message = (
+                    "指定流程标识不对应当前工作空间的流程记录。"
+                    if registered is None
+                    else "指定版本标识不对应此流程的版本记录。"
+                )
         if row is None:
-            raise DeskWeaveError("RESOURCE_NOT_FOUND", "流程版本不存在。")
+            raise DeskWeaveError("RESOURCE_NOT_FOUND", missing_message)
         return {
             "workflowId": workflow_id,
             "revision": revision,
