@@ -1082,6 +1082,109 @@ class RunPublicTests(EngineCase):
         self.assertEqual((receipt["state"], receipt["result"]), ("finished", old))
         self.assertEqual(self.success("run.start", params, request_id=old_request), old)
 
+    def test_run_catalog_rejects_invalid_selected_state_at_its_read_point(self):
+        value = definition("catalogState")
+        value["name"] = "Straße"
+        with patch("deskweave.adapters.runs.utc_time", return_value="2026-10-29T02:00:00Z"):
+            runs = [self.start(value)]
+            for request in ("second", "third"):
+                runs.append(self.success("run.start", self.params, request_id=request)["runId"])
+        runs.sort()
+        revision = self.params["revision"]
+
+        def read(params):
+            return self.success("workspace.catalog", params, session=self.remote)
+
+        def item(run, state):
+            return {"id": run, "name": "Straße", "version": revision, "state": state}
+
+        def handles():
+            with self.workspace.transaction() as db:
+                return (
+                    tuple(
+                        tuple(row) for row in db.execute("SELECT * FROM query_snapshot ORDER BY id")
+                    ),
+                    tuple(
+                        tuple(row)
+                        for row in db.execute("SELECT * FROM query_cursor ORDER BY token")
+                    ),
+                    set(self.engine.contents.resources),
+                )
+
+        def reject(params):
+            before = handles()
+            reply = self.request("workspace.catalog", params, session=self.remote)
+            self.assertEqual(
+                reply.get("error"),
+                {
+                    "code": "STORAGE_CORRUPT",
+                    "message": "运行目录快照中的持久状态不是有效运行状态。",
+                    "retry": "never",
+                },
+            )
+            self.assertNotIn("result", reply)
+            self.assertEqual(handles(), before)
+
+        pages = []
+        for order in ("nameAsc", "nameDesc", "updatedDesc"):
+            params = {"kind": "run", "order": order, "nameContains": "STRASSE", "pageSize": 1}
+            first = read(params)
+            self.assertEqual(first["items"], [item(runs[0], "queued")])
+            self.assertIsNotNone(first["nextCursor"])
+            pages.append((params, first))
+
+        self.engine.runs.runtime.pump()
+        self.assertEqual(
+            read({"kind": "run", "order": "nameAsc"})["items"],
+            [item(run, "succeeded") for run in runs],
+        )
+        continuations = []
+        for params, first in pages:
+            second_params = params | {"cursor": first["nextCursor"]}
+            second = read(second_params)
+            self.assertEqual(second["items"], [item(runs[1], "queued")])
+            self.assertEqual(second["snapshotId"], first["snapshotId"])
+            self.assertIsNotNone(second["nextCursor"])
+            third_params = params | {"cursor": second["nextCursor"]}
+            third = read(third_params)
+            self.assertEqual(third["items"], [item(runs[2], "queued")])
+            self.assertEqual(third["snapshotId"], first["snapshotId"])
+            self.assertIsNone(third["nextCursor"])
+            continuations.extend(((second_params, second), (third_params, third)))
+
+        def replace_state(run, previous, next_state, *, historic):
+            interval = "IS NOT NULL" if historic else "IS NULL"
+            with self.workspace.transaction() as db:
+                self.assertEqual(
+                    db.execute(
+                        "UPDATE run_catalog_version SET state=? WHERE run_id=? AND state=? "
+                        f"AND valid_until {interval}",
+                        (next_state, run, previous),
+                    ).rowcount,
+                    1,
+                )
+
+        invalid = "not-a-run-state"
+        replace_state(runs[2], "queued", invalid, historic=True)
+        try:
+            for params, previous in continuations:
+                with self.subTest(order=params["order"], direct=previous["nextCursor"] is None):
+                    reject(params)
+        finally:
+            replace_state(runs[2], invalid, "queued", historic=True)
+        for params, previous in continuations:
+            self.assertEqual(read(params), previous)
+
+        replace_state(runs[0], "succeeded", invalid, historic=False)
+        try:
+            with self.subTest(page="new"):
+                reject({"kind": "run", "order": "nameAsc", "pageSize": 1})
+            filtered = read({"kind": "run", "order": "nameAsc", "states": ["succeeded"]})
+            self.assertEqual(filtered["items"], [item(run, "succeeded") for run in runs[1:]])
+            self.assertIsNone(filtered["nextCursor"])
+        finally:
+            replace_state(runs[0], invalid, "succeeded", historic=False)
+
     def test_frame_pages_and_catalog_keep_source_version(self):
         run = self.start()
         old = self.snapshot(run)

@@ -154,6 +154,22 @@ class RunQueries:
                 (*args, limit),
             )
             for row in rows:
+                if row["state"] not in {
+                    "queued",
+                    "preparing",
+                    "running",
+                    "pausing",
+                    "paused",
+                    "stopping",
+                    "succeeded",
+                    "failed",
+                    "cancelled",
+                    "interrupted",
+                }:
+                    self.workspace.check_deadline()
+                    raise DeskWeaveError(
+                        "STORAGE_CORRUPT", "运行目录快照中的持久状态不是有效运行状态。"
+                    )
                 yield (
                     [row[column], row["run_id"]],
                     {
