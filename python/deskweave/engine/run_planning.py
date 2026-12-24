@@ -453,7 +453,9 @@ class RunService:
             report["requirements"].sort(
                 key=lambda item: (item["kind"], item["name"].encode("utf-16-be"))
             )
-            report["diagnostics"].sort(key=lambda item: (item.get("fieldPath", ""), item["code"]))
+            report["diagnostics"].sort(
+                key=lambda item: (item.get("nodeId") or "", item.get("fieldPath", ""), item["code"])
+            )
         return plan, report
 
     def accept(
