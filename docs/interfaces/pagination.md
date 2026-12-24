@@ -102,6 +102,7 @@ workflow.validate 产生的诊断集合最多有效五分钟，每会话最多�
 
 ## 各结果的完整性
 
+- 流程及资产目录按原固定版本上界读取实际入选的页面候选（含用于判断续页的额外一项）。同一入选对象在该版本上界存在多个有效版本时，即使原名称筛选或游标只选中其中一项，也返回 STORAGE_CORRUPT（retry=never）；不将其作为正常目录版本输出。原筛选、排序、授权和快照生命周期保持不变。
 - workflow.validate 的 valid 和 diagnosticCount 根据完整定义计算；诊断查询只改变读取范围。
 - run.prepare 的 valid、requirementCount 和 diagnosticCount 根据完整启动计划计算；启动事务重验同一计划和当前目标。
 - template.names 的 canCommit 和 conflictCount 覆盖完整选集；只查看无冲突页面不能使存在其他冲突的预览提交成功。

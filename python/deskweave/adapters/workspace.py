@@ -371,8 +371,7 @@ class Workspace:
                 _check_legacy_plans(connection, read_bytes, checkpoint)
             connection.execute(f"PRAGMA user_version={_STORAGE_VERSION}")
 
-    @staticmethod
-    def catalog_rows(connection, source, position, limit):
+    def catalog_rows(self, connection, source, position, limit):
         asset = source.get("kind") == "asset"
         table = "asset_version" if asset else "revision"
         identity = "asset_id" if asset else "workflow_id"
@@ -410,7 +409,24 @@ class Workspace:
             + " LIMIT ?",
             (*arguments, limit),
         )
+        history_index = "asset_version_asset" if asset else "revision_workflow"
+        watermark = source["watermark"]
         for row in rows:
+            self.check_deadline()
+            overlap = connection.execute(
+                f"SELECT 1 FROM {table} INDEXED BY {history_index} WHERE {identity}=? "
+                "AND sequence<=? AND (valid_until IS NULL OR valid_until>?) "
+                "AND sequence<>? LIMIT 1",
+                (row[identity], watermark, watermark, row["sequence"]),
+            ).fetchone()
+            if overlap is not None:
+                self.check_deadline()
+                raise DeskWeaveError(
+                    "STORAGE_CORRUPT",
+                    "资产目录快照中同一资产存在多个有效版本。"
+                    if asset
+                    else "流程目录快照中同一流程存在多个有效版本。",
+                )
             key = (
                 row["sequence"]
                 if source["order"] == "updatedDesc"
