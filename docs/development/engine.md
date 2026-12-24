@@ -458,7 +458,7 @@ if prepared["ok"] and prepared["result"]["valid"]:
 | workspace.backup | 用原会话的一次性目录授权登记备份作业，返回作业编号 |
 | workspace.restore | [启动器恢复连接](workspace-coordination.md#恢复作业与目录授权)消费两项独立选择，登记恢复到新目录的作业 |
 | operation.get / operation.cancel | 以原客户端及授权版本在工作空间中查询或取消备份和单次输入，在启动器恢复连接中查询或取消恢复 |
-| request.status | 工作空间内查询本客户端的打开、备份、取消、保存、资产删除、目标选择、单次输入或运行请求。恢复连接只查询原恢复和取消请求 |
+| request.status | 按原请求 ID 查询[所属会话可访问的原回执](#原请求回执的查询入口) |
 | content.begin / content.write / content.seal | 预留容量、顺序分块上传、校验编码与摘要、按用途封存 JSON |
 | content.discard | 按 uploadId 或 resourceId 释放当前会话的临时内容；参数互斥、重复释放幂等 |
 | asset.read | 固定资产版本的范围读取，返回带摘要和期限的私有资源 |
@@ -482,6 +482,18 @@ if prepared["ok"] and prepared["result"]["valid"]:
 | desktop.topology | 可信本地会话[读取显示拓扑](#读取显示拓扑)，取得当前版本、坐标空间和显示区域 |
 
 `workflow.save` 固定图像、轨迹和子流程的正式版本，核对依赖内容与完整授权范围；存储接口、复制规则和容量见[资产版本与流程依赖](assets.md)。`trajectoryEdit` 封存完整轨迹 JSON，由资产编辑应用服务进行时长与正式版本提交。方法与参数见[本机协议](../interfaces/local-protocol.md)。
+
+### 原请求回执的查询入口
+
+`request.status` 以 `params.requestId` 指向原请求，按当前入口核对该回执的访问条件。
+
+- **工作空间业务连接**：在已认证的工作空间按原客户端查询 `workspace.open`、`workflow.save`、`asset.delete`、`target.select`、`workspace.backup`、`input.submit` 和后两类作业的 `operation.cancel`，以及 `run.start`、`run.pause`、`run.resume`、`run.stop`、`run.resume.prepare`、`run.resume.discard`。两种继续计划回执还要求原本地会话。
+  - **[设置写入](#保存工作空间运行设置)**：查询 `settings.update` 要求原客户端、原授权版本及具备 `settings.write` 的可信本地会话。回执保存提交时的设置快照和逐键变化；读取当前配置使用 `settings.read`，读取权限独立授予。
+  - **[全局急停](../interfaces/local-protocol.md#幂等与外部效果)**：查询 `emergency.stop` 要求原客户端仍持原授权版本和 `desktop.stop` 权限。读取当前桌面的急停状态使用 `emergency.status`。
+- **[启动器恢复连接](workspace-coordination.md#恢复作业与目录授权)**：原客户端持有效的原授权版本，查询 `workspace.restore` 和该类作业的 `operation.cancel` 回执。
+- **[本地文档会话](#本地编辑草稿)**：原客户端在原授权版本下，通过绑定原流程与原编辑分支的文档会话查询 `draft.write` 或 `draft.discard` 回执。分支成功丢弃后，同一客户端和授权版本的同流程新文档会话也可查询该次 `draft.discard` 回执。
+
+[工作空间打开连接](workspace-coordination.md#本地目录授权与工作空间打开)只接受 `workspace.open`；查询打开回执使用原稳定客户端的工作空间业务连接。
 
 ## 本地编辑草稿
 
