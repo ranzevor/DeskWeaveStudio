@@ -279,6 +279,8 @@ DESKWEAVE_MACOS_HOTKEY_TEST=manual DESKWEAVE_AGENT_TEST_REQUIRED=1 \
 
 异常退出时，尚未进入清单发布阶段的作业按 `PROCESS_INTERRUPTED` 结束。已接受的取消完成收尾。无法判断清单是否发布时，作业保持 `uncertain`。原授权仍有效时，嵌入宿主可通过 `engine.verify_backup_output(session, operation_id, destination)` 在原位置只读核对备份。核对成功返回更新后的作业快照，位置或内容不符时保留未核定状态。若已受理的作业因目录句柄关闭失败而未能结算，工作空间关闭后重试清理只释放原句柄，作业记录由下次打开工作空间时的恢复流程处理。授权、还原和回执的关系见[工作空间备份作业](../design/persistence-transactions.md#工作空间备份作业)。
 
+进入最终备份发布保护段后，同一次暂存清单读回发生 `EIO` 时，若此次完成标记替换调用次数为 0、原暂存对象清理成功且最终 `STORAGE_ERROR` 仍来自此次读回失败，处于 `state=running`、`effect_stage=publishing` 的作业按该错误结算失败。后续输出关闭或清理故障取代原读回错误时沿用原作业核定分支；取消、已结算状态和原受理回执按既有规则处理。
+
 ### 从启动器恢复工作空间
 
 恢复前无需打开工作空间。受信本地启动器通过 [`RestoreBootstrap`](workspace-coordination.md#恢复作业与目录授权) 取得原备份与新目录的两项授权，向该连接提交 `workspace.restore`。用 `operation.get` 跟进到终态。中断后用原身份查询，遇到 `uncertain` 先核定原位置。
