@@ -637,9 +637,9 @@ class PlatformContractTests(unittest.TestCase):
                     entered_query = threading.Event()
                     orig_query = engine._query_desktop_capabilities
 
-                    def _watched_query(deadline, authorize):
+                    def _watched_query(deadline, authorize, **kwargs):
                         entered_query.set()
-                        return orig_query(deadline, authorize)
+                        return orig_query(deadline, authorize, **kwargs)
 
                     engine._query_desktop_capabilities = _watched_query
 
@@ -669,6 +669,125 @@ class PlatformContractTests(unittest.TestCase):
                 finally:
                     unlock.set()
                     holder.join(timeout=2)
+            finally:
+                engine.close()
+
+    def test_system_capabilities_rejects_report_from_replaced_agent(self):
+        previous = _load_example("windows-capabilities.json")
+        current = {**previous, "backendVersion": "2.0.0", "generation": previous["generation"] + 1}
+
+        class _StubAgent:
+            def __init__(self, report):
+                self.running = True
+                self.report = report
+                self.calls = 0
+
+            def desktop_capabilities(self, *, timeout=10, cancel=None):
+                self.calls += 1
+                return copy.deepcopy(self.report)
+
+            def close(self):
+                self.running = False
+
+        def check_replacement(boundary):
+            with tempfile.TemporaryDirectory() as directory:
+                engine = Engine(Workspace(Path(directory) / "ws", create=True))
+                old, new = _StubAgent(previous), _StubAgent(current)
+                engine._desktop_agent = old
+                try:
+                    capable = engine.open_session(
+                        "capable-reader", set(), capabilities={"platform-capabilities-v1"}
+                    )
+                    plain = engine.open_session("plain-reader", set())
+
+                    def request(session, request_id):
+                        return engine.dispatch(
+                            session.id,
+                            {
+                                "protocolVersion": "1.0",
+                                "kind": "request",
+                                "id": request_id,
+                                "session": session.id,
+                                "workspace": engine.workspace.id,
+                                "method": "system.capabilities",
+                                "deadlineMs": 5000,
+                                "params": {},
+                            },
+                        )
+
+                    base = request(plain, "base-report")
+                    self.assertTrue(base["ok"], base)
+                    self.assertNotIn("desktop", base["result"])
+                    self.assertNotIn("agent", base["result"]["componentVersions"])
+                    self.assertEqual(old.calls, 0)
+
+                    query = engine._query_desktop_capabilities
+
+                    def replace_after_report(deadline, authorize, **kwargs):
+                        report = query(deadline, authorize, **kwargs)
+                        with engine._desktop_lock:
+                            self.assertIs(engine._desktop_agent, old)
+                            engine._desktop_agent = new
+                        return report
+
+                    respond = engine._response
+
+                    def replace_after_response(*args, **kwargs):
+                        response = respond(*args, **kwargs)
+                        self.assertEqual(response["result"]["desktop"], previous)
+                        self.assertIs(engine._desktop_agent, old)
+                        engine._desktop_agent = new
+                        return response
+
+                    if boundary == "report":
+                        method, substitute = "_query_desktop_capabilities", replace_after_report
+                    else:
+                        method, substitute = "_response", replace_after_response
+                    with patch.object(engine, method, side_effect=substitute) as watched:
+                        stale = request(capable, "replaced-report")
+                    watched.assert_called_once()
+                    self.assertEqual((old.calls, new.calls), (1, 0))
+                    fresh = request(capable, "current-report")
+                    self.assertTrue(fresh["ok"], fresh)
+                    self.assertEqual(fresh["result"]["desktop"], current)
+                    self.assertEqual(fresh["result"]["componentVersions"]["agent"], "2.0.0")
+                    self.assertEqual((old.calls, new.calls), (1, 1))
+
+                    rejected_report = stale.get("result", {}).get("desktop", {})
+                    self.assertEqual(
+                        stale.get("error"),
+                        {
+                            "code": "SESSION_UNAVAILABLE",
+                            "message": "查询期间桌面 Agent 连接已变化。",
+                            "retry": "never",
+                        },
+                        (rejected_report.get("backendVersion"), rejected_report.get("generation")),
+                    )
+                    self.assertFalse(stale["ok"])
+                    self.assertNotIn("result", stale)
+                finally:
+                    engine.close()
+
+        for boundary in ("report", "response"):
+            with self.subTest(boundary=boundary):
+                check_replacement(boundary)
+
+        with (
+            self.subTest(boundary="default-helper"),
+            tempfile.TemporaryDirectory() as directory,
+        ):
+            engine = Engine(Workspace(Path(directory) / "ws", create=True))
+            try:
+                authorize = Mock()
+                deadline = engine.monotonic() + 5
+                self.assertIsNone(engine._query_desktop_capabilities(deadline, authorize))
+                stub = _StubAgent(previous)
+                engine._desktop_agent = stub
+                result = engine._query_desktop_capabilities(deadline, authorize)
+                self.assertIs(type(result), dict)
+                self.assertEqual(result, previous)
+                self.assertIsNot(result, previous)
+                self.assertEqual(stub.calls, 1)
             finally:
                 engine.close()
 

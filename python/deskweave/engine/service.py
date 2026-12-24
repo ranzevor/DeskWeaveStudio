@@ -872,11 +872,14 @@ class Engine:
                     )
             elif isinstance(result, _PendingCapabilities):
                 payload = result.base
-                desktop = None
+                desktop_report = None
                 if "platform-capabilities-v1" in session.capabilities:
-                    desktop = self._query_desktop_capabilities(deadline, current)
+                    desktop_report = self._query_desktop_capabilities(
+                        deadline, current, include_agent=True
+                    )
                 self._drop_unavailable_inputs(session, payload)
-                if desktop is not None:
+                if desktop_report is not None:
+                    reported_agent, desktop = desktop_report
                     versions = dict(payload["componentVersions"])
                     if 1 <= len(desktop["backendVersion"]) <= 64:
                         versions["agent"] = desktop["backendVersion"]
@@ -892,6 +895,8 @@ class Engine:
                     response = self._response(header, name, method, payload, max_frame_bytes)
                     if self._drop_unavailable_inputs(session, payload):
                         response = self._response(header, name, method, payload, max_frame_bytes)
+                if desktop_report is not None and self._desktop_agent is not reported_agent:
+                    raise DeskWeaveError("SESSION_UNAVAILABLE", "查询期间桌面 Agent 连接已变化。")
             elif isinstance(result, Future):
                 try:
                     result = result.result(timeout=max(0, deadline - self.monotonic()))
@@ -1455,8 +1460,8 @@ class Engine:
                 future.set_result(result)
 
     def _query_desktop_capabilities(
-        self, deadline: float, authorize: Callable[[], None]
-    ) -> dict | None:
+        self, deadline: float, authorize: Callable[[], None], *, include_agent=False
+    ) -> dict | tuple[object, dict] | None:
         acquired = False
         while not acquired:
             authorize()
@@ -1505,7 +1510,8 @@ class Engine:
             if left <= 0:
                 raise DeskWeaveError("DEADLINE_EXCEEDED", "请求已超过截止时间。")
             try:
-                return copy.deepcopy(future.result(timeout=min(left, 0.05)))
+                report = copy.deepcopy(future.result(timeout=min(left, 0.05)))
+                return (desktop_agent, report) if include_agent and report is not None else report
             except FutureTimeout:
                 continue
             except DeskWeaveError:
