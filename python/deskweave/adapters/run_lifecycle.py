@@ -18,18 +18,23 @@ class RunLifecycleStore:
         self.workspace = workspace
         self.pause_expiry = None
 
-    def read(self, run_id):
+    def read(self, run_id, *, describe_missing_metrics=False):
+        join = "LEFT JOIN" if describe_missing_metrics else "JOIN"
+        match = "m.run_id AS metrics_run_id," if describe_missing_metrics else ""
         with self.workspace.transaction() as connection:
             row = connection.execute(
-                "SELECT r.*,m.frame_count,"
+                f"SELECT r.*,m.frame_count,{match}"
                 "(SELECT count(*) FROM effect_intent e WHERE e.run_id=r.id) AS effect_count "
-                "FROM run r JOIN run_metrics m ON m.run_id=r.id "
+                f"FROM run r {join} run_metrics m ON m.run_id=r.id "
                 "WHERE r.id=?",
                 (run_id,),
             ).fetchone()
         if row is None:
             raise DeskWeaveError("RESOURCE_NOT_FOUND", "运行不存在。")
-        return dict(row)
+        result = dict(row)
+        if describe_missing_metrics and result.pop("metrics_run_id") is None:
+            raise DeskWeaveError("STORAGE_CORRUPT", "运行持久记录的调用帧计数记录缺失。")
+        return result
 
     @staticmethod
     def response(row):

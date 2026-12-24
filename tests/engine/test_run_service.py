@@ -1351,6 +1351,94 @@ class RunPublicTests(EngineCase):
         self.assertGreater(after["controlVersion"], old["controlVersion"])
         self.assertFalse(self.engine.has_work)
 
+    def test_snapshot_reports_a_missing_persisted_frame_count(self):
+        from deskweave.errors import DeskWeaveError
+
+        healthy = self.start(definition("snapshotHealthy"), request_id="healthy-start")
+        self.engine.runs.runtime.pump()
+        damaged = self.start(definition("snapshotDamaged"), request_id="damaged-start")
+        self.engine.runs.runtime.pump()
+        reader = self.engine.open_session("snapshot-reader", {"run.read"})
+        restricted = self.engine.open_session(
+            "snapshot-restricted", {"run.read"}, workflow_ids={"unrelated"}
+        )
+        revoked = self.engine.open_session("snapshot-revoked", {"run.read"})
+        self.engine.revoke_client("snapshot-revoked")
+        snapshot = self.success("run.snapshot", {"runId": healthy}, session=reader)
+        subscribed = self.success("event.subscribe", {"runId": healthy}, session=reader)
+        original = self.success("run.snapshot", {"runId": damaged}, session=reader)
+        for value in (snapshot, subscribed["snapshot"], original):
+            self.assertEqual(value["state"], "succeeded")
+            self.assertEqual(value["frameCount"], 1)
+        self.assertEqual(subscribed["snapshot"]["dataVersion"], snapshot["dataVersion"])
+        self.assertEqual(subscribed["snapshot"]["controlVersion"], snapshot["controlVersion"])
+        self.assertEqual(subscribed["snapshot"]["lastSeq"], snapshot["lastSeq"])
+        receipt = self.success("request.status", {"requestId": "damaged-start"})
+        self.assertEqual(receipt["result"], {"accepted": True, "runId": damaged, "state": "queued"})
+        # Only the required metric of this completed synthetic run is absent.
+        with self.workspace.transaction() as db:
+            before = tuple(db.execute("SELECT * FROM run WHERE id=?", (damaged,)).fetchone())
+            metric = db.execute(
+                "SELECT frame_count FROM run_metrics WHERE run_id=?", (damaged,)
+            ).fetchone()
+            self.assertEqual(metric[0], 1)
+            self.assertEqual(
+                db.execute("DELETE FROM run_metrics WHERE run_id=?", (damaged,)).rowcount, 1
+            )
+        collections = set(self.engine.run_queries.collections)
+        subscriptions = set(self.engine.events.subscriptions)
+        for method in ("run.snapshot", "event.subscribe"):
+            with self.subTest(method=method):
+                failed = self.request(method, {"runId": damaged}, session=reader)
+                self.assertFalse(failed["ok"], failed)
+                self.assertNotIn("result", failed)
+                self.assertEqual(
+                    failed["error"],
+                    {
+                        "code": "STORAGE_CORRUPT",
+                        "message": "运行持久记录的调用帧计数记录缺失。",
+                        "retry": "never",
+                    },
+                )
+            with self.subTest(method=method, missing=True):
+                missing = self.request(method, {"runId": "absent-run"}, session=reader)
+                self.assertEqual(
+                    missing["error"],
+                    {"code": "RESOURCE_NOT_FOUND", "message": "运行不存在。", "retry": "never"},
+                )
+            for unauthorized in (restricted, revoked):
+                with self.subTest(method=method, reader=unauthorized.client_id):
+                    denied = self.request(method, {"runId": damaged}, session=unauthorized)
+                    self.assertFalse(denied["ok"], denied)
+                    self.assertEqual(denied["error"]["code"], "ACCESS_DENIED")
+            self.assertEqual(set(self.engine.run_queries.collections), collections)
+            self.assertEqual(set(self.engine.events.subscriptions), subscriptions)
+        with self.assertRaises(DeskWeaveError) as error:
+            self.engine.run_queries.lifecycle.read(damaged)
+        self.assertEqual(
+            error.exception.as_dict(),
+            {"code": "RESOURCE_NOT_FOUND", "message": "运行不存在。", "retry": "never"},
+        )
+        self.assertEqual(self.success("request.status", {"requestId": "damaged-start"}), receipt)
+        with self.workspace.transaction() as db:
+            self.assertEqual(
+                tuple(db.execute("SELECT * FROM run WHERE id=?", (damaged,)).fetchone()), before
+            )
+            self.assertIsNone(
+                db.execute("SELECT 1 FROM run_metrics WHERE run_id=?", (damaged,)).fetchone()
+            )
+        frames = self.success(
+            "query.read",
+            {"collectionId": snapshot["framesQuery"]["collectionId"], "kind": "runFrames"},
+            session=reader,
+        )
+        self.assertEqual(len(frames["items"]), 1)
+        self.assertEqual(frames["items"][0]["value"]["state"], "succeeded")
+        self.success(
+            "event.unsubscribe", {"subscriptionId": subscribed["subscriptionId"]}, session=reader
+        )
+        self.assertNotIn(subscribed["subscriptionId"], self.engine.events.subscriptions)
+
     def test_least_privilege_run_read_and_run_control_sessions(self):
         value = definition("leastPrivilege")
         value["variables"] = {"huge": "x" * 5000}
