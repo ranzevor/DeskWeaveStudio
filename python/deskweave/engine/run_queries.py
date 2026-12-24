@@ -332,14 +332,17 @@ class RunQueries:
                 },
             )
 
-    @staticmethod
-    def _effects(connection, item, params, position):
+    def _effects(self, connection, item, params, position):
         descending = params["order"] == "desc"
         step = -1 if descending else 1
         states = params["filter"]["states"]
-        args = [item["run"], item["version"], item["version"]]
+        version = item["version"]
+        args = [version, version, item["run"], version, version]
         query = (
-            "SELECT e.sequence,e.segment_id,v.state FROM effect_intent e "
+            "SELECT e.sequence,e.segment_id,v.state,"
+            "EXISTS(SELECT 1 FROM run_effect_version other WHERE other.segment_id=v.segment_id "
+            "AND other.version<=? AND (other.valid_until IS NULL OR other.valid_until>?) "
+            "AND other.version<>v.version) AS overlap FROM effect_intent e "
             "JOIN run_effect_version v ON v.segment_id=e.segment_id "
             "WHERE e.run_id=? AND v.version<=? AND (v.valid_until IS NULL OR v.valid_until>?)"
         )
@@ -352,6 +355,11 @@ class RunQueries:
             index = position[1] + step
         query += " ORDER BY e.sequence " + ("DESC" if descending else "ASC")
         for row in connection.execute(query, args):
+            if row["overlap"]:
+                self.workspace.check_deadline()
+                raise DeskWeaveError(
+                    "STORAGE_CORRUPT", "输入效果快照中同一输入段存在多个有效版本。"
+                )
             if not states or row["state"] in states:
                 yield (
                     [row["sequence"], index],
