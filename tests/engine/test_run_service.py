@@ -1108,6 +1108,256 @@ class RunPublicTests(EngineCase):
         self.assertEqual(page["items"][0]["value"]["state"], "succeeded")
         self.assertEqual(current["state"], "succeeded")
 
+    @staticmethod
+    def _frame_page(snapshot, **options):
+        return {
+            "collectionId": snapshot["framesQuery"]["collectionId"],
+            "kind": "runFrames",
+            **options,
+        }
+
+    def _frame_page_handles(self):
+        with self.workspace.transaction() as db:
+            return (
+                {tuple(row) for row in db.execute("SELECT id FROM query_snapshot")},
+                {
+                    tuple(row)
+                    for row in db.execute("SELECT token,snapshot_id,position FROM query_cursor")
+                },
+                set(self.engine.run_queries.collections),
+                set(self.engine.contents.resources),
+            )
+
+    def _assert_frame_page_error(self, params, message):
+        before = self._frame_page_handles()
+        reply = self.request("query.read", params, session=self.remote)
+        self.assertEqual(
+            reply.get("error"),
+            {"code": "STORAGE_CORRUPT", "message": message, "retry": "never"},
+            f"matchedCount={reply.get('result', {}).get('matchedCount')}",
+        )
+        self.assertNotIn("result", reply)
+        self.assertTrue(before == self._frame_page_handles())
+
+    def test_frame_pages_reject_invalid_stored_state_at_a_fixed_version(self):
+        run = self.start(
+            flow(
+                "frameState",
+                [
+                    node("hold", "time.wait", {"durationMs": 1000}, next="done"),
+                    node("done", "flow.return", {"values": {}}),
+                ],
+            )
+        )
+        queued = self.snapshot(run)
+        self.assertEqual((queued["state"], queued["dataVersion"]), ("queued", 0))
+        self.engine.runs.runtime.pump()
+        waiting = self.snapshot(run)
+        self.assertEqual(waiting["state"], "running")
+        paused = self.control(run, "pause", waiting["controlVersion"])
+        paused_snapshot = self.snapshot(run)
+        self.assertEqual(paused_snapshot["state"], "paused")
+        self.control(run, "resume", paused["controlVersion"])
+        self.elapsed[0] += 1.0
+        self.engine.runs.runtime.pump()
+        self.assertEqual(self.snapshot(run)["state"], "succeeded")
+
+        for snapshot, expected in ((queued, "waiting"), (paused_snapshot, "paused")):
+            with self.subTest(state=expected):
+                params = self._frame_page(
+                    snapshot, filter={"states": [expected]}, includeTotal=True
+                )
+                page = self.success("query.read", params, session=self.remote)
+                self.assertEqual(
+                    (page["matchedCount"], page["items"][0]["value"]["state"]), (1, expected)
+                )
+                frame = page["items"][0]["value"]["frameId"]
+                with self.workspace.transaction() as db:
+                    row = db.execute(
+                        "SELECT version,state FROM run_frame_version WHERE run_id=? AND frame_id=? "
+                        "AND version<=? AND (valid_until IS NULL OR valid_until>?)",
+                        (run, frame, snapshot["dataVersion"], snapshot["dataVersion"]),
+                    ).fetchone()
+                    self.assertEqual(row[1], "queued" if expected == "waiting" else "waiting")
+                    db.execute(
+                        "UPDATE run_frame_version SET state='not-a-frame-state' "
+                        "WHERE run_id=? AND frame_id=? AND version=?",
+                        (run, frame, row[0]),
+                    )
+                try:
+                    self._assert_frame_page_error(
+                        params, "调用帧快照中的持久状态不是有效调用帧状态。"
+                    )
+                finally:
+                    with self.workspace.transaction() as db:
+                        db.execute(
+                            "UPDATE run_frame_version SET state=? WHERE run_id=? AND frame_id=? "
+                            "AND version=?",
+                            (row[1], run, frame, row[0]),
+                        )
+                recovered = self.success("query.read", params, session=self.remote)
+                self.assertEqual(recovered["items"], page["items"])
+                self.assertEqual(recovered["matchedCount"], 1)
+
+    def _frame_history_run(self):
+        child = flow(
+            "frameHistoryChild",
+            [
+                node("hold", "time.wait", {"durationMs": 1000}, next="done"),
+                node("done", "flow.return", {"values": {}}),
+            ],
+        )
+        revision = self.save(child)["revision"]
+        parent = flow(
+            "frameHistoryParent",
+            [
+                node(
+                    "first",
+                    "flow.call",
+                    {"workflow": "child", "inputs": {}, "mode": "wait"},
+                    next="second",
+                ),
+                node(
+                    "second",
+                    "flow.call",
+                    {"workflow": "child", "inputs": {}, "mode": "start"},
+                    next="done",
+                ),
+                node("done", "flow.return", {"values": {}}),
+            ],
+            resources={"child": {"kind": "workflow"}},
+        )
+        saved = self.success(
+            "workflow.save",
+            {
+                "workflowId": parent["id"],
+                "draftVersion": 1,
+                "baseRevision": None,
+                "definition": parent,
+                "dependencies": {
+                    "child": {"kind": "workflow", "workflowId": child["id"], "revision": revision}
+                },
+            },
+        )
+        run = self.success(
+            "run.start",
+            {
+                "workflowId": parent["id"],
+                "revision": saved["revision"],
+                "inputs": {},
+                "targets": {},
+                "detached": False,
+            },
+        )["runId"]
+        runtime = self.engine.runs.runtime
+        runtime.pump(1)
+        ready = self.snapshot(run)
+        runtime.pump()
+        joining = self.snapshot(run)
+        self.elapsed[0] += 1.0
+        runtime.pump()
+        collecting = self.snapshot(run)
+        self.elapsed[0] += 1.0
+        runtime.pump()
+        completed = self.snapshot(run)
+        self.assertEqual((completed["state"], completed["frameCount"]), ("succeeded", 3))
+        for snapshot, expected in (
+            (ready, ["running"]),
+            (joining, ["waiting", "waiting"]),
+            (collecting, ["waiting", "succeeded", "waiting"]),
+        ):
+            page = self.success("query.read", self._frame_page(snapshot), session=self.remote)
+            self.assertEqual([item["value"]["state"] for item in page["items"]], expected)
+            self.success(
+                "query.close",
+                {"snapshotId": page["querySnapshot"]["snapshotId"]},
+                session=self.remote,
+            )
+        return run, completed
+
+    def test_frame_pages_reject_selected_version_overlap_without_losing_cursor(self):
+        run, snapshot = self._frame_history_run()
+        params = self._frame_page(snapshot, pageSize=1)
+        first = self.success("query.read", params, session=self.remote)
+        root = first["items"][0]["value"]["frameId"]
+        self.assertIsNone(first["items"][0]["value"]["parentId"])
+        continuation = params | {"cursor": first["nextCursor"]}
+        second = self.success("query.read", continuation, session=self.remote)
+        third = self.success(
+            "query.read", params | {"cursor": second["nextCursor"]}, session=self.remote
+        )
+        self.assertIsNone(third["nextCursor"])
+        expected = [page["items"][0] for page in (first, second, third)]
+        self.assertEqual([item["value"]["state"] for item in expected], ["succeeded"] * 3)
+        self.assertEqual(
+            [item["index"] for item in expected], sorted({item["index"] for item in expected})
+        )
+        filtered = self._frame_page(
+            snapshot,
+            filter={"parentId": root, "nodeId": "done", "states": ["succeeded"]},
+            includeTotal=True,
+            order="desc",
+            pageSize=1,
+        )
+        descending = self.success("query.read", filtered, session=self.remote)
+        self.assertEqual(descending["matchedCount"], 2)
+        self.assertEqual(descending["items"], [expected[-1]])
+        tail = self.success(
+            "query.read", filtered | {"cursor": descending["nextCursor"]}, session=self.remote
+        )
+        self.assertEqual(tail["items"], [expected[1]])
+        self.assertIsNone(tail["nextCursor"])
+        self.assertEqual(
+            self.request("query.read", continuation)["error"]["code"], "COLLECTION_NOT_FOUND"
+        )
+
+        frame = third["items"][0]["value"]["frameId"]
+        self.assertEqual(third["items"][0]["value"]["nodeId"], "done")
+        with self.workspace.transaction() as db:
+            older = db.execute(
+                "SELECT version,valid_until FROM run_frame_version "
+                "WHERE run_id=? AND frame_id=? AND state='waiting' AND node_id='hold'",
+                (run, frame),
+            ).fetchone()
+            self.assertIsNotNone(older)
+            db.execute(
+                "UPDATE run_frame_version SET valid_until=? WHERE run_id=? AND frame_id=? "
+                "AND version=?",
+                (snapshot["dataVersion"] + 1, run, frame, older[0]),
+            )
+        message = "调用帧快照中同一调用帧存在多个有效版本。"
+        try:
+            for case, query in (
+                ("continuation", continuation),
+                ("unfilteredTotal", params | {"includeTotal": True}),
+                ("filteredPage", filtered | {"includeTotal": False}),
+                ("filteredTotal", filtered),
+            ):
+                with self.subTest(case=case):
+                    self._assert_frame_page_error(query, message)
+            with self.workspace.transaction() as db:
+                db.execute(
+                    "UPDATE run_frame_version SET state='not-a-frame-state' "
+                    "WHERE run_id=? AND frame_id=? AND version=?",
+                    (run, frame, older[0]),
+                )
+            with self.subTest(case="overlapBeforeState"):
+                self._assert_frame_page_error(continuation, message)
+        finally:
+            with self.workspace.transaction() as db:
+                db.execute(
+                    "UPDATE run_frame_version SET valid_until=?,state='waiting' "
+                    "WHERE run_id=? AND frame_id=? AND version=?",
+                    (older[1], run, frame, older[0]),
+                )
+        self.assertEqual(self.success("query.read", continuation, session=self.remote), second)
+        self.assertEqual(
+            self.success(
+                "query.read", params | {"cursor": second["nextCursor"]}, session=self.remote
+            ),
+            third,
+        )
+
     def test_waiting_run_keeps_its_asset_binding_when_the_head_changes(self):
         import io
 
