@@ -285,9 +285,9 @@ class RunQueries:
             expires_at=item["expires"],
         )
 
-    @staticmethod
-    def _frames(connection, item, params, position, limit):
-        filters, args = params["filter"], [item["run"], item["version"], item["version"]]
+    def _frames(self, connection, item, params, position, limit):
+        filters, version = params["filter"], item["version"]
+        args = [version, version, item["run"], version, version]
         state = (
             "CASE WHEN v.state IN ('succeeded','failed','cancelled') THEN v.state "
             + ("WHEN 1 THEN 'paused' " if item["state"] == "paused" else "")
@@ -306,9 +306,11 @@ class RunQueries:
             where.append("f.sequence" + ("<?" if descending else ">?"))
             args.append(position)
         query = (
-            "SELECT f.sequence,f.id,f.parent_id,f.revision_id,v.node_id,"
-            + state
-            + " AS state FROM frame f JOIN run_frame_version v "
+            "SELECT f.sequence,f.id,f.parent_id,f.revision_id,v.node_id,v.state AS stored_state,"
+            "EXISTS(SELECT 1 FROM run_frame_version other WHERE other.run_id=v.run_id "
+            "AND other.frame_id=v.frame_id AND other.version<=? "
+            "AND (other.valid_until IS NULL OR other.valid_until>?) AND other.version<>v.version) "
+            "AS overlap," + state + " AS state FROM frame f JOIN run_frame_version v "
             "ON v.run_id=f.run_id AND v.frame_id=f.id WHERE "
             + " AND ".join(where)
             + " ORDER BY f.sequence "
@@ -318,6 +320,23 @@ class RunQueries:
             query += " LIMIT ?"
             args.append(limit)
         for row in connection.execute(query, args):
+            if row["overlap"]:
+                self.workspace.check_deadline()
+                raise DeskWeaveError("STORAGE_CORRUPT", "调用帧快照中同一调用帧存在多个有效版本。")
+            if row["stored_state"] not in {
+                "queued",
+                "ready",
+                "waiting",
+                "joining",
+                "collecting",
+                "succeeded",
+                "failed",
+                "cancelled",
+            }:
+                self.workspace.check_deadline()
+                raise DeskWeaveError(
+                    "STORAGE_CORRUPT", "调用帧快照中的持久状态不是有效调用帧状态。"
+                )
             yield (
                 row["sequence"],
                 {
