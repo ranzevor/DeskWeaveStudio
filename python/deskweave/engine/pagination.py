@@ -9,6 +9,8 @@ from deskweave.adapters.workspace import Workspace, utc_time
 from deskweave.errors import DeskWeaveError
 from deskweave.json import dumps, loads
 
+MAX_WORKSPACE_SNAPSHOTS = 32
+MAX_SESSION_SNAPSHOTS = 8
 MAX_CURSOR_POSITIONS = 1_000_000
 
 
@@ -27,8 +29,15 @@ class Pages:
             "SELECT COUNT(*),COALESCE(SUM(owner=?),0) FROM query_snapshot",
             (owner,),
         ).fetchone()
-        if count >= 32 or owned >= 8:
-            raise DeskWeaveError("LIMIT_EXCEEDED", "查询数量已满，请关闭已有查询。")
+        if count >= MAX_WORKSPACE_SNAPSHOTS:
+            raise DeskWeaveError(
+                "LIMIT_EXCEEDED",
+                f"工作空间查询快照数量已达到上限（{MAX_WORKSPACE_SNAPSHOTS} 个）。",
+            )
+        if owned >= MAX_SESSION_SNAPSHOTS:
+            raise DeskWeaveError(
+                "LIMIT_EXCEEDED", f"当前会话查询快照数量已达到上限（{MAX_SESSION_SNAPSHOTS} 个）。"
+            )
         source, extra = factory(connection)
         identity = uuid.uuid4().hex
         connection.execute(
