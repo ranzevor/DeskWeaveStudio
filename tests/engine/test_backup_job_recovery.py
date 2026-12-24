@@ -310,20 +310,27 @@ class BackupRecoveryTests(BackupCase):
         readbacks, replacements, cleaned = [], [], []
         cleanup_errors, close_errors = [], []
 
+        output = None
+
+        def fail_readback(stream, _limit):
+            nonlocal output
+            output = stream.owner
+            raise OSError(errno.EIO, "synthetic manifest readback failure")
+
         @contextmanager
         def unreadable(task):
             with (
                 publication(task),
                 patch(
                     "deskweave.coordination.directory.read_bounded",
-                    side_effect=OSError(errno.EIO, "synthetic manifest readback failure"),
+                    side_effect=fail_readback,
                 ) as readback,
             ):
                 readbacks.append(readback)
                 yield
 
         def cleanup(directory, stream):
-            if directory.path != target:
+            if directory is not output:
                 return remove_pending(directory, stream)
             if failure == "cleanup" and not cleanup_errors:
                 cleanup_errors.append(True)
@@ -333,7 +340,7 @@ class BackupRecoveryTests(BackupCase):
 
         def close_output(directory):
             close(directory)
-            if failure == "close" and directory.path == target and not close_errors:
+            if failure == "close" and directory is output and not close_errors:
                 close_errors.append(True)
                 raise OSError(errno.EIO, "synthetic output close failure")
 
