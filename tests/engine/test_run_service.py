@@ -1635,6 +1635,131 @@ class RunPublicTests(EngineCase):
         self.assertEqual({first[0], second[0]}, {s1, s2})
         self.assertNotIn("broken", self.engine.events.subscriptions)
 
+    def test_event_read_preserves_page_limits_and_current_epoch(self):
+        from deskweave.json import dumps
+
+        run = self.start(definition("eventPages"))
+        self.engine.runs.runtime.pump()
+        self.assertEqual(self.snapshot(run)["state"], "succeeded")
+        subscription = self.success("event.subscribe", {"runId": run}, session=self.remote)
+        last = int(subscription["snapshot"]["lastSeq"])
+        self.assertGreater(last, 1)
+        params = {
+            "runId": run,
+            "instanceEpoch": subscription["instanceEpoch"],
+            "afterSeq": "0",
+            "limit": 100,
+        }
+        complete = self.success("event.read", params, session=self.remote)
+        events = complete["events"]
+        self.assertEqual([int(event["seq"]) for event in events], list(range(1, last + 1)))
+        self.assertFalse(complete["hasMore"])
+        self.assertFalse(complete["resyncRequired"])
+
+        one = self.success("event.read", params | {"limit": 1}, session=self.remote)
+        self.assertEqual(one, {"events": events[:1], "hasMore": True, "resyncRequired": False})
+        empty_size = len(dumps({"events": [], "hasMore": False, "resyncRequired": False}))
+        first_size = len(dumps(events[0]))
+        with patch.object(self.engine, "result_limit", return_value=empty_size + first_size + 1):
+            limited = self.success("event.read", params, session=self.remote)
+        self.assertEqual(limited, one)
+        with patch.object(self.engine, "result_limit", return_value=empty_size + first_size - 1):
+            oversized = self.request("event.read", params, session=self.remote)
+        self.assertEqual(oversized["error"]["code"], "QUERY_ITEM_TOO_LARGE")
+
+        remainder = self.success("event.read", params | {"afterSeq": "1"}, session=self.remote)
+        self.assertEqual(remainder["events"], events[1:])
+        self.assertEqual(
+            self.success("event.read", params | {"afterSeq": str(last)}, session=self.remote),
+            {"events": [], "hasMore": False, "resyncRequired": False},
+        )
+        reader = self.remote
+        self.engine.close_session(reader.id)
+        reconnected = self.engine.open_session(
+            reader.client_id,
+            reader.permissions,
+            authorization_version=reader.authorization_version,
+            capabilities=reader.capabilities,
+        )
+        self.assertEqual(self.success("event.read", params, session=reconnected), complete)
+
+    def test_event_read_rejects_observed_persisted_sequence_damage(self):
+        cases = (
+            ("gap", "运行事件序号不连续。"),
+            ("tail", "运行事件记录在已登记末序号前结束。"),
+            ("overrun", "运行事件序号超过已登记的末序号。"),
+            ("noninteger", "运行事件序号不是正整数。"),
+        )
+        for index, (defect, message) in enumerate(cases):
+            run = self.start(definition(f"eventDamage{index}"), request_id=f"start-{index}")
+            self.engine.runs.runtime.pump()
+            self.assertEqual(self.snapshot(run)["state"], "succeeded")
+            subscription = self.success("event.subscribe", {"runId": run}, session=self.remote)
+            last = int(subscription["snapshot"]["lastSeq"])
+            self.assertGreaterEqual(last, 3)
+            self.assertLess(last, 100)
+            params = {
+                "runId": run,
+                "instanceEpoch": subscription["instanceEpoch"],
+                "afterSeq": "0",
+                "limit": 100,
+            }
+            healthy = self.success("event.read", params, session=self.remote)
+            self.assertEqual(
+                [int(event["seq"]) for event in healthy["events"]], list(range(1, last + 1))
+            )
+            with self.workspace.transaction() as connection:
+                if defect == "gap":
+                    connection.execute("DELETE FROM run_event WHERE run_id=? AND seq=2", (run,))
+                    positions = ("0", "1")
+                elif defect == "tail":
+                    connection.execute(
+                        "DELETE FROM run_event WHERE run_id=? AND seq=?", (run, last)
+                    )
+                    positions = ("0", str(last - 1))
+                elif defect == "overrun":
+                    connection.execute(
+                        "UPDATE run_event SET seq=? WHERE run_id=? AND seq=?", (last + 1, run, last)
+                    )
+                    positions = (str(last),)
+                else:
+                    connection.execute(
+                        "UPDATE run_event SET seq=1.5 WHERE run_id=? AND seq=1", (run,)
+                    )
+                    positions = ("0",)
+
+            for changes in ({"instanceEpoch": "previous"}, {"afterSeq": str(last + 1)}):
+                self.assertEqual(
+                    self.success("event.read", params | changes, session=self.remote),
+                    {"events": [], "hasMore": False, "resyncRequired": True},
+                )
+            if defect == "gap":
+                legacy = self.engine.events.read(self.remote, params | {"afterSeq": "1"}, None)
+                self.assertEqual(legacy["events"], healthy["events"][2:])
+                self.assertFalse(legacy["resyncRequired"])
+            for position in positions:
+                with self.subTest(defect=defect, position=position):
+                    response = self.request(
+                        "event.read", params | {"afterSeq": position}, session=self.remote
+                    )
+                    result = response.get("result", {})
+                    self.assertEqual(
+                        response.get("error"),
+                        {"code": "STORAGE_CORRUPT", "message": message, "retry": "never"},
+                        (
+                            response["ok"],
+                            [event["seq"] for event in result.get("events", [])],
+                            result.get("hasMore"),
+                        ),
+                    )
+                    self.assertFalse(response["ok"])
+                    self.assertNotIn("result", response)
+            self.success(
+                "event.unsubscribe",
+                {"subscriptionId": subscription["subscriptionId"]},
+                session=self.remote,
+            )
+
     def test_worker_runtime_close_does_not_wait_on_paused_work(self):
         from pathlib import Path
         from types import SimpleNamespace

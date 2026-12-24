@@ -274,7 +274,7 @@ class Engine:
             {"cursor": None, "pageSize": 50},
         )
         self.register("event.subscribe", self.events.subscribe, {"run.read"})
-        self.register("event.read", self.events.read, {"run.read"})
+        self.register("event.read", self.events.read_public, {"run.read"})
         self.register("event.unsubscribe", self.events.unsubscribe, set())
         self.register("system.capabilities", self._system_capabilities, set())
         self.register("settings.read", self._read_settings, {"settings.read"}, local=True)
