@@ -32,9 +32,37 @@ function sidebar(s){
  const group=(label,count)=>'<div class="side-heading"><span>'+label+'</span><span class="side-heading-actions"><span class="side-count">'+count+'</span>'+(label==='流程'?iconBtn('plus','新建流程','new-flow'):'')+'</span></div>';
  const item=(ico,title,to,meta='',active=false,kind='')=>'<button type="button" class="tree-row '+(active?'active ':'')+kind+'" data-go="'+to+'"><span class="resource-icon">'+icon(ico,15)+'</span><span class="tree-name">'+title+'</span>'+(meta?'<small>'+meta+'</small>':'')+'</button>';
  const normal=group('流程',12)+'<button type="button" class="tree-folder" data-go="workspace">'+icon('down',12)+icon('folder',15)+'常用流程<span>4</span></button>'+item('flow','月度报表下载','editor-graph','12',true,'indent')+item('flow','账单附件整理','editor-graph','7',false,'indent')+item('flow','批量数据录入','editor-graph','4',false,'indent')+item('flow','截图巡检','editor-graph','3',false,'indent')+'<div class="side-section-gap"></div>'+group('固定依赖',2)+item('image','下载按钮','asset-image','v3',false,'dependency')+item('flow','校验下载结果','editor-steps','v2',false,'dependency')+'<button type="button" class="side-add-resource" data-go="assets">'+icon('plus',14)+'添加资源</button><div class="side-section-gap"></div>'+group('制作工具','')+item('record','录制桌面操作','record-config')+item('image','批量制作模板','templates-source')+item('eye','视觉观察中心','observations-center');
- const libraryBody=[['定位与观察',[['image','模板匹配','action-vision-match'],['eye','模型观察','action-vision-observe'],['crop','屏幕采集','action-screen-capture']]],['桌面输入',[['mouse','点击','action-pointer-click'],['keyboard','组合键','action-keyboard-chord'],['keyboard','输入文本','action-keyboard-text']]],['流程控制',[['clock','等待','action-time-wait'],['branch','条件分支','action-logic-branch'],['flow','条件循环','action-flow-loop'],['flow','调用子流程','action-flow-call']]]].map(([label,items])=>'<div class="library-section">'+group(label,items.length)+'<div class="library-list">'+items.map(([ico,label,to])=>'<button type="button" class="library-card '+(to==='action-vision-match'?'active':'')+'" data-go="'+to+'"><span class="library-icon">'+icon(ico,16)+'</span>'+label+'<span class="spacer"></span>'+icon('plus',12)+'</button>').join('')+'</div></div>').join('');
- return '<aside class="project-sidebar premium-sidebar"><div class="project-identity"><span class="project-avatar">'+icon('folder',18)+'</span><div><strong>个人自动化</strong><span><i></i>本地工作空间</span></div>'+iconBtn('more','工作空间操作','workspace')+'</div><div class="sidebar-switch"><button type="button" class="'+(!library?'active':'')+'" data-go="editor-graph">流程与资源</button><button type="button" class="'+(library?'active':'')+'" data-go="action-library">动作库</button></div>'+search(library?'搜索动作':'查找流程或资源')+'<div class="sidebar-content">'+(library?libraryBody:normal)+'</div><div class="sidebar-footer"><div class="side-storage"><span>'+icon('database',14)+'工作空间存储</span><strong>128 MB</strong></div><div class="side-storage-track"><i></i></div><div class="between"><small>28 份资产 · 12 个流程</small>'+iconBtn('settings','存储与备份','settings-storage')+'</div></div></aside>';
+ const libraryBody=[
+  ['定位与观察',[['image','模板匹配','action-vision-match'],['eye','模型观察','action-vision-observe'],['crop','屏幕采集','action-screen-capture']]],
+  ['桌面输入',[['mouse','点击','action-pointer-click'],['keyboard','组合键','action-keyboard-chord'],['keyboard','输入文本','action-keyboard-text']]],
+  ['流程控制',[['clock','等待','action-time-wait'],['branch','条件分支','action-logic-branch'],['flow','条件循环','action-flow-loop'],['flow','调用子流程','action-flow-call']]],
+ ].map(([category,items])=>
+  '<div class="library-section" data-library-category="'+esc(category)+'">'+group(category,items.length)+'<div class="library-list">'+items.map(([ico,label,to])=>
+   '<button type="button" class="library-card '+(to==='action-vision-match'?'active':'')+'" data-go="'+to+'" data-library-action="'+esc(label)+'"><span class="library-icon">'+icon(ico,16)+'</span>'+label+'<span class="spacer"></span>'+icon('plus',12)+'</button>'
+  ).join('')+'</div></div>'
+ ).join('')+'<div class="muted" role="status" data-library-result></div>';
+ return '<aside class="project-sidebar premium-sidebar"'+(library?' data-action-library-search':'')+'><div class="project-identity"><span class="project-avatar">'+icon('folder',18)+'</span><div><strong>个人自动化</strong><span><i></i>本地工作空间</span></div>'+iconBtn('more','工作空间操作','workspace')+'</div><div class="sidebar-switch"><button type="button" class="'+(!library?'active':'')+'" data-go="editor-graph">流程与资源</button><button type="button" class="'+(library?'active':'')+'" data-go="action-library">动作库</button></div>'+search(library?'搜索动作':'查找流程或资源')+'<div class="sidebar-content">'+(library?libraryBody:normal)+'</div><div class="sidebar-footer"><div class="side-storage"><span>'+icon('database',14)+'工作空间存储</span><strong>128 MB</strong></div><div class="side-storage-track"><i></i></div><div class="between"><small>28 份资产 · 12 个流程</small>'+iconBtn('settings','存储与备份','settings-storage')+'</div></div></aside>';
 }
+document.addEventListener('input',event=>{
+ const input=event.target;
+ if(!input.matches('.app-window[data-screen="action-library"] [data-action-library-search] > .searchbox input'))return;
+ const sidebar=input.closest('[data-action-library-search]'),query=input.value.trim().toLowerCase();
+ let total=0;
+ for(const section of sidebar.querySelectorAll('[data-library-category]')){
+  const matchesCategory=section.dataset.libraryCategory.toLowerCase().includes(query);
+  let visible=0;
+  for(const item of section.querySelectorAll('[data-library-action]')){
+   item.hidden=!matchesCategory&&!item.dataset.libraryAction.toLowerCase().includes(query);
+   if(!item.hidden)visible++;
+  }
+  section.hidden=visible===0;
+  section.querySelector('.side-count').textContent=String(visible);
+  total+=visible;
+ }
+ const result=sidebar.querySelector('[data-library-result]');
+ const message=total?'':'匹配动作：0。清空搜索词可查看全部动作。';
+ if(result.textContent!==message)result.textContent=message;
+});
 const nodeList=[
  ['等待报表加载','等待 · 500 ms','clock',24,100,'time','时间','完成'],
  ['定位下载按钮','下载按钮 · v3','image',237,100,'vision','图像定位','成功'],
