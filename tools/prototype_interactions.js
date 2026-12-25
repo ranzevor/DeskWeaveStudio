@@ -280,9 +280,23 @@ async (page) => {
   await render("run-variable-conflict");
   await page.getByRole("button",{name:"重新读取变量",exact:true}).click();
   await expect("run-shared-variables","共享写入冲突重新读取快照");
+  const expectCatalogCurrent = async (id, shown=true) => {
+    const matches=await page.evaluate(({id,shown})=>{
+      const links=[...document.querySelectorAll("#screen-nav .review-link")];
+      const marked=links.filter(link=>link.hasAttribute("aria-current"));
+      const active=links.filter(link=>link.classList.contains("active"));
+      if(window.DW_PROTOTYPE.getRoute().id!==id)return false;
+      if(!shown)return !marked.length&&!active.length&&!links.some(link=>link.dataset.screen===id);
+      return marked.length===1&&active.length===1&&marked[0]===active[0]
+        &&marked[0].dataset.screen===id&&marked[0].getAttribute("aria-current")==="page";
+    },{id,shown});
+    if(!matches)throw Error("画册当前界面标记与原导航不一致："+id);
+  };
   const base = new URL(page.url());base.search="";base.hash="editor-graph";
   await page.goto(base.href);
   await page.waitForFunction(()=>window.DW_READY==="editor-graph");
+  await expectCatalogCurrent("editor-graph");
+  checks.push({name:"直接打开画册地址同步当前界面标记",result:"pass"});
   await page.locator('.review-link[data-screen="connection-test-stale"]').click();
   await expect('connection-test-stale','原型目录入口初始化所选状态');
   await page.evaluate(()=>{window.DW_DESIGN_STATE.authoring.test.draft.model='edited-model';});
@@ -347,13 +361,45 @@ async (page) => {
   if(boundaryRecords.join(",")!=="busy,failed")throw new Error("时间边界未保持开始包含、结束不含");
   checks.push({name:"观察时间区间开始包含、结束不含",result:"pass"});
   await render("editor-graph");
-  await page.locator("#screen-search").fill("急停");
+  await expectCatalogCurrent("editor-graph");
+  const catalogSearch=page.locator("#screen-search");
+  const catalogCount=page.locator(".review-nav").getByRole("status");
+  const totalScreens=await page.evaluate(()=>window.DW_PROTOTYPE.screens.length);
+  if(await catalogCount.count()!==1||await catalogCount.innerText()!==totalScreens+" / "+totalScreens+" 个界面")
+    throw Error("画册初始计数缺少状态语义");
+  await catalogSearch.fill("急停");
   const filtered = await page.locator(".review-link").count();
   if(filtered<1||filtered>3)throw new Error("画册搜索未过滤");
   checks.push({name:"画册目录搜索",result:"pass"});
-  await page.locator("#screen-search").fill("");
+  await expectCatalogCurrent("editor-graph",false);
+  if(await catalogCount.innerText()!==filtered+" / "+totalScreens+" 个界面"
+    ||!await catalogSearch.evaluate(e=>e===document.activeElement))
+    throw Error("画册搜索匹配计数或搜索框焦点错误");
+  checks.push({name:"筛除当前界面时不标记其他界面，匹配计数保留搜索焦点",result:"pass"});
+  await catalogSearch.fill("");
+  await expectCatalogCurrent("editor-graph");
+  if(await catalogCount.innerText()!==totalScreens+" / "+totalScreens+" 个界面"
+    ||!await catalogSearch.evaluate(e=>e===document.activeElement))
+    throw Error("清空画册搜索后计数或焦点错误");
+  checks.push({name:"清空搜索恢复当前界面标记和完整匹配计数",result:"pass"});
   await page.locator(".review-link[data-screen='settings-mcp']").click();
   await expect("settings-mcp","画册目录跳转到MCP设置");
+  await expectCatalogCurrent("settings-mcp");
+  checks.push({name:"目录点击同步当前界面标记",result:"pass"});
+  const previewButton=page.locator(".review-actions").getByRole("button",{name:"专注预览",exact:true});
+  const previewNav=page.locator(".review-nav"),previewSpec=page.locator(".review-spec");
+  if(await previewButton.getAttribute("aria-pressed")!=="false"||!await previewNav.isVisible()||!await previewSpec.isVisible())
+    throw Error("画册专注预览初始状态错误");
+  for(const pressed of [true,false]){
+    await previewButton.press("Enter");
+    if(await previewButton.getAttribute("aria-pressed")!==String(pressed)
+      ||await page.evaluate(()=>document.body.classList.contains("review-focus"))!==pressed
+      ||await previewNav.isVisible()===pressed||await previewSpec.isVisible()===pressed
+      ||!await previewButton.evaluate(e=>e===document.activeElement))
+      throw Error("画册专注预览语义、布局或按钮焦点不一致："+pressed);
+    await expectCatalogCurrent("settings-mcp");
+  }
+  checks.push({name:"键盘双向切换专注预览同步按下状态、原布局和焦点",result:"pass"});
   const overflow = await page.evaluate(()=>document.documentElement.scrollWidth>window.innerWidth+2);
   if(overflow)throw new Error("画册存在水平溢出");
   checks.push({name:"画册浏览布局",result:"pass"});
