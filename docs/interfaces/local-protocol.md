@@ -243,7 +243,9 @@ source 保存本次源码原文；lastValidModel 保存其对应 source、defini
 
 源码和模型引用在一个 CAS 事务中提交。快照返回 sourceResource、lastValidModelResource、editVersion、baseRevision、modelEditVersion、由 Engine 计算的 validationState、前 100 条 diagnostics、总数 diagnosticCount、必要的 diagnosticsResource 与 savedAt；diagnosticCount 超过 100 时必须提供完整诊断的私有 diagnosticsResource；未超过时可为 null。draft.read 按实际控制帧字节预算分页，items 不超过 pageSize，尚未输出的分支通过 nextCursor 继续读取。这些资源只供已授权本地草稿恢复，不因 asset.read、资源 URI 或 CLI resource read 获得读取权。
 
-关闭窗口等待当前 draft.write 的确认代次。确认期间发生的新编辑继续保持未确认状态；失败保留原文和有效模型的导出入口。恢复时通过 draft.read 选定分支并读取私有资源，原文与模型分别恢复，不能把最后有效模型反写成用户尚未修正的源码。
+已准入的 draft.write 存储及收尾错误使用 `error.details.draftWrite`，结构见[草稿 Schema](../../contracts/draft.schema.json)。phase 是实际故障阶段，writeEvidence 区分未进入写事务、未到达提交步骤、到达提交步骤与提交正常返回；receiptCheck 记录实际原键读取结果，或请求准备、原写预算结束、读取期限等明确的停止边界；读取错误与原键不存在分别记录。failureNative、completionNative 和 receiptNative 分别记录实际取得的 errno 或 SQLite 完整数值，或实际无数值的原生异常类别，failurePhase、completionPhase 指明数值所属的写入和收尾阶段。原写入授权复核调用出现原生异常时单列 authorizationReviewStopped 及 reviewNative；独立读取交付前授权复核调用出现原生异常时，单列 authorizationReviewStopped 和本轮 nativeError，结束快照交付。独立读取的 message 说明其实际结果、停止原因和本轮原生错误；原回执读取由其他服务错误码终止时，分别记录 receiptServiceCode 或 serviceErrorCode 及该码。stopCause 单独记录实际期限、关闭、存储记录无效或结果预算终止。核对停止按实际文档关闭、会话关闭、Engine 关闭、主动撤权、授权回验拒绝、登记变化、调用者外层事务或预算阻止独立执行、期限等原因分别记录；后续读取的 nativeError 专属于该次读取。授权检查拒绝时不透露原写证据、回执或摘要。retry=never 不自动重复保存；verifyOriginal 仅表示已接受一个同原文档、独立预算的原键只读核对。普通低层调用在原合法预算内自己核对，不登记这种后续任务。[受信嵌入宿主的保存入口](../development/engine.md#本地编辑草稿)自动消费后续读取，回执是原快照，并非当前窗口新获得的资源句柄。
+
+关闭窗口等待当前 draft.write 的确认代次。确认期间的新编辑按其独立编辑代次保留；失败保留原文和有效模型的导出入口。恢复时通过 draft.read 选定分支并读取私有资源，原文与模型分别恢复，不能把最后有效模型反写成用户尚未修正的源码。
 
 ## 组件和命令入口
 

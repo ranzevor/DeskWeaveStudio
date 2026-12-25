@@ -504,15 +504,25 @@ with engine.open_document(session, workflow_id) as document:
         "lastValidModel": None,
         "modelEditVersion": None,
     }
-    reply = document.call("draft.write", params, request_id=request_id)
-    if reply["ok"]:
-        snapshot = reply["result"]
-        original = document.read(snapshot["sourceResource"]["resourceId"])
+    confirmed = None
+    for event in document.save_draft(params, request_id=request_id):
+        if event["kind"] == "write":
+            reply = event["reply"]
+            if reply["ok"]:
+                confirmed = reply["result"]
+        else:
+            observation = event["observation"]
+            if observation["receiptCheck"] == "matched":
+                confirmed = observation["snapshot"]
+    if confirmed is not None:
+        print("已确认编辑代次", confirmed["editVersion"])
 ```
 
 后续写入用已确认代次作为 `expectedEditVersion`，提交更大的 `editVersion`。源码有效时，`lastValidModel` 的内嵌值采用 `{"kind":"inline","value":model}`，`model` 包含 `source`、`definition` 和 `dependencies`，`modelEditVersion` 等于本次代次。源码无效时保留最后有效模型及其原代次。旧代次写入返回 `REVISION_CONFLICT`。放弃分支用 `draft.discard` 核对已确认代次，迟到的写入不能重建该分支。字段和诊断见[草稿协议](../interfaces/local-protocol.md#编辑草稿的持久化)。
 
-恢复时沿用原客户端身份和授权版本。通过 `draft.read` 传 `editorId=null` 分页列出分支，选定后以原 `editor_id` 重新打开。同一分支只能有一个写入窗口，其他窗口可用 `read_only=True` 查看。调用 `document.call(method, params, request_id=..., deadline_ms=30000)` 后若未收到应答，先用 `request.status` 查询原请求。相同请求 ID 和参数重试会返回原应答。旧句柄失效后，用 `draft.read` 重新取得资源。
+宿主在执行原文档授权检查的同一线程消费 `document.save_draft(params, request_id=..., deadline_ms=30000, receipt_deadline_ms=2000)`。首个 write 事件是正常原写回复；若错误的 receiptAction 为 verifyOriginal，下一次迭代由文档入口自动用独立读预算核对同一请求键并交付 receipt 事件，不再次调用写入处理器。关闭文档、关闭会话、关闭 Engine、撤权、授权回验拒绝、登记变化、调用者仍处于外层事务或预算、期限或在其它线程继续消费时，分别按实际原因结束该次核对；提前结束迭代时关闭它，未消费的读取在其期限后失效。宿主呈现各回复的 message；独立读取的说明使用该次实际结果及可取得的原生错误类别和数值。只有真实提交结果才更新确认的编辑代次，发生在确认期间的其它编辑保持未保存。完整示例见[草稿保存](../../examples/engine/draft.py)。
+
+恢复时沿用真实认证的原客户端身份和仍有效的原授权版本。通过 draft.read 传 editorId=null 分页列出分支，选定后以原 editor_id 重新打开。同一分支只能有一个写入窗口，其他窗口可用 read_only=True 查看。低层 document.call 与 draft.write 的原预算不因后续读取延长。真正丢失通信回复时，仍合法的原文档由宿主以原 requestId 调用已有 request.status；不可凭新默认客户端、旧编辑身份或授权版本取得旧回执。相同请求 ID 和参数在已有回执时获得原应答。通过原回执确认保存后，用 draft.read 取得当前分支和当前窗口的资源，不把旧资源描述重新当成句柄。
 
 大内容按[私有分块规则](../design/persistence-transactions.md#内容通道与字节校验)上传。用 `document.begin(role, length, sha256)` 为 `source` 或 `model` 取得上传编号，再用 `document.write(upload_id, offset, data)` 依次写入 UTF-8 字节。单块最多 4 MiB，原文和模型合计最多 32 MiB。把 `document.seal(upload_id)` 返回的引用放入对应字段。闲置上传 60 秒后过期，主动释放用 `document.discard_upload(upload_id)`。读取快照用 `document.read(resource_id, offset=0, length=4194304)`，返回指定区间的字节。快照资源只在原文档会话内读取，不能通过通用 `resource.read` 获取。
 
