@@ -96,9 +96,20 @@ function dialogData(s){
  case 'permissions-elevation':
  subtitle='管理工具需要更高完整性级别的桌面控制。';
  body='<div class="stack"><div class="row"><span class="square-icon">'+icon('shield',21)+'</span><div><strong>等待 Windows 权限确认</strong><p class="muted" style="font-size:11px;margin-top:5px">请在系统权限提示中完成操作。</p></div></div>'+table(['准备项','状态'],[['原输入通道',pill('已停止','green')],['已有按键与按钮',pill('已释放','green')],['文档与运行记录',pill('已保留','green')]])+notice('未确认前不发送新输入','取消后可返回普通目标选择。')+'</div>';break;
- case 'command-palette':
- subtitle='当前工作空间 · 月度报表下载';
- body='<div class="stack">'+search('搜索命令','录制')+'<div class="action-list">'+[['record','开始录制','record-config','Ctrl + Alt + R'],['mouse','打开轨迹编辑','trajectory-editor',''],['target','选择录制目标','target-select',''],['keyboard','设置录制热键','settings-shortcuts','']].map(([ic,t,to,key],i)=>'<button type="button" class="command-row '+(!i?'active':"")+'" data-go="'+to+'">'+icon(ic,17)+t+(key?'<kbd>'+key+'</kbd>':"")+'</button>').join("")+'</div></div>';break;
+ case 'command-palette': {
+  const category='录制';
+  subtitle='当前工作空间 · 月度报表下载';
+  const commands=[
+   ['record','开始录制','record-config','Ctrl + Alt + R'],
+   ['mouse','打开轨迹编辑','trajectory-editor',''],
+   ['target','选择录制目标','target-select',''],
+   ['keyboard','设置录制热键','settings-shortcuts',''],
+  ];
+  body='<div class="stack" data-command-palette="'+category+'">'+search('搜索命令',category)+'<div class="action-list">'+
+   commands.map(([ic,t,to,key],i)=>'<button type="button" class="command-row '+(!i?'active':"")+'" data-go="'+to+'" data-command-name="'+esc(t)+'">'+
+    icon(ic,17)+t+(key?'<kbd>'+key+'</kbd>':"")+'</button>').join("")+'</div></div>';
+  break;
+ }
  case 'shortcuts-help':
  subtitle='有效按键与键盘等价操作';
  body=table(['任务','快捷键或方式'],[['保存版本','<kbd>Ctrl</kbd> + <kbd>S</kbd>'],['打开命令','<kbd>Ctrl</kbd> + <kbd>K</kbd>'],['步骤单步','<kbd>F10</kbd>'],['全局急停','<kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Pause</kbd>'],['添加与连接步骤','步骤列表 → 操作菜单'],['离开弹窗','<kbd>Esc</kbd>，返回触发控件']]);break;
@@ -125,4 +136,19 @@ window.DW_DIALOG=s=>{
  if(s.id==='run-from-node')primary=btn('填写前置值','run-start-values','primary');
  return '<div class="modal-shade '+(drawer?'drawer-shade':"")+'"><section class="modal '+(drawer?'drawer':d.wide?'wide':"")+'" role="dialog" aria-modal="true" aria-labelledby="dialog-title"><header class="modal-header"><div><h2 id="dialog-title">'+esc(s.title)+'</h2><p>'+esc(d.subtitle)+'</p></div>'+iconBtn('close','关闭对话框',s.parent||'editor-graph')+'</header><div class="modal-body">'+d.body+'</div><footer class="modal-footer">'+btn('取消',s.parent||'editor-graph')+primary+'</footer></section></div>';
 };
+document.addEventListener('input',event=>{
+ const input=event.target;
+ if(!(input instanceof HTMLInputElement)||!input.matches('.searchbox input'))return;
+ const palette=input.closest('[data-command-palette]');
+ if(!palette)return;
+ const query=input.value.trim().toLowerCase();
+ const groupMatches=palette.dataset.commandPalette.toLowerCase().includes(query);
+ let hasActive=false;
+ palette.querySelectorAll('[data-command-name]').forEach(row=>{
+  const matches=groupMatches||row.dataset.commandName.toLowerCase().includes(query);
+  row.hidden=!matches;
+  row.classList.toggle('active',matches&&!hasActive);
+  if(matches)hasActive=true;
+ });
+});
 })();

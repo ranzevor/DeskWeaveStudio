@@ -27,6 +27,26 @@ async (page) => {
   await expect("editor-source","步骤切换源码");
   await page.keyboard.press("Control+k");
   await expect("command-palette","键盘打开命令菜单");
+  const commandSearch=page.getByRole("textbox",{name:"搜索命令",exact:true});
+  const commandList=page.locator(".app-window[data-screen='command-palette'] .modal-body .action-list");
+  const commandOrder="record-config,trajectory-editor,target-select,settings-shortcuts";
+  const visibleCommandRoutes=()=>commandList.locator(".command-row:visible").evaluateAll(rows=>rows.map(row=>row.dataset.go).join(","));
+  const activeCommandRoutes=()=>commandList.locator(".command-row.active").evaluateAll(rows=>rows.map(row=>row.dataset.go).join(","));
+  if(await commandSearch.inputValue()!=="录制"||await visibleCommandRoutes()!==commandOrder
+    ||await activeCommandRoutes()!=="record-config")throw Error("命令菜单的初始条目或高亮不一致");
+  await commandSearch.fill("  轨迹  ");
+  if(await visibleCommandRoutes()!=="trajectory-editor"||await commandList.getByRole("button").count()!==1
+    ||await activeCommandRoutes()!=="trajectory-editor"||!await commandSearch.evaluate(input=>input===document.activeElement))
+    throw Error("按动作名筛选未保留对应条目、高亮和输入焦点");
+  await commandSearch.fill("报表统计");
+  if(await visibleCommandRoutes()!==""||await commandList.getByRole("button").count()!==0
+    ||await activeCommandRoutes()!=="")throw Error("未匹配条目仍展示、可访问或高亮");
+  await commandSearch.fill("");
+  if(await visibleCommandRoutes()!==commandOrder||await activeCommandRoutes()!=="record-config")
+    throw Error("清空命令搜索未恢复原顺序和首行高亮");
+  await commandSearch.fill("  录制  ");
+  if(await visibleCommandRoutes()!==commandOrder)throw Error("命令菜单未按录制组名匹配全部条目");
+  checks.push({name:"命令菜单按动作名或录制组名筛选",result:"pass"});
   await page.keyboard.press("Escape");
   await expect("editor-source","关闭命令菜单返回源码上下文");
   await page.locator(".workbar [data-go='run-config']").click();
