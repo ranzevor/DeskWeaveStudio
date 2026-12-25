@@ -92,10 +92,36 @@ V.assets=s=>{
  return shell(s,'<main class="page premium-assets">'+section('资产库','管理模板与轨迹，复用每一次操作',btn('批量制作','templates-source','','image')+btn('采集模板','capture-overlay','','crop')+btn('导入资产','asset-import','primary','upload'))+summary+'<div class="tabs"><button type="button" class="tab active" data-go="assets">全部资产</button><button type="button" class="tab" data-go="assets">图像模板</button><button type="button" class="tab" data-go="asset-trajectory">输入轨迹</button></div>'+'<div class="filterbar">'+search('搜索资产名称')+'<span class="asset-filter-label">全部类型 '+icon('down',11)+'</span><span class="spacer"></span>'+btn('最近更新','assets','ghost','down')+'<div class="asset-view-switch">'+iconBtn('grid','网格视图','assets')+iconBtn('list','列表视图','assets')+'</div></div>'+content+'</main>',{active:'assets'});
 };
 
+const assetPreviewZoom={base:100,min:50,max:150,step:25};
+const assetPreviewLabel=level=>'预览比例 '+level+'%，恢复默认比例';
 V.asset=s=>{
  const trajectory=s.variant==='trajectory';
- const preview=trajectory?'<div class="asset-large-trajectory"><svg viewBox="0 0 600 260"><path d="M40 190C160 30 200 250 310 120S440 50 560 70" fill="none" stroke="#547ccd" stroke-width="3"/><circle cx="40" cy="190" r="6" fill="#1d4ed8"/><circle cx="560" cy="70" r="6" fill="#1d4ed8"/></svg><div class="row" style="justify-content:center"><span class="key-pill">Ctrl</span> + <span class="key-pill">S</span><span class="muted">　按下 → 释放</span></div></div>':'<div class="checkerboard" style="height:330px;display:flex;align-items:center;justify-content:center"><span class="sample-download" style="transform:scale(2)">下载所选</span></div>';
- return shell(s,'<main class="page">'+section(trajectory?'归档快捷操作':'下载按钮','资产 / '+(trajectory?'输入轨迹':'图像模板'),btn('查看引用','asset-references','','link')+btn(trajectory?'编辑副本':'编辑模板',trajectory?'trajectory-editor':'template-editor','primary'))+'<div class="asset-detail"><div class="stack"><div class="panel">'+preview+'<div class="panel-head"><span>'+icon(trajectory?'mouse':'image',15)+' '+(trajectory?'轨迹预览':'原始像素预览')+'</span><div class="row">'+btn('−','','small')+btn('100%','','small')+btn('+','','small')+'</div></div></div><div class="panel"><div class="panel-head">被使用的位置</div>'+table(['流程','固定版本','使用位置'],[['月度报表下载','版本 12','定位下载按钮'],['下载检查','版本 2','查找下载入口'],['账单附件整理','版本 7','开始下载']])+'</div></div><aside class="panel"><div class="panel-head">资产信息</div><div class="panel-body stack">'+field('显示名称',trajectory?'归档快捷操作':'下载按钮')+'<div class="info-grid"><div class="info-item">当前版本<strong>'+ (trajectory?'v4':'v3')+'</strong></div><div class="info-item">格式<strong>'+(trajectory?'轨迹 1.0':'PNG')+'</strong></div><div class="info-item">'+(trajectory?'事件数量':'尺寸')+'<strong>'+(trajectory?'32 个':'126 × 40 px')+'</strong></div><div class="info-item">'+(trajectory?'总时长':'文件大小')+'<strong>'+(trajectory?'1.6 秒':'4.2 KB')+'</strong></div></div><div class="divider"></div><h4>版本历史</h4>'+[['当前版本','今天 09:35'],['上一个版本','昨天 16:18'],['初始版本','10月25日 11:20']].map(([a,b],i)=>'<div class="between" style="font-size:11px"><span>'+a+'</span><span class="muted">'+b+'</span></div>').join("")+'<div class="divider"></div>'+btn('删除资产','asset-delete','danger','trash')+'</div></aside></div></main>',{active:'assets'});
+ const preview=trajectory?'<div class="asset-large-trajectory"><svg viewBox="0 0 600 260" data-asset-preview-viewport><g data-asset-preview-content><path d="M40 190C160 30 200 250 310 120S440 50 560 70" fill="none" stroke="#547ccd" stroke-width="3"/><circle cx="40" cy="190" r="6" fill="#1d4ed8"/><circle cx="560" cy="70" r="6" fill="#1d4ed8"/></g></svg><div class="row" style="justify-content:center"><span class="key-pill">Ctrl</span> + <span class="key-pill">S</span><span class="muted">　按下 → 释放</span></div></div>':'<div class="checkerboard" data-asset-preview-viewport style="height:330px;display:flex;align-items:center;justify-content:center"><span class="sample-download" data-asset-preview-content style="transform:scale(2)">下载所选</span></div>';
+ const previewControls='<div class="row">'+
+  '<button type="button" class="btn small" data-asset-preview-zoom="out" aria-label="缩小预览">−</button>'+
+  '<button type="button" class="btn small" data-asset-preview-zoom="reset" aria-label="'+assetPreviewLabel(assetPreviewZoom.base)+'">'+assetPreviewZoom.base+'%</button>'+
+  '<button type="button" class="btn small" data-asset-preview-zoom="in" aria-label="放大预览">+</button>'+
+  '<span data-asset-preview-status role="status"></span></div>';
+ return shell(s,'<main class="page">'+section(trajectory?'归档快捷操作':'下载按钮','资产 / '+(trajectory?'输入轨迹':'图像模板'),btn('查看引用','asset-references','','link')+btn(trajectory?'编辑副本':'编辑模板',trajectory?'trajectory-editor':'template-editor','primary'))+'<div class="asset-detail"><div class="stack"><div class="panel" data-asset-preview="'+assetPreviewZoom.base+'">'+preview+'<div class="panel-head"><span>'+icon(trajectory?'mouse':'image',15)+' '+(trajectory?'轨迹预览':'原始像素预览')+'</span>'+previewControls+'</div></div><div class="panel"><div class="panel-head">被使用的位置</div>'+table(['流程','固定版本','使用位置'],[['月度报表下载','版本 12','定位下载按钮'],['下载检查','版本 2','查找下载入口'],['账单附件整理','版本 7','开始下载']])+'</div></div><aside class="panel"><div class="panel-head">资产信息</div><div class="panel-body stack">'+field('显示名称',trajectory?'归档快捷操作':'下载按钮')+'<div class="info-grid"><div class="info-item">当前版本<strong>'+ (trajectory?'v4':'v3')+'</strong></div><div class="info-item">格式<strong>'+(trajectory?'轨迹 1.0':'PNG')+'</strong></div><div class="info-item">'+(trajectory?'事件数量':'尺寸')+'<strong>'+(trajectory?'32 个':'126 × 40 px')+'</strong></div><div class="info-item">'+(trajectory?'总时长':'文件大小')+'<strong>'+(trajectory?'1.6 秒':'4.2 KB')+'</strong></div></div><div class="divider"></div><h4>版本历史</h4>'+[['当前版本','今天 09:35'],['上一个版本','昨天 16:18'],['初始版本','10月25日 11:20']].map(([a,b],i)=>'<div class="between" style="font-size:11px"><span>'+a+'</span><span class="muted">'+b+'</span></div>').join("")+'<div class="divider"></div>'+btn('删除资产','asset-delete','danger','trash')+'</div></aside></div></main>',{active:'assets'});
 };
+document.addEventListener('click',event=>{
+ const button=event.target.closest('[data-asset-preview-zoom]');
+ if(!button?.closest('.app-window[data-screen="asset-image"], .app-window[data-screen="asset-trajectory"]')||button.getAttribute('aria-disabled')==='true')return;
+ const preview=button.closest('[data-asset-preview]');
+ const {base,min,max,step}=assetPreviewZoom,current=Number(preview.dataset.assetPreview);
+ const action=button.dataset.assetPreviewZoom;
+ const level=action==='reset'?base:Math.max(min,Math.min(max,current+(action==='in'?step:-step)));
+ if(level===current)return;
+ preview.dataset.assetPreview=String(level);
+ const content=preview.querySelector('[data-asset-preview-content]');
+ if(level===base)content.style.removeProperty('scale');
+ else content.style.scale=String(level/base);
+ const reset=preview.querySelector('[data-asset-preview-zoom="reset"]');
+ reset.textContent=level+'%';
+ reset.setAttribute('aria-label',assetPreviewLabel(level));
+ preview.querySelector('[data-asset-preview-zoom="out"]').setAttribute('aria-disabled',String(level===min));
+ preview.querySelector('[data-asset-preview-zoom="in"]').setAttribute('aria-disabled',String(level===max));
+ preview.querySelector('[data-asset-preview-status]').textContent='预览比例 '+level+'%';
+});
 window.DW_EDITOR={sidebar,nodeList,steps,inspector};
 })();
