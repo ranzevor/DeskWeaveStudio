@@ -28,7 +28,7 @@ Linux 或 macOS：
 
 ## 仓库检查
 
-安装文档与原型检查依赖，并准备 Node.js 22：
+文档与原型检查需要 Git、Python 3.12 或更高版本和 Node.js 22。在 Git 工作副本根目录运行下列命令前，先激活前述 `.venv-docs`，或将 `python` 换成上文对应系统的解释器路径。
 
 ```bash
 python -m pip install -r requirements-docs.txt -r requirements-prototypes.txt
@@ -42,7 +42,17 @@ python tools/check_prototypes.py
 python tools/export_design_showcase.py --check
 ```
 
-`check_repository.py --staged` 检查 Git 索引中的实际内容；`--tracked` 检查已跟踪文件。检查覆盖许可、协作入口、路径、文件大小、访问凭据格式和个人绝对路径，输出只包含文件位置与规则名称。
+仓库内容检查按参数选择文件范围与内容来源：
+
+| 参数 | 文件范围 | 读取来源 |
+|---|---|---|
+| 不带参数 | 已跟踪文件及未被 Git 忽略的未跟踪文件 | 当前工作树 |
+| `--tracked` | 仅已跟踪文件 | 当前工作树 |
+| `--staged` | 当前 Git 索引登记的文件 | Git 索引 |
+
+两种工作树模式只读取工作树上仍存在的路径，计入这些文件的未暂存修改。`--staged` 检查整个索引，而非只检查本次暂存的变更。[文档工作流](../../.github/workflows/docs.yml)执行 `python tools/check_repository.py --tracked`。
+
+检查覆盖许可、协作入口、路径、文件大小、访问凭据格式和个人绝对路径。规则诊断写入标准错误，列出文件位置和触发的规则；文本匹配诊断给出行号，不回显匹配文本。完成扫描后，标准输出汇总文件数、总大小（MiB）和错误数。
 
 ## 组件入口与开发运行
 
