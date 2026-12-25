@@ -291,6 +291,34 @@ async (page) => {
   if(boundaryRecords.join(",")!=="busy,failed")throw new Error("时间边界未保持开始包含、结束不含");
   checks.push({name:"观察时间区间开始包含、结束不含",result:"pass"});
   await render("editor-graph");
+  {
+    const sidebar=page.locator(".app-window[data-screen='editor-graph'] .premium-sidebar");
+    const search=sidebar.getByRole("textbox",{name:"查找流程或资源",exact:true});
+    const entries=sidebar.locator(".tree-row.indent, .tree-row.dependency");
+    const status=sidebar.getByRole("status");
+    const visibleNames=async ()=>(await sidebar.locator(".tree-row.indent:visible .tree-name, .tree-row.dependency:visible .tree-name").allTextContents()).join("|");
+    const snapshot=()=>entries.evaluateAll(rows=>rows.map(row=>[row.className,row.dataset.go,row.querySelector(".tree-name").textContent,row.querySelector("small").textContent]));
+    const original=await sidebar.evaluateHandle(e=>[...e.querySelectorAll(".tree-row.indent, .tree-row.dependency")]);
+    const before=JSON.stringify(await snapshot());
+    const counts=async ()=>(await sidebar.locator(".side-count, .tree-folder span, .sidebar-footer small").allTextContents()).join("|");
+    const all="月度报表下载|账单附件整理|批量数据录入|截图巡检|下载按钮|校验下载结果";
+    if(await visibleNames()!==all||await status.textContent()!=="")throw Error("普通侧栏初始条目或搜索提示不符");
+    await search.fill("  下载  ");
+    if(await visibleNames()!=="月度报表下载|下载按钮|校验下载结果"||await status.textContent()!=="当前侧栏匹配 3 项")throw Error("侧栏未按名称查找常用流程和固定依赖");
+    await search.fill("账单");
+    if(await visibleNames()!=="账单附件整理"||await status.textContent()!=="当前侧栏匹配 1 项")throw Error("侧栏仍显示上次匹配条目");
+    await search.fill("v3");
+    if(await visibleNames()!==""||await status.textContent()!=="当前侧栏匹配 0 项")throw Error("侧栏误把版本号作为名称匹配，或零项提示不符");
+    const tools=await sidebar.locator(".tree-row:visible:not(.indent):not(.dependency)").evaluateAll(rows=>rows.map(row=>row.dataset.go).join(","));
+    if(tools!=="record-config,templates-source,observations-center"||!await sidebar.getByRole("button",{name:"新建流程",exact:true}).isVisible()||!await sidebar.getByRole("button",{name:"添加资源",exact:true}).isVisible())throw Error("筛选隐藏了原制作或创建入口");
+    if(await counts()!=="12|4|2||28 份资产 · 12 个流程")throw Error("侧栏筛选改变了原目录统计");
+    if(!await search.evaluate(e=>e===document.activeElement))throw Error("筛选后搜索框失焦");
+    await search.fill("   ");
+    if(await visibleNames()!==all||await status.textContent()!=="")throw Error("空白查询未恢复原侧栏");
+    if(JSON.stringify(await snapshot())!==before||!await entries.evaluateAll((rows,saved)=>rows.every((row,i)=>row===saved[i]),original))throw Error("筛选改变了原侧栏节点或元数据");
+    if(await page.evaluate(()=>window.DW_PROTOTYPE.getRoute().id)!=="editor-graph")throw Error("输入查询改变了原画板");
+    checks.push({name:"普通侧栏按名称查找当前流程与固定依赖",result:"pass"});
+  }
   await page.locator("#screen-search").fill("急停");
   const filtered = await page.locator(".review-link").count();
   if(filtered<1||filtered>3)throw new Error("画册搜索未过滤");
