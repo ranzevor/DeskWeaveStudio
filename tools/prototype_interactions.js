@@ -233,6 +233,45 @@ async (page) => {
   await page.locator('.review-link[data-screen="connection-test-stale"]').click();
   if(await page.evaluate(()=>window.DW_DESIGN_STATE.authoring.test.draft.model)!=='vision-local-v2')throw Error('重新选择画板未初始化对应状态');
   checks.push({name:'明确重选原型画板重新初始化',result:'pass'});
+  for(const [screen,title] of [["asset-image","图像模板"],["asset-trajectory","轨迹"]]){
+    await render(screen);
+    const panel=page.locator(".app-window[data-screen='"+screen+"'] .asset-detail > .stack > .panel").first();
+    const viewport=panel.locator(screen==="asset-trajectory"?".asset-large-trajectory > svg":".checkerboard");
+    const content=viewport.locator(screen==="asset-trajectory"?"path":".sample-download");
+    const controls=panel.locator(".panel-head .row > button");
+    const smaller=controls.nth(0),reset=controls.nth(1),larger=controls.nth(2);
+    const originalWidth=await content.evaluate(e=>e.getBoundingClientRect().width);
+    const keys=screen==="asset-trajectory"?panel.locator(".asset-large-trajectory > .row"):null;
+    const originalKeyTop=keys?await keys.evaluate(e=>e.getBoundingClientRect().top):null;
+    const checkScale=async level=>{
+      const width=await content.evaluate(e=>e.getBoundingClientRect().width);
+      if(!(originalWidth>0)||Math.abs(width-originalWidth*level/100)>1||await reset.textContent()!==level+"%")throw Error(title+"的预览尺寸或百分比与缩放不符："+level);
+    };
+    await checkScale(100);
+    await larger.focus();
+    await page.keyboard.press("Enter");
+    await checkScale(125);
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Enter");
+    await checkScale(150);
+    if(await larger.getAttribute("aria-disabled")!=="true"||!await larger.evaluate(e=>e===document.activeElement))throw Error(title+"的放大边界或键盘焦点有误");
+    if(await viewport.evaluate(e=>getComputedStyle(e).overflow)!=="hidden")throw Error(title+"的放大内容未限制在预览区");
+    if(keys&&Math.abs(await keys.evaluate(e=>e.getBoundingClientRect().top)-originalKeyTop)>1)throw Error("缩放轨迹图时原键帽发生位移");
+    await reset.click();
+    await checkScale(100);
+    if(await larger.getAttribute("aria-disabled")==="true")throw Error(title+"复位后仍禁止放大");
+    await smaller.focus();
+    await page.keyboard.press("Space");
+    await checkScale(75);
+    await page.keyboard.press("Space");
+    await page.keyboard.press("Space");
+    await checkScale(50);
+    if(await smaller.getAttribute("aria-disabled")!=="true"||!await smaller.evaluate(e=>e===document.activeElement))throw Error(title+"的缩小边界或键盘焦点有误");
+    await render(screen);
+    await checkScale(100);
+    if(await smaller.getAttribute("aria-disabled")==="true")throw Error(title+"重新进入后仍禁止缩小");
+    checks.push({name:title+"资产预览缩放、边界与复位",result:"pass"});
+  }
   await render("templates-source");
   await page.locator(".page-header [data-ve-validate]").click();
   await expect("templates-candidates","模板提取完成后进入候选结果");
