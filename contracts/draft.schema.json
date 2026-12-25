@@ -3,6 +3,400 @@
   "$id": "urn:deskweave:draft:1",
   "title": "DeskWeaveStudio 文档草稿 1.0",
   "$defs": {
+    "nativeStorageError": {
+      "type": "object",
+      "properties": {
+        "errno": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "sqliteCode": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "category": {
+          "enum": [
+            "OSError",
+            "sqlite3.Error"
+          ]
+        }
+      },
+      "minProperties": 1,
+      "additionalProperties": false,
+      "maxProperties": 1
+    },
+    "receiptCheck": {
+      "enum": [
+        "admissionStopped",
+        "writeBudgetClosed",
+        "absent",
+        "matched",
+        "sqliteBusy",
+        "sqliteLocked",
+        "ioError",
+        "accessRestricted",
+        "readOnly",
+        "noSpace",
+        "workspaceClosed",
+        "transactionStillActive",
+        "storageReadError",
+        "invalidReceipt",
+        "authorizationStopped",
+        "authorizationReviewStopped",
+        "authorizationRevoked",
+        "documentClosed",
+        "sessionClosed",
+        "engineClosing",
+        "registrationReleased",
+        "registrationReplaced",
+        "callerScopeBlocked",
+        "deadlineStopped",
+        "requestConflict",
+        "responseLimit",
+        "hostThreadMismatch"
+      ]
+    },
+    "writeFailureDetails": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "phase": {
+              "const": "authorization"
+            },
+            "receiptCheck": {
+              "const": "authorizationStopped"
+            },
+            "receiptAction": {
+              "const": "none"
+            }
+          },
+          "required": [
+            "phase",
+            "receiptCheck",
+            "receiptAction"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "phase": {
+              "const": "authorizationReview"
+            },
+            "receiptCheck": {
+              "const": "authorizationReviewStopped"
+            },
+            "receiptAction": {
+              "const": "none"
+            },
+            "reviewNative": {
+              "$ref": "#/$defs/nativeStorageError"
+            }
+          },
+          "required": [
+            "phase",
+            "receiptCheck",
+            "receiptAction",
+            "reviewNative"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "phase": {
+              "enum": [
+                "admission",
+                "firstRead",
+                "validation",
+                "modelObject",
+                "sourceObject",
+                "diagnosticsObject",
+                "writeTransaction",
+                "commit",
+                "delivery"
+              ]
+            },
+            "writeEvidence": {
+              "enum": [
+                "writeNotEntered",
+                "commitBoundaryNotReached",
+                "commitBoundaryReached",
+                "commitReturned"
+              ]
+            },
+            "receiptCheck": {
+              "$ref": "#/$defs/receiptCheck",
+              "not": {
+                "enum": [
+                  "authorizationReviewStopped",
+                  "authorizationRevoked",
+                  "documentClosed",
+                  "sessionClosed",
+                  "engineClosing",
+                  "registrationReleased",
+                  "registrationReplaced",
+                  "callerScopeBlocked",
+                  "hostThreadMismatch"
+                ]
+              }
+            },
+            "receiptAction": {
+              "enum": [
+                "none",
+                "verifyOriginal"
+              ]
+            },
+            "failureCause": {
+              "enum": [
+                "noSpace",
+                "accessRestricted",
+                "readOnly",
+                "sqliteBusy",
+                "sqliteLocked",
+                "ioError",
+                "storageWriteError",
+                "storageReadError",
+                "storageCorrupt",
+                "deadlineStopped",
+                "workspaceClosed",
+                "responseLimit"
+              ]
+            },
+            "failureNative": {
+              "$ref": "#/$defs/nativeStorageError"
+            },
+            "completionCause": {
+              "enum": [
+                "noSpace",
+                "accessRestricted",
+                "readOnly",
+                "sqliteBusy",
+                "sqliteLocked",
+                "ioError",
+                "storageWriteError",
+                "storageReadError",
+                "storageCorrupt",
+                "deadlineStopped",
+                "workspaceClosed",
+                "responseLimit"
+              ]
+            },
+            "completionNative": {
+              "$ref": "#/$defs/nativeStorageError"
+            },
+            "receiptNative": {
+              "$ref": "#/$defs/nativeStorageError"
+            },
+            "stopCause": {
+              "enum": [
+                "deadlineStopped",
+                "workspaceClosed",
+                "storageCorrupt",
+                "responseLimit"
+              ]
+            },
+            "failurePhase": {
+              "enum": [
+                "firstRead",
+                "validation",
+                "modelObject",
+                "sourceObject",
+                "diagnosticsObject",
+                "writeTransaction",
+                "commit",
+                "delivery",
+                "writeScopeExit"
+              ]
+            },
+            "completionPhase": {
+              "const": "writeScopeExit"
+            },
+            "receiptServiceCode": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            }
+          },
+          "required": [
+            "phase",
+            "writeEvidence",
+            "receiptCheck",
+            "receiptAction"
+          ],
+          "additionalProperties": false,
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "phase": {
+                    "const": "admission"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "writeEvidence": {
+                    "const": "writeNotEntered"
+                  },
+                  "receiptCheck": {
+                    "const": "admissionStopped"
+                  },
+                  "receiptAction": {
+                    "const": "none"
+                  }
+                },
+                "required": [
+                  "failureCause",
+                  "failureNative"
+                ]
+              },
+              "else": {
+                "properties": {
+                  "receiptCheck": {
+                    "not": {
+                      "const": "admissionStopped"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "failureNative"
+                ],
+                "properties": {
+                  "phase": {
+                    "not": {
+                      "const": "admission"
+                    }
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "failurePhase"
+                ]
+              }
+            }
+          ],
+          "dependentRequired": {
+            "failurePhase": [
+              "failureNative"
+            ],
+            "completionPhase": [
+              "completionNative"
+            ],
+            "completionNative": [
+              "completionPhase"
+            ]
+          }
+        }
+      ]
+    },
+    "receiptObservation": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "receiptCheck": {
+          "$ref": "#/$defs/receiptCheck",
+          "not": {
+            "enum": [
+              "admissionStopped",
+              "writeBudgetClosed"
+            ]
+          }
+        },
+        "snapshot": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/draftSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "nativeError": {
+          "$ref": "#/$defs/nativeStorageError"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "serviceErrorCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      },
+      "required": [
+        "requestId",
+        "receiptCheck",
+        "snapshot",
+        "message"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "receiptCheck": {
+                "const": "matched"
+              }
+            },
+            "required": [
+              "receiptCheck"
+            ]
+          },
+          "then": {
+            "properties": {
+              "snapshot": {
+                "$ref": "#/$defs/draftSnapshot"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "snapshot": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "receiptCheck": {
+                "const": "authorizationReviewStopped"
+              }
+            },
+            "required": [
+              "receiptCheck"
+            ]
+          },
+          "then": {
+            "required": [
+              "nativeError"
+            ],
+            "not": {
+              "required": [
+                "serviceErrorCode"
+              ]
+            }
+          }
+        }
+      ]
+    },
     "contentRef": {
       "type": "object",
       "properties": {

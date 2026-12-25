@@ -20,6 +20,62 @@ async (page) => {
   });
   if(readiness.visible!=='editor-steps'||readiness.ready!==readiness.visible)throw Error('迟到渲染回调覆盖当前就绪状态');
   checks.push({name:'连续切换页面时就绪状态绑定当前视图',result:'pass'});
+  {
+    const dialog=page.getByRole("dialog",{name:"快捷键帮助",exact:true});
+    const close=dialog.getByRole("button",{name:"关闭对话框",exact:true});
+    const launcher=(id,region)=>page.locator(".app-window[data-screen='"+id+"'] "+region+" button[data-go='shortcuts-help']");
+    const focused=control=>control.evaluate(e=>e===document.activeElement);
+    for(const [id,region,exit,label] of [
+      ["help-docs",".page-header","escape","使用指南页头"],
+      ["settings-shortcuts",".page-header","cancel","快捷键设置页头"],
+      ["settings-shortcuts",".statusbar","close","快捷键设置状态栏"],
+      ["editor-focus",".statusbar","escape","键盘画板状态栏"],
+    ]){
+      await render(id);
+      const trigger=launcher(id,region);
+      if(id==="help-docs")await trigger.press("Enter");else await trigger.click();
+      await expect("shortcuts-help",label+"打开快捷键帮助");
+      if(!await focused(close))throw Error(label+"打开后未聚焦关闭按钮");
+      if(id==="help-docs"){
+        await launcher("shortcuts-help",".statusbar").click();
+        if(!await focused(close))throw Error("再次点帮助问号未返回对话框中的关闭按钮");
+        await launcher("shortcuts-help",".page-header").press("Enter");
+        if(!await focused(close))throw Error("已打开帮助时再次激活页头入口未保留关闭按钮焦点");
+      }
+      if(exit==="escape")await page.keyboard.press("Escape");
+      else if(exit==="cancel")await dialog.getByRole("button",{name:"取消",exact:true}).click();
+      else await close.click();
+      await expect(id,label+"关闭帮助返回原画板");
+      if(!await focused(trigger))throw Error(label+"关闭后未恢复本次触发按钮焦点");
+    }
+    await render("flow-parameters");
+    const drawerHelp=launcher("flow-parameters",".statusbar");
+    await drawerHelp.click();
+    await expect("shortcuts-help","参数抽屉状态栏仍能打开快捷键帮助");
+    if(await focused(close))throw Error("参数抽屉来源误聚焦帮助关闭按钮");
+    await page.keyboard.press("Escape");
+    await expect("flow-parameters","关闭帮助沿原导航返回参数抽屉");
+    if(await focused(drawerHelp))throw Error("关闭帮助误聚焦参数抽屉后景");
+    const settingsHeader=launcher("settings-shortcuts",".page-header");
+    const settingsStatus=launcher("settings-shortcuts",".statusbar");
+    await render("settings-shortcuts");
+    await settingsStatus.click();
+    await expect("shortcuts-help","从设置状态栏打开帮助后选择编辑");
+    await dialog.getByRole("button",{name:"编辑快捷键",exact:true}).click();
+    await expect("settings-shortcuts","帮助中的编辑操作进入快捷键设置");
+    if(await focused(settingsHeader)||await focused(settingsStatus))throw Error("编辑操作误按关闭恢复了触发焦点");
+    await settingsStatus.click();
+    await expect("shortcuts-help","从设置重新打开帮助以核对独立重绘");
+    await page.evaluate(()=>window.DW_PROTOTYPE.refresh(window.DW_PROTOTYPE.getRoute()));
+    await expect("shortcuts-help","直接重绘保留帮助界面");
+    if(await focused(close))throw Error("直接重绘误用了上次点击焦点");
+    await page.keyboard.press("Escape");
+    await expect("settings-shortcuts","直接重绘后仍返回原父画板");
+    if(await focused(settingsHeader)||await focused(settingsStatus))throw Error("直接重绘后误恢复了上次点击焦点");
+    await render("shortcuts-help");
+    if(await focused(close))throw Error("直接绘制帮助画板不应移动焦点");
+    checks.push({name:"直接帮助画板保留原绘制焦点边界",result:"pass"});
+  }
   await render("editor-graph");
   await page.locator(".editor-mode [data-go='editor-steps']").click();
   await expect("editor-steps","画布切换步骤");

@@ -58,6 +58,7 @@ function layoutRects(){
 }
 function render(id,{preserve=false}={}){
  const renderedVersion=++navigationVersion;
+ delete modalContexts.get('shortcuts-help')?.shortcutHelpOrigin;
  window.DW_READY=null;
  let s=byId.get(id)||byId.get('editor-graph');
  if(!preserve)modalContexts.clear();
@@ -121,6 +122,35 @@ function go(id,preserve=true){
  }
 
 }
+const shortcutsHelpDialog='.app-window[data-screen="shortcuts-help"] > .modal-shade > .modal';
+const shortcutsHelpClose=shortcutsHelpDialog+' > .modal-header > button';
+const shortcutsHelpCancel=shortcutsHelpDialog+' > .modal-footer > button:first-child';
+function openShortcutsHelp(trigger){
+ const frame=stage.firstElementChild;
+ const region=trigger.closest('.statusbar')?'.statusbar':trigger.closest('.page-header')?'.page-header':null;
+ const source=current&&frame&&frame===trigger.closest('.app-window')&&frame.dataset.screen===current.id?current:null;
+ if(source?.id==='shortcuts-help'&&region){
+  stage.querySelector(shortcutsHelpClose)?.focus({preventScroll:true});
+  return;
+ }
+ const selector=source&&region&&!transientViews.has(source.view)?region+' button[data-go="shortcuts-help"]':null;
+ const candidates=selector?frame.querySelectorAll(selector):[];
+ const origin=candidates.length===1&&candidates[0]===trigger?selector:null;
+ go('shortcuts-help');
+ const context=modalContexts.get('shortcuts-help');
+ if(current.id==='shortcuts-help'&&origin&&context?.parent===source.id){
+  context.shortcutHelpOrigin=origin;
+  stage.querySelector(shortcutsHelpClose)?.focus({preventScroll:true});
+ }
+}
+function dismissShortcutsHelp(){
+ const parent=current.parent,context=modalContexts.get('shortcuts-help');
+ const selector=context?.parent===parent?context.shortcutHelpOrigin:null;
+ go(parent);
+ if(!selector||current.id!==parent)return;
+ const candidates=stage.querySelectorAll(selector);
+ if(candidates.length===1&&!candidates[0].disabled&&candidates[0].getClientRects().length)candidates[0].focus({preventScroll:true});
+}
 function catalog(query=""){
  const q=query.trim().toLowerCase();let shown=0;
  document.getElementById('screen-nav').innerHTML=data.groups.map(g=>{
@@ -135,6 +165,9 @@ document.addEventListener('click',event=>{
  const target=event.target.closest('[data-go]');
  if(target){
   if(target.hasAttribute('data-confirm-button')){inputLocked=false;uncertainRelease=false}
+  if(target.dataset.go==='shortcuts-help'){openShortcutsHelp(target);return;}
+  if(current?.id==='shortcuts-help'&&target.dataset.go===current.parent&&stage.contains(target)
+   &&target.matches(shortcutsHelpClose+', '+shortcutsHelpCancel)){dismissShortcutsHelp();return;}
   go(target.dataset.go);return;
  }
  const local=event.target.closest('[data-local]');
@@ -156,7 +189,12 @@ document.addEventListener('change',event=>{
  }
 });
 document.addEventListener('keydown',event=>{
- if(event.key==='Escape'&&current?.parent){event.preventDefault();go(current.parent);return}
+ if(event.key==='Escape'&&current?.parent){
+  event.preventDefault();
+  if(current.id==='shortcuts-help')dismissShortcutsHelp();
+  else go(current.parent);
+  return;
+ }
  if(event.key==='Escape'&&current?.view==='capture'){event.preventDefault();go('editor-graph');return}
  const typing=event.target.matches('input,textarea,select')||event.isComposing;
  if(!typing&&event.ctrlKey&&event.key.toLowerCase()==='k'){event.preventDefault();go('command-palette')}
