@@ -188,6 +188,8 @@ class Engine:
         self.inspection = Inspection(self)
         self.events = RunEvents(self)
         self._documents = set()
+        self._draft_receipts = {}
+        self._draft_receipt_until = (0.0, 0.0)
         self._sessions: dict[str, Session] = {}
         self._closing_sessions: dict[str, Session] = {}
         self._collections: dict[str, dict] = {}
@@ -377,15 +379,41 @@ class Engine:
     def result_limit(self, method):
         return min(self._methods[method].result_bytes, self._frame_limit - self._response_overhead)
 
+    def _refresh_draft_receipt_work(self):
+        for doc, task in tuple(self._draft_receipts.items()):
+            if not task.active():
+                task.cancel("deadlineStopped")
+                del self._draft_receipts[doc]
+        active = tuple(self._draft_receipts.values())
+        self._draft_receipt_until = (
+            max((task.wall_started + task.budget for task in active), default=0.0),
+            max((task.started + task.budget for task in active), default=0.0),
+        )
+
+    def _cancel_draft_receipts(self, reason, *, session_id=None):
+        for doc, task in tuple(self._draft_receipts.items()):
+            if session_id is None or doc.session.id == session_id:
+                task.cancel(reason)
+                del self._draft_receipts[doc]
+        self._refresh_draft_receipt_work()
+
     @property
     def has_work(self):
-        return self.runs.busy.is_set() or self.inputs.busy.is_set() or self.backups.busy.is_set()
+        real_end, engine_end = self._draft_receipt_until
+        return (
+            self.runs.busy.is_set()
+            or self.inputs.busy.is_set()
+            or self.backups.busy.is_set()
+            or (real_end > 0 and time.monotonic() < real_end and self.monotonic() < engine_end)
+        )
 
     def begin_idle_shutdown(self):
         with self._mutex:
+            self._refresh_draft_receipt_work()
             if self.has_work:
                 return False
             self._draining = True
+            self._cancel_draft_receipts("engineClosing")
             self._desktop_stopping.set()
             return True
 
@@ -534,6 +562,7 @@ class Engine:
         with self._mutex:
             self.runs.begin_close()
             self._draining = True
+            self._cancel_draft_receipts("engineClosing")
             self._desktop_stopping.set()
             self.backups.closing.set()
             self.inputs.stop_all()
@@ -600,6 +629,7 @@ class Engine:
             for session in tuple({**self._sessions, **self._closing_sessions}.values()):
                 if session.client_id == client_id:
                     try:
+                        self._cancel_draft_receipts("authorizationRevoked", session_id=session.id)
                         self.close_session(session.id)
                     except BaseException as error:
                         failures.append(error)
@@ -615,6 +645,7 @@ class Engine:
     def close_session(self, session_id: str) -> None:
         with self._mutex:
             session = self._sessions.pop(session_id, None)
+            self._cancel_draft_receipts("sessionClosed", session_id=session_id)
             for document in tuple(self._documents):
                 if document.session.id == session_id:
                     document.close()
