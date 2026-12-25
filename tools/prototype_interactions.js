@@ -301,6 +301,42 @@ async (page) => {
   const overflow = await page.evaluate(()=>document.documentElement.scrollWidth>window.innerWidth+2);
   if(overflow)throw new Error("画册存在水平溢出");
   checks.push({name:"画册浏览布局",result:"pass"});
+  for(const [screen,count] of [["assets",6],["assets-empty",0]]){
+    await render(screen);
+    const library=page.locator(".app-window[data-screen='"+screen+"'] .premium-assets");
+    const grid=library.getByRole("button",{name:"网格视图",exact:true});
+    const list=library.getByRole("button",{name:"列表视图",exact:true});
+    const cards=library.locator(".premium-asset-card");
+    const original=await library.evaluateHandle(e=>[...e.querySelectorAll(".premium-asset-card")]);
+    const fields=[".asset-type-label",".asset-preview-size",".asset-caption strong",".asset-version",".asset-caption-meta"];
+    const entries=()=>cards.evaluateAll((items,fields)=>items.map(card=>[card.dataset.go,...fields.map(field=>card.querySelector(field).textContent)]),fields);
+    const before=JSON.stringify(await entries());
+    const heading=library.getByRole("heading",{name:"还没有资产",exact:true});
+    const guides=library.locator(".empty button");
+    const verify=async (asList,focus)=>{
+      if(await page.evaluate(()=>window.DW_PROTOTYPE.getRoute().id)!==screen)throw Error("切换资产视图改变了原页面");
+      if(await grid.getAttribute("aria-pressed")!==String(!asList)||await list.getAttribute("aria-pressed")!==String(asList))throw Error("资产视图选中状态不符");
+      if(focus&&!await focus.evaluate(e=>e===document.activeElement))throw Error("切换资产视图后焦点丢失");
+      const rows=await cards.evaluateAll(items=>items.map(card=>{
+        const row=card.getBoundingClientRect(),preview=card.querySelector(".asset-preview").getBoundingClientRect(),caption=card.querySelector(".asset-caption").getBoundingClientRect();
+        return {top:row.top,left:row.left,beside:caption.left>=preview.right-1,below:caption.top>=preview.bottom-1};
+      }));
+      if(rows.length!==count||JSON.stringify(await entries())!==before||!await cards.evaluateAll((items,saved)=>items.every((card,i)=>card===saved[i]),original))throw Error("切换资产视图改变了原条目、次序或详情");
+      if(count){
+        const layout=asList?rows.every((r,i)=>r.beside&&(!i||r.top>rows[i-1].top)):rows.every(r=>r.below)&&rows[0].top===rows[1].top&&rows[1].left>rows[0].left;
+        if(!layout||!await library.getByText("显示 6 / 28 份资产",{exact:true}).isVisible())throw Error("资产视图布局或当前展示数量不符");
+      }else if(!await heading.isVisible()||(await guides.evaluateAll(items=>items.map(btn=>btn.dataset.go))).join(",")!=="templates-source,capture-overlay,asset-import")throw Error("空资产库的原引导发生变化");
+    };
+    await verify(false);
+    await list.press("Enter");
+    await verify(true,list);
+    await grid.press("Space");
+    await verify(false,grid);
+    await list.press("Enter");
+    await render(screen);
+    if(await grid.getAttribute("aria-pressed")!=="true"||await list.getAttribute("aria-pressed")!=="false")throw Error("重新进入资产页未恢复默认网格");
+    checks.push({name:count?"资产库在同页切换网格与列表":"空资产库切换视图后保持空库",result:"pass"});
+  }
   const assertState = async (name, predicate) => {
     if (!await page.evaluate(predicate)) throw new Error(name);
     checks.push({name,result:"pass"});
