@@ -64,7 +64,35 @@ async (page) => {
   if (!await page.locator(".app-window").evaluate(e=>e.classList.contains("dark"))) throw new Error("弹窗丢失暗色主题");
   await page.keyboard.press("Escape");
   await expect("editor-dark","抽屉关闭返回暗色工作台");
+  for(const screen of ["editor-dark","editor-graph"]){
+    await render(screen);
+    const frame=page.locator(".app-window[data-screen='"+screen+"']");
+    const panel=frame.locator(".premium-inspector");
+    const button=await panel.getByRole("button",{name:"收起属性",exact:true}).elementHandle();
+    const nameField=await panel.getByRole("textbox",{name:"节点名称",exact:true}).elementHandle();
+    const partIds=await panel.locator("[data-inspector-fold-part]").evaluateAll(parts=>parts.map(part=>part.id));
+    if(partIds.length!==4||partIds.some(id=>!id)||await button.getAttribute("aria-controls")!==partIds.join(" "))throw Error("属性折叠按钮未关联对应内容");
+    const sizes=()=>frame.evaluate(e=>{
+      const pane=e.querySelector(".premium-inspector"),main=e.querySelector(".editor-main");
+      return [pane.offsetWidth,pane.offsetHeight,main.offsetWidth,main.offsetHeight];
+    });
+    const before=await sizes();
+    await nameField.fill("定位下载按钮（折叠示例）");
+    await button.press("Enter");
+    const folded=await sizes();
+    if(before[0]!==300||folded[0]!==48||folded[1]!==before[1]||folded[2]<=before[2]||folded[3]!==before[3])throw Error("收起属性后画板宽度未重新分配");
+    if(await panel.locator("[data-inspector-fold-part]:visible").count()!==0||!await button.isVisible())throw Error("属性内容未隐藏或展开入口丢失");
+    if(!await button.evaluate(e=>e===document.activeElement&&e.getAttribute("aria-expanded")==="false"&&e.getAttribute("aria-label")==="展开属性"))throw Error("收起后按钮的焦点、名称或状态不符");
+    await page.keyboard.press("Space");
+    if((await sizes()).join()!==before.join()||!await nameField.isVisible()||await nameField.evaluate(e=>e.value)!=="定位下载按钮（折叠示例）")throw Error("展开属性未恢复原布局或当前输入");
+    if(!await button.evaluate(e=>e===document.activeElement&&e.getAttribute("aria-expanded")==="true"&&e.getAttribute("aria-label")==="收起属性"))throw Error("展开后按钮的焦点、名称或状态不符");
+    await button.click();
+    await render(screen);
+    if((await sizes()).join()!==before.join()||await panel.getByRole("button",{name:"收起属性",exact:true}).getAttribute("aria-expanded")!=="true")throw Error("重新进入画板未恢复默认展开布局");
+    checks.push({name:screen==="editor-dark"?"暗色画板属性收起与恢复":"普通画板属性收起与恢复",result:"pass"});
+  }
   await render("editor-narrow");
+  if(await page.locator(".app-window.narrow .premium-inspector").isVisible())throw Error("窄窗口出现宽屏属性面板");
   await page.locator(".editor-toolbar [data-go='flow-parameters']").click();
   await expect("flow-parameters","窄窗口打开参数抽屉");
   const width = await page.locator(".app-window").evaluate(e=>e.getBoundingClientRect().width);
