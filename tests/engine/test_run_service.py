@@ -10,7 +10,7 @@ from deskweave.engine.run_planning import RunAccess, RunService
 from deskweave.engine.scheduler import Runtime
 from tests.engine.test_draft_migration import DRAFT_TABLES, drop_draft_tables
 from tests.engine.test_runs import definition
-from tests.engine.test_runtime import flow, node
+from tests.engine.test_runtime import flow, node, operation, path
 from tests.engine.test_service import EngineCase
 from tests.engine.test_settings import batch, change, reset
 from tests.engine.test_workspace_backup import use_legacy_operations
@@ -755,6 +755,46 @@ class RunPublicTests(EngineCase):
         result = self.raw_control(run, command, expected, **options)
         self.assertTrue(result["ok"], result)
         return result["result"]
+
+    def test_run_expression_enforces_text_byte_budget_before_length(self):
+        boundary = "汉" * 87_381 + "x"
+        self.assertEqual(len(boundary.encode("utf-8")), 262_144)
+        for source in ("literal", "input"):
+            for over_limit in (False, True):
+                with self.subTest(source=source, over_limit=over_limit):
+                    text = boundary + ("x" if over_limit else "")
+                    operand = path("inputs", "text") if source == "input" else text
+                    workflow = flow(
+                        f"text-budget-{source}-{int(over_limit)}",
+                        [
+                            node(
+                                "measure",
+                                "flow.return",
+                                {"values": {"units": operation("length", operand)}},
+                            )
+                        ],
+                    )
+                    inputs = {}
+                    if source == "input":
+                        workflow["parameters"] = {
+                            "text": {"type": "string", "required": True, "sensitive": False}
+                        }
+                        inputs["text"] = text
+                    run = self.start(workflow, request_id=workflow["id"], inputs=inputs)
+                    self.engine.runs.runtime.pump()
+                    result = self.engine.runs.runtime.result(
+                        run, access=self.engine.run_access(self.editor)
+                    )
+                    if over_limit:
+                        self.assertEqual(result["state"], "failed", result)
+                        self.assertEqual(result["error"]["code"], "LIMIT_EXCEEDED")
+                        self.assertEqual(
+                            result["error"]["message"],
+                            "表达式使用的单个文本超过 262144 UTF-8 字节上限。",
+                        )
+                    else:
+                        self.assertEqual(result["state"], "succeeded", result)
+                        self.assertEqual(result["output"]["value"], {"units": len(boundary)})
 
     def test_new_runs_use_explicit_workspace_then_user_interrupt_policy(self):
         settings = self.engine.settings
@@ -1542,6 +1582,236 @@ class RunPublicTests(EngineCase):
             )
         self.assertEqual([item["name"] for item in split["items"]], ["a_big"])
         self.assertEqual(len(self.engine.contents.resources), before_resources + 1)
+
+    def _inspection_version_run(self):
+        value = flow(
+            "inspectionVersions",
+            [
+                node("local", "data.assign", {"name": "z", "value": 1}, next="shared"),
+                node(
+                    "shared",
+                    "data.assign",
+                    {"scope": "run", "name": "z", "value": 2},
+                    next="done",
+                ),
+                node("done", "flow.return", {"values": {"a": 1, "𐀀": 2, "\ue000": 3}}),
+            ],
+            parameters={
+                name: {
+                    "type": "integer",
+                    "required": False,
+                    "sensitive": name == "z",
+                    "default": 0,
+                }
+                for name in ("a", "b", "z")
+            },
+            variables={"a": "x" * 5000, "b": 0, "z": 0},
+            runVariables={"a": 0, "b": 0, "z": 0},
+        )
+        run = self.start(value)
+        root = self.engine.runs.runtime.runs.read(run)["rootFrameId"]
+        return {"runId": run, "frameId": root, "snapshotId": None, "pageSize": 1}
+
+    def _assert_inspection_version_conflict(self, response):
+        self.assertEqual(
+            response.get("error"),
+            {
+                "code": "STORAGE_CORRUPT",
+                "message": "变量快照中同一值存在多个有效版本。",
+                "retry": "never",
+            },
+        )
+        self.assertNotIn("result", response)
+
+    def test_inspection_rejects_overlapping_values_in_every_scope(self):
+        params = self._inspection_version_run()
+        for scope in ("previous", "outputs"):
+            empty = self.success(
+                "debug.variables.read", params | {"scope": scope}, session=self.remote
+            )
+            self.assertEqual((empty["total"], empty["items"], empty["nextCursor"]), (0, [], None))
+        self.engine.runs.runtime.pump()
+        snapshot = self.snapshot(params["runId"])
+        self.assertEqual(snapshot["state"], "succeeded")
+        version = snapshot["dataVersion"]
+
+        for scope, expected in (
+            ("inputs", ["a", "b", "z"]),
+            ("local", ["a", "b", "z"]),
+            ("shared", ["a", "b", "z"]),
+            ("previous", ["name", "scope", "value", "version"]),
+            ("outputs", ["a", "𐀀", "\ue000"]),
+        ):
+            with self.subTest(scope=scope):
+                request = params | {
+                    "scope": scope,
+                    "frameId": None if scope == "shared" else params["frameId"],
+                }
+                first = self.success("debug.variables.read", request, session=self.remote)
+                self.assertEqual(first["dataVersion"], version)
+                self.assertEqual(first["total"], len(expected))
+                names = [first["items"][0]["name"]]
+                last = first
+                while last["nextCursor"] is not None:
+                    last = self.success(
+                        "debug.variables.read",
+                        request
+                        | {
+                            "snapshotId": first["snapshotId"],
+                            "cursor": last["nextCursor"],
+                        },
+                        session=self.remote,
+                    )
+                    self.assertEqual(last["total"], len(expected))
+                    names.extend(item["name"] for item in last["items"])
+                self.assertEqual(names, expected)
+                if scope == "inputs":
+                    self.assertEqual(last["items"][0]["visibility"], "redacted")
+                if scope == "outputs":
+                    self.assertEqual(last["items"][0]["value"], 3)
+
+                name = "" if scope in {"previous", "outputs"} else "z"
+                key = (params["runId"], request["frameId"] or "", scope, name)
+                with self.workspace.transaction() as db:
+                    rows = db.execute(
+                        "SELECT version,valid_until FROM execution_value "
+                        "WHERE run_id=? AND frame_id=? AND scope=? AND name=? ORDER BY version",
+                        key,
+                    ).fetchall()
+                    if scope == "outputs":
+                        # Outputs have one captured version here; reuse the synthetic object refs.
+                        self.assertEqual(len(rows), 1)
+                        extra = 0 if rows[0][0] else 1
+                        self.assertLessEqual(extra, version)
+                        db.execute(
+                            "INSERT INTO execution_value "
+                            "SELECT run_id,frame_id,scope,name,?,value_hash,labels_hash,? "
+                            "FROM execution_value WHERE run_id=? AND frame_id=? AND scope=? "
+                            "AND name=? AND version=?",
+                            (extra, version + 1, *key, rows[0][0]),
+                        )
+                    else:
+                        self.assertGreaterEqual(len(rows), 2)
+                        self.assertEqual(rows[-2][1], rows[-1][0])
+                        db.execute(
+                            "UPDATE execution_value SET valid_until=? WHERE run_id=? "
+                            "AND frame_id=? AND scope=? AND name=? AND version=?",
+                            (version + 1, *key, rows[-2][0]),
+                        )
+                try:
+                    inspection = self.engine.inspection
+                    old_handles = (
+                        set(inspection.snapshots),
+                        set(inspection.cursors),
+                        set(self.engine.contents.resources),
+                    )
+                    with patch.object(
+                        inspection.store, "value", wraps=inspection.store.value
+                    ) as read:
+                        response = self.request(
+                            "debug.variables.read", request, session=self.remote
+                        )
+                    self._assert_inspection_version_conflict(response)
+                    read.assert_not_called()
+                    self.assertEqual(
+                        (
+                            set(inspection.snapshots),
+                            set(inspection.cursors),
+                            set(self.engine.contents.resources),
+                        ),
+                        old_handles,
+                    )
+                    if scope in {"previous", "outputs"}:
+                        self.assertEqual(
+                            self.success(
+                                "debug.variables.read",
+                                request | {"snapshotId": first["snapshotId"]},
+                                session=self.remote,
+                            ),
+                            first,
+                        )
+                finally:
+                    with self.workspace.transaction() as db:
+                        if scope == "outputs":
+                            db.execute(
+                                "DELETE FROM execution_value WHERE run_id=? AND frame_id=? "
+                                "AND scope=? AND name=? AND version=?",
+                                (*key, extra),
+                            )
+                        else:
+                            db.execute(
+                                "UPDATE execution_value SET valid_until=? WHERE run_id=? "
+                                "AND frame_id=? AND scope=? AND name=? AND version=?",
+                                (rows[-2][1], *key, rows[-2][0]),
+                            )
+
+    def test_inspection_continuation_rejects_overlap_without_releasing_prior_page(self):
+        params = self._inspection_version_run() | {"scope": "local"}
+        self.engine.runs.runtime.pump()
+        first = self.success("debug.variables.read", params, session=self.remote)
+        self.assertEqual((first["total"], first["items"][0]["name"]), (3, "a"))
+        resource = first["items"][0]["valueResource"]["resourceId"]
+        continuation = params | {
+            "snapshotId": first["snapshotId"],
+            "cursor": first["nextCursor"],
+        }
+        self.assertEqual(
+            self.request("debug.variables.read", continuation)["error"]["code"],
+            "INSPECTION_SNAPSHOT_EXPIRED",
+        )
+        key = (params["runId"], params["frameId"], "local", "z")
+        with self.workspace.transaction() as db:
+            row = db.execute(
+                "SELECT version,valid_until FROM execution_value WHERE run_id=? AND frame_id=? "
+                "AND scope=? AND name=? AND valid_until IS NOT NULL",
+                key,
+            ).fetchone()
+            self.assertIsNotNone(row)
+            db.execute(
+                "UPDATE execution_value SET valid_until=? WHERE run_id=? AND frame_id=? "
+                "AND scope=? AND name=? AND version=?",
+                (first["dataVersion"] + 1, *key, row[0]),
+            )
+        inspection = self.engine.inspection
+        old_handles = (
+            set(inspection.snapshots),
+            inspection.cursors.copy(),
+            set(self.engine.contents.resources),
+        )
+        try:
+            with patch.object(inspection.store, "value", wraps=inspection.store.value) as read:
+                response = self.request("debug.variables.read", continuation, session=self.remote)
+            self._assert_inspection_version_conflict(response)
+            read.assert_not_called()
+            self.assertEqual(
+                (
+                    set(inspection.snapshots),
+                    inspection.cursors,
+                    set(self.engine.contents.resources),
+                ),
+                old_handles,
+            )
+            self.success(
+                "resource.read",
+                {"resourceId": resource, "offset": 0, "length": 16},
+                session=self.remote,
+            )
+        finally:
+            with self.workspace.transaction() as db:
+                db.execute(
+                    "UPDATE execution_value SET valid_until=? WHERE run_id=? AND frame_id=? "
+                    "AND scope=? AND name=? AND version=?",
+                    (row[1], *key, row[0]),
+                )
+        second = self.success("debug.variables.read", continuation, session=self.remote)
+        self.assertEqual((second["total"], second["items"][0]["name"]), (3, "b"))
+        third = self.success(
+            "debug.variables.read",
+            continuation | {"cursor": second["nextCursor"]},
+            session=self.remote,
+        )
+        self.assertEqual((third["items"][0]["name"], third["items"][0]["value"]), ("z", 1))
+        self.assertIsNone(third["nextCursor"])
 
     def test_diagnostics_text_code_and_null_node_id_filter(self):
         value = definition("diagFilter")
