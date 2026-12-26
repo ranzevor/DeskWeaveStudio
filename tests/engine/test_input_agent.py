@@ -1,6 +1,9 @@
 import io
 import math
 import time
+from contextlib import contextmanager
+from threading import local
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from deskweave.adapters.assets import Assets
@@ -11,6 +14,106 @@ from tests.engine.test_input_jobs import display_click, submit, wait_for
 from tests.engine.test_run_text_agent import transmitted_inputs
 from tests.engine.test_service import EngineCase
 from tests.engine.test_settings import batch, change
+
+
+@contextmanager
+def _observe_lease_renewal(agent, task_type, is_observed):
+    renew, remaining, check = task_type._renew, task_type.remaining, task_type._check
+    lease_renew, read_reply = agent.lease_renew, agent._read_rpc_reply
+    worker, observations = local(), {}
+
+    def observe_renew(task):
+        if task.agent is not agent or not is_observed(task):
+            return renew(task)
+        sample = SimpleNamespace(
+            calls=0, verified_returns=0, phase="unobserved", call_error=None, reply_error=None
+        )
+        worker.task, worker.sample = task, sample
+        try:
+            return renew(task)
+        finally:
+            observations[task] = sample
+            del worker.task, worker.sample
+
+    def observe_remaining(task, current=None):
+        if getattr(worker, "task", None) is not task:
+            return remaining(task, current)
+        sample = worker.sample
+        # A previous successful renewal says nothing about this iteration.
+        sample.phase = "remaining"
+        sample.call_error = sample.reply_error = None
+        result = remaining(task, current)
+        sample.phase = "before_call"
+        return result
+
+    def observe_call(*binding, **options):
+        task = getattr(worker, "task", None)
+        if (
+            task is None
+            or task.lease != binding
+            or options.get("cancel") is not task._stop_renewing
+            or worker.sample.phase != "before_call"
+        ):
+            return lease_renew(*binding, **options)
+        sample = worker.sample
+        sample.calls += 1
+        sample.phase, sample.reply_seen = "call", False
+        worker.call = sample
+        try:
+            result = lease_renew(*binding, **options)
+        except Exception as error:
+            sample.call_error = error
+            raise
+        finally:
+            del worker.call
+        if sample.reply_seen and sample.reply_error is None:
+            sample.verified_returns += 1
+            sample.phase = "verified_return"
+        return result
+
+    def observe_reply(*args, **options):
+        reply = read_reply(*args, **options)
+        if (sample := getattr(worker, "call", None)) is not None:
+            sample.reply_seen, sample.reply_error = True, reply[1]
+        return reply
+
+    def describe(task, error):
+        sample = observations.pop(task, None)
+        if (
+            sample is None
+            or error is not task._failure
+            or not isinstance(error, DeskWeaveError)
+            or error.code != "LEASE_EXPIRED"
+        ):
+            return "unobserved"
+        boundary = "unobserved"
+        if error is sample.call_error:
+            boundary = "verified_refusal" if error is sample.reply_error else "call_raised"
+        else:
+            trace = error.__traceback__
+            while trace is not None and trace.tb_next is not None:
+                trace = trace.tb_next
+            origin = trace.tb_frame.f_code if trace is not None else None
+            if origin is check.__code__ and sample.phase == "remaining":
+                boundary = "python_remaining_expired"
+            elif origin is renew.__code__:
+                boundary = {
+                    "before_call": "python_before_renew_expired",
+                    "verified_return": "grant_binding_rejected",
+                }.get(sample.phase, boundary)
+        return {
+            "calls": sample.calls,
+            "verified_returns": sample.verified_returns,
+            "boundary": boundary,
+        }
+
+    with (
+        patch.object(task_type, "_renew", observe_renew),
+        patch.object(task_type, "remaining", observe_remaining),
+        patch.object(agent, "lease_renew", observe_call),
+        patch.object(agent, "_read_rpc_reply", observe_reply),
+    ):
+        yield describe
 
 
 class InputAgentTests(EngineCase):
@@ -32,6 +135,118 @@ class InputAgentTests(EngineCase):
         self.editor = self.engine.open_session(
             "owner", {"desktop.input"}, local=True, capabilities={"display-coordinates-v1"}
         )
+
+    def _submit_with_lease_evidence(self, agent, writes, params, request_id):
+        from deskweave.engine.input_task import InputTask
+
+        jobs, session = self.engine.inputs, self.editor
+        admit = jobs._admit
+        run_input, finish, release = agent._run_input, InputTask.finish, InputTask._release
+        segment = {"calls": 0, "returns": 0, "refusal_replies": 0, "not_admitted_replies": 0}
+        observed_task = segment_error = None
+        finish_errors = release_check = renewal_boundary = "unobserved"
+
+        def observe_admit(task, deadline, current, submitted_id, intent, payload):
+            nonlocal observed_task
+            if (
+                observed_task is None
+                and submitted_id == request_id
+                and task.agent is agent
+                and task.session is session
+            ):
+                observed_task = task
+            return admit(task, deadline, current, submitted_id, intent, payload)
+
+        def error_code(error):
+            if error is None:
+                return "none"
+            if isinstance(error, DeskWeaveError) and error.code in {
+                "CANCELLED",
+                "DEADLINE_EXCEEDED",
+                "LEASE_EXPIRED",
+                "SESSION_UNAVAILABLE",
+                "TRANSPORT_CLOSED",
+            }:
+                return error.code
+            return "other"
+
+        def observe_input(method, params, budget, attempt):
+            nonlocal segment_error
+            if (
+                method != "segment.submit"
+                or observed_task is None
+                or attempt is not observed_task.segment_write
+            ):
+                return run_input(method, params, budget, attempt)
+            segment["calls"] += 1
+            segment_error = None
+            try:
+                result = run_input(method, params, budget, attempt)
+            except Exception as error:
+                segment_error = error
+                raise
+            finally:
+                segment["refusal_replies"] += int(attempt.refusal is not None)
+                segment["not_admitted_replies"] += int(attempt.not_admitted)
+            segment["returns"] += 1
+            return result
+
+        def observe_finish(task, error, **options):
+            nonlocal finish_errors, renewal_boundary
+            if task is observed_task:
+                renewal = task._failure
+                renewal_boundary = describe_renewal(task, error)
+                finish_errors = {
+                    "error": error_code(error),
+                    "renew_worker_error": error_code(renewal),
+                    "is_renew_worker_error": error is not None and error is renewal,
+                    "is_segment_error": error is not None and error is segment_error,
+                }
+            return finish(task, error, **options)
+
+        def observe_release(task):
+            nonlocal release_check
+            outcome = release(task)
+            if task is observed_task and outcome in {
+                "succeeded",
+                "notRequired",
+                "pending",
+                "failed",
+            }:
+                release_check = outcome
+            return outcome
+
+        renewal_scope = _observe_lease_renewal(agent, InputTask, lambda task: task is observed_task)
+        with (
+            renewal_scope as describe_renewal,
+            patch.object(jobs, "_admit", observe_admit),
+            patch.object(agent, "_run_input", observe_input),
+            patch.object(InputTask, "finish", observe_finish),
+            patch.object(InputTask, "_release", observe_release),
+        ):
+            job = self.success("input.submit", params, request_id=request_id)
+            final = wait_for(self, job)
+        detail = final
+        if final["state"] != "succeeded" and (final["error"] or {}).get("code") == "LEASE_EXPIRED":
+            # The channel observer counts local writes, not validated replies or native delivery.
+            channel = {
+                name: sum(method == name for method, _ in writes)
+                for name in ("lease.acquire", "segment.submit", "lease.release")
+            }
+            segment_rpc = "unobserved"
+            if segment["calls"]:
+                segment_rpc = segment
+            elif finish_errors != "unobserved":
+                segment_rpc = {"calls": 0}
+            observed_error = error_code(segment_error) if segment["calls"] else "unobserved"
+            detail = (
+                f"LEASE_EXPIRED; submit_accepted={job['accepted'] is True}; "
+                f"segment_rpc={segment_rpc}; observed_channel={channel}; "
+                f"release_check={release_check}; segment_error={observed_error}; "
+                f"finish_errors={finish_errors}; renewal_boundary={renewal_boundary}"
+            )
+        self.assertEqual(final["state"], "succeeded", detail)
+        return job, final
 
     def test_display_and_desktop_click_stay_in_scope_and_replay_only_the_receipt(self):
         with self._desktop(mode="--test-display-click") as (agent, _):
@@ -63,9 +278,12 @@ class InputAgentTests(EngineCase):
                 ("whole", display_click(desktop["targetToken"], "main", 2400, main_y, "whole")),
             ):
                 with self.subTest(intent=intent), transmitted_inputs(agent) as writes:
-                    job = self.success("input.submit", params, request_id=intent)
-                    final = wait_for(self, job)
-                    self.assertEqual(final["state"], "succeeded", final)
+                    if intent == "whole":
+                        job, final = self._submit_with_lease_evidence(agent, writes, params, intent)
+                    else:
+                        job = self.success("input.submit", params, request_id=intent)
+                        final = wait_for(self, job)
+                        self.assertEqual(final["state"], "succeeded", final)
                     self.assertEqual(final["result"]["receipt"]["state"], "sent")
                     self.engine.close_session(self.editor.id)
                     self.connect_displays()
@@ -100,9 +318,7 @@ class InputAgentTests(EngineCase):
             key = "runtime.interruptPolicy"
             settings.update(batch(settings.read("workspace"), change(key, "ignore")))
             params = submit(self.select(), "keyboard.down", key="ShiftLeft")
-            job = self.success("input.submit", params, request_id="press")
-            state = wait_for(self, job)
-            self.assertEqual(state["state"], "succeeded", state)
+            job, state = self._submit_with_lease_evidence(agent, writes, params, "press")
             self.assertEqual(self.success("input.submit", params, request_id="press"), job)
             self.assertEqual(
                 [m for m, _ in writes], ["lease.acquire", "segment.submit", "lease.release"]
@@ -153,9 +369,7 @@ class InputAgentTests(EngineCase):
                     Assets, "read_window_trajectory", autospec=True, side_effect=read
                 ) as load,
             ):
-                job = self.success("input.submit", params, request_id="draw")
-                result = wait_for(self, job)
-                self.assertEqual(result["state"], "succeeded", result)
+                job, result = self._submit_with_lease_evidence(agent, writes, params, "draw")
                 load.assert_called_once()
                 upload.assert_called_once()
                 self.assertEqual(upload.call_args.args[0], raw)
