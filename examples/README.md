@@ -4,10 +4,20 @@
 
 ## 可运行服务示例
 
-- [工作空间](engine/workspace.py)：流程保存、读取、校验与表达式预览。
-- [内容传输](engine/content_transfer.py)：大于 1MiB 的模型分块上传、引用保存、资源化读取、整段摘要校验和临时资源释放。
+以下示例使用临时工作空间。运行方式见[Engine 开发：安装与运行](../docs/development/engine.md#安装与运行)。
 
-运行方式见[Engine 开发](../docs/development/engine.md)。
+- [工作空间](engine/workspace.py)：流程保存、读取、校验与表达式预览。
+- [指定节点启动](engine/start_node.py)：从断言节点准备问候流程，查询初始变量要求，补齐后重新准备、启动并核对成功状态。
+- [内容传输](engine/content_transfer.py)：大于 1MiB 的模型分块上传、引用保存、资源化读取、整段摘要校验和临时资源释放。
+- [合成连接认证](engine/connection.py)：用合成对端身份演示消息帧握手，保存流程并在重连后核对原保存回执。
+- [本机原生通道](engine/native_connection.py)：在当前进程内经实际本机端点认证，保存流程并在第二次连接核对原回执。
+- [独立 Engine 进程](engine/process.py)：受控启动独立进程，保存流程并重连核对原回执，关闭后等待进程退出。
+- [工作空间启动协调](engine/coordination.py)：启动器兑换临时目录授权；两个宿主会话共用同一独立 Engine，关闭发起会话后仍可核对原打开回执，空闲后进程退出。
+- [备份恢复](engine/restore.py)：通过本地启动器将含问候流程的工作空间备份恢复到临时新目录，查询作业终态，核对副本身份和完整性，并确认恢复副本保持关闭。
+
+## 内存设置示例
+
+[分层设置](engine/settings.py) 在独立的内存 `Settings` 实例中演示用户层排队上限、工作空间覆盖、旧基础版本冲突和恢复继承。运行入口见[分层设置开发说明](../docs/development/engine.md#分层设置)；跨重启保留工作空间的排队上限和接管策略，参见[工作空间运行设置写入](../docs/development/engine.md#保存工作空间运行设置)。
 
 ## 合法示例
 
