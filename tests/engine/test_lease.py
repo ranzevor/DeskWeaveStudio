@@ -3427,6 +3427,8 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             with confirmation:
                 if diagnose_embedded_rearm:
                     result = self._confirm_embedded_macos_rearm(client, window, generation)
+                elif fixture.independent:
+                    result = self._confirm_independent_macos_rearm(window, generation)
                 else:
                     result = window.confirm_rearm(generation)
             if automatic:
@@ -3464,6 +3466,58 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             self.assertEqual(client.segment_status(segment, payload_hash), receipt)
         finally:
             client.lease_release(fresh["leaseId"], fresh["generation"], "finished")
+
+    @staticmethod
+    def _confirm_independent_macos_rearm(window, generation):
+        from deskweave.process.control import RemoteFailure
+
+        control = window._host.control
+        exchange = control._exchange
+        observation = "unobserved"
+        exchange_failure = None
+
+        def observe_exchange(method, params, budget, *, window_reply=None):
+            nonlocal exchange_failure
+            if method != "host.emergency.rearm" or window_reply is None:
+                return exchange(method, params, budget, window_reply=window_reply)
+
+            def observe_reply(command):
+                nonlocal observation
+                first_confirm = (
+                    observation == "unobserved"
+                    and type(command) is dict
+                    and command.get("windowCommand") == "confirm"
+                )
+                if first_confirm:
+                    observation = "entered"
+                response = window_reply(command)
+                if first_confirm and type(response) is dict:
+                    ok = response.get("ok")
+                    if ok is True:
+                        observation = "returned true"
+                    elif ok is False:
+                        observation = "returned false"
+                return response
+
+            try:
+                return exchange(method, params, budget, window_reply=observe_reply)
+            except RemoteFailure as error:
+                exchange_failure = error
+                raise
+
+        try:
+            with patch.object(control, "_exchange", observe_exchange):
+                return window.confirm_rearm(generation)
+        except RemoteFailure as error:
+            if (
+                error is exchange_failure
+                and error.code == "RESOURCE_DENIED"
+                and error.message == "当前急停代次已变化。"
+            ):
+                error.add_note(f"Independent macOS host confirm reply: {observation}")
+            raise
+        finally:
+            exchange_failure = None
 
     @unittest.skipUnless(
         sys.platform == "darwin"
