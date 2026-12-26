@@ -108,6 +108,52 @@ impl LatchState {
     }
 }
 
+#[cfg(all(target_os = "macos", feature = "test-latch-evidence", debug_assertions))]
+pub mod test_latch_evidence {
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+    const SLOTS: usize = 16;
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    static INVALID: AtomicBool = AtomicBool::new(false);
+    static CAUSES: [AtomicU8; SLOTS] = [const { AtomicU8::new(0) }; SLOTS];
+
+    #[repr(u8)]
+    pub(super) enum Cause {
+        ReadinessLost = 1,
+        StopEntry = 2,
+    }
+
+    pub fn enable() {
+        ENABLED.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn record(generation: u64, cause: Cause) {
+        if !ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(slot) = generation
+            .checked_sub(1)
+            .and_then(|index| CAUSES.get(index as usize))
+            && slot
+                .compare_exchange(0, cause as u8, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            return;
+        }
+        INVALID.store(true, Ordering::Relaxed);
+    }
+
+    pub fn frame() -> [u8; 5 + SLOTS] {
+        let mut frame = [0; 5 + SLOTS];
+        frame[..4].copy_from_slice(b"DWL1");
+        frame[4] = u8::from(INVALID.load(Ordering::Relaxed));
+        for (output, cause) in frame[5..].iter_mut().zip(&CAUSES) {
+            *output = cause.load(Ordering::Relaxed);
+        }
+        frame
+    }
+}
+
 /// Process-local emergency state shared by the control worker and the input boundary.
 pub struct EmergencyLatch {
     state: Mutex<LatchState>,
@@ -135,12 +181,21 @@ impl EmergencyLatch {
         let mut state = self.state.lock().unwrap();
         if state.snapshot.hotkey_ready && !ready {
             state.lock();
+            #[cfg(all(target_os = "macos", feature = "test-latch-evidence", debug_assertions))]
+            test_latch_evidence::record(
+                state.snapshot.generation,
+                test_latch_evidence::Cause::ReadinessLost,
+            );
         }
         state.snapshot.hotkey_ready = ready;
     }
 
     pub fn trigger_lock(&self) -> u64 {
-        self.state.lock().unwrap().lock()
+        let mut state = self.state.lock().unwrap();
+        let generation = state.lock();
+        #[cfg(all(target_os = "macos", feature = "test-latch-evidence", debug_assertions))]
+        test_latch_evidence::record(generation, test_latch_evidence::Cause::StopEntry);
+        generation
     }
 
     /// Issues a capability after the trusted local confirmation handler verifies the origin.
