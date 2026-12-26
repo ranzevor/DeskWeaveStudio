@@ -174,20 +174,108 @@ class InputAgentTests(EngineCase):
                 )
 
     def test_lost_segment_response_reads_the_original_receipt(self):
+        from contextlib import suppress
+        from types import SimpleNamespace
+
+        from deskweave.engine import input_recovery, input_task
+
         with self._desktop() as (agent, _), transmitted_inputs(agent) as writes:
             params = submit(self.select())
             original = agent._exchange_frame
+            query = input_recovery.query_receipt
+            jobs = self.engine.inputs
+            finalize = jobs.finalize
+            observed = []
 
             def drop(key, request, **options):
-                reply = original(key, request, **options)
+                segment = request.get("method") == "segment.submit"
+                if segment:
+                    observed.append(("exchange", "entered"))
+                try:
+                    reply = original(key, request, **options)
+                except Exception:
+                    if segment:
+                        observed.append(("exchange", "raised"))
+                    raise
                 if request["method"] == "segment.submit":
-                    raise DeskWeaveError("TRANSPORT_CLOSED", "模拟输入回执丢失。")
+                    observed.append(("exchange", "returned"))
+                    try:
+                        raise DeskWeaveError("TRANSPORT_CLOSED", "模拟输入回执丢失。")
+                    except DeskWeaveError:
+                        observed.append(("drop", "raised"))
+                        raise
                 return reply
 
-            with patch.object(agent, "_exchange_frame", drop):
+            def read_receipt(client, *args, **options):
+                if client is not agent:
+                    return query(client, *args, **options)
+                observed.append(("query", "entered"))
+                try:
+                    receipt = query(client, *args, **options)
+                except Exception:
+                    observed.append(("query", "raised"))
+                    raise
+                state = receipt.get("state")
+                if state not in ("accepted", "running", "paused", "sent", "uncertain", "rejected"):
+                    state = "other"
+                observed.append(("checked_receipt", state))
+                return receipt
+
+            def observe_finalize(identity, outcome):
+                cleanup = outcome.cleanup
+                if cleanup not in ("notRequired", "pending", "succeeded", "failed"):
+                    cleanup = "other"
+                observed.append(("cleanup", cleanup))
+                observed.append(("finalize", "entered"))
+                row = finalize(identity, outcome)
+                observed.append(("finalize", "returnedRow" if row is not None else "returnedNone"))
+                return row
+
+            def note(error, boundary, failure=None):
+                with suppress(Exception):
+                    events = tuple(observed)
+                    last = dict(events)
+                    receipt = last.get("checked_receipt", "unobserved")
+                    public = ""
+                    if failure is not None:
+                        code, retry = failure["code"], failure["retry"]
+                        if code not in ("LEASE_EXPIRED", "DEADLINE_EXCEEDED", "INPUT_FAILED"):
+                            code = "other"
+                        if retry not in ("never", "sameRequest", "afterQuery"):
+                            retry = "other"
+                        public = f"; code={code}; retry={retry}"
+                    error.add_note(
+                        f"Lost reply {boundary}: exchange={last.get('exchange', 'unobserved')}; "
+                        f"drop_raised={last.get('drop') == 'raised'}; "
+                        f"query_calls={events.count(('query', 'entered'))}; "
+                        f"query_errors={events.count(('query', 'raised'))}; "
+                        f"checked_returns={sum(key == 'checked_receipt' for key, _ in events)}; "
+                        f"checked_receipt={receipt}; cleanup={last.get('cleanup', 'unobserved')}; "
+                        f"finalize={last.get('finalize', 'unobserved')}{public}"
+                    )
+
+            def assert_poll_limit(*args):
+                try:
+                    self.assertLess(*args)
+                except self.failureException as error:
+                    note(error, "wait_for")
+                    raise
+
+            with (
+                patch.object(agent, "_exchange_frame", drop),
+                patch.object(input_task, "query_receipt", read_receipt),
+                patch.object(input_recovery, "query_receipt", read_receipt),
+                patch.object(jobs, "finalize", observe_finalize),
+            ):
                 accepted = self.success("input.submit", params, request_id="lost")
-                result = wait_for(self, accepted)
-            self.assertEqual(result["state"], "succeeded", result)
+                case = SimpleNamespace(success=self.success, assertLess=assert_poll_limit)
+                result = wait_for(case, accepted)
+            try:
+                self.assertEqual(result["state"], "succeeded")
+            except self.failureException as error:
+                if result["state"] == "failed":
+                    note(error, "terminal", result["error"])
+                raise
             self.assertEqual(self.success("input.submit", params, request_id="lost"), accepted)
             self.assertEqual(sum(m == "segment.submit" for m, _ in writes), 1)
 
