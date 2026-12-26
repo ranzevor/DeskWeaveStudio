@@ -1328,6 +1328,70 @@ class RunPublicTests(EngineCase):
         self.success("event.unsubscribe", {"subscriptionId": subscription["subscriptionId"]})
         self.assertFalse(self.engine.events.subscriptions)
 
+    def test_reconnected_session_reads_the_run_events_without_starting_again(self):
+        value = definition("reconnect")
+        saved = self.save(value)
+        params = {
+            "workflowId": value["id"],
+            "revision": saved["revision"],
+            "inputs": {},
+            "targets": {},
+            "detached": False,
+        }
+        request_id = "start-before-disconnect"
+        admitted = self.success("run.start", params, request_id=request_id)
+        self.assertTrue(admitted["accepted"])
+        run = {"runId": admitted["runId"]}
+        original = self.success("event.subscribe", run)
+        self.assertIn(original["subscriptionId"], self.engine.events.subscriptions)
+        self.assertEqual(original["snapshot"]["state"], "queued")
+        catch_up = run | {
+            "instanceEpoch": original["instanceEpoch"],
+            "afterSeq": original["snapshot"]["lastSeq"],
+            "limit": 32,
+        }
+
+        owner = self.editor
+        self.engine.close_session(owner.id)
+        self.assertNotIn(original["subscriptionId"], self.engine.events.subscriptions)
+        self.engine.runs.runtime.pump()
+        reader = self.engine.open_session(
+            owner.client_id,
+            owner.permissions,
+            authorization_version=owner.authorization_version,
+            capabilities=owner.capabilities,
+        )
+        self.assertNotEqual(reader.id, owner.id)
+        backlog = self.success("event.read", catch_up, session=reader)
+        self.assertFalse(backlog["resyncRequired"])
+        self.assertFalse(backlog["hasMore"])
+        states = [
+            event["payload"]["state"]
+            for event in backlog["events"]
+            if event["event"] == "run.state.changed"
+        ]
+        self.assertEqual(states.count("succeeded"), 1)
+
+        fresh = self.success("event.subscribe", run, session=reader)
+        fresh_id = fresh["subscriptionId"]
+        self.assertNotEqual(fresh_id, original["subscriptionId"])
+        self.assertEqual(fresh["instanceEpoch"], original["instanceEpoch"])
+        self.assertEqual(fresh["snapshot"]["state"], "succeeded")
+        self.assertEqual(
+            [int(event["seq"]) for event in backlog["events"]],
+            list(range(int(catch_up["afterSeq"]) + 1, int(fresh["snapshot"]["lastSeq"]) + 1)),
+        )
+
+        status = self.success("request.status", {"requestId": request_id}, session=reader)
+        self.assertEqual((status["state"], status["result"]), ("finished", admitted))
+        self.assertEqual(
+            self.success("run.start", params, request_id=request_id, session=reader), admitted
+        )
+        catalog = self.success("workspace.catalog", {"kind": "run"}, session=reader)
+        self.assertEqual([item["id"] for item in catalog["items"]], [admitted["runId"]])
+        self.assertEqual(self.success("event.read", catch_up, session=reader), backlog)
+        self.success("event.unsubscribe", {"subscriptionId": fresh_id}, session=reader)
+
     def test_connection_close_and_explicit_client_exit_differ(self):
         run = self.start(detached=True)
         self.engine.close_session(self.editor.id)
