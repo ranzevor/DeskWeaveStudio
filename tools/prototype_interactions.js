@@ -429,6 +429,28 @@ async (page) => {
   await assertState("概览沿用已结束会话",()=>window.DW_DESIGN_STATE.observations.sessionState==='stopped');
   if(await page.locator("[data-ve-session-stop]").count())throw new Error("结束后中心仍显示停止动作");
   checks.push({name:"结束会话的概览同步移除停止动作",result:"pass"});
+  const initialOutcomeKeys=["detail","skipped","busy","failed","save-error","cancelled","baseline"];
+  const checkRecentOutcome=async(name,expected)=>{
+    if(!await page.evaluate(expected=>{
+      const records=window.DW_DESIGN_STATE.observations.records;
+      const meta=document.querySelector(".ve-outcome-meta"),events=[...document.querySelectorAll(".ve-outcome-event")];
+      const bars=[...document.querySelectorAll(".ve-outcome-bars > div")];
+      const history=[...document.querySelectorAll(".ve-recent-records [data-ve-record]")];
+      return records.map(row=>row.key).join(",")===expected.source.join(",")&&
+        meta.querySelector("strong").textContent===expected.timeline.length+" 次检查"&&meta.querySelector("span").textContent===expected.range&&
+        events.length===expected.timeline.length&&events.every((event,index)=>{
+          const row=records.find(record=>record.key===expected.timeline[index]);
+          return event.dataset.go===row.route&&event.getAttribute("aria-label")===row.time+" "+row.summary&&
+            event.textContent===row.time.slice(3,5)+":"+row.time.slice(6,8)&&event.classList.contains(row.tone||"neutral");
+        })&&bars.map(bar=>bar.firstElementChild.textContent+":"+bar.querySelector("b").textContent).join(",")===expected.buckets&&
+        history.map(row=>row.dataset.record).join(",")===expected.history.join(",");
+    },expected))throw Error(name);
+    checks.push({name,result:"pass"});
+  };
+  await checkRecentOutcome("初始七条近期检查保持原时间范围与分布",{
+    source:initialOutcomeKeys,timeline:[...initialOutcomeKeys].reverse(),history:initialOutcomeKeys,
+    range:"09:40:30 — 09:43:30",buckets:"成功:2,跳过:2,失败:1,取消:1,未保存:1"
+  });
   await render("observations-config");
   await page.locator("[data-ve-session-start]").click();
   await page.evaluate(()=>window.DW_DESIGN_STATE.beforeCloseStudio());
@@ -446,6 +468,13 @@ async (page) => {
   await page.locator("[data-ve-single-start]").click();
   await expect("observation-succeeded","新单次观察成功保存独立记录");
   await assertState("单次成功保存唯一记录与用量",()=>{const o=window.DW_DESIGN_STATE.observations,r=o.single.record;return o.single.state==='succeeded'&&r.sessionKey===null&&r.usage.inputTokens>0&&o.records.filter(x=>x.key===r.key).length===1;});
+  await page.locator(".app-window[data-screen='observation-succeeded'] .navrail [data-go='observations-center']").click();
+  await expect("observations-center","单次观察原入口返回观察中心");
+  await checkRecentOutcome("追加两条单次记录后近期检查按时间排列并更新范围",{
+    source:[...initialOutcomeKeys,"single-1","single-2"],timeline:[...initialOutcomeKeys].reverse().concat("single-1","single-2"),
+    history:["single-2","single-1",...initialOutcomeKeys],range:"09:40:30 — 09:44:05",
+    buckets:"成功:3,跳过:2,失败:1,取消:2,未保存:1"
+  });
   await preserve("observations-history");
   await page.locator("[data-ve-field='query-session']").selectOption({label:"单次观察"});
   await page.locator("[data-ve-query]").click();
