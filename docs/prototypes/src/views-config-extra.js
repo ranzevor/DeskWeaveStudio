@@ -186,6 +186,7 @@ document.addEventListener('change',event=>{
  if(event.target.matches('[data-mcp-prompt-select]')){
   app.querySelector('[data-prompt-fields]').innerHTML=promptFields(event.target.value);
   app.querySelector('[data-prompt-preview]').textContent='填写参数后预览消息。';
+  app.querySelector('[data-extra-feedback]').textContent='';
  }
 });
 document.addEventListener('click',event=>{
@@ -247,6 +248,8 @@ document.addEventListener('click',event=>{
   window.DW_PROTOTYPE.go('run-start-ready');
  }
  if(action==='prompt-preview'){
+  const preview=app.querySelector('[data-prompt-preview]');
+  preview.textContent='填写参数后预览消息。';
   const prompt=window.DW_CATALOG.mcpModels.prompts.find(x=>x.name===app.querySelector('[data-mcp-prompt-select]').value);
   const values={...prompt.defaults};
   for(const a of prompt.arguments){
@@ -255,7 +258,8 @@ document.addEventListener('click',event=>{
    if(input.length>(prompt.argumentSchema.properties[a.name].maxLength||4000))return fail(a.description+'超出长度范围。');
    if(input)values[a.name]=a.name==='workflowId'&&input==='月度报表下载'?'monthly-report':input;
   }
-  app.querySelector('[data-prompt-preview]').innerHTML=json(prompt.messages.map(x=>({role:x.role,content:{type:'text',text:x.content.textTemplate.replace(/\{([A-Za-z]+)\}/g,(_,key)=>values[key]||'')}})));
+  preview.innerHTML=json(prompt.messages.map(x=>({role:x.role,content:{type:'text',text:x.content.textTemplate.replace(/\{([A-Za-z]+)\}/g,(_,key)=>values[key]||'')}})));
+  feedback.textContent='';
  }
 
 });
