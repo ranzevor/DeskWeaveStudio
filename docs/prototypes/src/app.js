@@ -122,6 +122,22 @@ function go(id,preserve=true){
  }
 
 }
+const editorModeScreens=new Set(['editor-graph','editor-steps','editor-source']);
+function switchFocusedEditorMode(trigger,id){
+ const frame=stage.firstElementChild;
+ const selector='.editor-tabbar > .editor-mode > button';
+ if(!editorModeScreens.has(id)||!editorModeScreens.has(current?.id)||frame?.dataset.screen!==current.id
+   ||frame!==trigger.closest('.app-window')||!trigger.matches(selector)||trigger!==document.activeElement)return false;
+ go(id);
+ if(current.id===id){
+  const buttons=stage.querySelectorAll(selector+'[aria-current="true"]');
+  const selected=buttons[0];
+  if(buttons.length===1&&selected.dataset.go===id&&!selected.disabled&&selected.getClientRects().length){
+   selected.focus({preventScroll:true});
+  }
+ }
+ return true;
+}
 const shortcutsHelpDialog='.app-window[data-screen="shortcuts-help"] > .modal-shade > .modal';
 const shortcutsHelpClose=shortcutsHelpDialog+' > .modal-header > button';
 const shortcutsHelpCancel=shortcutsHelpDialog+' > .modal-footer > button:first-child';
@@ -168,6 +184,7 @@ document.addEventListener('click',event=>{
   if(target.dataset.go==='shortcuts-help'){openShortcutsHelp(target);return;}
   if(current?.id==='shortcuts-help'&&target.dataset.go===current.parent&&stage.contains(target)
    &&target.matches(shortcutsHelpClose+', '+shortcutsHelpCancel)){dismissShortcutsHelp();return;}
+  if(switchFocusedEditorMode(target,target.dataset.go))return;
   go(target.dataset.go);return;
  }
  const local=event.target.closest('[data-local]');
