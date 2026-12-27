@@ -222,7 +222,7 @@ function recentOutcomePanel(){
  const colors={green:'#259f7e',amber:'#d19a38',red:'#d65c6f','':'#9aa3b8'};
  const buckets=[['成功','green'],['跳过','amber'],['失败','red'],['取消',''],['未保存','red']];
  const counts=buckets.map(([state,tone])=>({state,tone,count:records.filter(row=>row.label===state).length}));
- const timeline=[...records].reverse().map(row=>'<button type="button" class="ve-outcome-event '+(row.tone||'neutral')+'" data-go="'+row.route+'" aria-label="'+esc(row.time+' '+row.summary)+'"><i></i><span>'+row.time.slice(3,5)+':'+row.time.slice(6,8)+'</span></button>').join("");
+ const timeline=[...records].reverse().map(row=>'<button type="button" class="ve-outcome-event '+(row.tone||'neutral')+'" data-go="'+row.route+'" data-ve-outcome-record="'+esc(row.key)+'" aria-label="'+esc(row.time+' '+row.summary)+'"><i></i><span>'+row.time.slice(3,5)+':'+row.time.slice(6,8)+'</span></button>').join("");
  return panel('近期检查分布','<div class="ve-outcome-meta"><strong>'+records.length+' 次检查</strong><span>09:40:30 — 09:43:30</span></div><div class="ve-outcome-timeline">'+timeline+'</div><div class="ve-outcome-bars">'+counts.map(row=>'<div><span><i style="background:'+colors[row.tone]+'"></i>'+row.state+'</span><b>'+row.count+'</b><div><i style="width:'+(row.count/records.length*100)+'%;background:'+colors[row.tone]+'"></i></div></div>').join("")+'</div>');
 }
 function centerView(s){
@@ -459,9 +459,11 @@ document.addEventListener('click',event=>{
  }
  if(target.closest('[data-ve-single-cancel]')){finishSingle('cancelled');return go('observation-cancelled');}
  const rowButton=target.closest('[data-ve-record] button');
- if(rowButton){
+ const outcomeButton=target.closest('#stage > .app-window[data-screen="observations-center"] .ve-outcome-timeline > button.ve-outcome-event[data-ve-outcome-record]');
+ if(rowButton||outcomeButton){
   if(app?.dataset.screen==='observations-history'&&queryExpired())return go('observations-query-expired');
-  const row=records.find(r=>r.key===rowButton.closest('[data-ve-record]').dataset.record);
+  const key=rowButton?rowButton.closest('[data-ve-record]').dataset.record:outcomeButton.dataset.veOutcomeRecord;
+  const row=records.find(r=>r.key===key&&(!outcomeButton||r.route===outcomeButton.dataset.go));
   if(row&&!row.sessionKey)O.single.displayRecord=row;
  }
  if(target.closest('[data-ve-query-refresh]')){refreshQuerySnapshot();return go('observations-history');}

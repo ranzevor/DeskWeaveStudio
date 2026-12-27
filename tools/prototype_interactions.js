@@ -447,6 +447,58 @@ async (page) => {
   await expect("observation-succeeded","新单次观察成功保存独立记录");
   await assertState("单次成功保存唯一记录与用量",()=>{const o=window.DW_DESIGN_STATE.observations,r=o.single.record;return o.single.state==='succeeded'&&r.sessionKey===null&&r.usage.inputTokens>0&&o.records.filter(x=>x.key===r.key).length===1;});
   await preserve("observations-history");
+  {
+    const original=await page.evaluate(()=>{
+      const o=window.DW_DESIGN_STATE.observations;
+      return {rows:o.records.map(row=>[row.key,row.state,row.time,row.done,row.checkedAt,row.completedAt,row.route]),
+        queryId:o.querySnapshot.id,queryKeys:o.querySnapshot.keys.join(","),queryExpiry:o.querySnapshot.expiresAt,
+        latest:o.single.record.key,singleState:o.single.state,sequence:o.single.sequence,sessionState:o.sessionState};
+    });
+    if(original.rows.length!==9||original.latest!=="single-2"||original.singleState!=="succeeded"||original.sequence!==2)throw Error("缺少原两条独立观察结果");
+    const unchanged=()=>page.evaluate(before=>{
+      const o=window.DW_DESIGN_STATE.observations,rows=o.records.map(row=>[row.key,row.state,row.time,row.done,row.checkedAt,row.completedAt,row.route]);
+      return rows.length===before.rows.length&&rows.every((row,i)=>row.every((value,j)=>value===before.rows[i][j]))&&
+        o.querySnapshot.id===before.queryId&&o.querySnapshot.keys.join(",")===before.queryKeys&&o.querySnapshot.expiresAt===before.queryExpiry&&
+        o.single.record===o.records.find(row=>row.key===before.latest)&&o.single.state===before.singleState&&
+        o.single.sequence===before.sequence&&o.sessionState===before.sessionState;
+    },original);
+    const center=async()=>{
+      await page.locator("#stage > .app-window .navrail [data-go='observations-center']").click();
+      await page.waitForFunction(()=>window.DW_READY==="observations-center");
+    };
+    const openOutcome=async(key,route,name)=>{
+      const button=page.locator(".app-window[data-screen='observations-center'] .ve-outcome-event[data-ve-outcome-record='"+key+"']");
+      if(await button.count()!==1||await button.getAttribute("data-go")!==route)throw Error(name);
+      await button.click();
+      await expect(route,name);
+    };
+    const verifySingle=async(name,key,state,time,done)=>{
+      if(!await page.evaluate(expected=>{
+        const o=window.DW_DESIGN_STATE.observations,row=o.records.find(r=>r.key===expected.key);
+        const field=label=>[...document.querySelectorAll("#stage .ve-pair")].find(pair=>pair.firstElementChild.textContent===label)?.lastElementChild.textContent;
+        return o.single.displayRecord===row&&row.sessionKey===null&&row.state===expected.state&&row.time===expected.time&&row.done===expected.done&&
+          field("检查时间")===expected.time&&field("完成时间")===expected.done;
+      },{key,state,time,done})||!await unchanged())throw Error(name);
+      checks.push({name,result:"pass"});
+    };
+    await center();
+    await openOutcome("single-1","observation-cancelled","时间轴打开第一条独立取消记录");
+    await verifySingle("旧单次取消详情使用原记录身份、检查及完成时间","single-1","cancelled","09:44:00","09:44:01");
+    await center();
+    await openOutcome("single-2","observation-succeeded","时间轴打开第二条独立成功记录");
+    await verifySingle("最新单次成功详情保持原记录身份、检查及完成时间","single-2","succeeded","09:44:05","09:44:07");
+    await center();
+    await openOutcome("detail","observations-detail","时间轴保留原持续观察详情入口");
+    if(!await page.evaluate(()=>{
+      const o=window.DW_DESIGN_STATE.observations;
+      const field=label=>[...document.querySelectorAll("#stage .ve-pair")].find(pair=>pair.firstElementChild.textContent===label)?.lastElementChild.textContent;
+      return o.single.displayRecord===o.single.record&&field("检查时间")==="2026-10-29 09:43:30"&&field("完成时间")==="2026-10-29 09:43:32";
+    })||!await unchanged())throw Error("持续观察详情或原记录发生变化");
+    checks.push({name:"持续记录详情不替换当前独立观察记录",result:"pass"});
+    await page.locator(".app-window[data-screen='observations-detail'] .tabs [data-go='observations-history']").click();
+    await expect("observations-history","从原详情返回历史记录");
+    if(!await unchanged())throw Error("浏览时间轴改变了原记录、会话或查询");
+  }
   await page.locator("[data-ve-field='query-session']").selectOption({label:"单次观察"});
   await page.locator("[data-ve-query]").click();
   await assertState("会话筛选固定本次单次观察成员",()=>{const o=window.DW_DESIGN_STATE.observations;return o.query.session==='single'&&o.querySnapshot.keys.length===2&&o.querySnapshot.keys.every(key=>o.records.find(x=>x.key===key).sessionKey===null);});
