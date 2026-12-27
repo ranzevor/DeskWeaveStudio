@@ -148,6 +148,54 @@ async (page) => {
   await expect("templates-progress","合法参数开始模板提取");
   await page.getByRole("button",{name:"取消提取",exact:true}).click();
   await expect("templates-cancelled","模板提取取消保留设置");
+  {
+    await render("templates-candidates");
+    const area=page.locator("#stage > .app-window[data-screen='templates-candidates'] .ve-template-candidates");
+    const score=area.locator("[data-ve-score]");
+    const verify=async(name,threshold,visible,selected,outside)=>{
+      const text=threshold==="0"?"已选 "+selected.length+" 项":"已选 "+selected.length+" 项（其中筛选外 "+outside+" 项）";
+      const visibleIds=await area.locator("[data-ve-card]:visible").evaluateAll(cards=>cards.map(card=>Number(card.dataset.candidate)).join(","));
+      const checkedIds=await area.locator("[data-ve-candidate]:checked").evaluateAll(items=>items.map(item=>item.value).join(","));
+      const stored=await page.evaluate(()=>window.DW_DESIGN_STATE.templates.selected.join(","));
+      const submitState=await area.locator("[data-ve-require-selection]").evaluateAll((buttons,empty)=>buttons.length===2&&buttons.every(button=>button.disabled===empty),selected.length===0);
+      if(await score.inputValue()!==threshold||visibleIds!==visible.join(",")||checkedIds!==selected.join(",")||stored!==selected.join(",")||
+        await area.locator("[data-ve-visible-count]").textContent()!=="显示 "+visible.length+" / 6 项 · 按评分与位置排序"||
+        await area.locator("[data-ve-selection]").textContent()!==text||!submitState||
+        await area.locator("[data-ve-visible-count]").getAttribute("role")!=="status"||
+        await area.locator("[data-ve-selection]").getAttribute("role")!=="status"||
+        !await area.locator(".ve-candidate-toolbar").evaluate(toolbar=>toolbar.scrollWidth<=toolbar.clientWidth)){
+        throw Error(name);
+      }
+      checks.push({name,result:"pass"});
+    };
+    const all=[0,1,2,3,4,5],initial=[0,1,2,3];
+    const naming=await page.evaluate(()=>{const t=window.DW_DESIGN_STATE.templates;return {version:t.version,expiresAt:t.expiresAt};});
+    await verify("候选默认显示与全量选集计数","0",all,initial,0);
+    await score.focus();
+    await score.selectOption("0.95");
+    await verify("评分0.95保留筛选外两项已选候选","0.95",[0,1],initial,2);
+    await score.selectOption("0.9");
+    await verify("评分0.90显示四项且筛选外已选为零","0.9",[0,1,2,3],initial,0);
+    await score.selectOption("0");
+    await verify("恢复全部评分显示原六项且保留选集","0",all,initial,0);
+    if(!await score.evaluate(el=>el===document.activeElement)||!await page.evaluate(original=>{
+      const t=window.DW_DESIGN_STATE.templates;
+      return !t.namingDirty&&t.proposal===null&&t.version===original.version&&t.expiresAt===original.expiresAt;
+    },naming))throw Error("评分筛选改变了原选择焦点、命名状态或候选有效期");
+    await score.selectOption("0.95");
+    await area.locator("[data-ve-select='all']").click();
+    await verify("筛选中全选仍覆盖全部六项并报告四项筛选外已选","0.95",[0,1],all,4);
+    await area.locator("[data-ve-candidate][value='1']").uncheck();
+    await verify("筛选中逐项取消更新全量选集和筛选外计数","0.95",[0,1],[0,2,3,4,5],4);
+    await score.selectOption("0.9");
+    await verify("更换评分只更新当前可见数和筛选外已选数","0.9",[0,1,2,3],[0,2,3,4,5],2);
+    await area.locator("[data-ve-select='invert']").click();
+    await verify("筛选中反选仍作用于全部六项","0.9",[0,1,2,3],[1],0);
+    await area.locator("[data-ve-select='none']").click();
+    await verify("筛选中取消所选清空全部选集并禁用命名入口","0.9",[0,1,2,3],[],0);
+    await score.selectOption("0");
+    await verify("清空筛选显示全部候选且不恢复已取消选择","0",all,[],0);
+  }
   await render("templates-candidates");
   await page.locator("[data-ve-select='none']").click();
   if(!await page.locator(".page-header [data-ve-require-selection]").isDisabled())throw new Error("空选集仍可命名");
