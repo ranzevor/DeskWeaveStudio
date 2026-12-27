@@ -39,6 +39,74 @@ async page=>{
  await collect('历史版本发现页','inspection.schema.json#/$defs/revisionPage',()=>window.DW_DESIGN_STATE.authoring.revisions.page);
  await click('revision-next');await check('历史分页不重复首批成员',()=>window.DW_DESIGN_STATE.authoring.revisions.page.items.map(x=>x.revision).join(',')==='9,8,7');
  await render('revision-query-expired');await check('历史到期禁止使用旧列表打开',()=>document.querySelector('[data-au-action="revision-open"]').disabled);await click('revision-read');await check('历史重新查询保留所选版本',()=>window.DW_DESIGN_STATE.authoring.revisions.selected==='11');
+ {
+  const revision=version=>page.locator('button.au-revision[data-au-action="revision-select"][data-au-revision="'+version+'"]');
+  const settled=()=>page.waitForFunction(()=>!window.DW_AUTHORING_BUSY);
+  const checkSelection=(name,screen,selected,ids,focus)=>check(name,expected=>{
+   const frame=document.querySelector('#stage > .app-window'),r=window.DW_DESIGN_STATE.authoring.revisions;
+   const rows=[...frame.querySelectorAll('button.au-revision[data-au-action="revision-select"]')];
+   const detail=[...frame.querySelectorAll('.au-panel tbody tr')].find(row=>row.cells[0].textContent==='版本');
+   return frame.dataset.screen===expected.screen&&r.selected===expected.selected&&r.opened===null&&
+    r.page.items.map(item=>item.revision).join(',')===expected.ids&&rows.map(row=>row.dataset.auRevision).join(',')===expected.ids&&
+    detail?.cells[1].textContent===expected.selected&&rows.every(row=>{
+     const selected=row.dataset.auRevision===expected.selected;
+     return row.classList.contains('selected')===selected&&row.getAttribute('aria-pressed')===String(selected);
+    })&&(rows.find(row=>row===document.activeElement)?.dataset.auRevision??null)===expected.focus;
+  },{screen,selected,ids,focus});
+  await render('revision-browser');await render('editor-graph');
+  await page.locator('#stage .app-window[data-screen="editor-graph"] button[data-go="revision-browser"]').click();
+  await page.waitForFunction(()=>window.DW_READY==='revision-browser');
+  await checkSelection('从普通工作台打开历史版本时公开原选择','revision-browser','11','12,11,10',null);
+  const fixedId=await page.evaluate(()=>window.DW_DESIGN_STATE.authoring.revisions.snapshot.snapshotId);
+  const oldRow=await revision('12').elementHandle();
+  await revision('12').press('Enter');await settled();
+  if(!await oldRow.evaluate(element=>!element.isConnected))throw Error('历史版本选择没有替换原版本行');
+  await oldRow.dispose();
+  await checkSelection('Enter 选择后在刷新所得的同一版本行继续聚焦','revision-browser','12','12,11,10','12');
+  await page.keyboard.press('Tab');
+  await check('历史版本行刷新后 Tab 到达下一个版本',()=>document.activeElement?.dataset.auRevision==='11');
+  await page.keyboard.press('Space');await settled();
+  await checkSelection('Space 选择后更新版本详情及按压状态','revision-browser','11','12,11,10','11');
+  await page.keyboard.press('Tab');
+  await check('第二个版本行刷新后 Tab 到达末行',()=>document.activeElement?.dataset.auRevision==='10');
+  await revision('10').click();await settled();
+  await checkSelection('鼠标选择另一历史版本后保留该行焦点','revision-browser','10','12,11,10','10');
+  await page.keyboard.press('Tab');
+  await check('最后一个历史版本行的 Tab 到达下一页',()=>document.activeElement?.dataset.auAction==='revision-next');
+  await page.evaluate(()=>document.querySelector('button.au-revision[data-au-action="revision-select"][data-au-revision="12"]').click());await settled();
+  await checkSelection('未聚焦的历史版本行激活不取得刷新焦点','revision-browser','12','12,11,10',null);
+  await check('历史版本选择保持原固定查询标识',id=>{const r=window.DW_DESIGN_STATE.authoring.revisions;return r.snapshot.snapshotId===id&&r.page.snapshotId===id;},fixedId);
+  await click('revision-next');
+  await checkSelection('历史下一页保留原详情而不标记其他版本','revision-browser','12','9,8,7',null);
+  await check('历史翻页仍使用原固定查询标识',id=>window.DW_DESIGN_STATE.authoring.revisions.page.snapshotId===id,fixedId);
+  await render('revision-query-expired');
+  const expiredId=await page.evaluate(()=>window.DW_DESIGN_STATE.authoring.revisions.snapshot.snapshotId);
+  await checkSelection('过期历史画板直接绘制保留原选中版本','revision-query-expired','11','12,11,10',null);
+  await revision('10').press('Enter');await settled();
+  await checkSelection('过期历史列表仍按原规则选择本页版本','revision-query-expired','10','12,11,10','10');
+  await check('过期历史选择不续期或开放原受限入口',id=>{
+   const r=window.DW_DESIGN_STATE.authoring.revisions;
+   return r.snapshot.snapshotId===id&&Date.parse(r.snapshot.expiresAt)<=Date.now()&&
+    document.querySelector('[data-au-action="revision-open"]').disabled&&document.querySelector('[data-au-action="revision-next"]').disabled;
+  },expiredId);
+  await click('revision-read');
+  await checkSelection('历史重新查询保留当前选择但不恢复旧行焦点','revision-query-expired','10','12,11,10',null);
+  await check('历史重新查询恢复原打开和分页入口',id=>{
+   const r=window.DW_DESIGN_STATE.authoring.revisions;
+   return r.snapshot.snapshotId!==id&&Date.parse(r.snapshot.expiresAt)>Date.now()&&
+    !document.querySelector('[data-au-action="revision-open"]').disabled&&!document.querySelector('[data-au-action="revision-next"]').disabled;
+  },expiredId);
+  await revision('10').press('Enter');await settled();
+  await checkSelection('重新查询后的版本选择恢复本次触发焦点','revision-query-expired','10','12,11,10','10');
+  await page.evaluate(()=>window.DW_PROTOTYPE.refresh(window.DW_PROTOTYPE.getRoute()));
+  await page.waitForFunction(()=>window.DW_READY==='revision-query-expired');
+  await checkSelection('历史列表独立刷新不继承上次选择焦点','revision-query-expired','10','12,11,10',null);
+  await render('revision-browser');
+  await checkSelection('直接重入历史版本仍采用原默认选择','revision-browser','11','12,11,10',null);
+  await page.getByRole('button',{name:'比较参数变化',exact:true}).click();
+  await page.waitForFunction(()=>window.DW_READY==='version-diff');
+  await check('历史版本比较保持原差异画板入口',()=>window.DW_PROTOTYPE.getRoute().id==='version-diff');
+ }
  await render('connection-browser');await collect('本地连接发现页','inspection.schema.json#/$defs/connectionPage',()=>window.DW_DESIGN_STATE.authoring.connections.page);await check('连接清单不返回凭据内容',()=>!JSON.stringify(window.DW_DESIGN_STATE.authoring.connections.page).includes('apiKey')&&window.DW_DESIGN_STATE.authoring.connections.page.items[1].credentialPresent);
  await click('connection-next');await check('连接分页读取后续成员',()=>window.DW_DESIGN_STATE.authoring.connections.page.items.length===1&&window.DW_DESIGN_STATE.authoring.connections.page.nextCursor===null);await click('connection-open');await check('选择连接打开对应端点与版本',()=>window.DW_DESIGN_STATE.authoring.test.draft.endpoint==='http://127.0.0.1:11437/v1'&&window.DW_DESIGN_STATE.authoring.test.savedVersion===5);
  await render('connection-draft-test');await field('test-model').fill('vision-next');await field('test-model').press('Tab');await click('test-start');await check('一次测试显示当前配置结果并保留已保存连接',()=>{const t=window.DW_DESIGN_STATE.authoring.test;return t.status==='passed'&&t.result.modelAvailable&&t.result.editVersion===t.draft.editVersion&&t.saved.model==='vision-local'&&t.savedVersion===2;});
