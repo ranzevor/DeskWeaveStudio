@@ -126,6 +126,53 @@ async (page) => {
   const width = await page.locator(".app-window").evaluate(e=>e.getBoundingClientRect().width);
   if (width !== 800) throw new Error("窄窗口尺寸丢失");
   checks.push({name:"抽屉保留800像素视口",result:"pass"});
+  {
+    const stepOperations=[
+      ["等待报表加载","action-time-wait"],
+      ["定位下载按钮","node-properties"],
+      ["点击下载","action-pointer-click"],
+      ["校验下载结果","action-flow-call"],
+      ["检查是否完成","action-logic-assert"],
+      ["返回下载结果","action-flow-return"],
+      ["返回未就绪","action-flow-return"],
+    ];
+    for(const [id,code] of [["editor-steps","E02"],["editor-narrow","V02"],["editor-focus","V09"]]){
+      await render(id);
+      const list=page.locator(".app-window[data-screen='"+id+"'] .step-list");
+      const rows=list.locator(".step-row");
+      if(await rows.count()!==stepOperations.length)throw new Error(code+" 步骤数与原流程不一致");
+      const buttons=[];
+      for(const [index,[title,route]] of stepOperations.entries()){
+        const name="步骤操作："+title;
+        const button=list.getByRole("button",{name,exact:true});
+        const row=rows.nth(index);
+        if(await button.count()!==1||await row.getByRole("button",{name,exact:true}).count()!==1||
+           await row.locator(".step-title strong").textContent()!==title||await button.getAttribute("data-go")!==route){
+          throw new Error(code+" 的步骤操作名称、所在行或原入口不一致："+title);
+        }
+        buttons.push(button);
+      }
+      const checkFocus=async index=>{
+        if(!await buttons[index].evaluate(button=>button===document.activeElement)){
+          throw new Error(code+" 的键盘焦点未到达步骤操作："+stepOperations[index][0]);
+        }
+      };
+      await buttons[0].focus();
+      await checkFocus(0);
+      const last=id==="editor-focus"?buttons.length-1:1;
+      for(let index=1;index<=last;index++){
+        await page.keyboard.press("Tab");
+        await checkFocus(index);
+      }
+      const target=id==="editor-focus"?1:0;
+      for(let index=last-1;index>=target;index--){
+        await page.keyboard.press("Shift+Tab");
+        await checkFocus(index);
+      }
+      await page.keyboard.press("Enter");
+      await expect(stepOperations[target][1],code+" 的步骤操作按 Enter 打开原属性画板");
+    }
+  }
   await render("create-workspace");
   await page.locator(".modal-body [data-go='native-folder']").click();
   await expect("native-folder","新建工作空间选择目录");
