@@ -329,6 +329,8 @@ async (page) => {
   await page.locator("[data-ve-state]").selectOption({label:"未保存"});
   await page.locator("[data-ve-query]").click();
   if(await page.locator("[data-ve-record]:visible").count()!==1)throw new Error("未保存记录筛选错误");
+  if(await page.locator("[data-ve-query-empty]").count()!==0||!await page.locator(".ve-observation-history .ve-record-table").isVisible())throw Error("未保存记录应保留查询表格");
+  checks.push({name:"单条未保存记录仍是非空查询结果",result:"pass"});
   await page.getByRole("button",{name:"导出当前结果",exact:true}).click();
   await expect("observations-export","未保存查询进入导出检查");
   if(!await page.getByRole("button",{name:"没有可导出记录",exact:true}).isDisabled())throw new Error("未保存结果被当作正式记录导出");
@@ -339,6 +341,48 @@ async (page) => {
   await page.locator("[data-ve-query]").click();
   if(await page.locator("[data-ve-record]:visible").count()!==0)throw new Error("时间筛选未应用");
   checks.push({name:"观察查询按实际时间区间过滤",result:"pass"});
+  {
+    const empty=page.locator("[data-ve-query-empty]"),records=page.locator("[data-ve-record]:visible");
+    const session=page.locator("[data-ve-field='query-session']"),status=page.locator("[data-ve-state]"),sort=page.locator("[data-ve-field='query-sort']");
+    const from=page.locator("[data-ve-from]"),until=page.locator("[data-ve-until]"),query=page.locator("[data-ve-query]");
+    const state=()=>page.evaluate(()=>{
+      const o=window.DW_DESIGN_STATE.observations;
+      return {query:o.query,snapshot:o.querySnapshot,recordKeys:o.records.map(row=>row.key)};
+    });
+    const confirmEmpty=async(name,sessionValue,stateValue,sortValue,sessionText,sortText)=>{
+      const current=await state(),q=current.query,summary=await empty.innerText();
+      if(q.from!=="2026-10-30T00:00"||q.until!=="2026-10-31T00:00"||q.session!==sessionValue||q.state!==stateValue||q.sort!==sortValue||
+        current.snapshot.keys.length!==0||!await empty.isVisible()||await records.count()!==0||
+        !["本次查询返回 0 条观察记录","开始时间（含）：2026-10-30 00:00","结束时间（不含）：2026-10-31 00:00",
+          "会话："+sessionText,"状态："+stateValue,"排序："+sortText,"Asia/Shanghai（UTC+08:00）","修改上方筛选条件后，点击“查询记录”。"].every(value=>summary.includes(value)))throw Error(name);
+      checks.push({name,result:"pass"});
+      return current;
+    };
+    const original=await confirmEmpty("实际空查询展示固定时间区间与筛选条件","all","全部状态","newest","全部会话","最新优先");
+    if(!await from.isVisible()||!await until.isVisible()||!await session.isVisible()||!await status.isVisible()||!await sort.isVisible()||!await query.isVisible()||!await query.isEnabled())throw Error("空结果必须保留原筛选入口");
+    checks.push({name:"空结果保留同页筛选与查询操作",result:"pass"});
+    await session.selectOption({label:"单次观察"});
+    await status.selectOption({label:"失败"});
+    await sort.selectOption({label:"最早优先"});
+    const changed=await confirmEmpty("再次空查询反映实际会话、状态与排序","single","失败","oldest","单次观察","最早优先");
+    if(original.snapshot.id===changed.snapshot.id)throw Error("改排序应保留原重新查询行为");
+    await session.selectOption({label:"全部会话"});
+    await status.selectOption({label:"全部状态"});
+    await sort.selectOption({label:"最新优先"});
+    const previous=await state();
+    await from.fill("2026-10-29T00:00");
+    await until.fill("2026-10-30T00:00");
+    const draft=await state();
+    if(draft.snapshot.id!==previous.snapshot.id||draft.snapshot.expiresAt!==previous.snapshot.expiresAt||
+      draft.snapshot.keys.length!==0||draft.query.from!==previous.query.from||draft.query.until!==previous.query.until||!await empty.isVisible())throw Error("修改日期不应刷新原查询快照");
+    checks.push({name:"编辑日期时原空查询快照保持成员与有效期",result:"pass"});
+    await query.click();
+    if(!await page.locator(".ve-observation-history .ve-record-table").isVisible()||await empty.count()!==0||await records.count()!==7)throw Error("调整条件后应回到实际七条记录");
+    const restored=await state(),keys=await records.evaluateAll(rows=>rows.map(row=>row.dataset.record));
+    if(restored.snapshot.id===previous.snapshot.id||restored.snapshot.keys.join(",")!==original.recordKeys.join(",")||
+      keys.join(",")!==restored.snapshot.keys.join(",")||restored.recordKeys.join(",")!==original.recordKeys.join(","))throw Error("重新查询未保留原记录与排序");
+    checks.push({name:"原查询按钮重新读取七条原记录并恢复结果表格",result:"pass"});
+  }
   await render("observations-history");
   await page.locator("[data-ve-from]").fill("2026-10-29T09:42");
   await page.locator("[data-ve-until]").fill("2026-10-29T09:43");
