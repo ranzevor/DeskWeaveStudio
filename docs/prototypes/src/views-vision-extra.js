@@ -254,14 +254,19 @@ function sessionView(s){
 }
 function historyView(s){
  if(queryExpired())return queryExpiredView(s);
- queryRecords=queryRows().filter(r=>r.state!=='persistenceFailed');exportRows=null;
+ const rows=queryRows();
+ queryRecords=rows.filter(r=>r.state!=='persistenceFailed');exportRows=null;
  const q=O.query,sessionLabel=q.session==='all'?'全部会话':q.session==='single'?'单次观察':O.sessionName;
+ const empty='<div class="ve-empty" data-ve-query-empty>'+icon('eye',46)+'<h3>本次查询返回 0 条观察记录</h3>'+
+  '<p>开始时间（含）：'+esc(q.from.replace('T',' '))+'<br>结束时间（不含）：'+esc(q.until.replace('T',' '))+
+  '<br>会话：'+esc(sessionLabel)+' · 状态：'+esc(q.state)+' · 排序：'+(q.sort==='oldest'?'最早优先':'最新优先')+
+  '<br>时区：Asia/Shanghai（UTC+08:00）</p><p>修改上方筛选条件后，点击“查询记录”。</p></div>';
  return observationShell(s,'<form class="ve-history-filter" data-ve-history><div class="ve-query-fields">'+
  formField('会话',sessionLabel,'query-session',{select:['全部会话',O.sessionName,'单次观察']})+
  '<label class="field"><span class="field-label">开始时间</span><input type="datetime-local" value="'+esc(q.from)+'" data-ve-from></label>'+
  '<label class="field"><span class="field-label">结束时间（不含）</span><input type="datetime-local" value="'+esc(q.until)+'" data-ve-until></label>'+
  '<label class="field"><span class="field-label">状态</span><select data-ve-state>'+['全部状态','成功','跳过','失败','取消','未保存'].map(x=>'<option'+(x===q.state?' selected':'')+'>'+x+'</option>').join('')+'</select></label></div><div class="ve-bottom"><span>时区：Asia/Shanghai（UTC+08:00）</span><span class="spacer"></span><p class="ve-field-error" data-ve-query-error aria-live="polite"></p><button class="btn primary" type="button" data-ve-query>查询记录</button></div></form>'+
- '<div class="ve-section-heading"><h3 data-ve-query-count>找到 '+queryRows().length+' 条记录</h3><div class="row">'+formField('排序',q.sort==='oldest'?'最早优先':'最新优先','query-sort',{select:['最新优先','最早优先']})+btn('导出当前结果','observations-export','','download').replace('data-go=','data-ve-export-query data-go=')+'</div></div><section class="panel">'+historyTable(true)+'</section>'+
+ '<div class="ve-section-heading"><h3 data-ve-query-count>找到 '+rows.length+' 条记录</h3><div class="row">'+formField('排序',q.sort==='oldest'?'最早优先':'最新优先','query-sort',{select:['最新优先','最早优先']})+btn('导出当前结果','observations-export','','download').replace('data-go=','data-ve-export-query data-go=')+'</div></div><section class="panel">'+(rows.length?historyTable(true):empty)+'</section>'+
  '<div class="ve-bottom"><span>本页为固定查询结果 · 新记录在重新查询后显示</span><span class="spacer"></span><button type="button" class="btn small" disabled>上一页</button>'+pill('第 1 页')+'<button type="button" class="btn small" disabled>下一页</button></div>',btn('返回概览','observations-center')+btn('新建观察','observations-config','primary'),'observations-history');
 }
 function recordDetails(s){
