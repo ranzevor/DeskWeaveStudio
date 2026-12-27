@@ -69,7 +69,7 @@ function connection(s){
  if(test)return section('连接测试',esc(d.name),btn('返回配置','connection-advanced'))+'<div class="extra-columns">'+panel('测试结果',notice('模型可用','已完成小型合成请求。','green')+step('配置结构有效')+step('端点连接成功')+step('模型已返回有效消息')+table(['项目','结果'],[['耗时','420 毫秒'],['图像消息','支持'],['测试材料','内置图形']])+localButton('保存连接','connection-save'))+panel('发送内容预览',json({model:d.model,messages:[{role:'user',content:'返回图形的颜色名称。'}],max_tokens:32})+btn('编辑图像消息','connection-template'))+'</div>';
  return section(preview?'图像消息预览':'图像消息模板',esc(d.name)+' · 自定义图像片段',btn('高级参数','connection-advanced')+btn('字段错误示例','connection-template-error'))+
  '<div class="extra-columns">'+panel('图像内容结构',formField('JSON 模板',bad?'{"type":"image_url","url":"{{unknown}}"}':JSON.stringify(previewTemplate||template,null,2),'template',{area:true})+formField('图像细节',d.imageDetail,'image-detail',{select:['自动','低','高']})+'<div data-extra-feedback role="status">'+(bad?notice('无法保存模板','占位符 unknown 未登记；请选择图像数据或细节占位符。','red'):'')+'</div><div class="row">'+localButton('校验并预览','template-preview')+btn('返回配置','connection-advanced')+'</div>')+
- panel(preview?'构造后的消息':'可用占位符',preview?json({role:'user',content:[{type:'text',text:d.defaultPrompt},substitute(previewTemplate||template)]}):table(['占位符','替换内容'],[['imageDataUrl','完整图像数据 URL'],['imageBase64','图像编码内容'],['detail','已选细节等级']])+notice('占位符占据完整字符串值','例如 "{{imageDataUrl}}"。')+localButton('查看消息预览','template-preview',''))+'</div>';
+ panel(preview?'构造后的消息':'可用占位符',preview?json({role:'user',content:[{type:'text',text:d.defaultPrompt},substitute(previewTemplate||template)]}).replace('<pre class="extra-json">','<pre class="extra-json" data-extra-template-message>'):table(['占位符','替换内容'],[['imageDataUrl','完整图像数据 URL'],['imageBase64','图像编码内容'],['detail','已选细节等级']])+notice('占位符占据完整字符串值','例如 "{{imageDataUrl}}"。')+localButton('查看消息预览','template-preview',''))+'</div>';
 }
 function transport(s){
  const bad=s.variant==='transport-error';
@@ -223,12 +223,19 @@ document.addEventListener('click',event=>{
   try{Object.assign(M,readMatch(app.querySelector('[data-extra-match-form]')));const params=window.DW_CATALOG.fixture.workflow.nodes.find(x=>x.id==='locate')?.params;if(params)Object.assign(params,{roi:M.roi,scales:M.scales,threshold:M.threshold,selection:M.selection==='仅唯一候选'?'unique':'highest'});window.DW_PROTOTYPE.go(action==='match-test'?'match-test':'node-properties');}catch(error){fail(error.message);}return;
  }
  if(action==='template-preview'){
+  let validated=false;
   try{
    const parsed=JSON.parse(value('template'));
    const valid=new Set(['imageDataUrl','imageBase64','detail']);
    const walk=(x,depth=0)=>{if(depth>16)throw Error('消息结构超过 16 层。');if(typeof x==='string'){const hits=[...x.matchAll(/\{\{([^}]+)\}\}/g)];for(const hit of hits)if(!valid.has(hit[1])||hit[0]!==x)throw Error('占位符需使用完整字符串值，且名称已登记。')}else if(x&&typeof x==='object')Object.values(x).forEach(y=>walk(y,depth+1))};
-   walk(parsed);previewTemplate=parsed;window.DW_PROTOTYPE.go('connection-message-preview');
-  }catch(e){fail(e.message)}
+   walk(parsed);validated=true;previewTemplate=parsed;window.DW_PROTOTYPE.go('connection-message-preview');
+  }catch(e){
+   fail(e.message);
+   if(!validated){
+    const message=app.querySelector('[data-extra-template-message]');
+    if(message)message.textContent='本次图像消息模板校验被拒绝。请按左侧错误修正内容，再点击“校验并预览”。';
+   }
+  }
  }
  if(action==='transport-enable'){
   const transport=transportKeys[value('transport')];
