@@ -17,7 +17,13 @@
 
 ## 维护
 
-catalog/ 为界面清单源，src/ 为界面渲染与交互源，fixtures/ 为可校验的流程数据。catalog.json、src/data.js 和图文目录由构建工具生成。
+`catalog/` 保存各任务域的画板清单；界面渲染与交互源码位于 `src/`，其中 `src/data.js` 是生成的数据文件。`tools/build_prototypes.py` 生成以下六个文件：
+
+- `catalog.json`、`src/data.js`：汇总画板清单、契约、示例和生成器内的合成流程，分别提供 JSON 清单和浏览器数据。
+- `fixtures/workflow.json`、`fixtures/check-download.json`：由生成器的 `fixtures()` 提供合成主流程和子流程。
+- `../design/prototypes.md`、`README.md`：由生成器的 `doc` 和 `readme` 模板分别生成图文目录和本使用说明。
+
+画板及跳转在 `catalog/` 的对应清单中维护，契约与示例在各自原文件中维护，合成流程与 Markdown 说明在生成器的对应定义中维护。修改来源后用下方命令更新生成文件。
 
 在项目根目录执行：
 
