@@ -222,8 +222,10 @@ function recentOutcomePanel(){
  const colors={green:'#259f7e',amber:'#d19a38',red:'#d65c6f','':'#9aa3b8'};
  const buckets=[['成功','green'],['跳过','amber'],['失败','red'],['取消',''],['未保存','red']];
  const counts=buckets.map(([state,tone])=>({state,tone,count:records.filter(row=>row.label===state).length}));
- const timeline=[...records].reverse().map(row=>'<button type="button" class="ve-outcome-event '+(row.tone||'neutral')+'" data-go="'+row.route+'" aria-label="'+esc(row.time+' '+row.summary)+'"><i></i><span>'+row.time.slice(3,5)+':'+row.time.slice(6,8)+'</span></button>').join("");
- return panel('近期检查分布','<div class="ve-outcome-meta"><strong>'+records.length+' 次检查</strong><span>09:40:30 — 09:43:30</span></div><div class="ve-outcome-timeline">'+timeline+'</div><div class="ve-outcome-bars">'+counts.map(row=>'<div><span><i style="background:'+colors[row.tone]+'"></i>'+row.state+'</span><b>'+row.count+'</b><div><i style="width:'+(row.count/records.length*100)+'%;background:'+colors[row.tone]+'"></i></div></div>').join("")+'</div>');
+ const chronological=[...records].sort((a,b)=>a.checkedAt.localeCompare(b.checkedAt));
+ const range=esc(chronological[0].time+' — '+chronological.at(-1).time);
+ const timeline=chronological.map(row=>'<button type="button" class="ve-outcome-event '+(row.tone||'neutral')+'" data-go="'+row.route+'" aria-label="'+esc(row.time+' '+row.summary)+'"><i></i><span>'+row.time.slice(3,5)+':'+row.time.slice(6,8)+'</span></button>').join("");
+ return panel('近期检查分布','<div class="ve-outcome-meta"><strong>'+records.length+' 次检查</strong><span>'+range+'</span></div><div class="ve-outcome-timeline">'+timeline+'</div><div class="ve-outcome-bars">'+counts.map(row=>'<div><span><i style="background:'+colors[row.tone]+'"></i>'+row.state+'</span><b>'+row.count+'</b><div><i style="width:'+(row.count/records.length*100)+'%;background:'+colors[row.tone]+'"></i></div></div>').join("")+'</div>');
 }
 function centerView(s){
  return observationShell(s,'<div class="ve-dashboard-summary">'+point('当前会话','1 个')+point('今天成功观察','8 次')+point('变化 / 忙碌跳过','10 次')+point('今天模型用量','4,820 tokens')+'</div><div class="ve-monitor-grid"><section class="panel ve-recent-records"><div class="panel-head"><span class="ve-panel-name">'+icon('history',17)+' 最近观察</span>'+btn('全部记录','observations-history','small','arrow')+'</div>'+historyTable()+'</section><aside class="stack">'+currentSessionCard()+recentOutcomePanel()+'</aside></div>',btn('单次观察','observation','','eye')+btn('新建持续观察','observations-config','primary','plus'));
