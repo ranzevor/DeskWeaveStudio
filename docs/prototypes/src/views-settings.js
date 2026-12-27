@@ -5,7 +5,8 @@ const settingsLinks=[['settings-general','sun','通用与外观'],['settings-sho
 function row(title,desc,control){return'<div class="setting-row"><div><strong>'+title+'</strong>'+(desc?'<p>'+desc+'</p>':"")+'</div>'+control+'</div>'}
 const toggle=on=>'<button type="button" class="switch '+(on?'on':"")+'" role="switch" aria-checked="'+(on?'true':'false')+'" aria-label="切换设置" data-local="toggle"></button>';
 function general(){
- return section('通用与外观','设置在当前用户下生效')+'<div class="settings-card"><h3>外观</h3>'+row('主题','跟随系统或选择固定主题','<div class="theme-options">'+[['亮色','',true,'editor-graph'],['暗色','dark-swatch',false,'editor-dark'],['跟随系统','auto-swatch',false,'settings-general']].map(([t,c,a,to])=>'<button type="button" class="theme-option '+c+' '+(a?'active':"")+'" data-go="'+to+'"><div class="theme-mini"><i></i><span></span></div>'+t+'</button>').join("")+'</div>')+row('界面密度','调整列表、表单与控件间距',btn('标准','','small primary')+btn('宽松','','small'))+row('界面语言','切换后保留打开的文档','<div style="width:180px">'+field('','简体中文','',{select:['简体中文','English']})+'</div>')+row('减少动态效果','遵循系统设置',toggle(true))+'</div><div class="settings-card"><h3>工作台</h3>'+row('启动时恢复上次工作空间','只恢复文档和布局，不自动运行流程',toggle(true))+row('关闭窗口时询问后台运行','分别处理草稿和活动运行',toggle(true))+'</div>';
+ const densityChoices='<button type="button" class="btn small primary" data-settings-density="standard" aria-pressed="true">标准</button><button type="button" class="btn small" data-settings-density="comfortable" aria-pressed="false">宽松</button>';
+ return section('通用与外观','设置在当前用户下生效')+'<div class="settings-card"><h3>外观</h3>'+row('主题','跟随系统或选择固定主题','<div class="theme-options">'+[['亮色','',true,'editor-graph'],['暗色','dark-swatch',false,'editor-dark'],['跟随系统','auto-swatch',false,'settings-general']].map(([t,c,a,to])=>'<button type="button" class="theme-option '+c+' '+(a?'active':"")+'" data-go="'+to+'"><div class="theme-mini"><i></i><span></span></div>'+t+'</button>').join("")+'</div>')+row('界面密度','调整列表、表单与控件间距',densityChoices)+row('界面语言','切换后保留打开的文档','<div style="width:180px">'+field('','简体中文','',{select:['简体中文','English']})+'</div>')+row('减少动态效果','遵循系统设置',toggle(true))+'</div><div class="settings-card"><h3>工作台</h3>'+row('启动时恢复上次工作空间','只恢复文档和布局，不自动运行流程',toggle(true))+row('关闭窗口时询问后台运行','分别处理草稿和活动运行',toggle(true))+'</div>';
 }
 function shortcuts(){return section('快捷键','工作台命令与系统热键分别配置',btn('快捷键帮助','shortcuts-help','','help'))+'<div class="panel">'+table(['命令','有效按键','范围',''],[
  ['全局急停','<kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Pause</kbd>',pill('系统热键','green'),btn('修改','','small')],
@@ -40,4 +41,17 @@ V.settings=s=>{
  let body=variant==='general'?general():variant==='shortcuts'?shortcuts():variant==='connections'||variant==='validation'?connections(variant==='validation'):variant==='mcp'||variant==='mcp-activity'?mcp(variant==='mcp-activity'):variant==='storage'?storage():diagnostics();
  return shell(s,'<aside class="settings-side"><h3>设置</h3>'+settingsLinks.map(([to,ic,label],index)=>([0,2,4].includes(index)?'<span class="settings-group">'+({0:'个性化',2:'连接与集成',4:'数据与支持'}[index])+'</span>':'')+'<button type="button" class="settings-link '+(active===to?'active':"")+'" data-go="'+to+'">'+icon(ic,17)+label+'</button>').join("")+'</aside><main class="settings-content"><div class="settings-limit">'+body+'</div></main>',{active:'settings'});
 };
+ document.addEventListener('click',event=>{
+  const option=event.target.closest('button[data-settings-density]');
+  const frame=option?.closest('#stage > .app-window[data-screen="settings-general"]');
+  if(!frame||!['standard','comfortable'].includes(option.dataset.settingsDensity))return;
+  const content=option.closest('.settings-content');
+  if(!content)return;
+  content.classList.toggle('settings-density-comfortable',option.dataset.settingsDensity==='comfortable');
+  content.querySelectorAll('button[data-settings-density]').forEach(button=>{
+   const active=button===option;
+   button.classList.toggle('primary',active);
+   button.setAttribute('aria-pressed',String(active));
+  });
+ });
 })();

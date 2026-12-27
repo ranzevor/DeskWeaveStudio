@@ -504,5 +504,68 @@ async (page) => {
   await page.locator("[data-extra='match-apply']").click();
   await expect("node-properties","修正匹配配置后应用节点");
   await assertState("匹配配置写入节点参数",()=>{const p=window.DW_CATALOG.fixture.workflow.nodes.find(x=>x.id==='locate').params;return p.scales.join(',')==='0.8,1,1.2'&&p.threshold===.93;});
+  {
+    await render("editor-graph");
+    await page.locator(".navrail [data-go='settings-general']").click();
+    await expect("settings-general","普通工作台打开通用与外观");
+    const content=page.locator(".app-window[data-screen='settings-general'] .settings-content");
+    const standard=content.getByRole("button",{name:"标准",exact:true});
+    const comfortable=content.getByRole("button",{name:"宽松",exact:true});
+    const language=content.locator(".setting-row select");
+    const chosen=value=>content.locator("button[data-settings-density]").evaluateAll((buttons,value)=>
+      buttons.length===2&&buttons.filter(button=>button.dataset.settingsDensity===value).length===1&&buttons.every(button=>{
+        const active=button.dataset.settingsDensity===value;
+        return button.classList.contains("primary")===active&&button.getAttribute("aria-pressed")===String(active);
+      }),value);
+    const spacing=()=>content.locator(".setting-row").evaluateAll(rows=>rows.map(row=>{
+      const style=getComputedStyle(row);
+      return [style.paddingTop,style.paddingBottom,style.columnGap,row.offsetHeight];
+    }));
+    const focused=button=>button.evaluate(element=>element===document.activeElement);
+    await language.selectOption({label:"English"});
+    const originalLanguage=await language.elementHandle();
+    const originalContent=await content.elementHandle();
+    const unchanged=async()=>await originalContent.evaluate(element=>element.isConnected)&&
+      await language.evaluate((element,original)=>element===original&&element.value==="English",originalLanguage);
+    const initial=await spacing();
+    if(!await chosen("standard")||initial.length!==6||!initial.every(row=>row[0]==="19px"&&row[1]==="19px"&&row[2]==="22px")){
+      throw new Error("界面密度未保持默认标准及原有间距");
+    }
+    checks.push({name:"通用与外观默认标准密度和原始间距",result:"pass"});
+    await comfortable.press("Enter");
+    const expanded=await spacing();
+    if(!await chosen("comfortable")||!await focused(comfortable)||!await unchanged()||
+      expanded.length!==initial.length||!expanded.every((row,i)=>row[0]==="24px"&&row[1]==="24px"&&row[2]==="24px"&&row[3]>initial[i][3])){
+      throw new Error("宽松密度未扩大原设置行间距或改变了原表单和焦点");
+    }
+    checks.push({name:"键盘选择宽松密度扩大实际设置行并保留原语言输入",result:"pass"});
+    await comfortable.press("Enter");
+    if(!await chosen("comfortable")||!await focused(comfortable))throw new Error("重复选择宽松密度取消了唯一选中项或丢失焦点");
+    await page.keyboard.press("Shift+Tab");
+    if(!await focused(standard))throw new Error("宽松密度无法按 Shift+Tab 返回标准按钮");
+    await page.keyboard.press("Space");
+    const restored=await spacing();
+    if(!await chosen("standard")||!await focused(standard)||!await unchanged()||restored.length!==initial.length||
+      !restored.every((row,i)=>row.every((value,j)=>value===initial[i][j]))){
+      throw new Error("键盘恢复标准密度后间距、原表单或焦点不一致");
+    }
+    checks.push({name:"重复选择保持唯一状态且键盘切回标准密度",result:"pass"});
+    await comfortable.click();
+    if(!await chosen("comfortable"))throw new Error("鼠标选择宽松密度未生效");
+    await originalLanguage.dispose();await originalContent.dispose();
+    await page.locator(".settings-link[data-go='settings-shortcuts']").click();
+    await expect("settings-shortcuts","选择宽松密度后仍能打开快捷键设置");
+    if(await page.locator("#stage .settings-density-comfortable, #stage [data-settings-density]").count()){
+      throw new Error("宽松预览影响了其他设置画板");
+    }
+    await page.locator(".settings-link[data-go='settings-general']").click();
+    await expect("settings-general","从快捷键设置重新打开通用与外观");
+    const reentered=await spacing();
+    if(!await chosen("standard")||await language.inputValue()!=="简体中文"||reentered.length!==initial.length||
+      !reentered.every(row=>row[0]==="19px"&&row[1]==="19px"&&row[2]==="22px")){
+      throw new Error("重新进入通用与外观继承了上次局部预览");
+    }
+    checks.push({name:"重新进入恢复标准密度及原画板默认值",result:"pass"});
+  }
   return {checks};
 }
