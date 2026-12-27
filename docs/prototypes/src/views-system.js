@@ -27,6 +27,39 @@ V.about=s=>{
  const notices=s.variant==='notices';
  return shell(s,'<main class="page">'+section(notices?'第三方许可':'关于 DeskWeaveStudio',notices?'组件声明与许可文件':'织序工作台')+(notices?'<div class="panel">'+table(['组件','随发行包提供的文件',''],[['React','LICENSE',btn('查看许可','','small','file')],['Tauri','许可与版权声明',btn('查看许可','','small','file')],['React Flow','LICENSE',btn('查看许可','','small','file')],['Monaco Editor','ThirdPartyNotices.txt',btn('查看声明','','small','file')],['Python 与原生依赖','依赖许可清单',btn('查看清单','','small','file')]])+'</div>':'<div class="about-card"><span class="brand-mark">D</span><h2>DeskWeaveStudio</h2><p class="muted">版本 0.1.0 · Windows x64</p><div class="row" style="margin-top:26px">'+btn('检查更新','update-available','primary','refresh')+btn('使用指南','help-docs','','help')+'</div><div class="divider"></div><div class="about-links">'+btn('第三方许可','thirdparty-notices','ghost','file')+btn('诊断与支持','settings-diagnostics','ghost','shield')+'</div></div>')+'</main>',{active:'settings'});
 };
-V.help=s=>shell(s,'<main class="page">'+section('帮助与使用指南','按当前任务找到操作步骤',btn('快捷键','shortcuts-help','','keyboard'))+search('搜索使用指南')+'<div class="help-grid">'+[['flow','制作第一条流程','从动作、参数和出口开始组织步骤。','editor-graph'],['record','录制桌面操作','选择目标、录制、裁剪并保存轨迹。','record-config'],['target','模板与定位','采集模板，核对匹配结果与候选。','match-test'],['play','运行与接管','启动、暂停、停止和全局急停。','run-running'],['database','备份与恢复','将一致备份恢复到独立新目录。','backup-restore'],['connect','客户端接入','管理 MCP 的工作空间与目标授权。','settings-mcp']].map(([ic,t,d,to])=>'<button type="button" class="help-card" data-go="'+to+'">'+square(ic)+'<h3>'+t+'</h3><p>'+d+'</p><span>查看操作　→</span></button>').join("")+'</div><div class="panel"><div class="panel-head">常见处理</div><div class="panel-body action-list">'+[['目标窗口关闭了，如何继续？','target-lost'],['保存失败后如何保留草稿？','storage-error'],['急停后如何重新使用桌面？','emergency']].map(([t,to])=>'<button class="command-row" type="button" data-go="'+to+'">'+t+'<span class="spacer"></span>'+icon('chevron',14)+'</button>').join("")+'</div></div></main>');
+V.help=s=>shell(s,'<main class="page" data-help-search>'+
+ section('帮助与使用指南','按当前任务找到操作步骤',btn('快捷键','shortcuts-help','','keyboard'))+search('搜索使用指南')+
+ '<div class="help-grid" data-help-group>'+[
+  ['flow','制作第一条流程','从动作、参数和出口开始组织步骤。','editor-graph'],
+  ['record','录制桌面操作','选择目标、录制、裁剪并保存轨迹。','record-config'],
+  ['target','模板与定位','采集模板，核对匹配结果与候选。','match-test'],
+  ['play','运行与接管','启动、暂停、停止和全局急停。','run-running'],
+  ['database','备份与恢复','将一致备份恢复到独立新目录。','backup-restore'],
+  ['connect','客户端接入','管理 MCP 的工作空间与目标授权。','settings-mcp'],
+ ].map(([ic,t,d,to])=>'<button type="button" class="help-card" data-go="'+to+'" data-help-text="'+esc(t+' '+d)+'">'+square(ic)+'<h3>'+t+'</h3><p>'+d+'</p><span>查看操作　→</span></button>').join("")+
+ '</div><div class="panel" data-help-group><div class="panel-head">常见处理</div><div class="panel-body action-list">'+[
+  ['目标窗口关闭了，如何继续？','target-lost'],
+  ['保存失败后如何保留草稿？','storage-error'],
+  ['急停后如何重新使用桌面？','emergency'],
+ ].map(([t,to])=>'<button class="command-row" type="button" data-go="'+to+'" data-help-text="'+esc(t)+'">'+t+'<span class="spacer"></span>'+icon('chevron',14)+'</button>').join("")+
+ '</div></div><div class="muted" role="status" data-help-result></div></main>');
+document.addEventListener('input',event=>{
+ const input=event.target;
+ if(!input.matches('[data-help-search] .searchbox input'))return;
+ const page=input.closest('[data-help-search]'),query=input.value.trim().toLowerCase();
+ let hasResult=false;
+ for(const group of page.querySelectorAll('[data-help-group]')){
+  let hasMatch=false;
+  for(const item of group.querySelectorAll('[data-help-text]')){
+   item.hidden=!item.dataset.helpText.toLowerCase().includes(query);
+   if(!item.hidden)hasMatch=true;
+  }
+  group.hidden=!hasMatch;
+  if(hasMatch)hasResult=true;
+ }
+ const status=page.querySelector('[data-help-result]');
+ const message=hasResult?'':'匹配条目：0。清空搜索词可查看全部指南。';
+ if(status.textContent!==message)status.textContent=message;
+});
 V.tray=s=>'<div class="desktop-surface tray-desktop">'+targetScene("full")+'<div class="tray-menu"><div class="tray-heading"><span class="brand-mark" style="width:23px;height:23px;font-size:15px">D</span><strong>DeskWeaveStudio</strong></div><div class="tray-running">'+pill('后台运行中','blue')+'<strong>月度报表下载</strong><small>报表中心 · 版本 12</small></div>'+[['grid','打开工作台','workspace'],['play','查看运行','run-running'],['pause','暂停当前运行','run-pausing'],['stop','全局急停','emergency'],['settings','设置','settings-general'],['close','退出','close-unsaved']].map(([ic,t,to])=>'<button type="button" class="command-row" data-go="'+to+'">'+icon(ic,16)+t+'</button>').join("")+'</div><div class="desktop-taskbar"><span>'+icon('grid',20)+'</span><span>'+icon('folder',20)+'</span><span class="spacer"></span><span style="color:#1d4ed8">'+icon('flow',18)+'</span><span>09:42　　2026/10/29</span></div></div>';
 })();
