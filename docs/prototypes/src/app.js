@@ -59,6 +59,7 @@ function layoutRects(){
 function render(id,{preserve=false}={}){
  const renderedVersion=++navigationVersion;
  delete modalContexts.get('shortcuts-help')?.shortcutHelpOrigin;
+ delete modalContexts.get('history')?.versionHistoryOrigin;
  window.DW_READY=null;
  let s=byId.get(id)||byId.get('editor-graph');
  if(!preserve)modalContexts.clear();
@@ -151,6 +152,36 @@ function dismissShortcutsHelp(){
  const candidates=stage.querySelectorAll(selector);
  if(candidates.length===1&&!candidates[0].disabled&&candidates[0].getClientRects().length)candidates[0].focus({preventScroll:true});
 }
+const versionHistorySources=new Set(['editor-graph','editor-steps','editor-source']);
+const versionHistoryTrigger='.bottom-dock > .dock-content > button[data-go="history"]';
+const versionHistoryDrawer='.app-window[data-screen="history"] > .modal-shade > .modal.drawer';
+const versionHistoryClose=versionHistoryDrawer+' > .modal-header > button';
+const versionHistoryCancel=versionHistoryDrawer+' > .modal-footer > button:first-child';
+function openVersionHistory(trigger){
+ const parent=current?.id,frame=stage.firstElementChild;
+ if(!versionHistorySources.has(parent)||frame?.dataset.screen!==parent||frame!==trigger.closest('.app-window'))return false;
+ const candidates=frame.querySelectorAll(versionHistoryTrigger);
+ if(candidates.length!==1||candidates[0]!==trigger)return false;
+ go('history');
+ const context=modalContexts.get('history'),close=stage.querySelector(versionHistoryClose);
+ if(current?.id==='history'&&current.parent===parent&&context?.parent===parent&&close){
+  context.versionHistoryOrigin=parent;
+  close.focus({preventScroll:true});
+ }
+ return true;
+}
+function versionHistoryFocusParent(){
+ const parent=current?.parent,context=modalContexts.get('history');
+ return current?.id==='history'&&parent&&context?.parent===parent&&context.versionHistoryOrigin===parent?parent:null;
+}
+function dismissVersionHistory(parent){
+ go(parent);
+ if(current?.id!==parent)return;
+ const candidates=stage.querySelectorAll(versionHistoryTrigger),trigger=candidates[0];
+ if(candidates.length===1&&!trigger.disabled&&trigger.getClientRects().length&&getComputedStyle(trigger).visibility==='visible'){
+  trigger.focus({preventScroll:true});
+ }
+}
 function catalog(query=""){
  const q=query.trim().toLowerCase();let shown=0;
  document.getElementById('screen-nav').innerHTML=data.groups.map(g=>{
@@ -165,6 +196,10 @@ document.addEventListener('click',event=>{
  const target=event.target.closest('[data-go]');
  if(target){
   if(target.hasAttribute('data-confirm-button')){inputLocked=false;uncertainRelease=false}
+  if(target.dataset.go==='history'&&openVersionHistory(target))return;
+  const historyParent=versionHistoryFocusParent();
+  if(historyParent&&target.dataset.go===historyParent&&stage.contains(target)
+   &&target.matches(versionHistoryClose+', '+versionHistoryCancel)){dismissVersionHistory(historyParent);return;}
   if(target.dataset.go==='shortcuts-help'){openShortcutsHelp(target);return;}
   if(current?.id==='shortcuts-help'&&target.dataset.go===current.parent&&stage.contains(target)
    &&target.matches(shortcutsHelpClose+', '+shortcutsHelpCancel)){dismissShortcutsHelp();return;}
@@ -191,6 +226,8 @@ document.addEventListener('change',event=>{
 document.addEventListener('keydown',event=>{
  if(event.key==='Escape'&&current?.parent){
   event.preventDefault();
+  const historyParent=versionHistoryFocusParent();
+  if(historyParent){dismissVersionHistory(historyParent);return;}
   if(current.id==='shortcuts-help')dismissShortcutsHelp();
   else go(current.parent);
   return;

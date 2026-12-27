@@ -120,6 +120,60 @@ async (page) => {
   if (!await page.locator(".app-window").evaluate(e=>e.classList.contains("dark"))) throw new Error("弹窗丢失暗色主题");
   await page.keyboard.press("Escape");
   await expect("editor-dark","抽屉关闭返回暗色工作台");
+  {
+    const drawer=page.getByRole("dialog",{name:"流程版本",exact:true});
+    const close=drawer.getByRole("button",{name:"关闭对话框",exact:true});
+    const cancel=drawer.getByRole("button",{name:"取消",exact:true});
+    const launcher=id=>page.locator(".app-window[data-screen='"+id+"'] .bottom-dock > .dock-content")
+      .getByRole("button",{name:"版本记录",exact:true});
+    const focused=button=>button.evaluate(element=>element===document.activeElement);
+    for(const [id,label,exit] of [
+      ["editor-graph","流程画布","escape"],
+      ["editor-steps","步骤列表","close"],
+      ["editor-source","源码编辑","cancel"],
+    ]){
+      await render(id);
+      const trigger=launcher(id);
+      if(exit==="escape")await trigger.press("Enter");else await trigger.click();
+      await expect("history",label+"底栏打开版本记录");
+      if(!await focused(close))throw new Error(label+"打开版本记录后未聚焦关闭按钮");
+      if(exit==="escape")await page.keyboard.press("Escape");
+      else if(exit==="close")await close.click();
+      else await cancel.click();
+      await expect(id,label+"关闭版本记录返回原画板");
+      if(!await focused(trigger))throw new Error(label+"关闭版本记录后未恢复本次底栏触发焦点");
+    }
+    await render("history");
+    if(await focused(close))throw new Error("直接绘制版本记录时聚焦了关闭按钮");
+    await page.keyboard.press("Escape");
+    await expect("editor-graph","直接绘制的版本记录返回原目录指定画板");
+    if(await focused(launcher("editor-graph")))throw new Error("直接绘制的版本记录关闭后聚焦了底栏入口");
+
+    await render("editor-source");
+    const sourceTrigger=launcher("editor-source");
+    await sourceTrigger.click();
+    await expect("history","从源码打开待重绘的版本记录");
+    await page.evaluate(()=>window.DW_PROTOTYPE.refresh(window.DW_PROTOTYPE.getRoute()));
+    await expect("history","直接重绘保留版本记录画板");
+    if(await focused(close))throw new Error("重绘的版本记录继承了关闭按钮焦点");
+    await page.keyboard.press("Escape");
+    await expect("editor-source","重绘版本记录关闭后仍返回原父画板");
+    if(await focused(sourceTrigger))throw new Error("重绘后恢复了上次版本记录触发焦点");
+
+    await sourceTrigger.click();
+    await expect("history","从源码打开待比较的版本记录");
+    await drawer.locator(".modal-footer").getByRole("button",{name:"比较版本",exact:true}).click();
+    await expect("version-diff","比较版本仍进入已有差异画板");
+    const diffEntry=page.locator(".app-window[data-screen='version-diff'] .diff-summary")
+      .getByRole("button",{name:"查看版本",exact:true});
+    if(await focused(diffEntry))throw new Error("进入版本差异时移动了比较回程按钮焦点");
+    await diffEntry.click();
+    await expect("history","从版本差异按原入口查看版本记录");
+    if(await focused(close))throw new Error("版本差异入口继承了底栏版本记录焦点规则");
+    await page.keyboard.press("Escape");
+    await expect("version-diff","版本差异打开的版本记录关闭仍返回差异画板");
+    if(await focused(diffEntry))throw new Error("关闭从版本差异打开的记录时恢复了非底栏触发焦点");
+  }
   await render("editor-narrow");
   await page.locator(".editor-toolbar [data-go='flow-parameters']").click();
   await expect("flow-parameters","窄窗口打开参数抽屉");
