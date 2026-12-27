@@ -206,6 +206,27 @@ async (page) => {
   await page.locator("[data-extra-field='template']").fill('{"type":"image_url","image_url":{"url":"{{imageDataUrl}}","detail":"{{detail}}"}}');
   await page.getByRole("button",{name:"校验并预览",exact:true}).click();
   await expect("connection-message-preview","图像模板校验后预览消息");
+  {
+    const previewPage=page.locator(".app-window[data-screen='connection-message-preview']");
+    const message=previewPage.locator("[data-extra-template-message]"),editor=previewPage.locator("[data-extra-field='template']");
+    const feedback=previewPage.locator("[data-extra-feedback]"),submit=previewPage.getByRole("button",{name:"校验并预览",exact:true});
+    const oldMessage=await message.innerText();
+    if(!oldMessage.includes('"detail": "auto"')||!oldMessage.includes("内置图形"))throw Error("初始合成消息未显示原细节配置");
+    checks.push({name:"校验成功后显示初始合成图像消息",result:"pass"});
+    const rejected='{"type":"image_url","image_url":{"url":"{{imageDataUrl}}","detail":"prefix{{detail}}"}}';
+    await editor.fill(rejected);
+    await submit.click();
+    if(!(await feedback.innerText()).includes("占位符需使用完整字符串值，且名称已登记。")||await editor.inputValue()!==rejected||
+      (await message.innerText()).trim()!=="本次图像消息模板校验被拒绝。请按左侧错误修正内容，再点击“校验并预览”。")throw Error("本次模板拒绝后旧消息或原错误显示不正确");
+    checks.push({name:"图像模板拒绝后清除旧消息并保留原编辑与具体错误",result:"pass"});
+    await editor.fill('{"type":"image_url","image_url":{"url":"{{imageDataUrl}}","detail":"high"}}');
+    await submit.click();
+    await expect("connection-message-preview","修正图像消息模板后重新预览");
+    const newMessage=await message.innerText();
+    if(!newMessage.includes('"detail": "high"')||newMessage.includes('"detail": "auto"')||!newMessage.includes("内置图形")||
+      (await feedback.innerText()).trim()!=="")throw Error("重新校验后未展示本次构造的合成消息");
+    checks.push({name:"合法修正后显示本次新细节的合成消息",result:"pass"});
+  }
   await render("mcp-transport-error");
   await page.locator("[data-extra='transport-enable']").click();
   if(!await page.locator("[data-extra-feedback]").innerText().then(x=>x.includes("TLS")))throw new Error("非回环监听缺少TLS未拒绝");
