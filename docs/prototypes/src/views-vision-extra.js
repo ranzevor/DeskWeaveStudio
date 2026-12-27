@@ -100,7 +100,7 @@ function namingView(s){
  panel('所选模板的名称预览',table(['裁剪预览','模板名称','实际来源','检查结果'],namingRows(conflict))+'<div class="ve-inline-actions">'+btn('返回候选','templates-candidates')+btn('查看冲突示例','templates-conflict','','alert')+'</div>')+
  '<div class="ve-metrics">'+point('本次选集',T.selected.length+' 个模板')+point('命名来源','OCR '+ocr+' · 规则 '+rule+' · 手工 '+manual)+point('名称检查',valid?'全部通过':conflict?'存在冲突':'需重新预览')+'</div></div><aside class="stack">'+panel('命名策略','<div class="stack">'+
  formField('命名模式',{ocrThenRule:'OCR 后规则命名',rule:'仅规则命名',manual:'手工名称'}[T.policy.mode],'naming-mode',{select:['OCR 后规则命名','仅规则命名','手工名称']})+
- formField('OCR 语言','简体中文 + English','naming-languages')+formField('名称前缀',T.policy.prefix,'naming-prefix').replace('<input ','<input maxlength="80" ')+
+ formField('OCR 语言',T.policy.languages.map(code=>code==='chi_sim'?'简体中文':code==='eng'?'English':code).join(' + '),'naming-languages')+formField('名称前缀',T.policy.prefix,'naming-prefix').replace('<input ','<input maxlength="80" ')+
  num('规则起始序号',T.policy.startIndex,0,999999).replace('<input ','<input data-ve-field="naming-index" ')+
  formField('名称重名时',T.policy.onCollision==='suffix'?'追加后缀':'返回冲突','naming-collision',{select:['追加后缀','返回冲突']})+
  formField('OCR 不可用时',T.policy.ocrUnavailable==='rule'?'使用规则命名':'停止命名','naming-unavailable',{select:['使用规则命名','停止命名']})+
