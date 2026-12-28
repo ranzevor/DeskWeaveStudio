@@ -38,7 +38,7 @@
 | flow.break、flow.continue | 结束所属循环或进入下一轮 |
 | keyboard.chord | 在一个输入段内完成组合按键 |
 | logic.branch | 求布尔条件并选择出口 |
-| logic.assert | 检查布尔条件，失败进入错误路径 |
+| logic.assert | 布尔条件为 `true` 时返回 `{"passed":true}`；为 `false` 时产生 `ASSERTION_FAILED`。`on.error` 指向有效节点时转入该错误出口；省略 `on.error` 或设为 `null` 时，本次调用以该错误失败。 |
 | flow.call | 同步调用或启动后台子流程 |
 | flow.join | 等待后台调用并取得输出 |
 | flow.repeat | 按有限次数重复子流程 |

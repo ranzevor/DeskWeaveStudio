@@ -35,7 +35,7 @@
       "effect": "none",
       "nodeSchema": "urn:deskweave:actions:1#/$defs/logic.assert",
       "parameterSchema": "urn:deskweave:actions:1#/$defs/logic.assert/properties/params",
-      "outputs": "对象：passed=true；失败进入错误出口。"
+      "outputs": "对象：条件为 true 时 passed=true；为 false 时产生 ASSERTION_FAILED。on.error 指向有效节点时转入该错误出口；省略 on.error 或设为 null 时，本次调用以该错误失败。"
     },
     {
       "id": "flow.call",
