@@ -271,3 +271,125 @@ class TrajectoryRunTests(EngineCase):
             reply = self.request("run.prepare", params)
             self.assertEqual(reply["error"]["code"], "METHOD_UNAVAILABLE")
             self.assertEqual(writes, [])
+
+
+class MissingTrajectoryRunTests(EngineCase):
+    def make_engine(self):
+        from deskweave.engine.service import Engine
+
+        return Engine(
+            self.workspace,
+            clock=lambda: self.now[0],
+            monotonic=lambda: self.elapsed[0],
+            threaded=False,
+        )
+
+    def tearDown(self):
+        try:
+            self.engine.close()
+        finally:
+            super().tearDown()
+
+    def test_accepted_run_does_not_replace_missing_bound_trajectory(self):
+        from tests.engine.test_run_text import SyntheticAgent
+
+        runtime, monitor = self.engine.runs.runtime, self.engine.runs.emergency
+        self.enterContext(patch.object(monitor, "_start"))
+        agent = self.engine._desktop_agent = SyntheticAgent(self.engine, self.engine.clock)
+        self.editor = self.engine.open_session("runner", RIGHTS | {"asset.read"}, local=True)
+        target = self.success("target.select", {"selectionGrant": "synthetic-selection"})
+        assets = Assets(self.workspace)
+        old = assets.put(
+            "line",
+            "线条",
+            "trajectory",
+            io.BytesIO(dumps(test_assets.trajectory(1))),
+        )
+        definition = flow(
+            "missing-stroke",
+            [
+                node("hold", "time.wait", {"durationMs": 0}, next="play"),
+                node(
+                    "play",
+                    "input.trajectory",
+                    {
+                        "target": "editor",
+                        "trajectory": "stroke",
+                        "displayMapping": {"mode": "original"},
+                    },
+                ),
+            ],
+            targets={"editor": {"kind": "window", "required": True}},
+            resources={"stroke": {"kind": "trajectory"}},
+        )
+        saved = self.success(
+            "workflow.save",
+            {
+                "workflowId": definition["id"],
+                "draftVersion": 1,
+                "baseRevision": None,
+                "definition": definition,
+                "dependencies": {"stroke": test_assets.AssetsTests.binding(old)},
+            },
+        )
+        params = {
+            "workflowId": definition["id"],
+            "revision": saved["revision"],
+            "targets": {"editor": target["targetToken"]},
+            "inputs": {},
+            "detached": False,
+        }
+        upload = self.enterContext(patch.object(agent, "upload_trajectory"))
+        submit = self.enterContext(patch.object(agent, "segment_submit"))
+        accepted = self.success("run.start", params, request_id="read-missing-stroke")
+        self.assertEqual((accepted["accepted"], accepted["state"]), (True, "queued"))
+        run_id = accepted["runId"]
+        monitor._poll()
+        for _ in range(3):
+            self.assertTrue(runtime.tick())
+        active = self.success("run.snapshot", {"runId": run_id})
+        self.assertEqual((active["state"], active["revision"]), ("running", saved["revision"]))
+        page = self.success(
+            "query.read",
+            {"collectionId": active["framesQuery"]["collectionId"], "kind": "runFrames"},
+        )
+        self.assertEqual(len(page["items"]), 1)
+        frame = page["items"][0]["value"]
+        self.assertEqual((frame["nodeId"], frame["state"]), ("hold", "waiting"))
+
+        new_bytes = dumps(test_assets.trajectory(9))
+        newest = assets.put(
+            "line",
+            "线条",
+            "trajectory",
+            io.BytesIO(new_bytes),
+            expected_version=old["assetVersion"],
+        )
+        old_object = assets.get(old["assetVersion"])["content_hash"]
+        (self.directory / "objects/sha256" / old_object).unlink()
+        _, available = assets.read_range(newest["assetVersion"], 0, len(new_bytes))
+        self.assertEqual(available, new_bytes)
+        original_read = Assets.read_window_trajectory
+        with patch.object(
+            Assets,
+            "read_window_trajectory",
+            autospec=True,
+            side_effect=original_read,
+        ) as read:
+            runtime.pump()
+            monitor._poll()
+            monitor._poll()
+            runtime.pump()
+        read.assert_called_once()
+        self.assertEqual(read.call_args.args[1]["assetVersion"], old["assetVersion"])
+        final = self.success("run.snapshot", {"runId": run_id})
+        self.assertEqual((final["revision"], final["state"]), (saved["revision"], "failed"))
+        self.assertEqual(final["effectCount"], 0)
+        state = runtime.read_state(run_id, access=self.engine.run_access(self.editor))
+        self.assertEqual(state["error"]["code"], "STORAGE_CORRUPT")
+        self.assertEqual(
+            self.success("request.status", {"requestId": "read-missing-stroke"})["result"],
+            accepted,
+        )
+        upload.assert_not_called()
+        submit.assert_not_called()
