@@ -9,3 +9,4 @@
 @media(max-width:1220px){.review-spec{display:none}.review-work{padding:18px}}@media(max-width:850px){.review-nav{width:205px}.review-header{padding:16px}.review-actions #screen-image{display:none}.review-actions button{padding:7px}.review-header h1{font-size:18px}.review-work{padding:12px}}@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
 
 .rail-item{padding:0}.rail-item span{white-space:nowrap}.inspector-body{gap:11px}.graph-node .node-top{font-size:13px}.table{font-size:13px}.table th{font-size:12px}.field input,.field select,.field textarea{font-size:13px}.field-label{font-size:12px}.asset-caption strong{font-size:13px}.setting-row strong{font-size:14px}
+.app-window[data-screen="workspace"] [data-workspace-search] .searchbox input:focus-visible{outline:2px solid #2563eb}

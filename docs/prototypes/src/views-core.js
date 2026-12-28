@@ -15,15 +15,54 @@ V.welcome=s=>{
  ['history','从备份恢复','校验备份并恢复到新目录','backup-restore']
  ].map(([ico,t,d,to])=>'<button type="button" class="start-card" data-go="'+to+'"><span class="large-icon">'+icon(ico,24)+'</span><span><h3>'+t+'</h3><p>'+d+'</p></span></button>').join("")+'</div><div class="between" style="margin:30px 0 14px"><span class="section-label" style="margin:0">最近打开</span>'+btn('查看帮助','help-docs','ghost','help')+'</div>'+(recent?'<div class="recent-list">'+[['个人自动化','今天 09:42','12 个流程'],['财务工作台','昨天 16:25','6 个流程'],['常用工具','10月27日','4 个流程']].map(([t,d,c])=>'<button type="button" class="recent-item" data-go="workspace">'+square('folder')+'<span><strong style="font-size:12px">'+t+'</strong><small>'+c+' · '+d+'</small></span><span class="spacer"></span>'+icon('chevron',14)+'</button>').join("")+'</div>':'<div class="welcome-start-note">'+icon('flow',32)+'<div><strong>从一个工作空间开始</strong><p>流程版本、模板和运行记录保存在你选定的本地目录。</p></div></div>')+'<div class="welcome-bottom"><span>中文简体　⌄</span><span class="spacer"></span>'+btn('外观与设置','settings-general','ghost','settings')+'</div></div></main></div>';
 };
+const workspaceSearchView='.app-window[data-screen="workspace"] [data-workspace-search]';
+const workspaceSearchInput=workspaceSearchView+' .searchbox input';
+function workspaceFlowTable(rows,readonly){
+ return table(['流程名称','版本','最近修改','状态',''],rows.map(r=>{
+  const i=workflowRows.indexOf(r);
+  return ['<div class="cell-main">'+square('flow')+'<div><button type="button" class="text-link" data-go="'+(readonly?'format-incompatible':'editor-graph')+'">'+r[0]+'</button><small class="muted" style="display:block;margin-top:3px">'+r[1]+'</small></div></div>',r[2],'<span class="muted">'+r[3]+'</span>',pill(r[4],i===0?'green':i===2?'amber':'blue'),'<div class="row">'+btn(readonly?'查看兼容信息':'打开',readonly?'format-incompatible':'editor-graph','small')+iconBtn('more','流程操作',readonly?'format-incompatible':'history')+'</div>'];
+ }));
+}
+function workspaceSearchEmpty(example){
+ const title=example?'没有找到匹配的流程':'匹配 0 个流程';
+ return '<div class="empty"><div class="empty-icon">'+icon('search',32)+'</div><h3>'+title+'</h3><p>换一个关键词，或清除当前筛选。</p><button type="button" class="btn primary" data-workspace-search-clear'+(example?' data-go="workspace"':'')+'>清除筛选</button></div>';
+}
+function updateWorkspaceSearch(input){
+ const view=input.closest(workspaceSearchView);
+ const term=input.value.trim().normalize('NFC').toLowerCase();
+ const rows=term?workflowRows.filter(row=>row[0].normalize('NFC').toLowerCase().includes(term)):workflowRows;
+ view.querySelector('[data-workspace-search-results]').innerHTML=rows.length?workspaceFlowTable(rows,false):workspaceSearchEmpty(false);
+ view.querySelector('[data-workspace-search-count]').textContent=term?'当前列表匹配 '+rows.length+' 个流程':'共 12 个流程';
+}
+document.addEventListener('input',event=>{
+ if(!event.isComposing&&event.target.matches?.(workspaceSearchInput))updateWorkspaceSearch(event.target);
+});
+document.addEventListener('compositionend',event=>{
+ if(event.target.matches?.(workspaceSearchInput))updateWorkspaceSearch(event.target);
+});
+window.addEventListener('click',event=>{
+ const clear=event.target.closest?.('[data-workspace-search-clear]');
+ if(!clear)return;
+ const view=clear.closest(workspaceSearchView);
+ if(view){
+  const input=view.querySelector('.searchbox input');
+  input.value='';
+  updateWorkspaceSearch(input);
+  input.focus({preventScroll:true});
+ }else if(!clear.isConnected&&clear.dataset.go==='workspace'&&clear.closest('.app-window[data-screen="search-empty"]')){
+  document.querySelector(workspaceSearchInput)?.focus({preventScroll:true});
+ }
+});
 V.workspace=s=>{
  const empty=s.variant==='search-empty';
  const readonly=s.variant==='readonly';
- const body='<main class="page">'+section('工作空间',readonly?'财务工作台 · 只读模式':'个人自动化 · 本地工作空间',readonly?pill('格式 2.0 · 仅查看','amber')+btn('检查更新','update-available','primary','refresh'):btn('导入任务包','package-import','','upload')+btn('新建流程','new-flow','primary','plus'))+
+ const searchable=s.id==='workspace'&&!readonly&&!empty;
+ const body='<main class="page"'+(searchable?' data-workspace-search':'')+'>'+section('工作空间',readonly?'财务工作台 · 只读模式':'个人自动化 · 本地工作空间',readonly?pill('格式 2.0 · 仅查看','amber')+btn('检查更新','update-available','primary','refresh'):btn('导入任务包','package-import','','upload')+btn('新建流程','new-flow','primary','plus'))+
  (readonly?notice('当前版本不能写入此工作空间','可以查看目录信息或更新应用。流程执行与编辑入口保持关闭。','amber')+'<div style="height:18px"></div>':'')+
  '<div class="summary-strip"><div class="summary-item"><span>流程</span><b>12 <small class="muted" style="font-weight:400">个</small></b></div><div class="summary-item"><span>模板与轨迹</span><b>28 <small class="muted" style="font-weight:400">份</small></b></div><div class="summary-item"><span>最近运行</span><b style="font-size:20px">月度报表下载 <span style="margin-left:10px">'+pill('已完成','green')+'</span></b></div></div>'+
  tabs([['全部流程','workspace'],['最近编辑','workspace'],['已归档','workspace']],'workspace')+
- '<div class="filterbar">'+search('搜索流程',empty?'周报归档':"")+'<span class="spacer"></span>'+btn('最近修改 ↓','workspace','ghost')+btn('工作空间备份','backup-create','','database')+'</div><div class="panel">'+(empty?'<div class="empty"><div class="empty-icon">'+icon('search',32)+'</div><h3>没有找到匹配的流程</h3><p>换一个关键词，或清除当前筛选。</p>'+btn('清除筛选','workspace','primary')+'</div>':table(['流程名称','版本','最近修改','状态',''],workflowRows.map((r,i)=>[
- '<div class="cell-main">'+square('flow')+'<div><button type="button" class="text-link" data-go="'+(readonly?'format-incompatible':'editor-graph')+'">'+r[0]+'</button><small class="muted" style="display:block;margin-top:3px">'+r[1]+'</small></div></div>',r[2],'<span class="muted">'+r[3]+'</span>',pill(r[4],i===0?'green':i===2?'amber':'blue'),'<div class="row">'+btn(readonly?'查看兼容信息':'打开',readonly?'format-incompatible':'editor-graph','small')+iconBtn('more','流程操作',readonly?'format-incompatible':'history')+'</div>'])))+'</div><div class="list-footer"><span>共 '+(empty?'0':'12')+' 个流程</span><span class="spacer"></span>'+btn('1','','small')+btn('2','','small')+iconBtn('chevron','下一页','workspace')+'</div></main>';
+ '<div class="filterbar">'+search('搜索流程',empty?'周报归档':"")+'<span class="spacer"></span>'+btn('最近修改 ↓','workspace','ghost')+btn('工作空间备份','backup-create','','database')+'</div><div class="panel"'+(searchable?' data-workspace-search-results':'')+'>'+
+ (empty?workspaceSearchEmpty(true):workspaceFlowTable(workflowRows,readonly))+'</div><div class="list-footer"><span'+(searchable?' data-workspace-search-count role="status"':'')+'>共 '+(empty?'0':'12')+' 个流程</span><span class="spacer"></span>'+btn('1','','small')+btn('2','','small')+iconBtn('chevron','下一页','workspace')+'</div></main>';
  return shell(s,body);
 };
 
