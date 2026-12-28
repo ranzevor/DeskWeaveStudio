@@ -107,7 +107,7 @@ Wayland Portal 后端在 KDE 上请求 `Ctrl+Shift+F9`，在其他桌面请求 `
 
 嵌入式 Engine 和接入受信 KDE 窗口宿主的独立 Engine 通过 Agent 的认证连接读取 `emergency.kde.context`。`displayDevice`、`displayInode` 和 `revision` 是无前导零的无符号十进制字符串，`compositorPid` 是正整数。Agent 复核显示端点与已就绪的 Portal 快捷键会话。独立 Engine 将上下文交给启动计划中获 KDE 窗口授权的进程。窗口宿主以该 PID 核对可选 KWin 组件的连接及每条回复。窗口标识绑定显示端点、合成器、就绪版本及原窗口 UUID。独立 Engine 在确认前核对标识，只接受当前上下文中的 KDE 窗口。签名登记和兑换时 Agent 复核这组标识，原会话失效后须重新绑定。旧 Agent 返回 `METHOD_UNAVAILABLE`，宿主向调用者报告 `CAPABILITY_NOT_IMPLEMENTED`。
 
-认证连接通过 `emergency.status` 查询同一桌面会话内的当前 `state`、`generation`、`cleanup` 和 `requiresManualTakeover`。任何工作空间均可查询，结果仅包含这四个字段。查询保留锁定代次及已签发的本地解除确认。清理正在执行时返回 `pending`。释放失败，或 Agent 的释放任务已退出但清理结果或原输入效果仍无法确认时，`requiresManualTakeover` 为 `true`。`pending` 和 `succeeded` 均可与[人工接管](../../examples/control/emergency-status-takeover.json)同时出现。解锁后返回 `armed`、`notRequired` 和 `false`。旧 Agent 对此方法返回 `METHOD_UNAVAILABLE`。
+认证连接通过 `emergency.status` 查询同一桌面会话内的当前 `state`、`generation`、`cleanup` 和 `requiresManualTakeover`。任何工作空间均可查询，结果仅包含这四个字段。查询不发起停止或解除请求，不刷新快捷键就绪证据或延长本地解除确认。原代次和确认仍有效时，查询保留两者。macOS、Linux X11 和 Wayland Portal 后端读取快照时检查已有证据；若原先已就绪的快捷键证据到期，Agent 按既有保护锁定并返回当前状态和代次，原代次的解除确认失效。清理正在执行时返回 `pending`。释放失败，或 Agent 的释放任务已退出但清理结果或原输入效果仍无法确认时，`requiresManualTakeover` 为 `true`。`pending` 和 `succeeded` 均可与[人工接管](../../examples/control/emergency-status-takeover.json)同时出现。解锁后返回 `armed`、`notRequired` 和 `false`。旧 Agent 对此方法返回 `METHOD_UNAVAILABLE`。
 
 Engine 将租约申请与当前工作空间中已登记的运行关联。申请成功后，按原连接、Agent 实例、运行和租约标识核对回执。急停代次与租约代次彼此独立，撤销可推进租约代次。桌面的汇总清理结果可能来自另一个工作空间，Engine 通过 `lease.status` 读取原租约的实际结果。确认正常释放后，临时关联结束。仍需输入的计划继续受原急停代次约束。
 
