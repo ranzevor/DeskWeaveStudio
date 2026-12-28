@@ -185,6 +185,36 @@ async (page) => {
   const filteredExport=await page.locator(".ve-observations").innerText();
   if(!filteredExport.includes("1 条已保存记录")||!filteredExport.includes("失败"))throw new Error("查询导出未保留已筛选记录");
   checks.push({name:"查询导出保留筛选范围",result:"pass"});
+  {
+    const diagnostics=page.locator("#stage > .app-window[data-screen='settings-diagnostics']");
+    const preview=page.locator("#stage > .app-window[data-screen='support-export']").getByRole("dialog",{name:"支持包导出预览",exact:true});
+    const trigger=diagnostics.getByRole("button",{name:"预览支持包",exact:true});
+    const close=preview.getByRole("button",{name:"关闭对话框",exact:true});
+    const cancel=preview.getByRole("button",{name:"取消",exact:true});
+    const visibleFocus=control=>control.evaluate(el=>{
+      const style=getComputedStyle(el);
+      return el===document.activeElement&&el.matches(":focus-visible")&&style.outlineStyle==="solid"&&style.outlineWidth==="2px";
+    });
+    await render("settings-diagnostics");
+    for(const method of ["关闭按钮","取消按钮","Esc"]){
+      await trigger.press("Enter");
+      await expect("support-export",method+"回程前打开支持包预览");
+      if(!await visibleFocus(close))throw Error("支持包预览未聚焦可见关闭按钮");
+      if(method==="关闭按钮")await page.keyboard.press("Enter");
+      else if(method==="取消按钮")await cancel.press("Enter");
+      else await page.keyboard.press("Escape");
+      await expect("settings-diagnostics",method+"按原路径回到诊断与支持");
+      if(!await visibleFocus(trigger))throw Error(method+"回程未恢复原预览入口焦点");
+    }
+    checks.push({name:"支持包预览三种关闭路径恢复原入口焦点",result:"pass"});
+
+    await trigger.press("Enter");
+    await render("support-export");
+    await cancel.press("Enter");
+    await expect("settings-diagnostics","直接打开的支持包预览仍可取消");
+    if(await trigger.evaluate(el=>el===document.activeElement))throw Error("直接打开的支持包预览沿用了前一次入口焦点");
+    checks.push({name:"直接打开的支持包预览不沿用旧触发焦点",result:"pass"});
+  }
   await render("observations-save-error");
   const download=page.waitForEvent("download");
   await page.locator("[data-ve-recovery]").click();
