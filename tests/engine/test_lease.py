@@ -3121,7 +3121,15 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         self.assertFalse(observer.created)
         self.assertNotIn(observer.pid, (os.getpid(), host.peer.process_id))
         status = read_window_status(host, observer.epoch, 10, None)
-        self.assertEqual(status["status"], observer.emergency_status())
+        host_status = status["status"]
+        observed = observer.emergency_status()
+        try:
+            self.assertEqual(host_status, observed)
+        except AssertionError:
+            generation = observed["generation"]
+            if observed["state"] == "locked" and generation != host_status["generation"]:
+                self._macos_latch_failure = ("independent-host-initial-status", generation)
+            raise
         credential = wire.credential(host.control._call("host.client", {}))
         source = {
             "clientId": credential.client_id,
