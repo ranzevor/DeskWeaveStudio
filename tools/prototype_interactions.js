@@ -21,6 +21,60 @@ async (page) => {
   if(readiness.visible!=='editor-steps'||readiness.ready!==readiness.visible)throw Error('迟到渲染回调覆盖当前就绪状态');
   checks.push({name:'连续切换页面时就绪状态绑定当前视图',result:'pass'});
   {
+    const parameters=page.locator("#stage > .app-window[data-screen='flow-parameters']");
+    const drawer=parameters.getByRole("dialog",{name:"参数与局部变量",exact:true});
+    const close=drawer.getByRole("button",{name:"关闭对话框",exact:true});
+    const cancel=drawer.getByRole("button",{name:"取消",exact:true});
+    const launcher=id=>page.locator("#stage > .app-window[data-screen='"+id+"'] .editor-toolbar")
+      .getByRole("button",{name:"参数",exact:true});
+    const focused=control=>control.evaluate(el=>el===document.activeElement);
+    const visibleFocus=control=>control.evaluate(el=>{
+      const style=getComputedStyle(el);
+      return el===document.activeElement&&el.matches(":focus-visible")&&style.outlineStyle==="solid"&&style.outlineWidth==="2px";
+    });
+    for(const [id,label,exit] of [
+      ["editor-graph","流程画布","escape"],
+      ["editor-steps","步骤列表","close"],
+      ["editor-source","源码编辑","cancel"],
+      ["editor-dark","暗色工作台","close"],
+      ["editor-narrow","窄窗口步骤工作台","cancel"],
+    ]){
+      await render(id);
+      const trigger=launcher(id);
+      await trigger.press("Enter");
+      await expect("flow-parameters",label+"从工具栏打开参数抽屉");
+      if(!await visibleFocus(close))throw Error(label+"打开参数抽屉后未聚焦可见关闭按钮");
+      if(id==="editor-dark"&&!await parameters.evaluate(el=>el.classList.contains("dark")))throw Error("参数抽屉未保留暗色工作台");
+      if(id==="editor-narrow"&&await parameters.evaluate(el=>el.getBoundingClientRect().width)!==800)throw Error("参数抽屉未保留窄窗口宽度");
+      if(exit==="escape")await page.keyboard.press("Escape");
+      else if(exit==="close")await page.keyboard.press("Enter");
+      else await cancel.press("Enter");
+      await expect(id,label+"关闭参数抽屉返回本次画板");
+      if(!await visibleFocus(trigger))throw Error(label+"关闭参数抽屉后未恢复本次参数入口的可见焦点");
+    }
+    await launcher("editor-narrow").press("Enter");
+    await page.evaluate(()=>window.DW_PROTOTYPE.refresh(window.DW_PROTOTYPE.getRoute()));
+    await expect("flow-parameters","独立重绘保留窄窗口参数抽屉");
+    if(await focused(close))throw Error("重绘后的参数抽屉沿用了旧关闭焦点");
+    await page.keyboard.press("Escape");
+    await expect("editor-narrow","重绘后的抽屉沿原路径返回窄窗口");
+    if(await focused(launcher("editor-narrow")))throw Error("重绘后的参数抽屉沿用了前一次入口焦点");
+
+    await render("flow-parameters");
+    if(await focused(close))throw Error("直接打开的参数抽屉自动移动了焦点");
+    await cancel.press("Enter");
+    await expect("editor-graph","直接打开的参数抽屉仍可取消");
+    if(await focused(launcher("editor-graph")))throw Error("直接打开的参数抽屉伪造了工具栏入口焦点");
+
+    await render("run-shared-declarations");
+    await page.locator("#stage > .app-window[data-screen='run-shared-declarations']").getByRole("button",{name:"局部变量",exact:true}).press("Enter");
+    await expect("flow-parameters","从共享声明保留原局部变量入口");
+    if(await focused(close))throw Error("局部变量入口复用了工具栏参数焦点规则");
+    await page.keyboard.press("Escape");
+    await expect("run-shared-declarations","从局部变量返回原共享声明画板");
+    checks.push({name:"其他入口和重绘不复用参数工具栏焦点",result:"pass"});
+  }
+  {
     const dialog=page.getByRole("dialog",{name:"快捷键帮助",exact:true});
     const close=dialog.getByRole("button",{name:"关闭对话框",exact:true});
     const launcher=(id,region)=>page.locator(".app-window[data-screen='"+id+"'] "+region+" button[data-go='shortcuts-help']");
