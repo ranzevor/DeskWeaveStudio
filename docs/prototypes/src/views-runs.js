@@ -15,16 +15,31 @@ cancelled:['已取消','muted','已停止并释放输入','00:04.8'],
 'cleanup-failed':['运行失败','red','输入释放未确认','00:04.8']
 };
 V.runlist=s=>{
- const empty=s.variant==='empty';
+ const empty=s.variant==='empty',filterable=s.id==='runs'&&!empty&&window.DW_PROTOTYPE.getRoute().id==='runs';
  const rows=[
- ['月度报表下载','版本 12',pill('正在运行','blue'),'今天 09:42','00:04.8','run-running'],
- ['账单附件整理','版本 7',pill('已完成','green'),'今天 09:20','00:18.3','run-succeeded'],
- ['月度报表下载','版本 11',pill('运行失败','red'),'昨天 16:25','00:05.1','run-failed'],
- ['截图巡检','版本 3',pill('已取消'),'昨天 15:10','00:03.6','run-cancelled'],
- ['批量数据录入','版本 4',pill('运行已中断','amber'),'10月27日 11:30','00:12.4','run-interrupted']
+ ['月度报表下载','版本 12',pill('正在运行','blue'),'今天 09:42','00:04.8','run-running','running'],
+ ['账单附件整理','版本 7',pill('已完成','green'),'今天 09:20','00:18.3','run-succeeded','succeeded'],
+ ['月度报表下载','版本 11',pill('运行失败','red'),'昨天 16:25','00:05.1','run-failed','failed'],
+ ['截图巡检','版本 3',pill('已取消'),'昨天 15:10','00:03.6','run-cancelled','cancelled'],
+ ['批量数据录入','版本 4',pill('运行已中断','amber'),'10月27日 11:30','00:12.4','run-interrupted','interrupted']
  ];
- return shell(s,'<main class="page">'+section('运行','查看固定版本的执行与结果',btn('选择流程运行','workspace','primary','play'))+tabs([['全部运行','runs'],['进行中','run-running'],['需要处理','run-interrupted']],'runs')+'<div class="filterbar">'+search('搜索流程或目标')+btn('全部状态　⌄','runs')+btn('最近 7 天　⌄','runs')+'<span class="spacer"></span>'+btn('清理附件','settings-storage','ghost','database')+'</div><div class="panel">'+(empty?'<div class="empty"><div class="empty-icon">'+icon('play',32)+'</div><h3>还没有运行记录</h3><p>选择一个已保存流程，确认参数和目标后开始。</p>'+btn('选择流程','workspace','primary')+'</div>':table(['流程','固定版本','状态','开始时间','耗时',''],rows.map(r=>['<div class="cell-main">'+square('flow')+'<strong>'+r[0]+'</strong></div>',r[1],r[2],'<span class="muted">'+r[3]+'</span>','<span class="mono">'+r[4]+'</span>',btn('查看',r[5],'small')])))+'</div><div class="list-footer">共 '+(empty?'0':'28')+' 次运行<span class="spacer"></span>'+btn('1','','small')+btn('2','','small')+iconBtn('chevron','下一页','runs')+'</div></main>',{active:'runs'});
+ const stateFilter=filterable?'<select class="btn" data-run-state-filter aria-label="运行状态"><option value="">全部状态</option>'+rows.map(r=>'<option value="'+r[6]+'">'+states[r[6]][0]+'</option>').join('')+'</select>':btn('全部状态　⌄','runs');
+ const originalTotal='共 '+(empty?'0':'28')+' 次运行';
+ const summary=filterable?'<span>'+originalTotal+'<span data-run-state-summary role="status"></span></span>':originalTotal;
+ return shell(s,'<main class="page">'+section('运行','查看固定版本的执行与结果',btn('选择流程运行','workspace','primary','play'))+tabs([['全部运行','runs'],['进行中','run-running'],['需要处理','run-interrupted']],'runs')+'<div class="filterbar">'+search('搜索流程或目标')+stateFilter+btn('最近 7 天　⌄','runs')+'<span class="spacer"></span>'+btn('清理附件','settings-storage','ghost','database')+'</div><div class="panel">'+(empty?'<div class="empty"><div class="empty-icon">'+icon('play',32)+'</div><h3>还没有运行记录</h3><p>选择一个已保存流程，确认参数和目标后开始。</p>'+btn('选择流程','workspace','primary')+'</div>':table(['流程','固定版本','状态','开始时间','耗时',''],rows.map(r=>['<div class="cell-main"'+(filterable?' data-run-sample-state="'+r[6]+'"':'')+'>'+square('flow')+'<strong>'+r[0]+'</strong></div>',r[1],r[2],'<span class="muted">'+r[3]+'</span>','<span class="mono">'+r[4]+'</span>',btn('查看',r[5],'small')]),filterable?'run-state-samples':''))+'</div><div class="list-footer">'+summary+'<span class="spacer"></span>'+btn('1','','small')+btn('2','','small')+iconBtn('chevron','下一页','runs')+'</div></main>',{active:'runs'});
 };
+document.addEventListener('change',event=>{
+ const control=event.target;
+ if(!control.matches?.('#stage > .app-window[data-screen="runs"] select[data-run-state-filter]'))return;
+ const frame=control.closest('.app-window');
+ const rows=[...frame.querySelectorAll('.run-state-samples tbody tr')];
+ let matched=0;
+ rows.forEach(row=>{
+  row.hidden=!!control.value&&row.querySelector('[data-run-sample-state]').dataset.runSampleState!==control.value;
+  if(!row.hidden)matched++;
+ });
+ frame.querySelector('[data-run-state-summary]').textContent=' · 当前样例匹配 '+matched+' / '+rows.length+' 条';
+});
 function stateNotice(v){
  if(v==='failed')return notice('点击下载：当前目标未获得输入许可','系统拒绝本次发送，后续步骤未执行。输入已释放，请重新选择目标后创建新运行。','red');
  if(v==='interrupted')return notice('点击下载的结果尚未确认','桌面控制连接中断。先查看目标应用的下载记录，再决定是否创建新的重试运行。','amber');
