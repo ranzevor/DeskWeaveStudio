@@ -2,6 +2,47 @@
 "use strict";
 const U=window.DW_UI,{esc,icon,btn,iconBtn,pill,field,check,notice,table,search,progress,square,targetScene}=U;
 function details(items){return '<div class="info-grid">'+items.map(([k,v])=>'<div class="info-item">'+k+'<strong>'+v+'</strong></div>').join("")+'</div>'}
+const expressionFocusStage=document.getElementById('stage');
+const expressionVisits=new WeakSet(),expressionFocusEvents=new WeakMap();
+const expressionEntry='.premium-inspector .inline-control > button[data-go="expression"]';
+const expressionClose='.modal-shade > .modal > .modal-header > button[data-go="node-properties"]';
+const expressionCancel='.modal-shade > .modal > .modal-footer > button[data-go="node-properties"]:first-child';
+function onlyExpressionControl(frame,selector){
+ const controls=frame.querySelectorAll(selector);
+ return controls.length===1?controls[0]:null;
+}
+function visibleExpressionControl(control){
+ return control&&!control.disabled&&control.getClientRects().length&&getComputedStyle(control).visibility==='visible';
+}
+document.addEventListener('click',event=>{
+ const frame=expressionFocusStage.firstElementChild,target=event.target.closest?.('button');
+ if(!frame||!target||!frame.contains(target))return;
+ const opening=frame.dataset.screen==='node-properties'&&target===onlyExpressionControl(frame,expressionEntry);
+ const closing=frame.dataset.screen==='expression'&&expressionVisits.has(frame)&&(target===onlyExpressionControl(frame,expressionClose)||target===onlyExpressionControl(frame,expressionCancel));
+ if((opening||closing)&&visibleExpressionControl(target))expressionFocusEvents.set(event,{frame,opening});
+});
+document.addEventListener('keydown',event=>{
+ const frame=expressionFocusStage.firstElementChild;
+ if(event.key==='Escape'&&frame&&expressionVisits.has(frame))expressionFocusEvents.set(event,{frame,opening:false});
+});
+function finishExpressionFocus(event){
+ const move=expressionFocusEvents.get(event);
+ expressionFocusEvents.delete(event);
+ if(!move||move.frame.isConnected||(event.type==='keydown'&&!event.defaultPrevented))return;
+ const frame=expressionFocusStage.firstElementChild;
+ if(move.opening&&frame?.dataset.screen==='expression'){
+  const close=onlyExpressionControl(frame,expressionClose);
+  if(visibleExpressionControl(close)){
+   expressionVisits.add(frame);
+   close.focus({preventScroll:true});
+  }
+ }else if(!move.opening&&frame?.dataset.screen==='node-properties'&&expressionVisits.delete(move.frame)){
+  const launcher=onlyExpressionControl(frame,expressionEntry);
+  if(visibleExpressionControl(launcher))launcher.focus();
+ }
+}
+window.addEventListener('click',finishExpressionFocus);
+window.addEventListener('keydown',finishExpressionFocus);
 function choices(items){return '<div class="stack">'+items.map(([title,desc,selected])=>'<label class="choice '+(selected?'selected':"")+'"><input type="radio" name="dialog-choice" '+(selected?'checked':"")+'><span><strong>'+title+'</strong><p>'+desc+'</p></span></label>').join("")+'</div>'}
 function dialogData(s){
  let body="",subtitle="",wide=false;
