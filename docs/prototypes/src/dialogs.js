@@ -126,3 +126,48 @@ window.DW_DIALOG=s=>{
  return '<div class="modal-shade '+(drawer?'drawer-shade':"")+'"><section class="modal '+(drawer?'drawer':d.wide?'wide':"")+'" role="dialog" aria-modal="true" aria-labelledby="dialog-title"><header class="modal-header"><div><h2 id="dialog-title">'+esc(s.title)+'</h2><p>'+esc(d.subtitle)+'</p></div>'+iconBtn('close','关闭对话框',s.parent||'editor-graph')+'</header><div class="modal-body">'+d.body+'</div><footer class="modal-footer">'+btn('取消',s.parent||'editor-graph')+primary+'</footer></section></div>';
 };
 })();
+(() => {
+"use strict";
+const stage=document.getElementById('stage');
+const visits=new WeakSet(),focusEvents=new WeakMap();
+const entry='main.page .page-header button[data-go="asset-references"]';
+const drawer='.modal-shade > .modal.drawer';
+const close=drawer+' > .modal-header > button[data-go="asset-image"]';
+const cancel=drawer+' > .modal-footer > button[data-go="asset-image"]:first-child';
+function uniqueControl(frame,selector){
+ const controls=frame.querySelectorAll(selector);
+ return controls.length===1?controls[0]:null;
+}
+function visibleControl(control){
+ return control&&!control.disabled&&control.getClientRects().length&&getComputedStyle(control).visibility==='visible';
+}
+document.addEventListener('click',event=>{
+ const frame=stage.firstElementChild,button=event.target.closest?.('button');
+ if(!frame||!button||!frame.contains(button))return;
+ const opening=frame.dataset.screen==='asset-image'&&button===uniqueControl(frame,entry);
+ const closing=frame.dataset.screen==='asset-references'&&visits.has(frame)&&(button===uniqueControl(frame,close)||button===uniqueControl(frame,cancel));
+ if((opening||closing)&&visibleControl(button))focusEvents.set(event,{frame,opening});
+});
+document.addEventListener('keydown',event=>{
+ const frame=stage.firstElementChild;
+ if(event.key==='Escape'&&frame&&visits.has(frame))focusEvents.set(event,{frame,opening:false});
+});
+function finishFocus(event){
+ const move=focusEvents.get(event);
+ focusEvents.delete(event);
+ if(!move||move.frame.isConnected||(event.type==='keydown'&&!event.defaultPrevented))return;
+ const frame=stage.firstElementChild;
+ if(move.opening&&frame?.dataset.screen==='asset-references'){
+  const button=uniqueControl(frame,close);
+  if(visibleControl(button)){
+   visits.add(frame);
+   button.focus({preventScroll:true});
+  }
+ }else if(!move.opening&&frame?.dataset.screen==='asset-image'&&visits.delete(move.frame)){
+  const button=uniqueControl(frame,entry);
+  if(visibleControl(button))button.focus({preventScroll:true});
+ }
+}
+window.addEventListener('click',finishFocus);
+window.addEventListener('keydown',finishFocus);
+})();
