@@ -383,6 +383,46 @@ async (page) => {
     const t=window.DW_DESIGN_STATE.templates;
     return t.proposal.items.every(x=>x.source==='rule'&&x.name.startsWith('月度_'))&&t.proposal.items[0].name.endsWith('_005')&&t.proposal.items[1].name.endsWith('_006');
   });
+  {
+    const language=page.locator("[data-ve-field='naming-languages']"),prefix=page.locator("[data-ve-field='naming-prefix']");
+    const preview=page.locator("[data-ve-names-preview]"),confirm=page.locator("[data-ve-template-confirm]");
+    const checkRulePreview=async(name,text,codes,expectedPrefix)=>{
+      if(await language.inputValue()!==text||await confirm.isDisabled()||!await page.evaluate(expected=>{
+        const t=window.DW_DESIGN_STATE.templates,p=t.proposal;
+        return t.policy.languages.join(",")===expected.codes&&t.policy.mode==="rule"&&t.policy.prefix===expected.prefix&&t.policy.startIndex===5&&
+          t.selected.join(",")==="1,4"&&p?.canCommit===true&&p.items.map(item=>item.index).join(",")==="1,4"&&
+          p.items.every((item,i)=>item.source==="rule"&&item.name.startsWith(expected.prefix+"_")&&item.name.endsWith(i===0?"_005":"_006"))&&
+          p.signature===JSON.stringify({selected:t.selected,version:t.version,policy:t.policy,overrides:t.overrides});
+      },{codes,prefix:expectedPrefix}))throw Error(name);
+      checks.push({name,result:"pass"});
+    };
+    await checkRulePreview("原双语言字段与已生成规则预览一致","简体中文 + English","chi_sim,eng","月度");
+    await language.fill("English");
+    if(!await confirm.isDisabled()||!await page.evaluate(()=>{
+      const t=window.DW_DESIGN_STATE.templates;
+      return t.policy.languages.join(",")==="eng"&&t.proposal===null;
+    }))throw Error("语言修改应保留原失效规则");
+    checks.push({name:"改为English使原双语言预览失效",result:"pass"});
+    await preview.click();
+    await checkRulePreview("单语言规则预览重绘保留当前字段与策略","English","eng","月度");
+    await prefix.fill("月度测试");
+    if(!await confirm.isDisabled()||!await page.evaluate(()=>{
+      const t=window.DW_DESIGN_STATE.templates;
+      return t.policy.prefix==="月度测试"&&t.policy.languages.join(",")==="eng"&&t.proposal===null;
+    }))throw Error("修改前缀意外改变当前语言策略");
+    checks.push({name:"修改其他字段保留已选English并失效原预览",result:"pass"});
+    await preview.click();
+    await checkRulePreview("修改前缀后规则预览仍绑定单语言策略","English","eng","月度测试");
+    await prefix.fill("月度");
+    await language.fill("简体中文 + English");
+    if(!await confirm.isDisabled()||!await page.evaluate(()=>{
+      const t=window.DW_DESIGN_STATE.templates;
+      return t.policy.languages.join(",")==="chi_sim,eng"&&t.proposal===null;
+    }))throw Error("切回双语言应先使原预览失效");
+    checks.push({name:"切回双语言保留原策略编辑行为",result:"pass"});
+    await preview.click();
+    await checkRulePreview("恢复默认语言及原规则预览再继续既有流程","简体中文 + English","chi_sim,eng","月度");
+  }
   await page.locator("[data-ve-template-confirm]").click();
   await expect("templates-review","确认实际选集与名称");
   await page.locator("[data-ve-template-commit]").click();
