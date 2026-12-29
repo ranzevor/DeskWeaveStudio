@@ -6,6 +6,9 @@ rust-version = "1.99"
 license = "Apache-2.0"
 publish = false
 
+[features]
+test-latch-evidence = []
+
 [dependencies]
 getrandom = "0.3.4"
 serde = { version = "1.0.228", features = ["derive"] }
