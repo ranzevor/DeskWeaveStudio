@@ -3393,6 +3393,7 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         from traceback import walk_tb
 
         from deskweave.engine.emergency import confirm_window_rearm
+        from tests.engine.desktop_provider.deskweave_desktop_agent_provider import _LATCH_SLOTS
 
         read_status = client.emergency_status
         sample = None
@@ -3426,6 +3427,36 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                         f"首次急停代次核对：观察到 state={state}, generation={actual}；"
                         f"预期 state=locked, generation={generation}。"
                     )
+            if (
+                type(generation) is int
+                and 0 <= generation < _LATCH_SLOTS
+                and error.code == "RESOURCE_DENIED"
+                and error.retry == "never"
+                and error.message == "当前急停代次已变化。"
+            ):
+                tail = [frame for frame, _ in walk_tb(error.__traceback__)][-3:]
+                if len(tail) == 3:
+                    confirm, redeem, rpc = tail
+                    redeem_code = agent.AgentProcess.redeem_emergency_confirmation.__code__
+                    rpc_code = agent.AgentProcess._call_with_budget.__code__
+                    if (
+                        confirm.f_code is confirm_window_rearm.__code__
+                        and redeem.f_code is redeem_code
+                        and rpc.f_code is rpc_code
+                        and confirm.f_locals.get("agent") is client
+                        and confirm.f_locals.get("expected_generation") == generation
+                        and rpc.f_locals.get("self") is client
+                        and rpc.f_locals.get("method") == "emergency.rearm"
+                        and rpc.f_locals.get("remote_error") is error
+                    ):
+                        payload = rpc.f_locals.get("payload")
+                        if type(payload) is dict:
+                            expected = payload.get("expectedGeneration")
+                            if type(expected) is int and expected == generation:
+                                self._macos_latch_failure = (
+                                    "embedded-redeem-first-lock",
+                                    generation + 1,
+                                )
             raise
 
     def _assert_macos_current_authentication(self, fixture, *, diagnose_embedded_rearm=False):
