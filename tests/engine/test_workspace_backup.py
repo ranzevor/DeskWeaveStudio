@@ -15,7 +15,6 @@ from deskweave.adapters.backup import backup_workspace, restore_workspace
 from deskweave.adapters.blobs import BLOCK
 from deskweave.adapters.effect_schema import LEGACY_OPERATIONS
 from deskweave.adapters.runs import RunStore
-from deskweave.adapters.runtime_settings import read_runtime_settings
 from deskweave.adapters.workspace import Workspace, register_workspace_sql
 from deskweave.contracts import validate
 from deskweave.domain.frozen import Value
@@ -26,7 +25,7 @@ from deskweave.engine.service import Engine
 from deskweave.errors import DeskWeaveError
 from deskweave.json import dumps, loads
 from tests.engine.test_assets import trajectory
-from tests.engine.test_draft_migration import DRAFT_TABLES, drop_draft_tables
+from tests.engine.test_draft_migration import drop_draft_tables
 from tests.engine.test_runs import definition
 from tests.engine.test_runtime import node
 from tests.engine.test_runtime import path as value_path
@@ -1078,108 +1077,6 @@ class WorkspaceBackupTests(unittest.TestCase):
         with Workspace(self.restored) as copy:
             self.assertEqual(_save(copy, "one", definition()), revision)
             self.assertEqual(copy.read("root", revision)["definition"], definition())
-
-    def assert_legacy_restore(self, revision, version):
-        backup_workspace(self.workspace, self.backup)
-        database = self.backup / "data/workspace.db"
-        with closing(sqlite3.connect(database)) as db, db:
-            db.execute("DROP TABLE workspace_settings")
-            if version < 12:
-                drop_draft_tables(db)
-            if version < 11:
-                db.execute("DROP TABLE asset_tombstone")
-            if version < 10:
-                drop_operation_tables(db)
-            elif version < 14:
-                use_legacy_operations(db)
-            if version == 8:
-                drop_pause_tables(db)
-            db.execute(f"PRAGMA user_version={version}")
-        manifest = update_database_manifest(self.backup, storage_version=version)
-        digest = hashlib.sha256(manifest).hexdigest()
-        before = database.read_bytes()
-
-        result = restore_workspace(self.backup, self.restored, expected_manifest_sha256=digest)
-        validate("urn:deskweave:operation-results:1#/$defs/workspace.restore", result)
-        self.assertIs(result["opened"], False)
-        self.assertEqual(result["manifestSha256"], digest)
-        self.assertFalse((self.restored / ".engine.lock").exists())
-        self.assertEqual((self.restored / "data/workspace.db").read_bytes(), before)
-        with self.read_snapshot(self.restored) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], version)
-            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-            self.assertNotIn("workspace_settings", tables)
-            self.assertTrue({"effect_intent", "run_effect_version"} <= tables)
-            if version < 12:
-                self.assertFalse(set(DRAFT_TABLES) & tables)
-            else:
-                self.assertTrue(set(DRAFT_TABLES) <= tables)
-            self.assertEqual("asset_tombstone" in tables, version >= 11)
-            if version < 10:
-                self.assertFalse({"operation", "object_event"} & tables)
-            else:
-                self.assertTrue({"operation", "object_event"} <= tables)
-            if version == 8:
-                self.assertFalse({"pause_record", "resume_plan"} & tables)
-            else:
-                self.assertTrue({"pause_record", "resume_plan"} <= tables)
-            receipts = db.execute("SELECT * FROM command_receipt").fetchall()
-
-        with Workspace(self.restored) as restored:
-            self.assertEqual(restored.id, self.workspace.id)
-            with restored.transaction() as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 15)
-                self.assertEqual(read_runtime_settings(db), (0, {}))
-                self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
-                for table in (
-                    "pause_record",
-                    "resume_plan",
-                    "operation",
-                    "object_event",
-                    *DRAFT_TABLES,
-                    "asset_tombstone",
-                ):
-                    self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
-                rows = db.execute("SELECT * FROM command_receipt")
-                self.assertEqual([tuple(row) for row in rows], receipts)
-            self.assertEqual(_save(restored, "one", definition()), revision)
-            updated = definition() | {"name": "恢复后编辑"}
-            newer = _save(restored, "two", updated, base=revision)
-        with Workspace(self.restored) as reopened:
-            self.assertEqual(reopened.read("root", revision)["definition"], definition())
-            self.assertEqual(reopened.read("root", newer)["definition"], updated)
-        self.assertEqual(database.read_bytes(), before)
-        self.assertEqual((self.backup / "manifest.json").read_bytes(), manifest)
-
-    def test_format_eight_restore_defers_migration_until_explicit_open(self):
-        self.assert_legacy_restore(_save(self.workspace, "one", definition()), 8)
-
-    def test_format_eight_restore_keeps_receipts_migrated_from_format_three(self):
-        self.assert_legacy_restore(self.reopen_format_three(), 8)
-
-    def test_format_nine_restore_defers_migration_until_explicit_open(self):
-        self.assert_legacy_restore(_save(self.workspace, "one", definition()), 9)
-
-    def test_format_nine_restore_keeps_receipts_migrated_from_format_three(self):
-        self.assert_legacy_restore(self.reopen_format_three(), 9)
-
-    def test_format_eleven_restore_preserves_old_receipts_until_open(self):
-        self.assert_legacy_restore(self.reopen_format_three(), 11)
-
-    def test_format_ten_restore_defers_migration_until_explicit_open(self):
-        self.assert_legacy_restore(_save(self.workspace, "one", definition()), 10)
-
-    def test_format_ten_restore_keeps_receipts_migrated_from_format_three(self):
-        self.assert_legacy_restore(self.reopen_format_three(), 10)
-
-    def test_format_twelve_restore_preserves_old_receipts_until_open(self):
-        self.assert_legacy_restore(self.reopen_format_three(), 12)
-
-    def test_format_thirteen_restore_migrates_backup_only_jobs_at_open(self):
-        self.assert_legacy_restore(self.reopen_format_three(), 13)
-
-    def test_format_fourteen_restore_adds_settings_only_at_open(self):
-        self.assert_legacy_restore(_save(self.workspace, "one", definition()), 14)
 
     def test_large_asset_range_reads_and_chunk_verification(self):
         from PIL import Image

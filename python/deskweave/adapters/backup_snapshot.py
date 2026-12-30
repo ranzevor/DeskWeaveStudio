@@ -1,25 +1,24 @@
-"""SQLite snapshots and immutable content references for workspace formats 8 to 15."""
+"""SQLite snapshots and immutable content references for the current workspace format."""
 
 from __future__ import annotations
 
 import sqlite3
 import time
 from contextlib import closing, contextmanager
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
 
 from deskweave.adapters.asset_tombstones import check_deletions
-from deskweave.adapters.effect_schema import DRAFT_TABLES, LEGACY_OPERATIONS, check_versioned_schema
+from deskweave.adapters.effect_schema import check_versioned_schema
 from deskweave.adapters.run_commands import read_plan_result
 from deskweave.adapters.run_leases import initialize_run_leases
 from deskweave.adapters.settings_receipts import check_settings_receipts
 from deskweave.adapters.workspace import _STORAGE_VERSION, Workspace, register_workspace_sql
 from deskweave.errors import DeskWeaveError
 
-RESTORABLE_VERSIONS = (8, 9, 10, 11, 12, 13, 14, 15)
-
 # Request, segment, pause and resume digests and chunk checksums authenticate
-# other data. Only the following columns identify immutable workspace objects.
+# other data. Only these columns identify immutable workspace objects; of
+# drafts, only the live branch pins content, not superseded receipts.
 _REFERENCES = """
     WITH refs(hash, size, document) AS (
         SELECT definition_hash, NULL, 1 FROM revision
@@ -30,28 +29,16 @@ _REFERENCES = """
         UNION ALL SELECT payload_hash, NULL, 1 FROM run_event
         UNION ALL SELECT value_hash, NULL, 1 FROM execution_value
         UNION ALL SELECT labels_hash, NULL, 1 FROM execution_value
-        {operations}
-        {drafts}
-    )
-    SELECT hash, min(size), max(size), max(document) FROM refs
-    GROUP BY hash ORDER BY hash
-"""
-
-
-# params_hash and output_ref identify a request and its selected destination.
-_OPERATION_REFERENCES = """
         UNION ALL SELECT checkpoint_hash, NULL, 1 FROM operation
         UNION ALL SELECT result_hash, NULL, 1 FROM operation WHERE result_hash IS NOT NULL
         UNION ALL SELECT error_hash, NULL, 1 FROM operation WHERE error_hash IS NOT NULL
         UNION ALL SELECT payload_hash, NULL, 1 FROM object_event
-"""
-
-
-# Only the live branch pins content. Superseded receipts never pin old draft bytes.
-_DRAFT_REFERENCES = """
         UNION ALL SELECT source_hash, NULL, 1 FROM draft
         UNION ALL SELECT model_hash, NULL, 1 FROM draft WHERE model_hash IS NOT NULL
         UNION ALL SELECT diagnostics_hash, NULL, 1 FROM draft
+    )
+    SELECT hash, min(size), max(size), max(document) FROM refs
+    GROUP BY hash ORDER BY hash
 """
 
 
@@ -71,8 +58,8 @@ def _structure(db):
     }
 
 
-@lru_cache(maxsize=2)
-def _reference_structure(legacy_operations):
+@cache
+def _reference_structure():
     with closing(sqlite3.connect(":memory:")) as reference:
         Workspace._initialize_storage(reference)
         expected = _structure(reference)
@@ -84,29 +71,11 @@ def _reference_structure(legacy_operations):
         Workspace._initialize_storage(reference)
         receipt = ("table", "command_receipt")
         migrated = _structure(reference)[receipt]
-        if legacy_operations:
-            # Derive the original operation constraints and auto-index identities.
-            reference.execute("DROP TABLE object_event")
-            reference.execute("DROP TABLE operation")
-            for statement in LEGACY_OPERATIONS.values():
-                reference.execute(statement)
-            expected = _structure(reference) | {receipt: expected[receipt]}
         return expected, migrated
 
 
-def _check_structure(db, version):
-    expected, migrated_receipt = _reference_structure(10 <= version < 14)
-    if version < 15:
-        omit = {"workspace_settings"}
-        if version < 12:
-            omit.update(DRAFT_TABLES)
-        if version < 11:
-            omit.add("asset_tombstone")
-        if version < 10:
-            omit.update(("operation", "object_event"))
-        if version < 9:
-            omit.update(("pause_record", "resume_plan"))
-        expected = {key: item for key, item in expected.items() if item[0] not in omit}
+def _check_structure(db):
+    expected, migrated_receipt = _reference_structure()
     actual = _structure(db)
     receipt = ("table", "command_receipt")
     if actual.get(receipt) == migrated_receipt:
@@ -211,13 +180,13 @@ def _check_pause_history(db, checkpoint):
 
 def _check_version(connection, manifest_version=None):
     version = connection.execute("PRAGMA user_version").fetchone()[0]
-    if version not in RESTORABLE_VERSIONS or (
-        manifest_version is None and version != _STORAGE_VERSION
-    ):
+    if version != _STORAGE_VERSION:
+        # A current manifest that names a retired database is inconsistent.
+        if manifest_version == _STORAGE_VERSION and 8 <= version <= 14:
+            raise DeskWeaveError("STORAGE_CORRUPT", "完成清单与数据库格式版本不一致。")
         raise DeskWeaveError("SCHEMA_UNSUPPORTED", "备份数据库格式不受支持。")
     if manifest_version is not None and version != manifest_version:
         raise DeskWeaveError("STORAGE_CORRUPT", "完成清单与数据库格式版本不一致。")
-    return version
 
 
 def _database_uri(path):
@@ -296,10 +265,10 @@ def checked_snapshot(path, workspace_id, checkpoint, *, manifest_version=None):
 
         db.set_progress_handler(progress, 1000)
         try:
-            version = _check_version(db, manifest_version)
+            _check_version(db, manifest_version)
             check_versioned_schema(db)
-            initialize_run_leases(db)  # All supported formats only validate the existing table.
-            _check_structure(db, version)
+            initialize_run_leases(db)  # The current format only validates the existing table.
+            _check_structure(db)
             if (
                 db.execute("PRAGMA integrity_check(1)").fetchone() != ("ok",)
                 or db.execute("PRAGMA foreign_key_check").fetchone() is not None
@@ -313,9 +282,8 @@ def checked_snapshot(path, workspace_id, checkpoint, *, manifest_version=None):
                 raise DeskWeaveError("WORKSPACE_MISMATCH", "工作空间回执与备份身份不一致。")
             check_settings_receipts(db, checkpoint)
             _check_history(db)
-            check_deletions(db, version, checkpoint)
-            if version >= 9:
-                _check_pause_history(db, checkpoint)
+            check_deletions(db, checkpoint)
+            _check_pause_history(db, checkpoint)
             yield db
         except sqlite3.Error as error:
             if interrupted is not None:
@@ -324,12 +292,7 @@ def checked_snapshot(path, workspace_id, checkpoint, *, manifest_version=None):
 
 
 def references(db):
-    version = db.execute("PRAGMA user_version").fetchone()[0]
-    query = _REFERENCES.format(
-        operations=_OPERATION_REFERENCES if version >= 10 else "",
-        drafts=_DRAFT_REFERENCES if version >= 12 else "",
-    )
-    for identity, size, other_size, document in db.execute(query):
+    for identity, size, other_size, document in db.execute(_REFERENCES):
         if (
             type(identity) is not str
             or len(identity) != 64

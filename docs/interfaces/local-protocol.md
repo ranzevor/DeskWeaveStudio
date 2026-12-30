@@ -94,6 +94,8 @@ Engine 消息结构见 [message.schema.json](../../contracts/message.schema.json
 
 `workspace.restore` 需要具有 `workspace.manage` 的受信本地启动器。通过[两个独立的本地选择](../development/workspace-coordination.md#恢复作业与目录授权)提交备份来源和新目录，不能互换用途或用路径代替授权。受理时返回 `operationId`、`accepted=true` 和 `state=queued`。用 `operation.get` 查询状态。成功时 `result` 包含 `restoreId`、`backupId`、`workspaceId`、`formatVersion`、`manifestResource`、`manifestSha256`、`completedAt`、`integrity=verified` 和 `opened=false`。恢复仅写入新目录，不会覆盖或自动打开工作空间。
 
+恢复作业只恢复清单的 `storageVersion` 与实际数据库版本均为 15 的完整备份。因[格式不符](../design/storage.md#完整备份格式)结束时，`operation.get` 返回 `state=failed`，`error.retry=never`，`error.code` 为 `SCHEMA_UNSUPPORTED` 或 `STORAGE_CORRUPT`。格式核对失败不发布工作空间描述文件。作业的初次受理回执保持原样；已生效的取消或连接关闭仍按原规则处理。
+
 connection.configure 的 keyMode 为 keep、replace 或 none。replace 才接收 writeOnly 的 apiKey，keep 复用已有凭据，none 适用于无密钥的本地服务。服务端不得把密钥回写到结果、配置查询或诊断。connection.test 只返回连接及模型可用性。
 
 `input.submit` 仅供已打开工作空间中具有 `desktop.input` 权限的本地客户端使用。`operation` 为一个输入节点，`on` 为空对象，不带 `store`，`operation.params.target` 固定为 `main`。用本次请求的 `targetToken` 绑定[已选择的目标](#本地目标选择)。窗口轨迹操作另需 `asset.read`，`trajectoryVersions` 只能有一项，键为 `operation.params.trajectory`，值为固定资产版本。其他动作不能绑定轨迹版本。

@@ -4,7 +4,6 @@ import uuid
 from contextlib import closing
 from unittest.mock import patch
 
-from deskweave.adapters.backup import backup_workspace, restore_workspace
 from deskweave.adapters.backup_operations import OperationStore
 from deskweave.adapters.backup_snapshot import references
 from deskweave.adapters.runtime_settings import (
@@ -19,11 +18,7 @@ from deskweave.errors import DeskWeaveError
 from deskweave.json import digest
 from tests.engine import test_pause_migration
 from tests.engine.test_draft_migration import DRAFT_TABLES, drop_draft_tables
-from tests.engine.test_workspace_backup import (
-    drop_operation_tables,
-    update_database_manifest,
-    use_legacy_operations,
-)
+from tests.engine.test_workspace_backup import drop_operation_tables, use_legacy_operations
 
 
 class OperationMigrationTests(unittest.TestCase):
@@ -174,45 +169,10 @@ class OperationMigrationTests(unittest.TestCase):
         with store.write() as tx:
             row = tx.move(row, "running", stage="copying")
         saved = store.snapshot(row)
-        root = case.directory.parent
-        source, target = root / "backup", root / "restored"
-        backup_workspace(case.workspace, source)
-        with closing(sqlite3.connect(source / "data/workspace.db")) as db, db:
-            db.execute("DROP TABLE workspace_settings")
-            use_legacy_operations(db)
-            db.execute("CREATE INDEX owner_lookup ON operation(owner_client_id)")
-            db.execute("PRAGMA user_version=13")
-        update_database_manifest(source, storage_version=13)
-        self.assertFalse(restore_workspace(source, target)["opened"])
-        original = (source / "data/workspace.db").read_bytes()
-        self.assertEqual((target / "data/workspace.db").read_bytes(), original)
-        with Workspace(target) as restored, restored.transaction() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 15)
-            self.assertIsNotNone(
-                db.execute("SELECT 1 FROM sqlite_master WHERE name='owner_lookup'").fetchone()
-            )
-            self.assertEqual(db.execute("SELECT count(*) FROM object_event").fetchone()[0], 2)
-            self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
-            self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
-            upgraded = OperationStore(restored)
-            job = upgraded.read(db, row["id"])
-            self.assertEqual(job, row)
-            self.assertEqual(upgraded.snapshot(job), saved)
-            self.assertEqual(
-                upgraded.replay(db, session, "queued", "workspace.backup", row["params_hash"])[
-                    "operationId"
-                ],
-                row["id"],
-            )
-        self.assertEqual((source / "data/workspace.db").read_bytes(), original)
-        with patch("deskweave.adapters.workspace._STORAGE_VERSION", 13):
-            with self.assertRaises(DeskWeaveError) as error, Workspace(target):
-                self.fail("Opened a newer operation format")
-            self.assertEqual(error.exception.code, "SCHEMA_UNSUPPORTED")
-
         with case.workspace.transaction() as db:
             db.execute("DROP TABLE workspace_settings")
             use_legacy_operations(db)
+            db.execute("CREATE INDEX owner_lookup ON operation(owner_client_id)")
             db.execute("PRAGMA user_version=13")
         case.workspace.close()
         self.assert_rolls_back(
@@ -223,8 +183,28 @@ class OperationMigrationTests(unittest.TestCase):
                 "CREATE INDEX operation_asset_target",
             ),
         )
-        with Workspace(case.directory) as reopened:
-            self.assertEqual(OperationStore(reopened).get(row["id"]), row)
+        with Workspace(case.directory) as reopened, reopened.transaction() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 15)
+            self.assertIsNotNone(
+                db.execute("SELECT 1 FROM sqlite_master WHERE name='owner_lookup'").fetchone()
+            )
+            self.assertEqual(db.execute("SELECT count(*) FROM object_event").fetchone()[0], 2)
+            self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
+            self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+            upgraded = OperationStore(reopened)
+            job = upgraded.read(db, row["id"])
+            self.assertEqual(job, row)
+            self.assertEqual(upgraded.snapshot(job), saved)
+            self.assertEqual(
+                upgraded.replay(db, session, "queued", "workspace.backup", row["params_hash"])[
+                    "operationId"
+                ],
+                row["id"],
+            )
+        before = self.database.read_bytes()
+        with patch("deskweave.adapters.workspace._STORAGE_VERSION", 13):
+            case.assert_rejected("SCHEMA_UNSUPPORTED")
+        self.assertEqual(self.database.read_bytes(), before)
 
     def test_format_thirteen_rolls_back_invalid_jobs_and_orphaned_events(self):
         case = self.case
