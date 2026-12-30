@@ -3357,24 +3357,55 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
 
     @unittest.skipUnless(_MACOS_REARM_TEST, "此回归需要独立的 AppKit 宿主与专用 macOS 测试会话。")
     def test_independent_macos_host_rejects_unattended_authentication(self):
-        self._assert_macos_unattended_authentication(self._macos_rearm_fixture(independent=True))
+        self._assert_macos_unattended_authentication(
+            self._macos_rearm_fixture(independent=True), diagnose_early_denial=True
+        )
 
-    def _assert_macos_unattended_authentication(self, fixture):
+    def _assert_macos_unattended_authentication(self, fixture, *, diagnose_early_denial=False):
         from deskweave.engine import _macos_emergency as mac
 
         with fixture.bind() as window:
             context = mac._context(window._native.authentication)
             context.setInteractionNotAllowed_(True)
             probe = Mock(wraps=context)
-            with patch.object(mac, "_context", return_value=probe):
+            denial = None
+            with patch.object(mac, "_context", return_value=probe) as create:
                 try:
                     window.confirm_rearm(fixture.locked["generation"])
                 except DeskWeaveError as error:
                     if error.code not in {"RESOURCE_DENIED", "CAPABILITY_NOT_IMPLEMENTED"}:
                         raise
+                    if diagnose_early_denial:
+                        denial = error
                 else:
                     self.fail("禁止交互时不能解除急停。")
-            probe.evaluatePolicy_localizedReason_reply_.assert_called_once()
+            try:
+                probe.evaluatePolicy_localizedReason_reply_.assert_called_once()
+            except AssertionError as failure:
+                if denial is not None and not probe.evaluatePolicy_localizedReason_reply_.called:
+                    from deskweave.process.control import RemoteFailure
+
+                    remote = isinstance(denial, RemoteFailure)
+                    source = "control-reply" if remote else "local-error"
+                    reason = None
+                    if denial.code == "RESOURCE_DENIED" and type(denial.message) is str:
+                        reason = {
+                            (True, "本地宿主尚未配置急停确认签名。"): "signature-configuration",
+                            (True, "急停确认的桌面 Agent 连接已变化。"): "agent-connection",
+                            (True, "当前急停代次已变化。"): "locked-state-or-generation",
+                            (True, "急停输入清理尚未确认。"): "cleanup-or-takeover",
+                            (False, "发起确认的 macOS 窗口已失效或失去前台焦点。"): "window-guard",
+                            (False, "当前 macOS 宿主正在确认解除急停。"): "confirmation-lock",
+                            (False, "窗口确认期间不能同步重入当前控制连接。"): "control-reentry",
+                        }.get((remote, denial.message))
+                    label = f", reason={reason}" if reason is not None else ""
+                    invalidations = sum(call[0] == "invalidate" for call in probe.mock_calls)
+                    failure.add_note(
+                        f"macOS independent unattended confirmation: source={source}, "
+                        f"code={denial.code}{label}, context_calls={create.call_count}, "
+                        f"invalidate_calls={invalidations}."
+                    )
+                raise
             probe.invalidate.assert_called_once_with()
         self.assertEqual(fixture.read_claims(), [])
         self.assertEqual(fixture.client.emergency_status(), fixture.locked)
