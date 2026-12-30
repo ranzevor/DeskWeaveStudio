@@ -54,13 +54,13 @@ template.candidates 在固定候选版本中先应用 minimumScore，再按评�
 | pageSize | 整数 1～100，默认 50 |
 | includeTotal | 是否计算当前条件下的准确总数，默认 false |
 
-filter 根据 kind 校验。未知字段、错误类型和不适用于当前集合的条件返回 INVALID_ARGUMENT。布尔条件 false 与省略条件分别处理。数组条件去重并规范排序；省略值与其默认值具有相同查询含义。
+filter 根据 kind 校验。未知字段、错误类型、不适用于当前集合的条件和数组中的重复成员返回 INVALID_ARGUMENT。布尔条件 false 与省略条件分别处理。合法数组条件按规范顺序处理；省略值与其默认值具有相同查询含义。
 
 返回字段为 collectionId、kind、querySnapshot、items、matchedCount、countState 和 nextCursor。每条 items 为 index 与 value；value 按集合类型使用具体记录结构。index 是来源集合固定次序中的序号，筛选和翻页不重新编号。
 
 asc 按固定序号递增，desc 递减。来源序号按以下规则建立：诊断按节点、字段和诊断代码；运行要求按类型和名称；调用帧按创建次序；输入效果按输入段接收次序；命名和资产批次按固定选集次序；匹配候选按评分降序、位置和尺度；导入对象按固定清单次序；语言按规范语言名称。
 
-流程诊断中，nodeId 标识当前定义中合法且唯一的节点；nodes 数组成员下的结构错误和语义错误使用相同的归属规则。流程级错误、节点身份缺失、无效或重复时省略 nodeId，保留 fieldPath。filter.nodeId 只匹配已归属诊断，matchedCount 统计当前筛选条件下的匹配数量。
+流程诊断中，nodeId 标识当前定义中合法且唯一的节点；nodes 数组成员下的结构错误和语义错误使用相同的归属规则。流程级错误、节点身份缺失、无效或重复时省略 nodeId，保留 fieldPath。省略 filter.nodeId 时不按节点筛选；指定节点标识时只匹配该节点的诊断，明确传入 null 时匹配无节点归属的诊断。matchedCount 统计当前筛选条件下的匹配数量。
 
 诊断 fieldPath 沿用[本机协议的字段路径](local-protocol.md#错误与兼容)约定，完整保留长属性名、空属性名、Unicode 和 JSON Pointer 转义。字段路径不设置独立字符截断；排序、定位与复制均使用完整路径。单条诊断无法放入页面时返回 QUERY_ITEM_TOO_LARGE，初次查询登记回滚；集合仍可主动关闭。
 
@@ -74,15 +74,15 @@ matchedCount 为当前条件与读取权限下的准确数量，countState=exact
 
 首次查询在一致读取点固定来源版本、读取者、筛选条件与排序，返回 snapshotId、snapshotAt、expiresAt 和 sourceVersion。普通查询最多有效五分钟；运行调用和输入效果查询最多六十秒，且均不超过来源集合的剩余期限。翻页不延长期限。
 
-游标为不透明值，最多 256 个字符，绑定工作空间、实际客户端、授权版本、collectionId、kind、规范化 filter、order、pageSize、快照和最后返回序号。客户端不能用 offset、页码或自制序号替代游标。重复使用同一游标，在权限与期限有效时得到相同页面。
+游标为不透明值，最多 256 个字符，绑定工作空间、实际客户端、授权版本、collectionId、kind、规范化 filter、order、pageSize、includeTotal、快照和最后返回序号。客户端不能用 offset、页码或自制序号替代游标。重复使用同一游标，在权限与期限有效、规范化后的绑定参数相同时得到相同页面。
 
-新增、更新和删除不会插入或重排既有查询的成员。筛选、排序、每页数量或来源改变后，客户端清空游标并创建新查询。已有页面保留自己的快照标识，不与新查询结果合并。
+新增、更新和删除不会插入或重排既有查询的成员。筛选、排序、每页数量、includeTotal 或来源改变后，客户端清空游标并创建新查询。来源集合及原读取授权仍有效时，仅改变 includeTotal 而使用原游标会返回 CURSOR_EXPIRED。已有页面保留自己的快照标识，不与新查询结果合并。
 
 run.snapshot 的 framesQuery 和 effectsQuery 固定到同一 dataVersion 和 lastSeq。后续调用帧与输入效果查询使用该来源版本；当前运行继续推进时，旧查询保持原成员。调用帧列表只返回定位与状态字段，输出值通过 debug.variables.read 的 outputs 范围读取。
 
 游标和快照逐页重新检查权限。撤权立即停止读取；授权版本变化使旧游标失效。不存在或不属于当前读取者的集合统一返回 COLLECTION_NOT_FOUND。失效查询不能退回为无条件查询或返回一个成功的空列表。
 
-`deskweave_query_close` 对应 query.close，snapshotId 与 collectionId 必须二选一。snapshotId 释放当前客户端的指定快照，来源集合继续按原生命周期管理；关闭后的游标返回 CURSOR_EXPIRED。collectionId 释放当前客户端的诊断来源集合及其全部查询快照，后续读取该集合返回 COLLECTION_NOT_FOUND。两种关闭操作都幂等；不存在或属于其他客户端的目标返回 closed=true，不改变其他客户端资源，也不删除流程和业务对象。
+`deskweave_query_close` 对应 query.close，snapshotId 与 collectionId 必须二选一。snapshotId 释放当前客户端的指定快照，来源集合继续按原生命周期管理；关闭后的游标返回 CURSOR_EXPIRED。collectionId 释放当前会话的指定来源集合及其全部查询快照，当前支持诊断、运行要求、调用帧和输入效果集合，后续读取该集合返回 COLLECTION_NOT_FOUND。两种关闭操作都幂等；不存在或属于其他客户端的目标返回 closed=true，不改变其他客户端资源，也不删除流程和业务对象。
 
 ## 服务端执行与容量
 

@@ -742,6 +742,27 @@ class Workspace:
             raise DeskWeaveError("STORAGE_CORRUPT", "工作空间引用的内容损坏。")
         return data
 
+    def _draft_receipt(self, client_id, request_id):
+        """Read a committed draft receipt on the current, idle workspace connection."""
+        with self._mutex:
+            self.check_deadline()
+            connection = self._connection
+            if self._closed or connection is None:
+                raise DeskWeaveError("WORKSPACE_CLOSED", "工作空间已关闭。")
+            if self._isolated_write or connection.in_transaction:
+                return False, None
+            self._set_lock_wait(connection)
+            cursor = connection.execute(
+                "SELECT * FROM command_receipt WHERE client_id=? AND request_id=?",
+                (client_id, request_id),
+            )
+            try:
+                row = cursor.fetchone()
+            finally:
+                cursor.close()
+            self.check_deadline()
+            return True, row
+
     def save_receipt(self, client: str, request_id: str, params: dict) -> dict | None:
         payload_hash = digest(
             {"method": "workflow.save", "params": params}, checkpoint=self.check_deadline
