@@ -8,6 +8,8 @@
 
 dataVersion 在输入、局部值、共享值、上一步或输出发生可见变化时递增；controlVersion 仍只用于运行控制，两者不能互相代替。快照过期返回 INSPECTION_SNAPSHOT_EXPIRED，重新读取可保留所选帧与范围，但不得把旧游标与新值混用。运行结束后可读取已实际封存的值；没有封存的值返回 unavailable/notCaptured，不从日志推测。
 
+具名变量范围首次统计固定数据版本中的名称时检查有效版本是否唯一，后续按页检查实际候选名称；previous 和 outputs 首次读取所选值根时检查有效版本是否唯一，已缓存的值根继续使用原快照。若所检查的同一值存在多个有效版本，返回 STORAGE_CORRUPT（retry=never），而非任选版本、重复条目或错误总数。错误诊断不包含变量名称、值或敏感标签。既有快照、游标及其已交付资源保持原生命周期。
+
 每页默认 50 项，最多 100 项，受完整控制帧字节预算约束。条目包含 name、valueType 和 visibility。visible 以 value 或 valueResource 二选一返回；单值超过 4KiB 时使用固定资源，仍绑定原快照和权限。redacted 不返回 value/valueResource；unavailable 附具体原因。不能把遮蔽值变成业务数据中的空串、null 或占位文字。
 
 `run.snapshot` 返回运行控制投影、frameCount/effectCount 与同一 dataVersion 的 framesQuery/effectsQuery；调用帧和输入效果通过 query.read 分页。变量面板通过上述检查接口的 outputs 等范围读取脱敏值；重连先重取快照，不依赖从启动开始积累事件。`runtime.variables.changed` 事件只携带运行、帧、范围和两种版本，不携带变量值；其负载由 inspection Schema 严格限制。

@@ -29,7 +29,7 @@ deskweave-platform-linux-wayland = { path = "../platform-linux-wayland" }
 libc = "0.2.177"
 
 [features]
-test-authority = []
+test-authority = ["deskweave-platform-api/test-latch-evidence"]
 
 [[example]]
 name = "agent-test-authority"
