@@ -147,9 +147,25 @@ class Inspection:
             raise
 
     def _rows(self, item, frame, scope, after, limit):
+        def check_unique(count):
+            if count > 1:
+                self.workspace.check_deadline()
+                raise DeskWeaveError("STORAGE_CORRUPT", "变量快照中同一值存在多个有效版本。")
+
         key = frame, scope
+        predicate = (
+            "run_id=? AND frame_id=? AND scope=? AND version<=? "
+            "AND (valid_until IS NULL OR valid_until>?)"
+        )
+        args = (item["run"], frame, scope, item["version"], item["version"])
         if scope in {"previous", "outputs"}:
             if key not in item["scopes"]:
+                with self.workspace.transaction() as connection:
+                    roots = connection.execute(
+                        "SELECT 1 FROM execution_value WHERE " + predicate + " AND name='' LIMIT 2",
+                        args,
+                    ).fetchall()
+                    check_unique(len(roots))
                 value = self.store.value(item["run"], frame, scope, "", version=item["version"])
                 size = 0 if value is None else value.json_size
                 if self.cached_bytes + size > 67_108_864:
@@ -177,29 +193,26 @@ class Inspection:
             )
             return [(name, entries[name]) for name in names[start : start + limit]], len(names)
         with self.workspace.transaction() as connection:
-            predicate = (
-                "run_id=? AND frame_id=? AND scope=? AND version<=? "
-                "AND (valid_until IS NULL OR valid_until>?)"
-            )
-            args = (item["run"], frame, scope, item["version"], item["version"])
             if key not in item["scopes"]:
-                item["scopes"][key] = connection.execute(
-                    "SELECT COUNT(*) FROM execution_value WHERE " + predicate, args
-                ).fetchone()[0]
-            if after is None:
-                names = connection.execute(
-                    "SELECT name FROM execution_value WHERE "
+                total, largest = connection.execute(
+                    "SELECT COUNT(*),COALESCE(MAX(visible_versions),0) FROM "
+                    "(SELECT COUNT(*) AS visible_versions FROM execution_value WHERE "
                     + predicate
-                    + " ORDER BY name COLLATE UTF16 LIMIT ?",
-                    (*args, limit),
-                ).fetchall()
-            else:
-                names = connection.execute(
-                    "SELECT name FROM execution_value WHERE "
-                    + predicate
-                    + " AND name COLLATE UTF16>? ORDER BY name COLLATE UTF16 LIMIT ?",
-                    (*args, after, limit),
-                ).fetchall()
+                    + " GROUP BY name COLLATE UTF16)",
+                    args,
+                ).fetchone()
+                check_unique(largest)
+                item["scopes"][key] = total
+            if after is not None:
+                predicate += " AND name COLLATE UTF16>?"
+                args += (after,)
+            names = connection.execute(
+                "SELECT name,COUNT(*) FROM execution_value WHERE "
+                + predicate
+                + " GROUP BY name COLLATE UTF16 ORDER BY name COLLATE UTF16 LIMIT ?",
+                (*args, limit),
+            ).fetchall()
+            check_unique(max((row[1] for row in names), default=0))
         return [
             (row[0], self.store.value(item["run"], frame, scope, row[0], version=item["version"]))
             for row in names
