@@ -9,6 +9,8 @@ from deskweave.domain.frozen import PathMissing, Value
 from deskweave.errors import DeskWeaveError
 from deskweave.json import MAX_FRAME, MAX_SAFE_INTEGER, dumps
 
+_MAX_TEXT_BYTES = 262_144
+
 
 class ExpressionError(DeskWeaveError):
     def __init__(self, reason: str, message: str, path=(), *, code="INVALID_ARGUMENT"):
@@ -114,7 +116,7 @@ def _can_fail(value, *, missing_handled=False, checkpoint=lambda: None, inspect_
         return True
     try:
         raw = _static_raw(value, checkpoint)
-        dumps(raw, max_bytes=MAX_FRAME, max_text_bytes=262_144, checkpoint=checkpoint)
+        dumps(raw, max_bytes=MAX_FRAME, max_text_bytes=_MAX_TEXT_BYTES, checkpoint=checkpoint)
         validate("urn:deskweave:values:1#/$defs/raw", raw, checkpoint=checkpoint)
     except _DynamicLiteral:
         return True
@@ -135,10 +137,19 @@ def evaluate_value(
 ):
     observed = False
 
+    def bounded_text(item):
+        if item.text_size > _MAX_TEXT_BYTES:
+            error = DeskWeaveError(
+                "LIMIT_EXCEEDED", f"表达式使用的单个文本超过 {_MAX_TEXT_BYTES} UTF-8 字节上限。"
+            )
+            error.sensitive = item.sensitive
+            raise error
+        return item
+
     def checked(item):
         nonlocal observed
         observed |= item.sensitive
-        return item
+        return bounded_text(item)
 
     def boolean(item, path):
         observe_control(item.sensitive and not item.typed)
@@ -156,13 +167,17 @@ def evaluate_value(
         nonlocal observed
         checkpoint()
         if type(item) is list:
-            return Value.build(tuple(visit(child, (*path, i)) for i, child in enumerate(item)))
+            return bounded_text(
+                Value.build(tuple(visit(child, (*path, i)) for i, child in enumerate(item)))
+            )
         if type(item) is not dict:
-            return Value.freeze(item)
+            return bounded_text(Value.freeze(item))
         if "$literal" in item:
-            return Value.freeze(item["$literal"])
+            return bounded_text(Value.freeze(item["$literal"]))
         if "$expr" not in item:
-            return Value.build({key: visit(child, (*path, key)) for key, child in item.items()})
+            return bounded_text(
+                Value.build({key: visit(child, (*path, key)) for key, child in item.items()})
+            )
         expr = item["$expr"]
         op = expr["op"]
         if op == "path":
@@ -268,7 +283,7 @@ def evaluate_value(
 def validate_result(result, expected_type="any", *, checkpoint=lambda: None):
     try:
         raw = result.raw()
-        dumps(raw, max_bytes=MAX_FRAME, max_text_bytes=262_144, checkpoint=checkpoint)
+        dumps(raw, max_bytes=MAX_FRAME, max_text_bytes=_MAX_TEXT_BYTES, checkpoint=checkpoint)
         validate("urn:deskweave:values:1#/$defs/raw", raw, checkpoint=checkpoint)
         if not matches_type(raw, expected_type):
             raise ExpressionError("TYPE_MISMATCH", "表达式结果类型与字段要求不一致。")
@@ -286,8 +301,8 @@ def evaluate(
     checkpoint: Callable[[], None] = lambda: None,
 ) -> object:
     context = {} if context is None else context
-    dumps(value, max_text_bytes=262_144, checkpoint=checkpoint)
-    dumps(context, max_text_bytes=262_144, checkpoint=checkpoint)
+    dumps(value, max_text_bytes=_MAX_TEXT_BYTES, checkpoint=checkpoint)
+    dumps(context, max_text_bytes=_MAX_TEXT_BYTES, checkpoint=checkpoint)
     _shape(value, checkpoint)
     validate("urn:deskweave:values:1#/$defs/value", value, checkpoint=checkpoint)
     validate(
