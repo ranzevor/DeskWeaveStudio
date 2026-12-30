@@ -53,8 +53,7 @@ def _reservations(db):
 def check_control_history(db, read_document, checkpoint):
     receipts = _receipts(db, checkpoint)
     pauses = db.execute(
-        "SELECT run_id,control_version,'paused' FROM pause_record "
-        "ORDER BY run_id,control_version"
+        "SELECT run_id,control_version,'paused' FROM pause_record ORDER BY run_id,control_version"
     )
     required = merge(receipts, pauses, key=lambda item: item[:2])
 
