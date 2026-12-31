@@ -761,7 +761,11 @@ pub fn build_portal_capabilities(
         let portal_feature = if portal_available {
             FeatureStatus::unimplemented()
         } else {
-            FeatureStatus::session_unavailable()
+            FeatureStatus {
+                state: deskweave_platform_api::FeatureState::SessionUnavailable,
+                reason: FeatureReason::BackendUnavailable,
+                next_action: NextAction::None,
+            }
         };
         FeatureSet {
             capture_display: portal_feature,
@@ -1579,6 +1583,12 @@ impl LinuxDesktopSession {
             } => Err(PlatformError::capability_not_implemented(
                 "Wayland Portal 显示拓扑枚举尚未实现。",
             )),
+            SelectedLinuxBackend::WaylandPortal {
+                active: true,
+                portal_available: false,
+            } => Err(PlatformError::session_unavailable(
+                "Wayland Portal 会话总线当前不可用。",
+            )),
             SelectedLinuxBackend::WaylandCompositor { active: true } => {
                 Err(PlatformError::capability_not_implemented(
                     "Wayland 合成器专用显示拓扑枚举尚未实现。",
@@ -2318,6 +2328,10 @@ mod tests {
             FeatureState::Unsupported
         );
         assert_eq!(session.capabilities().generation, 1);
+        assert_eq!(
+            session.topology().unwrap_err().code,
+            "CAPABILITY_NOT_IMPLEMENTED"
+        );
 
         // 2. Portal bus closes -> Portal capabilities degrade and generation bumps to 2.
         facts.lock().unwrap().portal_available = false;
@@ -2325,11 +2339,40 @@ mod tests {
         c2.validate().unwrap();
         assert_eq!(c2.backend, BackendKind::LinuxWaylandPortal);
         assert_eq!(c2.generation, 2);
+        let unavailable = FeatureStatus {
+            state: FeatureState::SessionUnavailable,
+            reason: FeatureReason::BackendUnavailable,
+            next_action: NextAction::None,
+        };
+        for status in [
+            c2.features.capture_display,
+            c2.features.capture_window,
+            c2.features.input_pointer_absolute,
+            c2.features.input_pointer_relative,
+            c2.features.input_keyboard,
+            c2.features.input_unicode_text,
+            c2.features.control_global_shortcut,
+        ] {
+            assert_eq!(status, unavailable);
+        }
+        let no_passive =
+            FeatureStatus::unsupported(FeatureReason::NoPassiveCapture, NextAction::SwitchSession);
+        for status in [
+            c2.features.record_pointer_absolute,
+            c2.features.record_pointer_relative,
+            c2.features.record_keyboard,
+            c2.features.record_all_displays,
+        ] {
+            assert_eq!(status, no_passive);
+        }
         assert_eq!(
-            c2.features.input_keyboard.state,
-            FeatureState::SessionUnavailable
+            c2.features.control_focus_target,
+            FeatureStatus::unsupported(FeatureReason::ProtocolMissing, NextAction::None)
         );
-        assert_eq!(session.topology().unwrap_err().code, "SESSION_UNAVAILABLE");
+        let error = session.topology().unwrap_err();
+        assert_eq!(error.code, "SESSION_UNAVAILABLE");
+        assert_eq!(error.message, "Wayland Portal 会话总线当前不可用。");
+        assert_eq!(error.retry, "never");
 
         // 3. Switch to Wayland Compositor backend -> backend identity changes, record.* is Unimplemented, generation 3.
         {
@@ -2363,6 +2406,18 @@ mod tests {
         // 5. Explicit invalidation bumps generation to 5.
         session.invalidate();
         assert_eq!(session.capabilities().generation, 5);
+
+        // 6. An inactive Portal session still reports session inactivity.
+        facts.lock().unwrap().wayland_backend_mode = WaylandBackendMode::Portal;
+        let inactive = session.capabilities();
+        assert_eq!(inactive.backend, BackendKind::LinuxWaylandPortal);
+        assert_eq!(
+            inactive.features,
+            FeatureSet::all(FeatureStatus::session_unavailable())
+        );
+        let error = session.topology().unwrap_err();
+        assert_eq!(error.code, "SESSION_UNAVAILABLE");
+        assert_eq!(error.message, "当前进程不在活动 Linux 图形会话中。");
     }
 
     #[test]
