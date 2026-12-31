@@ -51,6 +51,7 @@ class Inspection:
 
     def read(self, session, params):
         self.store.check_access(params["runId"], self.engine.run_access(session), "run.read")
+        page_size = int(params["pageSize"])
         self.expire()
         identity = params["snapshotId"]
         created = identity is None
@@ -91,10 +92,10 @@ class Inspection:
             after = None
             if params["cursor"] is not None:
                 marker = self.cursors.get(params["cursor"])
-                if marker is None or marker[:4] != (identity, frame, scope, params["pageSize"]):
+                if marker is None or marker[:4] != (identity, frame, scope, page_size):
                     raise DeskWeaveError("CURSOR_EXPIRED", "变量游标与当前范围不匹配。")
                 after = marker[4]
-            rows, total = self._rows(item, frame, scope, after, params["pageSize"] + 1)
+            rows, total = self._rows(item, frame, scope, after, page_size + 1)
             result = {
                 "runId": item["run"],
                 "snapshotId": identity,
@@ -109,7 +110,7 @@ class Inspection:
                 "nextCursor": "x" * 32,
             }
             values, size = [], len(dumps(result))
-            for name, value in rows[: params["pageSize"]]:
+            for name, value in rows[:page_size]:
                 self.workspace.check_deadline()
                 projected, resource, added = self._project(session, identity, item, name, value)
                 length = len(dumps(projected))
@@ -126,7 +127,7 @@ class Inspection:
                 size += length + 1
             cursor = None
             if len(values) < len(rows):
-                marker = (identity, frame, scope, params["pageSize"], rows[len(values) - 1][0])
+                marker = (identity, frame, scope, page_size, rows[len(values) - 1][0])
                 cursor = self.positions.get(marker)
                 if cursor is None:
                     if len(self.cursors) >= 32768:
@@ -166,6 +167,20 @@ class Inspection:
                         args,
                     ).fetchall()
                     check_unique(len(roots))
+                    if scope == "outputs" and not roots:
+                        frame_states = connection.execute(
+                            "SELECT state FROM run_frame_version WHERE run_id=? AND frame_id=? "
+                            "AND version<=? AND (valid_until IS NULL OR valid_until>?) LIMIT 2",
+                            (item["run"], frame, item["version"], item["version"]),
+                        ).fetchall()
+                        if len(frame_states) == 1 and frame_states[0]["state"] in {
+                            "succeeded",
+                            "failed",
+                        }:
+                            self.workspace.check_deadline()
+                            raise DeskWeaveError(
+                                "STORAGE_CORRUPT", "变量快照缺少该调用帧应保存的输出记录。"
+                            )
                 value = self.store.value(item["run"], frame, scope, "", version=item["version"])
                 size = 0 if value is None else value.json_size
                 if self.cached_bytes + size > 67_108_864:

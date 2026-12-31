@@ -1480,6 +1480,15 @@ class RunPublicTests(EngineCase):
         )
         self.assertFalse(self.engine.runs.runtime._commands)
         self.assertFalse(self.engine.has_work)
+        root = self.engine.runs.runtime.runs.read(run)["rootFrameId"]
+        outputs = self.success(
+            "debug.variables.read",
+            {"runId": run, "snapshotId": None, "frameId": root, "scope": "outputs"},
+        )
+        self.assertEqual(
+            (outputs["dataVersion"], outputs["total"], outputs["items"], outputs["nextCursor"]),
+            (actual["dataVersion"], 0, [], None),
+        )
 
     def test_restart_interrupts_active_tree_and_preserves_committed_values(self):
         run = self.start()
@@ -1725,6 +1734,131 @@ class RunPublicTests(EngineCase):
             },
         )
         self.assertNotIn("result", response)
+
+    def test_inspection_integral_page_size_keeps_cursor_identity(self):
+        params = self._inspection_version_run()
+        self.engine.runs.runtime.pump()
+        reader = self.engine.open_session("embedded-inspection", {"run.read"}, local=True)
+        method = "debug.variables.read"
+        for scope, names in (("inputs", ("a", "b", "z")), ("outputs", ("a", "𐀀", "\ue000"))):
+            with self.subTest(scope=scope):
+                request = params | {"scope": scope, "pageSize": 1.0}
+                first = self.success(method, request, session=reader)
+                self.assertEqual(
+                    (first["total"], [item["name"] for item in first["items"]]), (3, [names[0]])
+                )
+                after = request | {"snapshotId": first["snapshotId"], "cursor": first["nextCursor"]}
+                second = self.success(method, after | {"pageSize": 1}, session=reader)
+                self.assertEqual([item["name"] for item in second["items"]], [names[1]])
+                self.assertEqual(self.success(method, after, session=reader), second)
+                last = self.success(
+                    method, after | {"cursor": second["nextCursor"]}, session=reader
+                )
+                self.assertEqual([item["name"] for item in last["items"]], [names[2]])
+                self.assertIsNone(last["nextCursor"])
+                mismatch = self.request(method, after | {"pageSize": 2}, session=reader)
+                self.assertEqual(mismatch["error"]["code"], "CURSOR_EXPIRED")
+        for invalid in (True, "1", 1.5):
+            with self.subTest(pageSize=invalid):
+                rejected = self.request(
+                    method, params | {"scope": "outputs", "pageSize": invalid}, session=reader
+                )
+                self.assertEqual(rejected["error"]["code"], "INVALID_ARGUMENT")
+
+    def test_inspection_requires_persisted_outputs_after_success_or_failure(self):
+        method = "debug.variables.read"
+        for state, step, items in (
+            ("succeeded", node("done", "flow.return", {"values": {}}), []),
+            (
+                "failed",
+                node("fail", "logic.assert", {"condition": False}),
+                [{"name": "value", "valueType": "null", "visibility": "visible", "value": None}],
+            ),
+        ):
+            with self.subTest(state=state):
+                run = self.start(
+                    flow("outputs" + state.title(), [step]), request_id="outputs-" + state
+                )
+                frame = self.engine.runs.runtime.runs.read(run)["rootFrameId"]
+                request = {"runId": run, "frameId": frame, "scope": "outputs", "snapshotId": None}
+                queued = self.success(method, request | {"scope": "local"}, session=self.remote)
+                self.engine.runs.runtime.pump()
+                self.assertEqual(self.snapshot(run)["state"], state)
+                sealed = self.success(method, request, session=self.remote)
+                self.assertEqual((sealed["total"], sealed["items"]), (len(items), items))
+                with self.workspace.transaction() as db:
+                    removed = db.execute(
+                        "DELETE FROM execution_value WHERE run_id=? AND frame_id=? "
+                        "AND scope='outputs' AND name='' AND valid_until IS NULL",
+                        (run, frame),
+                    ).rowcount
+                self.assertEqual(removed, 1)
+
+                before = set(self.engine.inspection.snapshots)
+                response = self.request(method, request, session=self.remote)
+                self.assertFalse(response["ok"])
+                self.assertNotIn("result", response)
+                self.assertEqual(
+                    response["error"],
+                    {
+                        "code": "STORAGE_CORRUPT",
+                        "message": "变量快照缺少该调用帧应保存的输出记录。",
+                        "retry": "never",
+                    },
+                )
+                self.assertEqual(set(self.engine.inspection.snapshots), before)
+                original = self.success(
+                    method, request | {"snapshotId": sealed["snapshotId"]}, session=self.remote
+                )
+                self.assertEqual(original, sealed)
+                early = self.success(
+                    method, request | {"snapshotId": queued["snapshotId"]}, session=self.remote
+                )
+                self.assertEqual(
+                    (early["dataVersion"], early["total"], early["items"]),
+                    (queued["dataVersion"], 0, []),
+                )
+                self.assertIsNone(early["nextCursor"])
+
+    def test_inspection_requires_unique_frame_state_to_diagnose_missing_outputs(self):
+        params = self._inspection_version_run() | {"scope": "outputs"}
+        self.engine.runs.runtime.pump()
+        run, frame = params["runId"], params["frameId"]
+        watermark = self.snapshot(run)["dataVersion"]
+        with self.workspace.transaction() as db:
+            version = db.execute(
+                "SELECT version FROM run_frame_version WHERE run_id=? AND frame_id=? "
+                "AND valid_until IS NULL AND state='succeeded'",
+                (run, frame),
+            ).fetchone()[0]
+            previous = db.execute(
+                "SELECT version FROM run_frame_version WHERE run_id=? AND frame_id=? "
+                "AND valid_until=? ORDER BY version DESC LIMIT 1",
+                (run, frame, version),
+            ).fetchone()[0]
+            db.execute(
+                "DELETE FROM execution_value WHERE run_id=? AND frame_id=? AND scope='outputs'",
+                (run, frame),
+            )
+        cases = ((0, version, version), (2, None, watermark + 1))
+        for effective, current_end, previous_end in cases:
+            with self.subTest(effective_frame_versions=effective):
+                with self.workspace.transaction() as db:
+                    db.executemany(
+                        "UPDATE run_frame_version SET valid_until=? "
+                        "WHERE run_id=? AND frame_id=? AND version=?",
+                        ((current_end, run, frame, version), (previous_end, run, frame, previous)),
+                    )
+                    count = db.execute(
+                        "SELECT COUNT(*) FROM run_frame_version WHERE run_id=? AND frame_id=? "
+                        "AND version<=? AND (valid_until IS NULL OR valid_until>?)",
+                        (run, frame, watermark, watermark),
+                    ).fetchone()[0]
+                self.assertEqual(count, effective)
+                empty = self.success("debug.variables.read", params, session=self.remote)
+                self.assertEqual(
+                    (empty["total"], empty["items"], empty["nextCursor"]), (0, [], None)
+                )
 
     def test_inspection_rejects_overlapping_values_in_every_scope(self):
         params = self._inspection_version_run()
