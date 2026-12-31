@@ -1916,6 +1916,104 @@ class RunPublicTests(EngineCase):
         self.assertEqual((third["items"][0]["name"], third["items"][0]["value"]), ("z", 1))
         self.assertIsNone(third["nextCursor"])
 
+    def test_prepared_diagnostics_keep_node_field_and_code_source_order(self):
+        value = flow(
+            "prepareDiagnosticOrder",
+            [
+                node("a", "time.wait", {"durationMs": path("vars", "z")}, next="z"),
+                node("z", "time.wait", {"durationMs": path("vars", "a")}, next="done"),
+                node("done", "flow.return", {"values": {}}),
+            ],
+            variables={"a": 1, "z": 1},
+            parameters={"requiredInput": {"type": "string", "required": True, "sensitive": False}},
+        )
+        prepare_params = {
+            "workflowId": value["id"],
+            "revision": self.save(value)["revision"],
+            "inputs": {},
+            "targets": {},
+            "detached": False,
+            "startNode": "a",
+            "initialVariables": {"a": "wrong", "z": "wrong"},
+        }
+        plan = self.success("run.prepare", prepare_params)
+        self.assertEqual(
+            (plan["valid"], plan["diagnosticCount"], plan["requirementCount"]), (False, 3, 3)
+        )
+        self.assertEqual(plan["diagnosticsQuery"]["itemCount"], 3)
+        self.assertEqual(plan["requirementsQuery"]["itemCount"], 3)
+        diagnostics = {
+            "collectionId": plan["diagnosticsQuery"]["collectionId"],
+            "kind": "diagnostics",
+            "pageSize": 1,
+            "includeTotal": True,
+        }
+        expected = [
+            (0, None, "/inputs/requiredInput", "INVALID_ARGUMENT"),
+            (1, "a", "/initialVariables/z", "INVALID_ARGUMENT"),
+            (2, "z", "/initialVariables/a", "INVALID_ARGUMENT"),
+        ]
+
+        def key(item):
+            value = item["value"]
+            if value["fieldPath"] == "/inputs/requiredInput":
+                self.assertNotIn("nodeId", value)
+            return (item["index"], value.get("nodeId"), value["fieldPath"], value["code"])
+
+        for order in ("asc", "desc"):
+            with self.subTest(order=order):
+                params = diagnostics | {"order": order}
+                page = self.success("query.read", params)
+                snapshot = page["querySnapshot"]
+                rows = []
+                for step in range(3):
+                    self.assertEqual(page["querySnapshot"], snapshot)
+                    self.assertEqual((page["countState"], page["matchedCount"]), ("exact", 3))
+                    self.assertEqual(len(page["items"]), 1)
+                    rows.extend(map(key, page["items"]))
+                    if step < 2:
+                        self.assertIsNotNone(page["nextCursor"])
+                        continuation = params | {"cursor": page["nextCursor"]}
+                        page = self.success("query.read", continuation)
+                        self.assertEqual(self.success("query.read", continuation), page)
+                self.assertIsNone(page["nextCursor"])
+                self.assertEqual(rows, expected if order == "asc" else expected[::-1])
+
+        for row in expected:
+            with self.subTest(node_id=row[1]):
+                page = self.success("query.read", diagnostics | {"filter": {"nodeId": row[1]}})
+                self.assertEqual((page["countState"], page["matchedCount"]), ("exact", 1))
+                self.assertEqual(list(map(key, page["items"])), [row])
+                self.assertIsNone(page["nextCursor"])
+
+        requirements = self.success(
+            "query.read",
+            {
+                "collectionId": plan["requirementsQuery"]["collectionId"],
+                "kind": "runRequirements",
+                "includeTotal": True,
+            },
+        )
+        self.assertEqual((requirements["countState"], requirements["matchedCount"]), ("exact", 3))
+        self.assertEqual(
+            [(row["index"], row["value"]) for row in requirements["items"]],
+            [
+                (0, {"kind": "input", "name": "requiredInput", "satisfied": False}),
+                (1, {"kind": "variable", "name": "a", "satisfied": False}),
+                (2, {"kind": "variable", "name": "z", "satisfied": False}),
+            ],
+        )
+
+        healthy = self.success(
+            "run.prepare",
+            prepare_params
+            | {"initialVariables": {"a": 1, "z": 1}, "inputs": {"requiredInput": "sample"}},
+        )
+        self.assertEqual(
+            (healthy["valid"], healthy["diagnosticCount"], healthy["requirementCount"]),
+            (True, 0, 3),
+        )
+
     def test_diagnostics_text_code_and_null_node_id_filter(self):
         value = definition("diagFilter")
         value["parameters"] = {
