@@ -185,6 +185,8 @@ Engine 与原 Agent 建立新的认证连接后，在后台核对同一工作空
 
 完成调用从活动内存移除，历史结果按运行与帧索引读取；历史事件在存储中分页消费。格式 6 增加 `run_catalog_version`、`run_frame_version`、`run_metrics` 及 `execution_inspection_names`、`run_state_sequence`、`frame_unfinished` 索引，工作空间打开时把残留未完成运行统一标记为 `interrupted` 并取消未完成帧。调度线程遇到存储错误隔离受影响运行，其余运行继续调度。格式升级失败回滚全部结构和版本号，重新打开后可再次升级。
 
+公共 `run.snapshot` 和 `event.subscribe` 在核对运行及读取权限后，读取持久化的调用帧计数记录。已存在的运行缺失该必要记录时返回 `STORAGE_CORRUPT`（`retry=never`），在登记查询集合或订阅前结束。实际运行标识未匹配仍返回 `RESOURCE_NOT_FOUND`。
+
 格式 7 增加 `run_input_lease`。申请租约前先提交运行与 Agent 实例的关联，拿到授予后补齐租约标识和代次，然后才能交付给调用方。等待 Agent 回包时不占用数据库事务。运行终态、事件、历史视图和已核实关联的移除在同一事务中提交。未确认的关联在重启后仍然有效。若运行只是在停止时等待最后一次代次核对，且从未发出过租约申请，重启后标为 `interrupted/notRequired`。
 
 格式 9 增加 `pause_record` 和 `resume_plan`。从工作空间可以核对原暂停与计划的使用状态，确认能力和可继续的事件游标只在原会话有效。

@@ -53,7 +53,7 @@ class RunQueries:
 
     def snapshot(self, session, run_id):
         self.store.check_access(run_id, self.engine.run_access(session), "run.read")
-        row = self.lifecycle.read(run_id)
+        row = self.lifecycle.read(run_id, describe_missing_metrics=True)
         source = {
             "run": run_id,
             "version": row["data_version"],
