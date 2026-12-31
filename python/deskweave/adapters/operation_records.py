@@ -275,16 +275,6 @@ def check_events(db, row, read, checkpoint, transition):
 def check_history(db, workspace_id, read, checkpoint):
     from deskweave.adapters import input_records
 
-    version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version < 10:
-        if db.execute(
-            "SELECT 1 FROM command_receipt WHERE subject_kind='operation' "
-            "OR method IN (?,?,?) LIMIT 1",
-            (BACKUP, CANCEL, SUBMIT),
-        ).fetchone():
-            raise corrupt()
-        return
-
     # One pass over receipts in subject order and a bounded event history per
     # operation. Neither cancellation nor recovery can append a second admission.
     receipts = rows(
@@ -301,8 +291,6 @@ def check_history(db, workspace_id, read, checkpoint):
             raise corrupt()
         is_input = row["method"] == SUBMIT
         if is_input:
-            if version < 14:
-                raise corrupt()
             point = input_records.read_point(row, read, checkpoint)
             input_records.check_asset(db, row, point)
             final = input_records.snapshot(row, read, checkpoint, point)

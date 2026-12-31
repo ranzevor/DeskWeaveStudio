@@ -298,17 +298,17 @@ restored = restore_workspace(
 )
 ```
 
-`backup_workspace` 接收已打开的 `Workspace`。从其事务或请求预算内部调用会被拒绝。备份先固定一个已提交的 SQLite 读快照，数据库复制结束即释放读事务。在途备份最后退出前保留工作空间写锁文件的所有权。关闭工作空间会中止尚未提交的备份。
+`backup_workspace` 接收已打开、数据库格式为 15 的 `Workspace`。从其事务或请求预算内部调用会被拒绝。备份先固定一个已提交的 SQLite 读快照，数据库复制结束即释放读事务。在途备份最后退出前保留工作空间写锁文件的所有权。工作空间关闭先于清单发布时，备份中止。
 
 备份需要 Python 的 [SQLite 序列化接口](https://docs.python.org/3.12/library/sqlite3.html#sqlite3.Connection.serialize)。页数乘以页大小超过 [SQLite 单次分配上限](https://www.sqlite.org/compile.html#max_allocation_size) 2,147,483,391 字节时返回 `LIMIT_EXCEEDED`。峰值内存随数据库快照大小线性增长，序列化时 SQLite 的连续缓冲区和 Python 字节串可能同时占用内存。临时库也可能使用磁盘空间。运行库不支持序列化或分配内存失败时返回 `STORAGE_ERROR`。独立存放的资产和文档按摘要分块复制，不计入数据库序列化上限。
 
-`restore_workspace` 支持格式 8～15 的完整备份。恢复到新目录时保留原数据库版本，成功时 `opened` 为 `false`，注册位置和现有连接不变。首次显式打开格式 8～14 的恢复副本时，Engine 将它升级到格式 15。两个结果中的 `manifestResource` 都相对于所选备份目录，指向同一份 `manifest.json`。提供 `expected_manifest_sha256` 可将恢复绑定到指定清单。省略时仍逐项核对[完整备份格式](../design/storage.md#完整备份格式)及内容一致性。
+`restore_workspace` 只恢复清单声明与实际数据库版本同为 15 的[完整备份](../design/storage.md#完整备份格式)。清单声明其他数据库格式时，在创建目标目录前返回 `SCHEMA_UNSUPPORTED`。数据库版本不符时不发布 `workspace.json`。成功时 `opened` 为 `false`，注册位置和现有连接不变。两个结果中的 `manifestResource` 都相对于所选备份目录，指向同一份 `manifest.json`。提供 `expected_manifest_sha256` 可将恢复绑定到指定清单；省略时仍逐项核对完整备份格式及内容一致性。
 
 两个入口都可传入无参 `checkpoint`，在等待工作空间、复制、校验和目录同步期间检查取消或期限。SQLite 单次序列化在调用前后检查取消。回调抛出 `DeskWeaveError("CANCELLED", ...)` 时中止。完成标记暂存并刷新后再检查一次取消，随后重新核对目录和已校验文件，独占发布备份清单或恢复目录的 `workspace.json`。
 
 提交前失败或取消时保留未完成目录，重试另选新目录。标记重命名后若目录同步、身份核验或收尾失败，可能已经存在完整结果。收到 `STORAGE_ERROR` 且 `retry=afterQuery` 时先核对原目标目录、完成标记和内容完整性，再决定是否需要重新执行。
 
-在临时合成工作空间运行 `uv run --frozen python -m unittest tests.engine.test_workspace_backup tests.engine.test_workspace_backup_failures tests.engine.test_pause_backup tests.engine.test_operation_migration tests.engine.test_backup_jobs tests.engine.test_backup_job_recovery tests.engine.test_backup_host tests.engine.test_workspace_restore tests.engine.test_restore_ledger tests.engine.test_restore_restart tests.engine.test_restore_storage -q`，覆盖并发保存、历史版本、恢复后编辑、引用缺失、格式升级、目录替换、取消、回执丢失和进程中断。
+在临时合成工作空间运行 `uv run --frozen python -m unittest tests.engine.test_workspace_backup tests.engine.test_workspace_backup_failures tests.engine.test_pause_backup tests.engine.test_operation_migration tests.engine.test_backup_jobs tests.engine.test_backup_job_recovery tests.engine.test_backup_host tests.engine.test_workspace_restore tests.engine.test_restore_ledger tests.engine.test_restore_restart tests.engine.test_restore_storage -q`，覆盖并发保存、历史版本、格式 15 恢复后编辑、旧备份拒绝、引用缺失、工作空间原地升级、目录替换、取消、回执丢失和进程中断。
 
 ## 分层设置
 

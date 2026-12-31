@@ -10,7 +10,6 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
-from itertools import permutations
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,14 +20,8 @@ from deskweave.coordination.directory import Directory, backend
 from deskweave.engine.run_planning import RunAccess, RunService
 from deskweave.errors import DeskWeaveError
 from deskweave.json import dumps
-from tests.engine.test_draft_migration import drop_draft_tables
 from tests.engine.test_service import workflow
-from tests.engine.test_workspace_backup import (
-    drop_operation_tables,
-    drop_pause_tables,
-    update_database_manifest,
-    use_legacy_operations,
-)
+from tests.engine.test_workspace_backup import update_database_manifest
 
 
 class WorkspaceBackupFailureTests(unittest.TestCase):
@@ -58,7 +51,7 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
     @contextmanager
     def rejected(self, code):
         with self.assertRaises(DeskWeaveError) as caught:
-            yield
+            yield caught
         self.assertEqual(caught.exception.code, code, caught.exception)
 
     def make_backup(self, name="备份"):
@@ -68,10 +61,11 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
 
     def reject_restore(self, source, code="STORAGE_CORRUPT", *, label="恢复", **options):
         destination = self.root / f"{label}-{source.name}"
-        with self.rejected(code):
+        with self.rejected(code) as caught:
             restore_workspace(source, destination, **options)
         self.assertFalse((destination / "workspace.json").exists())
         self.assert_original()
+        return destination, caught.exception
 
     def operations(self):
         backup = self.make_backup()
@@ -91,31 +85,11 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
         self.assertFalse((destination / "manifest.json").exists())
         self.assertFalse((self.root / "关闭后/manifest.json").exists())
 
-    @staticmethod
-    def change_version(db, version):
-        current = db.execute("PRAGMA user_version").fetchone()[0]
-        if version < 15 <= current:
-            db.execute("DROP TABLE workspace_settings")
-        if 10 <= version < 14 <= current:
-            use_legacy_operations(db)
-        if version < 12 <= current:
-            drop_draft_tables(db)
-        if version < 11 <= current:
-            db.execute("DROP TABLE asset_tombstone")
-        if version < 10 <= current:
-            drop_operation_tables(db)
-        if version < 9 <= current:
-            drop_pause_tables(db)
-        if version == 7:
-            db.execute("DROP TABLE run_effect_version")
-            db.execute("DROP TABLE effect_intent")
-        db.execute(f"PRAGMA user_version={version}")
-
     def test_backup_refuses_unsupported_storage_without_migrating_it(self):
         for version in (16, 14, 13, 12, 11, 10, 9, 8, 7):
             with self.subTest(version=version):
                 with self.workspace.transaction() as db:
-                    self.change_version(db, version)
+                    db.execute(f"PRAGMA user_version={version}")
                 target = self.root / str(version)
                 with self.rejected("SCHEMA_UNSUPPORTED"):
                     backup_workspace(self.workspace, target)
@@ -222,21 +196,22 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
                         elif case == "missing-head":
                             db.execute("UPDATE workflow SET head_revision='missing'")
                         else:
-                            self.change_version(db, int(case))
+                            db.execute(f"PRAGMA user_version={int(case)}")
 
                 code = "SCHEMA_UNSUPPORTED" if case in ("7", "16") else "STORAGE_CORRUPT"
                 self.reject_modified_database(source, code)
 
-    def reject_modified_database(self, source, code="STORAGE_CORRUPT", *, storage_version=None):
+    def reject_modified_database(self, source, code="STORAGE_CORRUPT"):
         database = source / "data/workspace.db"
         raw = database.read_bytes()
-        manifest = update_database_manifest(source, storage_version=storage_version)
-        self.reject_restore(source, code)
+        manifest = update_database_manifest(source)
+        _, error = self.reject_restore(source, code)
         self.assertEqual(database.read_bytes(), raw)
         self.assertEqual((source / "manifest.json").read_bytes(), manifest)
+        return error
 
     @contextmanager
-    def invalid_snapshot(self, name, workspace=None, *, storage_version=None):
+    def invalid_snapshot(self, name, workspace=None):
         source = self.root / name
         backup_workspace(workspace or self.workspace, source)
         with closing(sqlite3.connect(source / "data/workspace.db")) as db, db:
@@ -244,68 +219,69 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
             yield db
             self.assertEqual(db.execute("PRAGMA integrity_check(1)").fetchall(), [("ok",)])
             self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
-        self.reject_modified_database(source, storage_version=storage_version)
+        self.reject_modified_database(source)
 
-    def test_manifest_and_database_must_agree_even_when_both_versions_are_supported(self):
-        for declared, actual in permutations((8, 9, 10, 11, 12, 13, 14, 15), 2):
-            with (
-                self.subTest(declared=declared, actual=actual),
-                self.invalid_snapshot(f"db-{actual}-{declared}", storage_version=declared) as db,
-            ):
-                self.change_version(db, actual)
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], actual)
+    def test_restore_rejects_retired_manifest_before_creating_target(self):
+        source = self.make_backup()
+        database = source / "data/workspace.db"
+        for version in range(8, 15):
+            with self.subTest(version=version):
+                with closing(sqlite3.connect(database)) as db, db:
+                    db.execute(f"PRAGMA user_version={version}")
+                raw = database.read_bytes()
+                manifest = update_database_manifest(source, storage_version=version)
+                target, error = self.reject_restore(
+                    source,
+                    "SCHEMA_UNSUPPORTED",
+                    label=f"retired-{version}",
+                    expected_manifest_sha256=hashlib.sha256(manifest).hexdigest(),
+                )
+                self.assertEqual((error.message, error.retry), ("备份格式不受支持。", "never"))
+                self.assertFalse(target.exists())
+                self.assertEqual(database.read_bytes(), raw)
+                self.assertEqual((source / "manifest.json").read_bytes(), manifest)
 
-    def test_matching_versions_cannot_hide_extra_or_missing_pause_tables(self):
-        for version in (8, 9):
-            with (
-                self.subTest(version=version),
-                self.invalid_snapshot(f"v{version}", storage_version=version) as db,
-            ):
-                self.change_version(db, 9)
-                if version == 8:
-                    # Both headers say 8, but the two format 9 tables are still present.
-                    db.execute("PRAGMA user_version=8")
-                else:
-                    drop_pause_tables(db)
+    def test_current_manifest_must_match_the_actual_database_version(self):
+        message = "完成清单与数据库格式版本不一致。"
+        for version in range(8, 15):
+            with self.subTest(version=version):
+                source = self.make_backup(f"storage-{version}")
+                with closing(sqlite3.connect(source / "data/workspace.db")) as db, db:
+                    db.execute(f"PRAGMA user_version={version}")
+                error = self.reject_modified_database(source)
+                self.assertEqual((error.message, error.retry), (message, "never"))
 
-    def test_restore_refuses_settings_in_an_older_format(self):
-        with self.invalid_snapshot("premature-settings", storage_version=14) as db:
-            db.execute("PRAGMA user_version=14")
-
-    def test_restore_rejects_incomplete_or_damaged_version_specific_schema(self):
-        for version, name, sql in (
-            (8, "no-history", "DROP TABLE run_effect_version"),
-            (8, "bad-effect", "ALTER TABLE effect_intent RENAME COLUMN agent_receipt TO other"),
-            (9, "no-plan", "DROP TABLE resume_plan"),
-            (9, "bad-pause", "ALTER TABLE pause_record RENAME COLUMN checkpoint_hash TO other"),
-            (9, "bad-plan", "ALTER TABLE resume_plan RENAME COLUMN owner_hash TO other"),
-            (9, "no-current", "DROP INDEX pause_current"),
-            (10, "no-events", "DROP TABLE object_event"),
-            (10, "no-operations", "DROP TABLE operation"),
-            (10, "wrong-identity", "ALTER TABLE operation RENAME COLUMN backup_id TO other"),
-            (10, "no-operation-index", "DROP INDEX operation_state"),
-            (11, "no-tombstones", "DROP TABLE asset_tombstone"),
-            (11, "no-head", "ALTER TABLE asset_tombstone RENAME COLUMN current_version TO other"),
-            (12, "no-discard", "DROP TABLE draft_tombstone"),
-            (12, "bad-draft", "ALTER TABLE draft RENAME COLUMN source_hash TO other"),
-            (12, "missing-draft-ref", "DROP TABLE draft_asset_ref"),
-            (13, "unexpected-input", "ALTER TABLE operation ADD COLUMN segment_id TEXT"),
-            (14, "no-input-index", "DROP INDEX operation_asset_target"),
-            (14, "bad-intent", "ALTER TABLE operation RENAME COLUMN intent_id TO other"),
-            (15, "no-settings", "DROP TABLE workspace_settings"),
-            (15, "no-layer", "DELETE FROM workspace_settings"),
+    def test_restore_rejects_incomplete_or_damaged_current_schema(self):
+        for name, sql in (
+            ("no-history", "DROP TABLE run_effect_version"),
+            ("bad-effect", "ALTER TABLE effect_intent RENAME COLUMN agent_receipt TO other"),
+            ("no-pause", "DROP TABLE pause_record"),
+            ("no-plan", "DROP TABLE resume_plan"),
+            ("bad-pause", "ALTER TABLE pause_record RENAME COLUMN checkpoint_hash TO other"),
+            ("bad-plan", "ALTER TABLE resume_plan RENAME COLUMN owner_hash TO other"),
+            ("no-current", "DROP INDEX pause_current"),
+            ("unexpected-pause-table", "CREATE TABLE extra_pause(id TEXT)"),
+            ("no-events", "DROP TABLE object_event"),
+            ("no-operations", "DROP TABLE operation"),
+            ("wrong-identity", "ALTER TABLE operation RENAME COLUMN backup_id TO other"),
+            ("no-operation-index", "DROP INDEX operation_state"),
+            ("no-tombstones", "DROP TABLE asset_tombstone"),
+            ("no-head", "ALTER TABLE asset_tombstone RENAME COLUMN current_version TO other"),
+            ("no-discard", "DROP TABLE draft_tombstone"),
+            ("bad-draft", "ALTER TABLE draft RENAME COLUMN source_hash TO other"),
+            ("missing-draft-ref", "DROP TABLE draft_asset_ref"),
+            ("unexpected-operation-column", "ALTER TABLE operation ADD COLUMN unexpected TEXT"),
+            ("no-input-index", "DROP INDEX operation_asset_target"),
+            ("bad-intent", "ALTER TABLE operation RENAME COLUMN intent_id TO other"),
+            ("no-settings", "DROP TABLE workspace_settings"),
+            ("no-layer", "DELETE FROM workspace_settings"),
             (
-                15,
                 "missing-receipt",
                 "UPDATE workspace_settings SET version=1,restart_version=1,max_queued_runs=0",
             ),
-            (15, "wrong-key", "ALTER TABLE workspace_settings RENAME COLUMN id TO other"),
+            ("wrong-key", "ALTER TABLE workspace_settings RENAME COLUMN id TO other"),
         ):
-            with (
-                self.subTest(version=version, name=name),
-                self.invalid_snapshot(name, storage_version=version) as db,
-            ):
-                self.change_version(db, version)
+            with self.subTest(name=name), self.invalid_snapshot(name) as db:
                 db.execute(sql)
 
     def test_backup_rejects_damaged_pause_storage_without_publishing_a_manifest(self):

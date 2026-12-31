@@ -71,14 +71,14 @@ def read_deletion(db, row, checkpoint):
     return _validate(record, row, checkpoint)
 
 
-def check_deletions(db, version, checkpoint):
-    # Each deletion has exactly one receipt. Old backups must contain neither.
+def check_deletions(db, checkpoint):
+    # Each deletion has exactly one receipt.
     receipts = db.execute(
         "SELECT * FROM command_receipt WHERE subject_kind='asset' OR method='asset.delete' "
         "ORDER BY subject_id"
     )
     receipts.row_factory = sqlite3.Row
-    records = db.execute(_TOMBSTONES + "ORDER BY t.asset_id") if version >= 11 else ()
+    records = db.execute(_TOMBSTONES + "ORDER BY t.asset_id")
     for record, row in zip_longest(records, receipts):
         checkpoint()
         _validate(record, row, checkpoint)
