@@ -200,6 +200,131 @@ class BackupJobTests(BackupCase):
         self.expect_code("RESOURCE_NOT_FOUND", "operation.get", {"operationId": "missing"})
         self.assertEqual(self.status("missing")["state"], "notReceived")
 
+    def test_operation_get_reports_invalid_persisted_json_by_record(self):
+        selection = self.selection()
+        accepted = self.start(selection)
+        self.idle()
+        op = accepted["operationId"]
+        succeeded = self.get(op)
+        self.assertEqual(succeeded["state"], "succeeded")
+
+        with patch.object(backup, "copy_snapshot", side_effect=OSError("synthetic copy failure")):
+            failed_admission = self.start(self.selection(self.root / "failed"), key="failed")
+            self.idle()
+        failed_op = failed_admission["operationId"]
+        failed = self.get(failed_op)
+        self.assertEqual(failed["state"], "failed")
+        self.assertEqual(failed["error"]["code"], "STORAGE_ERROR")
+        other = self.connect("other")
+
+        cases = (
+            (accepted, "create", succeeded, "payload_hash", "状态事件", b"{"),
+            (accepted, "create", succeeded, "checkpoint_hash", "检查点", b"\xff"),
+            (accepted, "create", succeeded, "result_hash", "成功结果", b'{"result":'),
+            (failed_admission, "failed", failed, "error_hash", "错误记录", b'{"error":'),
+        )
+        for admission, key, snapshot, column, role, raw in cases:
+            with self.subTest(role=role):
+                identity = admission["operationId"]
+                params = {"operationId": identity}
+                if column == "payload_hash":
+                    table = "object_event"
+                    predicate = (
+                        "scope='operation' AND object_id=? AND seq="
+                        "(SELECT state_version FROM operation WHERE id=?)"
+                    )
+                    args = (identity, identity)
+                else:
+                    table, predicate, args = "operation", "id=?", (identity,)
+                with self.workspace.transaction() as db:
+                    original = db.execute(
+                        f"SELECT {column} FROM {table} WHERE {predicate}", args
+                    ).fetchone()[0]
+                    malformed = self.workspace._put_bytes(raw)
+                    update = f"UPDATE {table} SET {column}=? WHERE {predicate}"
+                    self.assertEqual(db.execute(update, (malformed, *args)).rowcount, 1)
+                try:
+                    result = self.request("operation.get", params)
+                    self.assertFalse(result["ok"], result)
+                    self.assertEqual(
+                        result["error"],
+                        {
+                            "code": "STORAGE_CORRUPT",
+                            "message": f"已存备份作业{role}不符合工作空间 JSON 格式。",
+                            "retry": "never",
+                        },
+                    )
+                    self.expect_code("ACCESS_DENIED", "operation.get", params, session=other)
+                    with self.workspace.transaction() as db:
+                        self.assertEqual(
+                            db.execute(
+                                f"SELECT {column} FROM {table} WHERE {predicate}", args
+                            ).fetchone()[0],
+                            malformed,
+                        )
+                finally:
+                    with self.workspace.transaction() as db:
+                        self.assertEqual(db.execute(update, (original, *args)).rowcount, 1)
+                self.assertEqual(self.get(identity), snapshot)
+                self.assertEqual(
+                    self.status(key),
+                    {
+                        "requestId": key,
+                        "operationId": identity,
+                        "state": "finished",
+                        "result": admission,
+                    },
+                )
+        self.assertEqual(self.start(selection), accepted)
+
+    def test_operation_get_preserves_original_checkpoint_error(self):
+        admission = self.start()
+        self.idle()
+        op = admission["operationId"]
+        snapshot = self.get(op)
+        self.assertEqual(snapshot["state"], "succeeded")
+        with self.workspace.transaction() as db:
+            event = db.execute(
+                "SELECT payload_hash FROM object_event WHERE scope='operation' AND object_id=? "
+                "AND seq=(SELECT state_version FROM operation WHERE id=?)",
+                (op, op),
+            ).fetchone()[0]
+        read = self.workspace._read_bytes
+
+        def check_error(code):
+            original = DeskWeaveError(code, "合成宿主授权检查失败。")
+            pending = observed = False
+
+            def read_event(identity):
+                nonlocal pending
+                value = read(identity)
+                if identity == event:
+                    pending = True
+                return value
+
+            def current():
+                nonlocal pending, observed
+                if pending:
+                    pending = False
+                    observed = True
+                    raise original
+
+            client = self.connect(revalidate=current)
+            try:
+                with patch.object(self.workspace, "_read_bytes", side_effect=read_event):
+                    response = self.request("operation.get", {"operationId": op}, session=client)
+                self.assertTrue(observed)
+                self.assertFalse(response["ok"], response)
+                self.assertEqual(response["error"], original.as_dict())
+            finally:
+                self.engine.close_session(client.id)
+
+        for code in ("INVALID_ARGUMENT", "LIMIT_EXCEEDED"):
+            with self.subTest(code=code):
+                check_error(code)
+                self.assertEqual(self.get(op), snapshot)
+                self.assertEqual(self.status()["result"], admission)
+
     def test_selection_expiry_closure_and_replaced_target_never_write(self):
         for lifetime in (0, -1, True, float("nan"), float("inf")):
             with self.assertRaises(DeskWeaveError):

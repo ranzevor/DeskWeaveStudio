@@ -227,6 +227,8 @@ operation.get/cancel 的结果包含原作业 method。作业成功时 result �
 
 `workspace.backup` 仅供已打开工作空间中具有 `workspace.manage` 权限的本地会话使用。由[宿主选择目录](../development/workspace-coordination.md#备份目录授权与结果核定)，普通请求仅携带 `outputGrant`。接收结果包含 `operationId`、`accepted=true` 和 `state=queued`。通过 `operation.get` 查询当前快照，`operation.cancel` 请求取消。成功时 `result.manifestResource` 是相对备份目录的 `manifest.json`。失败、取消或未核定时读取 `error`。未完成目录不可当作备份使用。
 
+备份作业的 `operation.get` 读取当前状态事件、检查点、成功结果或错误记录时，通过原对象读取及完整性检查后，JSON 解码若报告格式无效或大小超限，返回对应记录的 `ok=false` 查询错误，错误码为 `STORAGE_CORRUPT`，`retry=never`。对象读取、完整性检查、授权检查及期限检查本身产生的错误沿用原错误响应；原作业状态和首次受理回执仍由原记录确定。
+
 备份和恢复的提交与取消分别使用独立的请求 ID。相同客户端、请求 ID、方法和参数返回原应答。同一客户端重连后仍须具备原版本授权。`request.status` 未找到原请求时返回 `notReceived`，已登记时返回原应答和作业编号，状态为 `accepted`、`finished` 或 `uncertain`。重连后查询作业快照可取得最新结果。已知进入发布阶段但未核实的作业只在[原目录核对](../development/engine.md#工作空间备份与恢复)通过后确认成功。
 
 resource.read 接受授权资源身份、偏移与块长度，返回完整资源摘要和 Base64 块；读取完成或取消时通过 content.discard({resourceId}) 释放临时结果。content.discard 的 resourceId 与原 uploadId 分支互斥，旧上传释放请求保持有效。内容结构错误使用 INVALID_CONTENT 和 details.contentPath 定位上传 JSON，路径编码与 fieldPath 相同。bridge.* 为可信本地管理命令，不经 MCP 公开。system.capabilities 提供版本、平台、允许动作、有界容量和已协商的 desktop 平台能力摘要；各项状态、显示覆盖和原生坐标契约见[跨平台架构](../architecture/platforms.md)。

@@ -10,7 +10,7 @@ from deskweave.adapters import operation_records as records
 from deskweave.adapters.receipts import find_receipt, write_receipt
 from deskweave.adapters.workspace import utc_time
 from deskweave.errors import DeskWeaveError
-from deskweave.json import digest
+from deskweave.json import digest, loads
 
 
 def _select(db, identity):
@@ -72,7 +72,32 @@ class OperationStore:
     def _authorize(self, row, session):
         _require(row, session)
 
-    def read(self, db, identity, session=None):
+    def _read_query_record(self, identity, role):
+        data = self.workspace._read_bytes(identity)
+        callback_error = None
+
+        def checkpoint():
+            nonlocal callback_error
+            try:
+                self.workspace.check_deadline()
+            except BaseException as error:
+                callback_error = error
+                raise
+
+        try:
+            return loads(data, max_bytes=33_554_432, checkpoint=checkpoint)
+        except DeskWeaveError as error:
+            if callback_error is not None:
+                raise
+            if error.code == "INVALID_ARGUMENT":
+                message = f"已存备份作业{role}不符合工作空间 JSON 格式。"
+            elif error.code == "LIMIT_EXCEEDED":
+                message = f"已存备份作业{role}超过工作空间 JSON 大小限制。"
+            else:
+                raise
+            raise DeskWeaveError("STORAGE_CORRUPT", message) from error
+
+    def read(self, db, identity, session=None, *, query=False):
         row = _select(db, identity)
         if row is None or row["method"] != self.method:
             raise DeskWeaveError("RESOURCE_NOT_FOUND", "没有找到此作业。")
@@ -83,7 +108,10 @@ class OperationStore:
         entry = _event(db, identity, row["state_version"])
         if entry is None:
             raise records.corrupt()
-        item = self.workspace._read_object(entry["payload_hash"])
+        if query:
+            item = self._read_query_record(entry["payload_hash"], "状态事件")
+        else:
+            item = self.workspace._read_object(entry["payload_hash"])
         if item != records.event(row) or type(item["stateVersion"]) is not int:
             raise records.corrupt()
         return dict(row)
@@ -92,11 +120,23 @@ class OperationStore:
         with self.workspace.transaction() as db:
             return self.read(db, identity, session)
 
+    def query_get(self, identity, session):
+        with self.workspace.transaction() as db:
+            return self.read(db, identity, session, query=True)
+
     def point(self, row):
         return records.read_point(row, self.workspace._read_object, self.workspace.check_deadline)
 
     def snapshot(self, row):
         return records.snapshot(row, self.workspace._read_object, self.workspace.check_deadline)
+
+    def query_snapshot(self, row):
+        return records.snapshot(
+            row,
+            self.workspace._read_object,
+            self.workspace.check_deadline,
+            read_record=self._read_query_record,
+        )
 
     def _receipt(self, db, session, receipt):
         row = self.read(db, receipt["subject_id"], session)
