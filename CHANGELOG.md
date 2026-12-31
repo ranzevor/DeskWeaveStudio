@@ -97,6 +97,7 @@
 - `system.capabilities` 完成桌面能力响应构造及请求复核时，若当前 Agent 连接对象已变化，返回 `SESSION_UNAVAILABLE`，保留显式的新查询方式。
 - Windows 显示拓扑查询在同一交互桌面会话确认无活动显示区域时返回 `NO_ACTIVE_DISPLAYS`。
 - Linux X11 确认当前会话没有活动显示区域时，`desktop.topology` 返回 `NO_ACTIVE_DISPLAYS`，不再报会话不可用。
+- 活动 Wayland 图形会话选用 Portal 后端且会话总线不可用时，显示拓扑指出总线不可用，七项受影响能力报告后端不可用。
 - 正时长的指针移动从本次准入取得的实时位置开始。探测失败时在派发前返回原始错误。另一输入段先通过准入时，较早的观测作废，调用方可以查询后重试。
 - 桌面租约恢复期间，确认授权到期或本次探测取消时，Agent 释放本次已按下的输入。释放成功后保留原暂停检查点，失败时标记为 `uncertain`。首次提交恢复指针或按下事件即消耗确认授权。原生提交效果不明时返回 `uncertain`，租约拥有者会话可重放原请求并取得原结果。
 - macOS 原生探测容量达到上限时，公开同步探测返回 `DESKTOP_BUSY`，能力查询报告 `BACKEND_UNAVAILABLE` 而不 panic；SessionProbeCache 按 revision 条件提交，避免旧 refresh 覆盖较新的 session observation。

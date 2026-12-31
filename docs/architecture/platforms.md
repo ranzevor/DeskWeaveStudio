@@ -102,6 +102,8 @@ XTEST 能改变系统指针位置并投递按钮事件。确认子窗接收键�
 
 ## Linux Wayland 后端
 
+活动 Wayland 图形会话选用 `linux-wayland-portal` 且 Portal 会话总线不可用时，`desktop.topology` 返回 `SESSION_UNAVAILABLE`（`retry=never`），消息明确指出会话总线不可用。显示屏和窗口采集、绝对和相对指针输入、键盘和 Unicode 输入、全局控制快捷键报告 `sessionUnavailable` / `BACKEND_UNAVAILABLE` / `none`。四项被动录制仍报告 `NO_PASSIVE_CAPTURE`，目标激活仍报告 `PROTOCOL_MISSING`。Portal 后端的图形会话不活动时，其能力仍报告 `SESSION_INACTIVE`。活动会话的总线可用时，拓扑枚举仍返回 `CAPABILITY_NOT_IMPLEMENTED`，全局控制快捷键沿用原急停绑定状态。
+
 KDE Wayland 的可选 KWin 组件在合成器内核对前台原生窗口、调用进程和座席。同一原窗口上的确认按钮仅接受可核实的物理 USB 指针完整点击。设备来源取自 KWin 的 libinput 事件，结合当前座席、内核设备路径和 USB 控制器核对。组件默认关闭，需要与运行中的 KWin 6.6.7 匹配。原始设备向桌面账户开放写权限时，设备来源无法核实，组件拒绝解除。在隔离或嵌套桌面中，虚拟点击会被拒绝。宿主和 Agent 复核代次、清理结果和合成器身份后，通过原有本地签名协议解除急停。
 
 在已注册快捷键的 KDE Portal 会话中，人工接管按请求连接经核验的显示端点，使用 `org_kde_kwin_keystate` 第 5 版的 `fetchStates` 查询修饰键。Agent 按系统报告区分按住、粘滞和锁定，用内核对端及实际回复进程绑定原 KWin，并在读数后复核注册状态。此接口的读数只用于识别按住的修饰键。普通按键、鼠标按钮以及旧释放是否已排空仍需其他证明。[KDE 修饰键协议](https://invent.kde.org/libraries/plasma-wayland-protocols/-/blob/master/src/protocols/keystate.xml)
