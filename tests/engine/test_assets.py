@@ -367,6 +367,48 @@ class AssetsTests(EngineCase):
             "RESOURCE_NOT_FOUND",
         )
 
+    def test_asset_catalog_reports_snapshot_capacity_scope(self):
+        params = {"kind": "asset"}
+        readers = [self.editor] + [
+            self.engine.open_session(f"catalog-reader-{i}", {"asset.read"}) for i in range(4)
+        ]
+
+        def open_page(reader):
+            page = self.success("workspace.catalog", params, session=reader)
+            self.assertEqual(page["items"], [])
+            return page["snapshotId"]
+
+        def rejected(reader, message):
+            response = self.request("workspace.catalog", params, session=reader)
+            self.assertFalse(response["ok"], response)
+            self.assertNotIn("result", response)
+            self.assertEqual(
+                response["error"],
+                {"code": "LIMIT_EXCEEDED", "message": message, "retry": "never"},
+            )
+
+        def close_page(reader, snapshot):
+            self.assertEqual(
+                self.success("query.close", {"snapshotId": snapshot}, session=reader),
+                {"closed": True},
+            )
+
+        owned = [open_page(self.editor) for _ in range(8)]
+        with self.subTest(scope="session"):
+            rejected(self.editor, "当前会话查询快照数量已达到上限（8 个）。")
+        close_page(self.editor, owned.pop(0))
+        owned.append(open_page(self.editor))
+
+        for reader in readers[1:4]:
+            for _ in range(8):
+                open_page(reader)
+
+        for scope, reader in (("workspace", readers[4]), ("both", self.editor)):
+            with self.subTest(scope=scope):
+                rejected(reader, "工作空间查询快照数量已达到上限（32 个）。")
+        close_page(self.editor, owned.pop())
+        open_page(readers[4])
+
     def test_asset_catalog_keeps_snapshot_across_updates(self):
         first = self.asset("a", "a")
         second = self.asset("b", "b")
