@@ -77,7 +77,96 @@ async (page) => {
     checks.push({name:"直接帮助画板保留原绘制焦点边界",result:"pass"});
   }
   await render("editor-graph");
-  await page.locator(".editor-mode [data-go='editor-steps']").click();
+  try {
+    await page.locator(".editor-mode [data-go='editor-steps']").click();
+  } catch (error) {
+    const legendNode = '<div class="canvas-legend">…</div>';
+    const canvasNode = '<div class="canvas premium-canvas">…</div>';
+    const hitLine = "- " + legendNode + " from " + canvasNode + " subtree intercepts pointer events";
+    if (error?.name === "TimeoutError" && typeof error.message === "string" &&
+        error.message.includes(hitLine)) {
+      let evidence, diagnosticTimer;
+      try {
+        const cutoff = new Promise(resolve => {
+          diagnosticTimer = setTimeout(resolve, 250);
+        });
+        const observation = page.evaluate(() => {
+          const state = {};
+          const one = (root, selector) => {
+            const matches = root.querySelectorAll(selector);
+            return matches.length === 1 ? matches[0] : null;
+          };
+          const link = one(document, 'link[rel~="stylesheet"][href="src/styles.css"]');
+          if (link) {
+            const sheet = link.sheet;
+            const media = sheet?.media.mediaText;
+            const active = sheet && Array.from(document.styleSheets).includes(sheet) &&
+              !link.disabled && !sheet.disabled && (!media || matchMedia(media).matches);
+            state.baseSheet = active ? "active" : "inactive";
+            if (sheet) {
+              try {
+                const hasRule = Array.from(sheet.cssRules).some(rule =>
+                  rule.selectorText === ".canvas-legend" &&
+                  rule.style.getPropertyValue("pointer-events") === "none");
+                state.baseRule = hasRule ? "present" : "absent";
+              } catch { /* A CSSOM read failure leaves the rule unknown. */ }
+            }
+          }
+
+          const graph = one(document, '#stage .app-window[data-screen="editor-graph"]');
+          if (!graph) return state;
+          const canvas = one(graph, ".canvas.premium-canvas");
+          const legend = canvas && one(canvas, ":scope > .canvas-legend");
+          const button = one(graph, ".editor-mode [data-go='editor-steps']");
+          if (!legend) return state;
+          const pointer = getComputedStyle(legend).pointerEvents;
+          if (pointer) {
+            state.legendPointer = pointer === "none" || pointer === "auto" ? pointer : "other";
+          }
+          if (!button) return state;
+          const buttonBox = button.getBoundingClientRect();
+          const legendBox = legend.getBoundingClientRect();
+          state.rectanglesOverlap =
+            Math.min(buttonBox.right, legendBox.right) > Math.max(buttonBox.left, legendBox.left) &&
+            Math.min(buttonBox.bottom, legendBox.bottom) > Math.max(buttonBox.top, legendBox.top);
+          const x = buttonBox.left + buttonBox.width / 2, y = buttonBox.top + buttonBox.height / 2;
+          state.centerInViewport = buttonBox.width > 0 && buttonBox.height > 0 &&
+            x >= 0 && y >= 0 && x < document.documentElement.clientWidth &&
+            y < document.documentElement.clientHeight;
+          if (state.centerInViewport) {
+            const hit = document.elementFromPoint(x, y);
+            if (!hit) state.centerHit = "none";
+            else if (button.contains(hit)) state.centerHit = "button";
+            else if (hit === legend) state.centerHit = "legend";
+            else if (legend.contains(hit)) state.centerHit = "legend-child";
+            else state.centerHit = canvas.contains(hit) ? "canvas" : "other";
+          }
+          return state;
+        });
+        evidence = await Promise.race([observation, cutoff]);
+      } catch {
+        // An unavailable sample leaves all fields unknown.
+      } finally {
+        clearTimeout(diagnosticTimer);
+      }
+      const fields = {
+        baseSheet: ["active", "inactive"],
+        baseRule: ["present", "absent"],
+        legendPointer: ["none", "auto", "other"],
+        rectanglesOverlap: [true, false],
+        centerInViewport: [true, false],
+        centerHit: ["none", "button", "legend", "legend-child", "canvas", "other"]
+      };
+      try {
+        const note = Object.entries(fields).map(([name, allowed]) => {
+          const value = evidence?.[name];
+          return name + "=" + (allowed.includes(value) ? value : "unknown");
+        }).join(" ");
+        error.message += "\nEditor steps legend (after timeout, button center): " + note;
+      } catch { /* Preserve the original error if its message is not writable. */ }
+    }
+    throw error;
+  }
   await expect("editor-steps","画布切换步骤");
   await page.locator(".editor-mode [data-go='editor-source']").click();
   await expect("editor-source","步骤切换源码");
