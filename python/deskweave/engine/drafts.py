@@ -181,11 +181,13 @@ class DocumentSession:
                 if now >= entry[-2] or mono >= entry[-1]:
                     del cache[token]
 
-    def snapshot(self, row):
+    def snapshot(self, row, *, for_read=False):
         value = draft_summary(row)
         for field in ("sourceHash", "modelHash", "diagnosticsHash"):
             del value[field]
         diagnostics = self.workspace._read_object(row["diagnostics_hash"])
+        if for_read and type(diagnostics) is not list:
+            raise DeskWeaveError("STORAGE_CORRUPT", "已存草稿诊断内容不是数组，已停止读取。")
         value.update(diagnosticCount=len(diagnostics), diagnostics=diagnostics[:100])
         handles = {}
         expires = math.floor(self.engine.clock() + LIFETIME)
@@ -280,7 +282,7 @@ class DocumentSession:
             for index, row in enumerate(rows[:size]):
                 if editor is not None:
                     records.check_references(self, db, row)
-                value, issued = self.snapshot(row)
+                value, issued = self.snapshot(row, for_read=True)
                 cost = len(dumps(value, checkpoint=self.workspace.check_deadline)) + bool(result)
                 if cost + (marker_bytes if index + 1 < len(rows) else 0) > remaining:
                     if not result:

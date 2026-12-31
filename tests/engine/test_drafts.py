@@ -1226,6 +1226,45 @@ class DraftTests(EngineCase):
             self.assertEqual(len(diagnostics), 101)
             self.assertEqual(item["diagnostics"], diagnostics[:100])
 
+    def test_read_rejects_non_array_stored_diagnostics(self):
+        with self.engine.open_document(self.editor, "hello") as document:
+            saved = self.call(
+                document,
+                "draft.write",
+                edit(document, self.model["source"], model=self.model, model_version=1),
+                "draft-original",
+            )
+            (item,) = self.page(document, document.editor_id)["items"]
+            self.assertEqual((item["diagnosticCount"], item["diagnostics"]), (0, []))
+            params = {
+                "workflowId": "hello",
+                "editorId": document.editor_id,
+                "cursor": None,
+                "pageSize": 1,
+            }
+            for stored in ({}, "not an array"):
+                with self.subTest(stored=stored):
+                    with self.workspace.transaction() as db:
+                        identity = self.workspace._put_object(stored)
+                        db.execute(
+                            "UPDATE draft SET diagnostics_hash=? "
+                            "WHERE workflow_id=? AND editor_id=?",
+                            (identity, *document.key),
+                        )
+                    reply = document.call("draft.read", params, request_id=uuid4().hex)
+                    validate("urn:deskweave:message:1", reply)
+                    self.assertFalse(reply["ok"], reply)
+                    self.assertEqual(
+                        reply["error"],
+                        {
+                            "code": "STORAGE_CORRUPT",
+                            "message": "已存草稿诊断内容不是数组，已停止读取。",
+                            "retry": "never",
+                        },
+                    )
+            status = self.call(document, "request.status", {"requestId": "draft-original"})
+            self.assertEqual((status["state"], status["result"]), ("finished", saved))
+
     def test_discard_blocks_a_late_initial_write_and_a_reopen(self):
         with self.engine.open_document(self.editor, "hello") as document:
             identity = document.editor_id
