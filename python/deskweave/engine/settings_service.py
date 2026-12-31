@@ -192,6 +192,7 @@ class WorkspaceSettings:
                 if params["scope"] != "workspace" or any(
                     item["key"] not in settings_receipts.KEYS for item in params["updates"]
                 ):
+                    self._layers.check_unique_updates(params["updates"])
                     raise DeskWeaveError(
                         "METHOD_UNAVAILABLE", "仅支持保存工作空间的排队上限和接管策略。"
                     )
