@@ -316,6 +316,7 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
             ("no-events", "DROP TABLE object_event"),
             ("no-operations", "DROP TABLE operation"),
             ("no-layer", "DELETE FROM workspace_settings"),
+            ("no-history-index", "DROP INDEX revision_workflow_created"),
             ("wrong-key", "ALTER TABLE pause_record RENAME COLUMN held_inputs_hash TO other"),
         ):
             with self.subTest(name=name), Workspace(self.root / name, create=True) as workspace:
@@ -364,6 +365,37 @@ class WorkspaceBackupFailureTests(unittest.TestCase):
             self.assertIn("by_client", indexes)
             actual = restored.read(self.definition["id"], self.revision)
             self.assertEqual(actual["definition"], self.definition)
+
+    def test_restore_adds_the_legacy_history_index_only_on_explicit_open(self):
+        source = self.make_backup()
+        database = source / "data/workspace.db"
+        target = self.root / "恢复"
+        index = "revision_workflow_created"
+
+        def indexes(db):
+            return {row[1] for row in db.execute("PRAGMA index_list(revision)")}
+
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute(f"DROP INDEX {index}")
+        manifest = update_database_manifest(source)
+        result = restore_workspace(
+            source, target, expected_manifest_sha256=hashlib.sha256(manifest).hexdigest()
+        )
+        self.assertIs(result["opened"], False)
+        for root in (source, target):
+            uri = (root / "data/workspace.db").as_uri() + "?mode=ro&immutable=1"
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 15)
+                self.assertNotIn(index, indexes(db))
+        with Workspace(target) as restored, restored.transaction() as db:
+            self.assertIn(index, indexes(db))
+            actual = restored.read(self.definition["id"], self.revision)
+            self.assertEqual(actual["definition"], self.definition)
+
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute(f"CREATE INDEX {index} ON revision(sequence)")
+        manifest = update_database_manifest(source)
+        self.reject_restore(source, expected_manifest_sha256=hashlib.sha256(manifest).hexdigest())
 
     def test_run_catalog_cannot_have_two_current_rows(self):
         access = RunAccess("runner", "ref", 1, frozenset({"workflow.read", "run.execute"}))
