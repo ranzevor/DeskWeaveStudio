@@ -81,7 +81,7 @@ function extractionConfig(s){
  '</div><aside class="stack">'+panel('候选检测参数','<div class="ve-param-group"><h4>特征融合权重</h4><div class="ve-form3">'+num('轮廓权重',values[4],0,1,"any")+num('颜色权重',values[5],0,1,"any")+num('角点权重',values[6],0,1,"any")+'</div></div><div class="ve-param-group"><h4>候选几何范围</h4><div class="form-grid">'+num('最小面积（px²）',values[7],4,67108864)+num('最大面积（px²）',values[8],4,67108864)+num('最小宽高比',values[9],.01,100,"any")+num('最大宽高比',values[10],.01,100,"any")+'</div></div><div class="ve-param-group"><h4>筛选与去重</h4><div class="form-grid">'+num('最低融合评分',values[11],0,1,"any")+num('重叠阈值',values[12],0,1,"any")+num('图像相似距离',values[13],0,64)+num('最多候选',values[14],1,2000)+num('检测超时（毫秒）',values[15],100,120000)+'</div></div>'+check('排除独立正文块',true)+'<p class="ve-field-error" data-ve-error aria-live="polite"></p>')+'</aside></form>',0,btn('取消','assets')+action('开始提取','templates-progress','primary',true));
 }
 function candidateGrid(){
- return '<div class="ve-candidate-toolbar"><div class="row">'+action('全选','templates-candidates').replace('data-go="templates-candidates"','data-ve-select="all"')+action('反选','templates-candidates').replace('data-go="templates-candidates"','data-ve-select="invert"')+action('取消所选','templates-candidates').replace('data-go="templates-candidates"','data-ve-select="none"')+'</div><label class="ve-score-label">最低评分 <select data-ve-score aria-label="最低候选评分"><option value="0">全部候选</option><option value="0.9">0.90 及以上</option><option value="0.95">0.95 及以上</option></select></label><span class="spacer"></span><strong data-ve-selection>已选 '+T.selected.length+' 项</strong></div><div class="ve-candidates">'+candidates.map((c,i)=>'<article class="ve-candidate" data-ve-card data-candidate="'+i+'" data-score="'+c.score+'"><div class="ve-candidate-top"><label><input type="checkbox" data-ve-candidate value="'+i+'" '+(T.selected.includes(i)?'checked':'')+' aria-label="选择'+c.name+'"> '+esc(c.name)+'</label>'+pill(c.score.toFixed(2),'green')+'</div><button class="ve-thumb checkerboard" type="button" data-go="templates-candidate" data-ve-candidate-open="'+i+'" aria-label="查看'+c.name+'原图边界">'+sample(c)+'</button><div class="ve-candidate-caption"><span>'+c.w+' × '+c.h+' px</span><span>'+c.source+'</span></div><div class="ve-candidate-score" aria-label="融合评分 '+c.score+'"><i style="width:'+(c.score*100)+'%"></i></div></article>').join("")+'</div><div class="ve-bottom"><span>显示 6 / 6 项 · 按评分与位置排序</span><span class="spacer"></span>'+'<button type="button" class="btn small" disabled>上一页</button>'+pill('第 1 页')+'<button type="button" class="btn small" disabled>下一页</button>'+'</div>';
+ return '<div class="ve-candidate-toolbar"><div class="row">'+action('全选','templates-candidates').replace('data-go="templates-candidates"','data-ve-select="all"')+action('反选','templates-candidates').replace('data-go="templates-candidates"','data-ve-select="invert"')+action('取消所选','templates-candidates').replace('data-go="templates-candidates"','data-ve-select="none"')+'</div><label class="ve-score-label">最低评分 <select data-ve-score aria-label="最低候选评分"><option value="0">全部候选</option><option value="0.9">0.90 及以上</option><option value="0.95">0.95 及以上</option></select></label><span class="spacer"></span><strong data-ve-selection role="status" aria-atomic="true">已选 '+T.selected.length+' 项</strong></div><div class="ve-candidates">'+candidates.map((c,i)=>'<article class="ve-candidate" data-ve-card data-candidate="'+i+'" data-score="'+c.score+'"><div class="ve-candidate-top"><label><input type="checkbox" data-ve-candidate value="'+i+'" '+(T.selected.includes(i)?'checked':'')+' aria-label="选择'+c.name+'"> '+esc(c.name)+'</label>'+pill(c.score.toFixed(2),'green')+'</div><button class="ve-thumb checkerboard" type="button" data-go="templates-candidate" data-ve-candidate-open="'+i+'" aria-label="查看'+c.name+'原图边界">'+sample(c)+'</button><div class="ve-candidate-caption"><span>'+c.w+' × '+c.h+' px</span><span>'+c.source+'</span></div><div class="ve-candidate-score" aria-label="融合评分 '+c.score+'"><i style="width:'+(c.score*100)+'%"></i></div></article>').join("")+'</div><div class="ve-bottom"><span data-ve-visible-count role="status" aria-atomic="true">显示 '+candidates.length+' / '+candidates.length+' 项 · 按评分与位置排序</span><span class="spacer"></span>'+'<button type="button" class="btn small" disabled>上一页</button>'+pill('第 1 页')+'<button type="button" class="btn small" disabled>下一页</button>'+'</div>';
 }
 function candidatesView(s){
  return templateShell(s,panel('报表中心截图 · 检测结果',candidateGrid(),pill('6 个候选','blue'))+
@@ -347,11 +347,22 @@ V['observations-extra']=s=>{
 window.DW=window.DW||{};
 window.DW.templatesExtra=V['templates-extra'];
 window.DW.observationsExtra=V['observations-extra'];
+function updateCandidateCounts(area){
+ if(!area?.matches('.ve-template-candidates')||!area.closest('#stage > .app-window[data-screen="templates-candidates"]'))return;
+ const score=area.querySelector('[data-ve-score]'),total=area.querySelector('[data-ve-selection]'),visible=area.querySelector('[data-ve-visible-count]');
+ if(!score||!total||!visible)return;
+ const cards=[...area.querySelectorAll('[data-ve-card]')],shown=cards.filter(card=>!card.hidden).length;
+ const outside=cards.filter(card=>card.hidden&&T.selected.includes(Number(card.dataset.candidate))).length;
+ const selectedText='已选 '+T.selected.length+' 项'+(Number(score.value)>0?'（其中筛选外 '+outside+' 项）':'');
+ const visibleText='显示 '+shown+' / '+cards.length+' 项 · 按评分与位置排序';
+ if(total.textContent!==selectedText)total.textContent=selectedText;
+ if(visible.textContent!==visibleText)visible.textContent=visibleText;
+}
 function updateSelection(){
  const area=document.querySelector('.ve-templates');if(!area)return;
  T.selected=[...area.querySelectorAll('[data-ve-candidate]:checked')].map(x=>Number(x.value));
  T.namingDirty=true;T.proposal=null;
- const total=area.querySelector('[data-ve-selection]');if(total)total.textContent='已选 '+T.selected.length+' 项';
+ updateCandidateCounts(area);
  area.querySelectorAll('[data-ve-require-selection]').forEach(x=>x.disabled=T.selected.length===0);
  area.querySelectorAll('[data-ve-card]').forEach(x=>x.classList.toggle('ve-selected',!!x.querySelector('[data-ve-candidate]')?.checked));
 }
@@ -385,7 +396,13 @@ document.addEventListener('change',event=>{
   const index=Number(input.dataset.veCandidateKeep);T.selected=input.checked?[...new Set([...T.selected,index])]:T.selected.filter(x=>x!==index);T.namingDirty=true;invalidateNames();
  }
  if(input.matches('[data-ve-field^="naming-"]')){syncNaming(input.closest('form'));T.namingDirty=true;invalidateNames();}
- if(input.matches('[data-ve-score]'))document.querySelectorAll('[data-ve-card]').forEach(card=>card.hidden=Number(card.dataset.score)<Number(input.value));
+ if(input.matches('[data-ve-score]')){
+  const area=input.closest('#stage > .app-window[data-screen="templates-candidates"] .ve-template-candidates');
+  if(area){
+   area.querySelectorAll('[data-ve-card]').forEach(card=>card.hidden=Number(card.dataset.score)<Number(input.value));
+   updateCandidateCounts(area);
+  }
+ }
  if(input.matches('[data-ve-field="query-sort"]')){const form=document.querySelector('[data-ve-history]');if(form&&applyQuery(form))navigate('observations-history');}
  if(input.matches('[data-ve-field="session-connection"]')){const label=document.querySelector('[data-ve-session-version]');if(label)label.textContent=input.value.match(/版本 \d+/)?.[0]||'未选择';}
  if(input.matches('[data-ve-field="session-output-mode"]')){
