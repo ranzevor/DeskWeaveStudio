@@ -236,13 +236,23 @@ class Directory(Resource):
         except (OSError, DeskWeaveError):
             return False
 
-    def write(self, name, data, *, exclusive=False, limit=16384, commit_guard=None):
+    def write(
+        self,
+        name,
+        data,
+        *,
+        exclusive=False,
+        limit=16384,
+        commit_guard=None,
+        on_pre_replace_readback_error=None,
+    ):
         if type(data) is not bytes or len(data) > limit:
             raise ValueError("协调记录应为限制范围内的字节。")
         name = self._name(name)
         temporary = ".tmp-" + secrets.token_hex(16)
         stream = self.open(temporary, write=True, exclusive=True, delete=True)
         published = attempted = False
+        readback_error = None
         try:
             offset = 0
             while offset < len(data):
@@ -257,10 +267,18 @@ class Directory(Resource):
                 self.check()
                 if commit_guard is not None:
                     stream.seek(0)
-                    if (
-                        not self._matches_file(temporary, stream)
-                        or read_bounded(stream, limit) != data
-                    ):
+                    matches = self._matches_file(temporary, stream)
+                    if matches:
+                        try:
+                            matches = read_bounded(stream, limit) == data
+                        except OSError as failure:
+                            if (
+                                on_pre_replace_readback_error is not None
+                                and failure.errno == errno.EIO
+                            ):
+                                readback_error = failure
+                            raise
+                    if not matches:
                         raise DeskWeaveError("RESOURCE_DENIED", "待发布的工作空间记录已改变。")
                 attempted = True
                 self._raw.replace(stream, temporary, name, exclusive=exclusive)
@@ -287,6 +305,16 @@ class Directory(Resource):
                         stream.close()
             except BaseException as closing:
                 raise BaseExceptionGroup("协调记录写入与清理失败。", [error, closing]) from None
+            if (
+                on_pre_replace_readback_error is not None
+                and readback_error is error
+                and not attempted
+                and not published
+                and not uncertain
+                and remove
+            ):
+                # The original temporary was removed and the marker was not attempted.
+                on_pre_replace_readback_error(error)
             if (
                 commit_guard is not None
                 and (published or uncertain)

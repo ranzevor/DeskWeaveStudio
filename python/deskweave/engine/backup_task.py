@@ -40,6 +40,7 @@ class BackupTask:
         self.cancelled = threading.Event()
         self.fence = threading.Lock()
         self.entered = self.published = False
+        self._pre_replace_readback_error = None
         self.done = threading.Event()
         self._release_lock = threading.Lock()
         self._released = False
@@ -83,6 +84,9 @@ class BackupTask:
         yield
         self.published = True
 
+    def record_pre_replace_readback_error(self, error):
+        self._pre_replace_readback_error = error
+
     def _copy(self):
         self.checkpoint()
         self.selection.check_new()
@@ -106,7 +110,15 @@ class BackupTask:
             if self.published:
                 self.outcome = None
             elif self.entered:
-                self.outcome = "EFFECT_UNCERTAIN"
+                if (
+                    self._pre_replace_readback_error is not None
+                    and isinstance(error, DeskWeaveError)
+                    and error.code == "STORAGE_ERROR"
+                    and error.__cause__ is self._pre_replace_readback_error
+                ):
+                    self.outcome = error.code
+                else:
+                    self.outcome = "EFFECT_UNCERTAIN"
             elif (
                 self.cancelled.is_set()
                 or self.manager.closing.is_set()
@@ -118,6 +130,7 @@ class BackupTask:
             if not isinstance(error, (Exception, CancelledError)):
                 raise
         finally:
+            self._pre_replace_readback_error = None
             self._settle()
 
     def _settle(self):

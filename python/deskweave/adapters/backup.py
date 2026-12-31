@@ -49,9 +49,12 @@ _FIELDS = frozenset(
 def _completion():
     published = False
 
-    def publish(directory, name, raw, guard):
+    def publish(directory, name, raw, guard, *, on_pre_replace_readback_error=None):
         nonlocal published
-        directory.write(name, raw, exclusive=True, limit=MAX_FRAME, commit_guard=guard)
+        options = {}
+        if on_pre_replace_readback_error is not None:
+            options["on_pre_replace_readback_error"] = on_pre_replace_readback_error
+        directory.write(name, raw, exclusive=True, limit=MAX_FRAME, commit_guard=guard, **options)
         published = True
 
     try:
@@ -322,7 +325,15 @@ def backup_workspace(
                     with nullcontext() if _job is None else _job.publication():
                         yield
 
-            publish(target.root, _MANIFEST, raw, commit)
+            publish(
+                target.root,
+                _MANIFEST,
+                raw,
+                commit,
+                on_pre_replace_readback_error=(
+                    None if _job is None else _job.record_pre_replace_readback_error
+                ),
+            )
             return result
 
 
