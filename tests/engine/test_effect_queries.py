@@ -158,6 +158,101 @@ class EffectQueryTests(EngineCase):
         self.assertIsNone(latest["matchedCount"])
         self.assertEqual(latest["countState"], "notComputed")
 
+    def history_snapshot_pair(self):
+        self.publish(
+            self.run_id,
+            ("first", "sent"),
+            ("second", "sent"),
+            ("middle", "in_flight"),
+            ("fourth", "sent"),
+            ("fifth", "sent"),
+        )
+        previous = self.snapshot()
+        self.publish(self.run_id, ("middle", "sent"))
+        return previous, self.snapshot()
+
+    def add_history_overlap(self, previous, current):
+        # Damage only a historical view interval in the test-owned database.
+        with self.workspace.transaction() as db:
+            changed = db.execute(
+                "UPDATE run_effect_version SET valid_until=? "
+                "WHERE segment_id=? AND version=? AND valid_until=?",
+                (
+                    current["dataVersion"] + 1,
+                    "middle",
+                    previous["dataVersion"],
+                    current["dataVersion"],
+                ),
+            )
+            self.assertEqual(changed.rowcount, 1)
+
+    def assert_effect_overlap(self, query):
+        response = self.request("query.read", query, session=self.reader)
+        self.assertEqual(
+            response.get("error"),
+            {
+                "code": "STORAGE_CORRUPT",
+                "message": "输入效果快照中同一输入段存在多个有效版本。",
+                "retry": "never",
+            },
+            response,
+        )
+        self.assertFalse(response["ok"])
+        self.assertNotIn("result", response)
+
+    def test_effect_pages_reject_overlapping_versions_at_the_selected_snapshot(self):
+        previous, current = self.history_snapshot_pair()
+        self.assertEqual(current["effectCount"], 5)
+        self.add_history_overlap(previous, current)
+        for options in (
+            {"includeTotal": True},
+            {"filter": {"states": ["sent"]}, "includeTotal": True},
+            {"filter": {"states": ["sent"]}, "includeTotal": True, "order": "desc"},
+        ):
+            with self.subTest(options=options):
+                self.assert_effect_overlap(self.query(current, **options))
+        # The predecessor is still a valid member of the actual older snapshot.
+        earlier = self.page(self.query(previous, includeTotal=True))
+        self.assertEqual(earlier["matchedCount"], 5)
+        self.assertEqual([item["index"] for item in earlier["items"]], list(range(5)))
+        self.assertEqual(
+            earlier["items"][2]["value"], {"segmentId": "middle", "state": "in_flight"}
+        )
+
+    def test_effect_continuation_rejects_overlap_without_replacing_the_prior_page(self):
+        previous, current = self.history_snapshot_pair()
+        cursors = []
+        for order, index in (("asc", 0), ("desc", 4)):
+            query = self.query(current, order=order, filter={"states": ["sent"]}, pageSize=1)
+            first = self.page(query)
+            self.assertEqual(first["items"][0]["index"], index)
+            self.assertIsNotNone(first["nextCursor"])
+            cursors.append(query | {"cursor": first["nextCursor"]})
+        self.add_history_overlap(previous, current)
+
+        def registered_pages():
+            with self.workspace.transaction() as db:
+                return (
+                    set(tuple(row) for row in db.execute("SELECT * FROM query_snapshot")),
+                    set(tuple(row) for row in db.execute("SELECT * FROM query_cursor")),
+                )
+
+        before = registered_pages()
+        for query in cursors:
+            with self.subTest(order=query["order"]):
+                self.assert_effect_overlap(query)
+        with self.subTest(registration=True):
+            self.assertEqual(registered_pages(), before)
+        # The first two rows precede the overlap; a bounded read may still return the first.
+        early = self.page(self.query(current, pageSize=1, includeTotal=True))
+        self.assertEqual(early["matchedCount"], 5)
+        self.assertEqual(
+            early["items"], [{"index": 0, "value": {"segmentId": "first", "state": "sent"}}]
+        )
+        outsider = self.engine.open_session("outsider", {"run.read"})
+        hidden = self.request("query.read", cursors[0], session=outsider)
+        self.assertEqual(hidden["error"]["code"], "COLLECTION_NOT_FOUND")
+
     def test_byte_budget_resumes_after_the_last_returned_effect(self):
         segments = [letter * 240 for letter in "abc"]
         self.publish(self.run_id, *((segment, "sent") for segment in segments))

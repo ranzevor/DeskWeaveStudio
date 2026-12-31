@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -21,6 +23,7 @@ from deskweave.coordination import RestoreBootstrap, WorkspaceCoordinator
 from deskweave.errors import DeskWeaveError
 from deskweave.transport.native import ProcessBinding
 from deskweave.transport.protocol import ConnectionPolicy
+from tests.engine.test_workspace_backup import update_database_manifest
 
 
 class RestoreExampleTests(unittest.TestCase):
@@ -83,6 +86,46 @@ class WorkspaceRestoreTests(unittest.TestCase):
                 return value
             self.assertLess(time.monotonic(), deadline, value)
             time.sleep(0.02)
+
+    def test_retired_backup_finishes_with_unsupported_format_before_target_creation(self):
+        database = self.source / "data/workspace.db"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("DROP TABLE workspace_settings")
+            db.execute("PRAGMA user_version=14")
+        raw = database.read_bytes()
+        manifest = update_database_manifest(self.source, storage_version=14)
+
+        with (
+            self.connect() as service,
+            patch.object(backup, "restore_workspace", wraps=backup.restore_workspace) as restore,
+        ):
+            params = self.select(service)
+            accepted = self.success(service, "workspace.restore", params, "retired")
+            self.assertTrue(accepted["accepted"])
+            operation = {"operationId": accepted["operationId"]}
+            done = self.terminal(service, operation)
+            self.assertEqual(done["state"], "failed", done)
+            self.assertEqual(done["method"], "workspace.restore")
+            self.assertIsNone(done["result"])
+            self.assertEqual(
+                done["error"],
+                {
+                    "code": "SCHEMA_UNSUPPORTED",
+                    "message": "当前版本不支持此备份格式。",
+                    "retry": "never",
+                },
+            )
+            replayed = self.success(service, "workspace.restore", params, "retired")
+            self.assertEqual(replayed, accepted)
+            status = self.success(service, "request.status", {"requestId": "retired"})
+            self.assertEqual(status["state"], "finished")
+            self.assertEqual(status["result"], accepted)
+            self.assertEqual(status["operationId"], operation["operationId"])
+
+        restore.assert_called_once()
+        self.assertFalse(self.destination.exists())
+        self.assertEqual(database.read_bytes(), raw)
+        self.assertEqual((self.source / "manifest.json").read_bytes(), manifest)
 
     @unittest.skipUnless(os.name == "nt", "Windows directory permissions")
     def test_restore_receipts_outlive_the_logon_but_runtime_files_do_not(self):

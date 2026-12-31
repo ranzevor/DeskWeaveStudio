@@ -88,11 +88,15 @@ Engine 消息结构见 [message.schema.json](../../contracts/message.schema.json
 | emergency.status | 空参数 | 当前急停状态、代次、清理结果与人工接管标志 |
 | emergency.rearm / emergency.takeover.complete | 预期代次、本地确认能力及宿主签名 | 就绪状态和代次 |
 
+`workflow.read` 通过会话、工作空间及所选流程的读取授权后，按流程与版本标识的组合查找版本记录；组合查无匹配时，在同一事务内核对所选流程的登记记录。所选流程标识查无对应记录时，返回 `RESOURCE_NOT_FOUND`、`retry=never`，消息为“指定流程标识不对应当前工作空间的流程记录。”；流程记录存在但所选版本标识在该流程的版本记录中查无匹配时，错误码和重试条件相同，消息为“指定版本标识不对应此流程的版本记录。”。成功读取固定版本的定义和依赖保持原义。
+
 `workspace=bootstrap` 用于两类本地启动器连接。打开连接只接受 `workspace.open`。恢复连接只接受 `workspace.restore` 以及本客户端恢复作业的 `operation.get`、`operation.cancel` 和 `request.status`。工作空间内的命令仍须匹配已认证的工作空间。目录游标绑定工作空间、筛选与目录快照，过期时重新查询，不把重复条目当作新对象。
 
 `workspace.open` 要求可信本地宿主和 `workspace.manage`。启动器把选择器签发的单次目录能力绑定到当前连接，成功后返回工作空间身份、描述文件格式和当前业务权限。相同请求的重试读取原回执。目录授权不会随响应或工作空间连接转交。调用与关闭规则见[本地目录授权与工作空间打开](../development/workspace-coordination.md#本地目录授权与工作空间打开)。
 
 `workspace.restore` 需要具有 `workspace.manage` 的受信本地启动器。通过[两个独立的本地选择](../development/workspace-coordination.md#恢复作业与目录授权)提交备份来源和新目录，不能互换用途或用路径代替授权。受理时返回 `operationId`、`accepted=true` 和 `state=queued`。用 `operation.get` 查询状态。成功时 `result` 包含 `restoreId`、`backupId`、`workspaceId`、`formatVersion`、`manifestResource`、`manifestSha256`、`completedAt`、`integrity=verified` 和 `opened=false`。恢复仅写入新目录，不会覆盖或自动打开工作空间。
+
+恢复作业只恢复清单的 `storageVersion` 与实际数据库版本均为 15 的完整备份。因[格式不符](../design/storage.md#完整备份格式)结束时，`operation.get` 返回 `state=failed`，`error.retry=never`，`error.code` 为 `SCHEMA_UNSUPPORTED` 或 `STORAGE_CORRUPT`。格式核对失败不发布工作空间描述文件。作业的初次受理回执保持原样；已生效的取消或连接关闭仍按原规则处理。
 
 connection.configure 的 keyMode 为 keep、replace 或 none。replace 才接收 writeOnly 的 apiKey，keep 复用已有凭据，none 适用于无密钥的本地服务。服务端不得把密钥回写到结果、配置查询或诊断。connection.test 只返回连接及模型可用性。
 

@@ -14,7 +14,7 @@ def _inconsistent():
     return DeskWeaveError("STORAGE_CORRUPT", "运行控制回执、暂停检查点与运行事件不一致。")
 
 
-def _receipts(db, checkpoint, *, native):
+def _receipts(db, checkpoint):
     # SQLite orders the rows, so no per-run receipt list is kept in memory.
     rows = db.execute(
         "SELECT c.method,r.id,c.result,r.control_version,r.state,CASE WHEN json_valid(c.result) "
@@ -26,7 +26,7 @@ def _receipts(db, checkpoint, *, native):
     )
     for method, run_id, raw, current_version, current_state, version, pending in rows:
         checkpoint()
-        result = decode_control_result(method, run_id, raw, checkpoint, native=native)
+        result = decode_control_result(method, run_id, raw, checkpoint)
         if result.get("controlVersion") != version or result.get("pendingControl") != pending:
             raise _inconsistent()
         if result.get("accepted") is True:
@@ -51,21 +51,11 @@ def _reservations(db):
 
 
 def check_control_history(db, read_document, checkpoint):
-    native = db.execute("PRAGMA user_version").fetchone()[0] >= 9
-    receipts = _receipts(db, checkpoint, native=native)
-    if native:
-        pauses = db.execute(
-            "SELECT run_id,control_version,'paused' FROM pause_record "
-            "ORDER BY run_id,control_version"
-        )
-        required = merge(receipts, pauses, key=lambda item: item[:2])
-    else:
-        if db.execute(
-            "SELECT 1 FROM command_receipt WHERE method IN "
-            "('run.resume.prepare','run.resume.discard') LIMIT 1"
-        ).fetchone():
-            raise _inconsistent()
-        required = receipts
+    receipts = _receipts(db, checkpoint)
+    pauses = db.execute(
+        "SELECT run_id,control_version,'paused' FROM pause_record ORDER BY run_id,control_version"
+    )
+    required = merge(receipts, pauses, key=lambda item: item[:2])
 
     # An event sequence counts other events too. Read the control version from
     # the payload, including early queued events with no dataVersion.
@@ -98,5 +88,4 @@ def check_control_history(db, read_document, checkpoint):
             raise _inconsistent()
     if wanted is not None:
         raise _inconsistent()
-    if native:
-        _reservations(db)
+    _reservations(db)

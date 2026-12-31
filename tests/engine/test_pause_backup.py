@@ -12,13 +12,8 @@ from deskweave.engine.service import Engine
 from deskweave.errors import DeskWeaveError
 from deskweave.json import dumps, loads
 from tests.engine import test_lease_control, test_run_lease_recovery
-from tests.engine.test_draft_migration import drop_draft_tables
 from tests.engine.test_run_emergency_monitor import RELEASED
-from tests.engine.test_workspace_backup import (
-    drop_operation_tables,
-    drop_pause_tables,
-    update_database_manifest,
-)
+from tests.engine.test_workspace_backup import update_database_manifest
 
 
 def _history(db):
@@ -38,7 +33,7 @@ def _history(db):
     }
 
 
-class LegacyControlBackupTests(unittest.TestCase):
+class LogicalControlBackupTests(unittest.TestCase):
     def setUp(self):
         # Exercise the real queue and interpreter without a native lease.
         case = self.case = test_run_lease_recovery.RunLeaseRecoveryTests()
@@ -58,21 +53,16 @@ class LegacyControlBackupTests(unittest.TestCase):
         self.assertTrue(self.case.runtime.tick())
         return RunCommand.result(future.result(timeout=2))
 
-    def make_legacy_backup(self):
+    def make_backup(self):
         backup_workspace(self.case.workspace, self.backup)
         self.database = self.backup / "data/workspace.db"
-        with closing(sqlite3.connect(self.database)) as db, db:
+        uri = self.database.resolve(strict=True).as_uri() + "?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 15)
             for name in ("pause_record", "resume_plan"):
                 self.assertEqual(db.execute(f"SELECT count(*) FROM {name}").fetchone()[0], 0)
-            db.execute("DROP TABLE workspace_settings")
-            drop_draft_tables(db)
-            db.execute("DROP TABLE asset_tombstone")
-            drop_operation_tables(db)
-            drop_pause_tables(db)
-            db.execute("PRAGMA user_version=8")
-        update_database_manifest(self.backup, storage_version=8)
 
-    def test_legacy_queue_repeat_active_resume_and_stop_keep_their_events(self):
+    def test_queue_repeat_active_resume_and_stop_keep_their_events_in_a_backup(self):
         first = self.control("pause", 0, "first")
         again = self.control("pause", first["controlVersion"], "again")
         self.assertEqual(first, again)
@@ -88,7 +78,7 @@ class LegacyControlBackupTests(unittest.TestCase):
         self.assertEqual(stopped["state"], "cancelled")
         terminal = self.control("stop", stopped["controlVersion"], "terminal")
         self.assertEqual(terminal, stopped)
-        self.make_legacy_backup()
+        self.make_backup()
         original = self.database.read_bytes()
         target = self.root / "restored"
         self.assertFalse(restore_workspace(self.backup, target)["opened"])
@@ -116,29 +106,22 @@ class LegacyControlBackupTests(unittest.TestCase):
                     self.assertEqual(status["result"], expected)
         self.assertEqual(self.database.read_bytes(), original)
 
-    def test_legacy_backups_reject_native_outcomes_and_wrong_past_states(self):
+    def test_restore_rejects_a_control_receipt_that_disagrees_with_the_past_state(self):
         paused = self.control("pause", 0, "pause")
         self.control("resume", paused["controlVersion"], "resume")
-        self.make_legacy_backup()
-        for index, result in enumerate(
-            (
-                {"pendingControl": "attempt"},
-                {"accepted": False, "code": "TARGET_LOST", "retry": "afterQuery"},
-                paused | {"state": "running"},
+        self.make_backup()
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute(
+                "UPDATE command_receipt SET result=? WHERE request_id='pause'",
+                (dumps(paused | {"state": "running"}).decode(),),
             )
-        ):
-            with self.subTest(index=index):
-                with closing(sqlite3.connect(self.database)) as db, db:
-                    db.execute(
-                        "UPDATE command_receipt SET result=? WHERE request_id='pause'",
-                        (dumps(result).decode(),),
-                    )
-                update_database_manifest(self.backup)
-                target = self.root / f"failed-{index}"
-                with self.assertRaises(DeskWeaveError) as error:
-                    restore_workspace(self.backup, target)
-                self.assertEqual(error.exception.code, "STORAGE_CORRUPT")
-                self.assertFalse((target / "workspace.json").exists())
+        update_database_manifest(self.backup)
+        target = self.root / "failed"
+        with self.assertRaises(DeskWeaveError) as error:
+            restore_workspace(self.backup, target)
+        self.assertEqual(error.exception.code, "STORAGE_CORRUPT")
+        self.assertEqual(error.exception.message, "运行控制回执、暂停检查点与运行事件不一致。")
+        self.assertFalse((target / "workspace.json").exists())
 
     def test_pause_and_stop_reject_invalid_receipts_on_live_read_and_replay(self):
         paused = self.control("pause", 0, "pause")

@@ -411,7 +411,6 @@ def check_plans(db, workspace_id, read_document, checkpoint, byte_length, bindin
         "WHERE f.parent_id IS NOT u.parent_id LIMIT 1"
     ).fetchone():
         raise DeskWeaveError("STORAGE_CORRUPT", "未处理调用错误与父帧不一致。")
-    storage_version = db.execute("PRAGMA user_version").fetchone()[0]
     defaults = {key: contract.use for key, contract in bindings.items()}
     for run, workflow, revision, identity, client, ref, version, detached, root_frame in db.execute(
         "SELECT id,workflow_id,revision_id,snapshot_hash,owner_client_id,"
@@ -434,7 +433,7 @@ def check_plans(db, workspace_id, read_document, checkpoint, byte_length, bindin
         uses, root_nodes, scope = defaults, bindings[revision].nodes, None
         if plan["formatVersion"] == "1.1":
             entry = plan["root"]["entry"]
-            if storage_version < 13 or entry not in root_nodes:
+            if entry not in root_nodes:
                 raise _invalid_plan()
             links = read_document(bindings[revision].dependencies_hash)
             use = program_use(root, links, entry=entry, checkpoint=checkpoint)
