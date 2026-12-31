@@ -38,6 +38,8 @@ operation.get、operation.cancel、request.status 及订阅快照沿用同一结
 
 workspace.catalog 的 nameContains 为 NFC 归一化后的名称子串，states 只筛选运行目录，允许运行状态枚举；流程与资产目录使用空数组。空数组查询全部允许状态；未知状态返回 INVALID_ARGUMENT。order 为 updatedDesc、nameAsc 或 nameDesc，相同排序值以对象身份作为稳定次序键。名称匹配忽略大小写，不解释通配符、表达式或 SQL。
 
+运行目录按原筛选读取固定来源版本的页面候选（含用于续页判断的额外一项）时，核对持久状态是否属于运行状态枚举。实际入选的记录持久状态无效时，返回 STORAGE_CORRUPT（retry=never），而非将异常存储值作为运行状态输出。原名称筛选、状态筛选、授权范围和查询快照生命周期保持不变。
+
 template.candidates 在固定候选版本中先应用 minimumScore，再按评分、位置与候选身份排序。observation.query 的时间为 UTC，查询区间左闭右开，排序以时间和记录身份共同确定。记录查询每页返回同一 querySnapshot、snapshotAt 和 expiresAt。
 
 ## 集合查询工具

@@ -1122,6 +1122,109 @@ class RunPublicTests(EngineCase):
         self.assertEqual((receipt["state"], receipt["result"]), ("finished", old))
         self.assertEqual(self.success("run.start", params, request_id=old_request), old)
 
+    def test_run_catalog_rejects_invalid_selected_state_at_its_read_point(self):
+        value = definition("catalogState")
+        value["name"] = "Straße"
+        with patch("deskweave.adapters.runs.utc_time", return_value="2026-10-29T02:00:00Z"):
+            runs = [self.start(value)]
+            for request in ("second", "third"):
+                runs.append(self.success("run.start", self.params, request_id=request)["runId"])
+        runs.sort()
+        revision = self.params["revision"]
+
+        def read(params):
+            return self.success("workspace.catalog", params, session=self.remote)
+
+        def item(run, state):
+            return {"id": run, "name": "Straße", "version": revision, "state": state}
+
+        def handles():
+            with self.workspace.transaction() as db:
+                return (
+                    tuple(
+                        tuple(row) for row in db.execute("SELECT * FROM query_snapshot ORDER BY id")
+                    ),
+                    tuple(
+                        tuple(row)
+                        for row in db.execute("SELECT * FROM query_cursor ORDER BY token")
+                    ),
+                    set(self.engine.contents.resources),
+                )
+
+        def reject(params):
+            before = handles()
+            reply = self.request("workspace.catalog", params, session=self.remote)
+            self.assertEqual(
+                reply.get("error"),
+                {
+                    "code": "STORAGE_CORRUPT",
+                    "message": "运行目录快照中的持久状态不是有效运行状态。",
+                    "retry": "never",
+                },
+            )
+            self.assertNotIn("result", reply)
+            self.assertEqual(handles(), before)
+
+        pages = []
+        for order in ("nameAsc", "nameDesc", "updatedDesc"):
+            params = {"kind": "run", "order": order, "nameContains": "STRASSE", "pageSize": 1}
+            first = read(params)
+            self.assertEqual(first["items"], [item(runs[0], "queued")])
+            self.assertIsNotNone(first["nextCursor"])
+            pages.append((params, first))
+
+        self.engine.runs.runtime.pump()
+        self.assertEqual(
+            read({"kind": "run", "order": "nameAsc"})["items"],
+            [item(run, "succeeded") for run in runs],
+        )
+        continuations = []
+        for params, first in pages:
+            second_params = params | {"cursor": first["nextCursor"]}
+            second = read(second_params)
+            self.assertEqual(second["items"], [item(runs[1], "queued")])
+            self.assertEqual(second["snapshotId"], first["snapshotId"])
+            self.assertIsNotNone(second["nextCursor"])
+            third_params = params | {"cursor": second["nextCursor"]}
+            third = read(third_params)
+            self.assertEqual(third["items"], [item(runs[2], "queued")])
+            self.assertEqual(third["snapshotId"], first["snapshotId"])
+            self.assertIsNone(third["nextCursor"])
+            continuations.extend(((second_params, second), (third_params, third)))
+
+        def replace_state(run, previous, next_state, *, historic):
+            interval = "IS NOT NULL" if historic else "IS NULL"
+            with self.workspace.transaction() as db:
+                self.assertEqual(
+                    db.execute(
+                        "UPDATE run_catalog_version SET state=? WHERE run_id=? AND state=? "
+                        f"AND valid_until {interval}",
+                        (next_state, run, previous),
+                    ).rowcount,
+                    1,
+                )
+
+        invalid = "not-a-run-state"
+        replace_state(runs[2], "queued", invalid, historic=True)
+        try:
+            for params, previous in continuations:
+                with self.subTest(order=params["order"], direct=previous["nextCursor"] is None):
+                    reject(params)
+        finally:
+            replace_state(runs[2], invalid, "queued", historic=True)
+        for params, previous in continuations:
+            self.assertEqual(read(params), previous)
+
+        replace_state(runs[0], "succeeded", invalid, historic=False)
+        try:
+            with self.subTest(page="new"):
+                reject({"kind": "run", "order": "nameAsc", "pageSize": 1})
+            filtered = read({"kind": "run", "order": "nameAsc", "states": ["succeeded"]})
+            self.assertEqual(filtered["items"], [item(run, "succeeded") for run in runs[1:]])
+            self.assertIsNone(filtered["nextCursor"])
+        finally:
+            replace_state(runs[0], invalid, "succeeded", historic=False)
+
     def test_frame_pages_and_catalog_keep_source_version(self):
         run = self.start()
         old = self.snapshot(run)
@@ -1904,6 +2007,131 @@ class RunPublicTests(EngineCase):
         self.assertIsNotNone(second)
         self.assertEqual({first[0], second[0]}, {s1, s2})
         self.assertNotIn("broken", self.engine.events.subscriptions)
+
+    def test_event_read_preserves_page_limits_and_current_epoch(self):
+        from deskweave.json import dumps
+
+        run = self.start(definition("eventPages"))
+        self.engine.runs.runtime.pump()
+        self.assertEqual(self.snapshot(run)["state"], "succeeded")
+        subscription = self.success("event.subscribe", {"runId": run}, session=self.remote)
+        last = int(subscription["snapshot"]["lastSeq"])
+        self.assertGreater(last, 1)
+        params = {
+            "runId": run,
+            "instanceEpoch": subscription["instanceEpoch"],
+            "afterSeq": "0",
+            "limit": 100,
+        }
+        complete = self.success("event.read", params, session=self.remote)
+        events = complete["events"]
+        self.assertEqual([int(event["seq"]) for event in events], list(range(1, last + 1)))
+        self.assertFalse(complete["hasMore"])
+        self.assertFalse(complete["resyncRequired"])
+
+        one = self.success("event.read", params | {"limit": 1}, session=self.remote)
+        self.assertEqual(one, {"events": events[:1], "hasMore": True, "resyncRequired": False})
+        empty_size = len(dumps({"events": [], "hasMore": False, "resyncRequired": False}))
+        first_size = len(dumps(events[0]))
+        with patch.object(self.engine, "result_limit", return_value=empty_size + first_size + 1):
+            limited = self.success("event.read", params, session=self.remote)
+        self.assertEqual(limited, one)
+        with patch.object(self.engine, "result_limit", return_value=empty_size + first_size - 1):
+            oversized = self.request("event.read", params, session=self.remote)
+        self.assertEqual(oversized["error"]["code"], "QUERY_ITEM_TOO_LARGE")
+
+        remainder = self.success("event.read", params | {"afterSeq": "1"}, session=self.remote)
+        self.assertEqual(remainder["events"], events[1:])
+        self.assertEqual(
+            self.success("event.read", params | {"afterSeq": str(last)}, session=self.remote),
+            {"events": [], "hasMore": False, "resyncRequired": False},
+        )
+        reader = self.remote
+        self.engine.close_session(reader.id)
+        reconnected = self.engine.open_session(
+            reader.client_id,
+            reader.permissions,
+            authorization_version=reader.authorization_version,
+            capabilities=reader.capabilities,
+        )
+        self.assertEqual(self.success("event.read", params, session=reconnected), complete)
+
+    def test_event_read_rejects_observed_persisted_sequence_damage(self):
+        cases = (
+            ("gap", "运行事件序号不连续。"),
+            ("tail", "运行事件记录在已登记末序号前结束。"),
+            ("overrun", "运行事件序号超过已登记的末序号。"),
+            ("noninteger", "运行事件序号不是正整数。"),
+        )
+        for index, (defect, message) in enumerate(cases):
+            run = self.start(definition(f"eventDamage{index}"), request_id=f"start-{index}")
+            self.engine.runs.runtime.pump()
+            self.assertEqual(self.snapshot(run)["state"], "succeeded")
+            subscription = self.success("event.subscribe", {"runId": run}, session=self.remote)
+            last = int(subscription["snapshot"]["lastSeq"])
+            self.assertGreaterEqual(last, 3)
+            self.assertLess(last, 100)
+            params = {
+                "runId": run,
+                "instanceEpoch": subscription["instanceEpoch"],
+                "afterSeq": "0",
+                "limit": 100,
+            }
+            healthy = self.success("event.read", params, session=self.remote)
+            self.assertEqual(
+                [int(event["seq"]) for event in healthy["events"]], list(range(1, last + 1))
+            )
+            with self.workspace.transaction() as connection:
+                if defect == "gap":
+                    connection.execute("DELETE FROM run_event WHERE run_id=? AND seq=2", (run,))
+                    positions = ("0", "1")
+                elif defect == "tail":
+                    connection.execute(
+                        "DELETE FROM run_event WHERE run_id=? AND seq=?", (run, last)
+                    )
+                    positions = ("0", str(last - 1))
+                elif defect == "overrun":
+                    connection.execute(
+                        "UPDATE run_event SET seq=? WHERE run_id=? AND seq=?", (last + 1, run, last)
+                    )
+                    positions = (str(last),)
+                else:
+                    connection.execute(
+                        "UPDATE run_event SET seq=1.5 WHERE run_id=? AND seq=1", (run,)
+                    )
+                    positions = ("0",)
+
+            for changes in ({"instanceEpoch": "previous"}, {"afterSeq": str(last + 1)}):
+                self.assertEqual(
+                    self.success("event.read", params | changes, session=self.remote),
+                    {"events": [], "hasMore": False, "resyncRequired": True},
+                )
+            if defect == "gap":
+                legacy = self.engine.events.read(self.remote, params | {"afterSeq": "1"}, None)
+                self.assertEqual(legacy["events"], healthy["events"][2:])
+                self.assertFalse(legacy["resyncRequired"])
+            for position in positions:
+                with self.subTest(defect=defect, position=position):
+                    response = self.request(
+                        "event.read", params | {"afterSeq": position}, session=self.remote
+                    )
+                    result = response.get("result", {})
+                    self.assertEqual(
+                        response.get("error"),
+                        {"code": "STORAGE_CORRUPT", "message": message, "retry": "never"},
+                        (
+                            response["ok"],
+                            [event["seq"] for event in result.get("events", [])],
+                            result.get("hasMore"),
+                        ),
+                    )
+                    self.assertFalse(response["ok"])
+                    self.assertNotIn("result", response)
+            self.success(
+                "event.unsubscribe",
+                {"subscriptionId": subscription["subscriptionId"]},
+                session=self.remote,
+            )
 
     def test_worker_runtime_close_does_not_wait_on_paused_work(self):
         from pathlib import Path
