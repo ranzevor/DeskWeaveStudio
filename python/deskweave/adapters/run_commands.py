@@ -55,7 +55,7 @@ def read_plan_result(db, method, run_id, raw, checkpoint, *, owner=None):
     return value
 
 
-def decode_control_result(method, run_id, raw, checkpoint, *, native=True):
+def decode_control_result(method, run_id, raw, checkpoint):
     """Decode only persisted control outcomes; native details are never public results."""
     value = _stored_result(run_id, raw, checkpoint)
     try:
@@ -63,7 +63,7 @@ def decode_control_result(method, run_id, raw, checkpoint, *, native=True):
             validate(method_schema(method, "result"), value, checkpoint=checkpoint)
             if value["runId"] != run_id or type(value["controlVersion"]) is not int:
                 raise _invalid_control()
-        elif not native or method == "run.stop":
+        elif method == "run.stop":
             raise _invalid_control()
         elif value.keys() == {"pendingControl"}:
             attempt = value["pendingControl"]

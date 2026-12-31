@@ -26,7 +26,7 @@ from deskweave.adapters.backup_files import (
     transfer_objects,
 )
 from deskweave.adapters.backup_references import check_bindings, check_plans
-from deskweave.adapters.backup_snapshot import RESTORABLE_VERSIONS, checked_snapshot
+from deskweave.adapters.backup_snapshot import checked_snapshot
 from deskweave.adapters.draft_storage import check_drafts
 from deskweave.adapters.operation_records import check_history as check_operations
 from deskweave.adapters.workspace import _STORAGE_VERSION, Workspace, utc_time
@@ -128,7 +128,7 @@ def _manifest(source, expected):
         value["manifestVersion"] != _FORMAT
         or value["formatVersion"] != _FORMAT
         or type(value["storageVersion"]) is not int
-        or value["storageVersion"] not in RESTORABLE_VERSIONS
+        or value["storageVersion"] != _STORAGE_VERSION
     ):
         raise DeskWeaveError("SCHEMA_UNSUPPORTED", "备份格式不受支持。")
     if (

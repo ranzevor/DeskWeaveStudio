@@ -96,6 +96,8 @@ if reply["ok"]:
 
 用 `call(method, params, request_id=..., deadline_ms=30000, cancel=None)` 发起请求，或向 `dispatch(request, cancel=...)` 提交完整信封。使用连接的 `session` 和 `workspace=bootstrap`。恢复连接只接受 `workspace.restore`、`operation.get`、`operation.cancel` 和 `request.status`，查询与取消限本客户端的恢复作业。受理回执包含 `operationId`，作业结果和错误通过[本机协议](../interfaces/local-protocol.md#应用命令)查询。
 
+选取来源时固定备份目录与清单摘要。受理后的作业只恢复清单声明与实际数据库版本同为 15 的完整备份。因格式不符结束作业时，清单声明其他数据库格式返回 `SCHEMA_UNSUPPORTED`；有效清单声明 15、数据库实际为已退役的 8～14 返回 `STORAGE_CORRUPT`；实际版本在 8～15 之外返回 `SCHEMA_UNSUPPORTED`。这些格式错误均不发布恢复副本。已生效的取消或连接关闭仍按原规则终止作业。
+
 ### 取消和重连
 
 调用超时或响应丢失时，先用原请求 ID 查询 `request.status`。同一请求 ID、方法和参数的重试返回首次应答，不重复复制。取消作业用新的请求 ID 调用 `operation.cancel`。已接受取消时会进入 `cancelling`，释放资源后转为 `cancelled`。已经确认发布的作业保持成功。

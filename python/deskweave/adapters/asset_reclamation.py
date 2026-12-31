@@ -27,9 +27,9 @@ def _candidates(db, checkpoint):
     }
     if not orphaned:
         return ()
-    version = _check_version(db)
-    _check_structure(db, version)
-    check_deletions(db, version, checkpoint)
+    _check_version(db)
+    _check_structure(db)
+    check_deletions(db, checkpoint)
     # Each insert consumes one sequence number. If any missing versions
     # cannot be accounted for by committed deletions, defer reclamation.
     published, live, removed = db.execute(
