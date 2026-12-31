@@ -6,6 +6,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from functools import partial
 from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -456,6 +457,137 @@ class MacEmergencyTests(MacEmergencyFixture):
                     self.assertEqual(refused, [True])
                     self.assertEqual(threads, [threading.main_thread()] * 2)
 
+    def _assert_rearm_refusal_with_deadline_source(self, binding, expected):
+        checks = {"host": 0, "send": 0}
+        expiries = []
+        reported = None
+
+        class ObservedBudget(Budget):
+            def __init__(self, *args, role, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._role = role
+
+            def check_time(self):
+                checks[self._role] += 1
+                try:
+                    return super().check_time()
+                except DeskWeaveError as error:
+                    if error.code == "DEADLINE_EXCEEDED":
+                        expiries.append((error, self._role))
+                    raise
+
+        def confirm(generation):
+            nonlocal reported
+            try:
+                return binding.confirm_rearm(generation)
+            except DeskWeaveError as error:
+                reported = error
+                raise
+
+        try:
+            with (
+                patch.object(mac, "Budget", partial(ObservedBudget, role="host")),
+                patch(f"{__name__}.Budget", partial(ObservedBudget, role="send")),
+            ):
+                self.assert_error(expected, confirm, 12)
+        except AssertionError as failure:
+            if reported is not None and reported.code == "DEADLINE_EXCEEDED":
+                same = {role for err, role in expiries if err is reported}
+                distinct = {
+                    role: sum(err is not reported and entry == role for err, entry in expiries)
+                    for role in checks
+                }
+                if same:
+                    detail = f"same exception caught by {' and '.join(sorted(same))}"
+                elif any(distinct.values()):
+                    detail = "only different deadline exceptions caught"
+                elif any(checks.values()):
+                    detail = "checks invoked without catching a deadline exception"
+                else:
+                    detail = "neither check invoked"
+                failure.add_note(
+                    f"Rearm deadline budget: {detail}; "
+                    f"other host deadline captures={distinct['host']}; "
+                    f"other send deadline captures={distinct['send']}; "
+                    f"host checks={checks['host']}; send checks={checks['send']}"
+                )
+            raise
+
+    def test_rearm_deadline_note_distinguishes_observed_exception_identity(self):
+        final = DeskWeaveError("DEADLINE_EXCEEDED", "expired")
+        different = DeskWeaveError("DEADLINE_EXCEEDED", "expired")
+        another = DeskWeaveError("DEADLINE_EXCEEDED", "expired")
+
+        cases = (
+            (("host", final), ("send", final)),
+            (("host", final), ("send", different)),
+            (("host", None), ("send", final)),
+            (("host", different), ("send", None)),
+            (("host", different), ("host", another), ("host", final), ("send", None)),
+            (("host", None), ("send", None)),
+            (),
+        )
+        expected = (
+            ("same exception caught by host and send", 0, 0),
+            ("same exception caught by host", 0, 1),
+            ("same exception caught by send", 0, 0),
+            ("only different deadline exceptions caught", 1, 0),
+            ("same exception caught by host", 2, 0),
+            ("checks invoked without catching a deadline exception", 0, 0),
+            ("neither check invoked", 0, 0),
+        )
+        for calls, (detail, other_host, other_send) in zip(cases, expected, strict=True):
+            with self.subTest(detail=detail, other_host=other_host, other_send=other_send):
+
+                def confirm(_generation, calls=calls):
+                    for role, error in calls:
+                        budget = (mac.Budget if role == "host" else Budget)(1)
+                        if error is None:
+                            self.assertEqual(budget.check_time(), 0.01)
+                        else:
+                            with self.assertRaises(DeskWeaveError) as caught:
+                                budget.check_time()
+                            self.assertIs(caught.exception, error)
+                    raise final
+
+                outcomes = [error if error is not None else 0.01 for _, error in calls]
+                with (
+                    patch.object(Budget, "check_time", side_effect=outcomes) as check,
+                    self.assertRaises(AssertionError) as failure,
+                ):
+                    self._assert_rearm_refusal_with_deadline_source(
+                        SimpleNamespace(confirm_rearm=confirm), "RESOURCE_DENIED"
+                    )
+                self.assertEqual(check.call_count, len(calls))
+                host = sum(role == "host" for role, _ in calls)
+                send = len(calls) - host
+                self.assertEqual(
+                    failure.exception.__notes__,
+                    [
+                        f"Rearm deadline budget: {detail}; "
+                        f"other host deadline captures={other_host}; "
+                        f"other send deadline captures={other_send}; "
+                        f"host checks={host}; send checks={send}"
+                    ],
+                )
+
+    def test_rearm_deadline_note_keeps_other_refusals_and_original_assertion(self):
+        cancelled = DeskWeaveError("CANCELLED", "cancelled")
+
+        def confirm(_generation):
+            with self.assertRaises(DeskWeaveError) as caught:
+                mac.Budget(1).check_time()
+            self.assertIs(caught.exception, cancelled)
+            raise cancelled
+
+        binding = SimpleNamespace(confirm_rearm=confirm)
+        with patch.object(Budget, "check_time", side_effect=cancelled) as check:
+            self._assert_rearm_refusal_with_deadline_source(binding, "CANCELLED")
+            with self.assertRaises(AssertionError) as failure:
+                self._assert_rearm_refusal_with_deadline_source(binding, "RESOURCE_DENIED")
+        self.assertEqual(check.call_count, 2)
+        self.assertFalse(getattr(failure.exception, "__notes__", []))
+
     def test_last_dispatch_rechecks_window_and_console_without_notifications(self):
         changes = (
             (self.info, "alpha", 0, "RESOURCE_DENIED"),
@@ -484,7 +616,16 @@ class MacEmergencyTests(MacEmergencyFixture):
                     self.assertEqual(wrote, ["register", "redeem"])
                     self.assertEqual(refused, [])
                 else:
-                    self.assert_error(error, binding.confirm_rearm, 12)
+                    if (
+                        stage == "register"
+                        and boundary == "timer"
+                        and state is self.info
+                        and key == "onscreen"
+                        and value is False
+                    ):
+                        self._assert_rearm_refusal_with_deadline_source(binding, error)
+                    else:
+                        self.assert_error(error, binding.confirm_rearm, 12)
                     self.assertEqual(wrote, [] if stage == "register" else ["register"])
                     self.assertEqual(refused, [True])
                 self.assertEqual(threads, [threading.main_thread()] * 2)
