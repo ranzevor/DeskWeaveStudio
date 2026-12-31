@@ -44,7 +44,10 @@ class RunEvents:
     def release(self, owner):
         self.subscriptions = {k: v for k, v in self.subscriptions.items() if v["owner"] != owner}
 
-    def read(self, session, params, _request_id):
+    def read_public(self, session, params, request_id):
+        return self.read(session, params, request_id, check_sequence=True)
+
+    def read(self, session, params, _request_id, *, check_sequence=False):
         access = self.engine.run_access(session)
         ExecutionStore(self.workspace).check_access(params["runId"], access, "run.read")
         row = RunLifecycleStore(self.workspace).read(params["runId"])
@@ -59,6 +62,14 @@ class RunEvents:
             )
             for event in rows:
                 self.workspace.check_deadline()
+                if check_sequence:
+                    sequence = event["seq"]
+                    if type(sequence) is not int or sequence < 1:
+                        raise DeskWeaveError("STORAGE_CORRUPT", "运行事件序号不是正整数。")
+                    if sequence > row["last_seq"]:
+                        raise DeskWeaveError("STORAGE_CORRUPT", "运行事件序号超过已登记的末序号。")
+                    if sequence != after + 1:
+                        raise DeskWeaveError("STORAGE_CORRUPT", "运行事件序号不连续。")
                 message = {
                     "protocolVersion": "1.0",
                     "kind": "event",
@@ -77,6 +88,10 @@ class RunEvents:
                 size += length + 1
                 events.append(message)
                 after = event["seq"]
+            else:
+                if check_sequence and len(events) < params["limit"] and after < row["last_seq"]:
+                    self.workspace.check_deadline()
+                    raise DeskWeaveError("STORAGE_CORRUPT", "运行事件记录在已登记末序号前结束。")
         return {"events": events, "hasMore": after < row["last_seq"], "resyncRequired": False}
 
     def pending(self, session):
