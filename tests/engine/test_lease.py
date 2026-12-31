@@ -548,6 +548,8 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         except DeskWeaveError as error:
             if prior_emergency_status is not None and error.code == "RESOURCE_DENIED":
                 state, generation = prior_emergency_status
+                if state == "locked":
+                    self._macos_latch_failure = ("earlier-status-before-lease-acquire", generation)
                 error.add_note(
                     "lease.acquire: earlier fixture emergency status "
                     f"state={state}, generation={generation}"
@@ -2493,6 +2495,8 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         def finish():
             host.close()
             self.assertEqual(host.control.wait(30), 0, host.control.diagnostics)
+            if role.get("macos_emergency_window"):
+                self._macos_latch_host_closed = True
 
         stack.callback(finish)
         self.assertTrue(host.created)
@@ -3117,7 +3121,15 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         self.assertFalse(observer.created)
         self.assertNotIn(observer.pid, (os.getpid(), host.peer.process_id))
         status = read_window_status(host, observer.epoch, 10, None)
-        self.assertEqual(status["status"], observer.emergency_status())
+        host_status = status["status"]
+        observed = observer.emergency_status()
+        try:
+            self.assertEqual(host_status, observed)
+        except AssertionError:
+            generation = observed["generation"]
+            if observed["state"] == "locked" and generation != host_status["generation"]:
+                self._macos_latch_failure = ("independent-host-initial-status", generation)
+            raise
         credential = wire.credential(host.control._call("host.client", {}))
         source = {
             "clientId": credential.client_id,
@@ -3203,7 +3215,10 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             closing(Engine(Workspace(self.root / "macos-host", create=True)))
         )
         with fixture_launch(
-            self.agent_installation.executable.path, "--test-native-emergency-hotkey", children
+            self.agent_installation.executable.path,
+            "--test-native-emergency-hotkey",
+            children,
+            latch_scope=(self.root, self.local),
         ):
             client = engine.start_desktop_agent(
                 self.local, self.agent_installation, authority, idle_grace=0.1
@@ -3219,6 +3234,10 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
     def _macos_rearm_fixture(self, *, independent=False, diagnose_lease_denial=False):
         from types import SimpleNamespace
 
+        from tests.engine.desktop_provider.deskweave_desktop_agent_provider import (
+            open_latch_evidence,
+            report_latch_evidence,
+        )
         from tests.engine.macos_rearm_fixture import foreground_windows
 
         automatic = os.environ["DESKWEAVE_MACOS_REARM_TEST"] == "ci"
@@ -3226,6 +3245,16 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
             self.assertEqual(os.environ.get("RUNNER_ENVIRONMENT"), "github-hosted")
         self._require_macos_hotkey_session()
         windows = self.stack.enter_context(foreground_windows())
+        self._macos_latch_failure = None
+        self._macos_latch_host_closed = not independent
+        evidence = open_latch_evidence(self.root) if automatic else None
+        if evidence is not None:
+            self.stack.callback(
+                report_latch_evidence,
+                evidence,
+                self._testMethodName,
+                lambda: self._macos_latch_failure if self._macos_latch_host_closed else None,
+            )
         bind, client, read_claims, source = (
             self._independent_macos_host() if independent else self._embedded_macos_host()
         )
@@ -3311,6 +3340,11 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
         try:
             self.assertEqual(final_status, fixture.locked)
         except AssertionError as failure:
+            if (
+                final_status["state"] == "locked"
+                and final_status["generation"] != fixture.locked["generation"]
+            ):
+                self._macos_latch_failure = ("window-switch-final", final_status["generation"])
             if binding_status is not None:
                 failure.add_note(
                     f"macOS bind reads (first/second; phase, generation, state): {binding_status}"
@@ -3355,11 +3389,11 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
     def test_independent_macos_host_requires_active_window_and_current_authentication(self):
         self._assert_macos_current_authentication(self._macos_rearm_fixture(independent=True))
 
-    @staticmethod
-    def _confirm_embedded_macos_rearm(client, window, generation):
+    def _confirm_embedded_macos_rearm(self, client, window, generation):
         from traceback import walk_tb
 
         from deskweave.engine.emergency import confirm_window_rearm
+        from tests.engine.desktop_provider.deskweave_desktop_agent_provider import _LATCH_SLOTS
 
         read_status = client.emergency_status
         sample = None
@@ -3387,10 +3421,42 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                 if (state, actual) != ("locked", generation) and any(
                     frame is checked for frame, _ in walk_tb(error.__traceback__)
                 ):
+                    if state == "locked":
+                        self._macos_latch_failure = ("embedded-first-rearm-check", actual)
                     error.add_note(
                         f"首次急停代次核对：观察到 state={state}, generation={actual}；"
                         f"预期 state=locked, generation={generation}。"
                     )
+            if (
+                type(generation) is int
+                and 0 <= generation < _LATCH_SLOTS
+                and error.code == "RESOURCE_DENIED"
+                and error.retry == "never"
+                and error.message == "当前急停代次已变化。"
+            ):
+                tail = [frame for frame, _ in walk_tb(error.__traceback__)][-3:]
+                if len(tail) == 3:
+                    confirm, redeem, rpc = tail
+                    redeem_code = agent.AgentProcess.redeem_emergency_confirmation.__code__
+                    rpc_code = agent.AgentProcess._call_with_budget.__code__
+                    if (
+                        confirm.f_code is confirm_window_rearm.__code__
+                        and redeem.f_code is redeem_code
+                        and rpc.f_code is rpc_code
+                        and confirm.f_locals.get("agent") is client
+                        and confirm.f_locals.get("expected_generation") == generation
+                        and rpc.f_locals.get("self") is client
+                        and rpc.f_locals.get("method") == "emergency.rearm"
+                        and rpc.f_locals.get("remote_error") is error
+                    ):
+                        payload = rpc.f_locals.get("payload")
+                        if type(payload) is dict:
+                            expected = payload.get("expectedGeneration")
+                            if type(expected) is int and expected == generation:
+                                self._macos_latch_failure = (
+                                    "embedded-redeem-first-lock",
+                                    generation + 1,
+                                )
             raise
 
     def _assert_macos_current_authentication(self, fixture, *, diagnose_embedded_rearm=False):

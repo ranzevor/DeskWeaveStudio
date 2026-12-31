@@ -188,6 +188,8 @@ class Engine:
         self.inspection = Inspection(self)
         self.events = RunEvents(self)
         self._documents = set()
+        self._draft_receipts = {}
+        self._draft_receipt_until = (0.0, 0.0)
         self._sessions: dict[str, Session] = {}
         self._closing_sessions: dict[str, Session] = {}
         self._collections: dict[str, dict] = {}
@@ -274,7 +276,7 @@ class Engine:
             {"cursor": None, "pageSize": 50},
         )
         self.register("event.subscribe", self.events.subscribe, {"run.read"})
-        self.register("event.read", self.events.read, {"run.read"})
+        self.register("event.read", self.events.read_public, {"run.read"})
         self.register("event.unsubscribe", self.events.unsubscribe, set())
         self.register("system.capabilities", self._system_capabilities, set())
         self.register("settings.read", self._read_settings, {"settings.read"}, local=True)
@@ -377,15 +379,41 @@ class Engine:
     def result_limit(self, method):
         return min(self._methods[method].result_bytes, self._frame_limit - self._response_overhead)
 
+    def _refresh_draft_receipt_work(self):
+        for doc, task in tuple(self._draft_receipts.items()):
+            if not task.active():
+                task.cancel("deadlineStopped")
+                del self._draft_receipts[doc]
+        active = tuple(self._draft_receipts.values())
+        self._draft_receipt_until = (
+            max((task.wall_started + task.budget for task in active), default=0.0),
+            max((task.started + task.budget for task in active), default=0.0),
+        )
+
+    def _cancel_draft_receipts(self, reason, *, session_id=None):
+        for doc, task in tuple(self._draft_receipts.items()):
+            if session_id is None or doc.session.id == session_id:
+                task.cancel(reason)
+                del self._draft_receipts[doc]
+        self._refresh_draft_receipt_work()
+
     @property
     def has_work(self):
-        return self.runs.busy.is_set() or self.inputs.busy.is_set() or self.backups.busy.is_set()
+        real_end, engine_end = self._draft_receipt_until
+        return (
+            self.runs.busy.is_set()
+            or self.inputs.busy.is_set()
+            or self.backups.busy.is_set()
+            or (real_end > 0 and time.monotonic() < real_end and self.monotonic() < engine_end)
+        )
 
     def begin_idle_shutdown(self):
         with self._mutex:
+            self._refresh_draft_receipt_work()
             if self.has_work:
                 return False
             self._draining = True
+            self._cancel_draft_receipts("engineClosing")
             self._desktop_stopping.set()
             return True
 
@@ -534,6 +562,7 @@ class Engine:
         with self._mutex:
             self.runs.begin_close()
             self._draining = True
+            self._cancel_draft_receipts("engineClosing")
             self._desktop_stopping.set()
             self.backups.closing.set()
             self.inputs.stop_all()
@@ -600,6 +629,7 @@ class Engine:
             for session in tuple({**self._sessions, **self._closing_sessions}.values()):
                 if session.client_id == client_id:
                     try:
+                        self._cancel_draft_receipts("authorizationRevoked", session_id=session.id)
                         self.close_session(session.id)
                     except BaseException as error:
                         failures.append(error)
@@ -615,6 +645,7 @@ class Engine:
     def close_session(self, session_id: str) -> None:
         with self._mutex:
             session = self._sessions.pop(session_id, None)
+            self._cancel_draft_receipts("sessionClosed", session_id=session_id)
             for document in tuple(self._documents):
                 if document.session.id == session_id:
                     document.close()
@@ -872,11 +903,14 @@ class Engine:
                     )
             elif isinstance(result, _PendingCapabilities):
                 payload = result.base
-                desktop = None
+                desktop_report = None
                 if "platform-capabilities-v1" in session.capabilities:
-                    desktop = self._query_desktop_capabilities(deadline, current)
+                    desktop_report = self._query_desktop_capabilities(
+                        deadline, current, include_agent=True
+                    )
                 self._drop_unavailable_inputs(session, payload)
-                if desktop is not None:
+                if desktop_report is not None:
+                    reported_agent, desktop = desktop_report
                     versions = dict(payload["componentVersions"])
                     if 1 <= len(desktop["backendVersion"]) <= 64:
                         versions["agent"] = desktop["backendVersion"]
@@ -892,6 +926,8 @@ class Engine:
                     response = self._response(header, name, method, payload, max_frame_bytes)
                     if self._drop_unavailable_inputs(session, payload):
                         response = self._response(header, name, method, payload, max_frame_bytes)
+                if desktop_report is not None and self._desktop_agent is not reported_agent:
+                    raise DeskWeaveError("SESSION_UNAVAILABLE", "查询期间桌面 Agent 连接已变化。")
             elif isinstance(result, Future):
                 try:
                     result = result.result(timeout=max(0, deadline - self.monotonic()))
@@ -1455,8 +1491,8 @@ class Engine:
                 future.set_result(result)
 
     def _query_desktop_capabilities(
-        self, deadline: float, authorize: Callable[[], None]
-    ) -> dict | None:
+        self, deadline: float, authorize: Callable[[], None], *, include_agent=False
+    ) -> dict | tuple[object, dict] | None:
         acquired = False
         while not acquired:
             authorize()
@@ -1505,7 +1541,8 @@ class Engine:
             if left <= 0:
                 raise DeskWeaveError("DEADLINE_EXCEEDED", "请求已超过截止时间。")
             try:
-                return copy.deepcopy(future.result(timeout=min(left, 0.05)))
+                report = copy.deepcopy(future.result(timeout=min(left, 0.05)))
+                return (desktop_agent, report) if include_agent and report is not None else report
             except FutureTimeout:
                 continue
             except DeskWeaveError:
