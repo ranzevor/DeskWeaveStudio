@@ -340,9 +340,9 @@ class BackupJobs:
     def get(self, session, params, _request):
         self._local(session)
         identity = params["operationId"]
-        self.store.get(identity, session)
+        self.store.query_get(identity, session)
         self._settle(identity)
-        return self.store.snapshot(self.store.get(identity, session))
+        return self.store.query_snapshot(self.store.query_get(identity, session))
 
     def status(self, session, receipt):
         self._local(session)

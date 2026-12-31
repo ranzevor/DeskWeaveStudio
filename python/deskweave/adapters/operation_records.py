@@ -166,14 +166,17 @@ def _check_error(value):
         raise corrupt()
 
 
-def snapshot(row, read, checkpoint):
-    point = read_point(row, read, checkpoint)
+def snapshot(row, read, checkpoint, *, read_record=None):
+    def stored(identity, role):
+        return read(identity) if read_record is None else read_record(identity, role)
+
+    point = read_point(row, lambda identity: stored(identity, "检查点"), checkpoint)
     value = {
         "operationId": row["id"],
         "method": row["method"],
         "state": row["state"],
-        "result": read(row["result_hash"]) if row["result_hash"] else None,
-        "error": read(row["error_hash"]) if row["error_hash"] else None,
+        "result": stored(row["result_hash"], "成功结果") if row["result_hash"] else None,
+        "error": stored(row["error_hash"], "错误记录") if row["error_hash"] else None,
     }
     _validate(method_schema("operation.get", "result"), value, checkpoint)
     if value["state"] == "succeeded":
