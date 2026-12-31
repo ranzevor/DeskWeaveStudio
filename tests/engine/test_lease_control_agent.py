@@ -80,12 +80,26 @@ def _idle_pause_failure_note(client, other):
         remember("close")
         return close()
 
+    def note_resume_status_cancellation(error):
+        with suppress(Exception):
+            if (
+                error.code == "CANCELLED"
+                and error.message == "本机通信已取消。"
+                and client._stopping.is_set()
+                and (entry := first.get("entry")) is not None
+            ):
+                operation, recorded_category, recorded_phase, _ = entry
+                error.add_note(
+                    f"Post-resume lease status: scope_first={operation}; "
+                    f"category={recorded_category}; phase={recorded_phase}"
+                )
+
     with (
         patch.object(client, "_abort", observe_abort),
         patch.object(client, "close", observe_close),
     ):
         try:
-            yield mark
+            yield mark, note_resume_status_cancellation
         except DeskWeaveError as error:
             if phase[0] == "pause" and error.code == "TRANSPORT_CLOSED":
                 with suppress(Exception):
@@ -190,7 +204,7 @@ class LeaseControlAgentTests(EngineCase):
     def test_idle_pause_renews_and_resumes_the_same_lease_once(self):
         with (
             self._desktop() as (client, other),
-            _idle_pause_failure_note(client, other) as mark,
+            _idle_pause_failure_note(client, other) as (mark, note_resume_status_cancellation),
         ):
             accepted, queued = self._start_waiting_runs()
             run = accepted["runId"]
@@ -211,7 +225,11 @@ class LeaseControlAgentTests(EngineCase):
                 result = self.success("run.resume", params, **options)
                 self.assertEqual(result["state"], "running")
                 self.assertEqual(self.success("run.resume", params, **options), result)
-                active = client.lease_status(lease["leaseId"])
+                try:
+                    active = client.lease_status(lease["leaseId"])
+                except DeskWeaveError as error:
+                    note_resume_status_cancellation(error)
+                    raise
                 self.assertEqual(active["state"], "active")
                 self.assertIsNone(active["pauseSnapshot"])
                 resumed = self._wait_for_state(run, "running")

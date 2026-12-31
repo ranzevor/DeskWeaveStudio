@@ -37,6 +37,56 @@ class AssetReferenceTests(EngineCase):
     def references(self, *, session=None, **params):
         return self.success("asset.references", params, session=session)
 
+    def test_missing_asset_and_version_have_distinct_errors_and_create_no_snapshot(self):
+        asset = self.asset()
+        snapshots = []
+        for scope, params, version in (
+            ("asset", {"assetId": asset["assetId"]}, None),
+            ("version", {"assetVersion": asset["assetVersion"]}, asset["assetVersion"]),
+        ):
+            with self.subTest(scope=scope):
+                page = self.references(**params)
+                self.assertEqual(page["scope"], scope)
+                self.assertEqual(page["assetId"], asset["assetId"])
+                self.assertEqual(page["assetVersion"], version)
+                self.assertEqual(page["currentVersion"], asset["assetVersion"])
+                self.assertEqual(page["versionCount"], 1)
+                self.assertEqual((page["totalReferences"], page["hiddenReferences"]), (0, 0))
+                self.assertEqual(page["references"], [])
+                self.assertIsNone(page["nextCursor"])
+                snapshots.append(page["snapshotId"])
+
+        for params, message in (
+            (
+                {"assetId": "missing-asset"},
+                "指定资产标识不对应当前工作空间的资产记录。",
+            ),
+            (
+                {"assetVersion": "missing-version"},
+                "指定资产版本不对应当前工作空间的资产版本记录。",
+            ),
+        ):
+            with self.subTest(params=params):
+                reply = self.request("asset.references", params)
+                self.assertFalse(reply["ok"], reply)
+                self.assertEqual(
+                    reply["error"],
+                    {"code": "ASSET_NOT_FOUND", "message": message, "retry": "never"},
+                )
+                denied = self.request("asset.references", params, session=self.remote)
+                self.assertFalse(denied["ok"], denied)
+                self.assertEqual(denied["error"]["code"], "ACCESS_DENIED")
+                with self.workspace.transaction() as db:
+                    self.assertCountEqual(
+                        [row[0] for row in db.execute("SELECT id FROM query_snapshot")], snapshots
+                    )
+                    self.assertEqual(
+                        db.execute("SELECT COUNT(*) FROM query_cursor").fetchone()[0], 0
+                    )
+
+        for snapshot in snapshots:
+            self.success("query.close", {"snapshotId": snapshot})
+
     def test_large_draft_page_retains_members_but_never_pins_the_original_asset(self):
         item = self.asset()
         version = item["assetVersion"]

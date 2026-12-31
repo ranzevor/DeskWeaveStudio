@@ -204,7 +204,12 @@ def _snapshot(engine, db, session, params):
         (params.get("assetId"), version),
     ).fetchone()
     if row is None:
-        raise DeskWeaveError("ASSET_NOT_FOUND", "资产或版本不存在。")
+        message = (
+            "指定资产版本不对应当前工作空间的资产版本记录。"
+            if version is not None
+            else "指定资产标识不对应当前工作空间的资产记录。"
+        )
+        raise DeskWeaveError("ASSET_NOT_FOUND", message)
     asset_id, head, count = row
     source = _bounds(db, asset_id, version)
     arguments = source | _access(session)

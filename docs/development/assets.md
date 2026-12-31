@@ -34,6 +34,8 @@
 
 `asset.references` 需要 `asset.read`。传 `assetId` 查询全部版本，传 `assetVersion` 查看单个版本，两者只选一个。两种查询都返回资产的当前头 `currentVersion` 和全部版本数 `versionCount`。例如头版本已无人使用，旧版仍被历史流程绑定时，按头版本查到零条，按资产查仍有引用。
 
+首请求通过授权及参数检查后，所选 `assetId` 查无资产记录时返回 `ASSET_NOT_FOUND`，消息为“指定资产标识不对应当前工作空间的资产记录。”；所选 `assetVersion` 查无版本记录时返回同一错误码，消息为“指定资产版本不对应当前工作空间的资产版本记录。”。两种错误的 `retry` 均为 `never`，在建立引用快照之前返回。已登记的资产或版本即使零引用，也正常返回引用快照、零计数和空引用列表。
+
 每个 `(ownerKind, ownerId, assetVersion)` 组合计一次，结果按这三个字段依次排序。`totalReferences` 包含不可见引用，`hiddenReferences` 给出其中的不可见数量。即使 `references` 为空，隐藏的使用者也会阻止删除。
 
 | 当前使用者 | 查询与释放 |
