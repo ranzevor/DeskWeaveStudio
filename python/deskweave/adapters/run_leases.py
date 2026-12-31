@@ -28,13 +28,13 @@ def initialize_run_leases(connection):
         "SELECT type,sql FROM main.sqlite_master WHERE name='run_input_lease' COLLATE NOCASE "
         "OR (type='trigger' AND tbl_name='run_input_lease' COLLATE NOCASE) LIMIT 2"
     ).fetchall()
-    if version < 7:
+    if version == 0:
         if objects:
-            raise DeskWeaveError("STORAGE_CORRUPT", "旧版工作空间中已有同名的输入租约对象。")
+            raise DeskWeaveError("STORAGE_CORRUPT", "初始化工作空间时已存在同名的输入租约对象。")
         connection.execute(_LEASE_TABLE_SQL)
         return
 
-    # SQLite stores the original format 7 definition without IF NOT EXISTS.
+    # SQLite stores the table definition without IF NOT EXISTS.
     # The DDL includes CHECK constraints not exposed by table_info.
     if len(objects) != 1 or tuple(objects[0]) != ("table", _LEASE_TABLE_SQL):
         raise DeskWeaveError("STORAGE_CORRUPT", "工作空间的输入租约表缺失或结构不符。")

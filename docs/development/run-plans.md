@@ -62,12 +62,12 @@ Engine 用工作空间当前生效的 [`runtime.maxQueuedRuns`](engine.md#运行
 
 ## 数据格式与兼容
 
-数据库格式 4 将 command_receipt 的对象归属改为 subject_kind/subject_id，增加授权引用与代次；已有 workflow.save 行保持原请求摘要、结果、时间及 workflow 归属。升级与运行表建立在同一事务完成，失败恢复原结构与版本号。
+数据库格式 15 的 `command_receipt` 以 `subject_kind` 与 `subject_id` 记录对象归属，并保存授权引用、代次、请求摘要、结果和时间。新建时在同一事务内建立该回执表和运行表，失败恢复空库。
 
-格式 4 同时增加 run、frame、run_event、run_workflow_ref、run_asset_ref，索引覆盖运行拥有者与状态、调用创建次序、事件序号及反向版本引用。运行固定的版本和调用帧直接使用的资产可通过 [asset.references](assets.md#引用查询与删除) 查询。运行结束后，保留的历史记录仍会阻止删除其使用的资产。
+数据库保存 run、frame、run_event、run_workflow_ref、run_asset_ref，索引覆盖运行拥有者与状态、调用创建次序、事件序号及反向版本引用。运行固定的版本和调用帧直接使用的资产可通过 [asset.references](assets.md#引用查询与删除) 查询。运行结束后，保留的历史记录仍会阻止删除其使用的资产。
 
-格式 13 起支持指定入口的计划 1.1。格式 15 增加[工作空间运行设置](engine.md#保存工作空间运行设置)，不改变已接收的运行计划。格式 1～14 沿[既有升级入口](../design/storage.md#提交顺序)升级到格式 15。最高支持格式 14 的引擎拒绝打开升级后的库。已有流程、资产与保存回执保持原内容。执行位置、变量版本、运行视图及恢复索引的增量扩展见[执行内核](execution-core.md)。
+指定入口使用计划 1.1；默认入口计划 1.0 同样使用数据库格式 15。[工作空间运行设置](engine.md#保存工作空间运行设置)不改变已接收的运行计划。当前 Engine 只打开数据库格式 15 或新建空格式 0，原流程、资产与保存回执保持原内容。执行位置、变量版本、运行视图及恢复索引见[执行内核](execution-core.md)。
 
 ## 验证入口
 
-`uv run --frozen python -m unittest tests.engine.test_runs tests.engine.test_start_requirements tests.engine.test_run_from_node -q` 覆盖默认值、原始数据、预算、固定版本、依赖去重、目标授权、原子接收、重放、并发、故障回滚与格式升级。三平台 Engine 工作流同时运行源码和安装后的相关契约测试。
+`uv run --frozen python -m unittest tests.engine.test_runs tests.engine.test_start_requirements tests.engine.test_run_from_node -q` 覆盖默认值、原始数据、预算、固定版本、依赖去重、目标授权、原子接收、重放、并发、故障回滚与当前格式重开。旧库拒绝由 `tests.engine.test_service` 和 `tests.engine.test_workspace_open` 覆盖。三平台 Engine 工作流同时运行源码和安装后的相关契约测试。

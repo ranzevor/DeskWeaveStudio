@@ -5,12 +5,15 @@ from unittest.mock import patch
 from deskweave.adapters.workspace import Workspace
 from deskweave.engine.run_planning import RunAccess, RunService
 from deskweave.errors import DeskWeaveError
-from tests.engine.test_draft_migration import DRAFT_TABLES, drop_draft_tables
+from tests.engine.test_draft_migration import (
+    DRAFT_TABLES,
+    assert_reserved_name_rejected_before_query_reset,
+)
 from tests.engine.test_runs import definition
 from tests.engine.test_service import EngineCase
 
 
-class EffectMigrationTests(EngineCase):
+class EffectStorageTests(EngineCase):
     def setUp(self):
         super().setUp()
         self.database = self.directory / "data/workspace.db"
@@ -36,21 +39,6 @@ class EffectMigrationTests(EngineCase):
                 "INSERT INTO run_input_lease(run_id,agent_epoch) VALUES(?, 'other')",
                 (self.other,),
             )
-
-    def legacy_format(self, version):
-        with self.workspace.transaction() as db:
-            db.execute("DROP TABLE workspace_settings")
-            drop_draft_tables(db)
-            db.execute("DROP TABLE asset_tombstone")
-            db.execute("DROP TABLE object_event")
-            db.execute("DROP TABLE operation")
-            db.execute("DROP TABLE resume_plan")
-            db.execute("DROP TABLE pause_record")
-            if version == 7:
-                db.execute("DROP TABLE run_effect_version")
-                db.execute("DROP TABLE effect_intent")
-            db.execute(f"PRAGMA user_version={version}")
-        self.workspace.close()
 
     def contents(self):
         with closing(sqlite3.connect(self.database)) as db:
@@ -93,100 +81,75 @@ class EffectMigrationTests(EngineCase):
         self.assertEqual(caught.exception.code, code)
         self.assertEqual(self.contents(), original)
 
-    def assert_upgraded(self, previous):
+    def test_current_reopen_preserves_runs_receipts_and_leases_without_inventing_effects(self):
+        self.workspace.close()
         version, _, rows = self.contents()
         self.assertEqual(version, 15)
-        new_tables = (
-            "effect_intent",
-            "run_effect_version",
-            "pause_record",
-            "resume_plan",
-            "operation",
-            "object_event",
-            *DRAFT_TABLES,
-            "asset_tombstone",
-        )
-        self.assertEqual(rows, previous | {name: [] for name in new_tables})
-
-    def test_upgrade_preserves_runs_receipts_and_leases_without_inventing_effects(self):
-        self.legacy_format(7)
-        version, _, rows = self.contents()
-        self.assertEqual(version, 7)
         self.assertEqual(len(rows["run_input_lease"]), 2)
-        for opening in ("upgrade", "reopen"):
-            with self.subTest(opening=opening), Workspace(self.directory) as workspace:
-                with workspace.transaction() as db:
-                    self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
-                self.assert_upgraded(rows)
-
-    def test_failed_ddl_or_commit_restores_format_seven_then_retries(self):
-        self.legacy_format(7)
-        original = self.contents()
-        connect = sqlite3.connect
-
-        class FailingConnection(sqlite3.Connection):
-            def execute(self, sql, *args):
-                result = super().execute(sql, *args)
-                if stage == "ddl" and sql.startswith("CREATE UNIQUE INDEX run_effect_current"):
-                    raise sqlite3.OperationalError("failed after effect index")
-                return result
-
-            def commit(self):
-                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 15:
-                    self.execute("SELECT segment_id FROM run_effect_version")
-                    raise sqlite3.OperationalError("failed after version change")
-                super().commit()
-
-        for stage in ("ddl", "commit"):
-            with self.subTest(stage=stage):
-                with (
-                    patch(
-                        "deskweave.adapters.workspace.sqlite3.connect",
-                        side_effect=lambda *args, **kwargs: connect(
-                            *args, factory=FailingConnection, **kwargs
-                        ),
-                    ),
-                    self.assertRaisesRegex(sqlite3.OperationalError, "failed after"),
-                ):
-                    Workspace(self.directory)
-                self.assertEqual(self.contents(), original)
-        with Workspace(self.directory):
-            self.assert_upgraded(original[2])
+        self.assertEqual(rows["effect_intent"], [])
+        self.assertEqual(rows["run_effect_version"], [])
+        with Workspace(self.directory) as workspace:
+            with workspace.transaction() as db:
+                self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
+            self.assertEqual(self.contents()[2], rows)
 
     def test_older_formats_reject_existing_effect_schema_even_if_empty(self):
-        self.legacy_format(8)
+        self.workspace.close()
         with closing(sqlite3.connect(self.database)) as db:
-            for version in reversed(range(8)):
+            for version in range(15):
                 with self.subTest(version=version):
-                    if version == 6:
-                        db.execute("DROP TABLE run_input_lease")
                     db.execute(f"PRAGMA user_version={version}")
-                    self.assert_rejected()
+                    self.assert_rejected("SCHEMA_UNSUPPORTED" if version else "STORAGE_CORRUPT")
 
     def test_reserved_names_checked_before_query_tables_are_dropped(self):
-        self.legacy_format(7)
-        for statement, remove in (
-            ("CREATE TABLE EFFECT_INTENT (id TEXT)", "DROP TABLE EFFECT_INTENT"),
-            ("CREATE VIEW run_effect_version AS SELECT 1", "DROP VIEW run_effect_version"),
-            (
-                "CREATE INDEX effect_run_sequence ON query_cursor(token)",
-                "DROP INDEX effect_run_sequence",
-            ),
-            (
-                "CREATE TRIGGER RUN_EFFECT_CURRENT BEFORE DELETE ON query_snapshot "
-                "BEGIN SELECT RAISE(IGNORE); END",
-                "DROP TRIGGER RUN_EFFECT_CURRENT",
-            ),
-        ):
-            with self.subTest(statement=statement), closing(sqlite3.connect(self.database)) as db:
-                db.execute(statement)
-                self.assert_rejected()
-                db.execute(remove)
+        self.workspace.close()
+        with closing(sqlite3.connect(self.database)) as db:
+            for target, replace, statement, remove in (
+                (
+                    "effect_intent",
+                    "DROP TABLE effect_intent",
+                    "CREATE TABLE EFFECT_INTENT (id TEXT)",
+                    "DROP TABLE EFFECT_INTENT",
+                ),
+                (
+                    "run_effect_version",
+                    "DROP TABLE run_effect_version",
+                    "CREATE VIEW run_effect_version AS SELECT 1",
+                    "DROP VIEW run_effect_version",
+                ),
+                (
+                    "effect_run_sequence",
+                    "DROP INDEX effect_run_sequence",
+                    "CREATE INDEX effect_run_sequence ON query_cursor(token)",
+                    "DROP INDEX effect_run_sequence",
+                ),
+                (
+                    None,
+                    None,
+                    "CREATE TRIGGER EFFECT_INTENT BEFORE DELETE ON query_snapshot "
+                    "BEGIN SELECT RAISE(IGNORE); END",
+                    "DROP TRIGGER EFFECT_INTENT",
+                ),
+            ):
+                with self.subTest(statement=statement):
+                    schema = []
+                    if target is not None:
+                        schema = db.execute(
+                            "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL "
+                            "AND (name=? OR tbl_name=?) ORDER BY rowid",
+                            (target, target),
+                        ).fetchall()
+                        db.execute(replace)
+                    db.execute(statement)
+                    assert_reserved_name_rejected_before_query_reset(self)
+                    db.execute(remove)
+                    for (sql,) in schema:
+                        db.execute(sql)
         with Workspace(self.directory):
             self.assertEqual(self.contents()[0], 15)
 
-    def test_format_eight_requires_original_constraints_and_indexes(self):
-        self.legacy_format(8)
+    def test_current_format_requires_original_constraints_and_indexes(self):
+        self.workspace.close()
         with closing(sqlite3.connect(self.database)) as db:
             schema = db.execute(
                 "SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL "
@@ -227,8 +190,8 @@ class EffectMigrationTests(EngineCase):
             db.execute("CREATE INDEX intent_state ON effect_intent(state)")
             db.execute("CREATE INDEX history_state ON run_effect_version(state)")
         original = self.contents()
-        self.legacy_format(8)
-        self.assertEqual(self.contents()[0], 8)
+        self.workspace.close()
+        self.assertEqual(self.contents()[0], 15)
         with patch("deskweave.adapters.workspace._STORAGE_VERSION", 7):
             self.assert_rejected("SCHEMA_UNSUPPORTED")
         for table in ("effect_intent", "run_effect_version"):
@@ -255,8 +218,8 @@ class EffectMigrationTests(EngineCase):
             )
             self.assert_rejected()
 
-    def test_format_eight_never_recreates_a_missing_effect_table_or_index(self):
-        self.legacy_format(8)
+    def test_current_format_never_recreates_a_missing_effect_table_or_index(self):
+        self.workspace.close()
         for kind, name in (
             ("INDEX", "effect_run_sequence"),
             ("INDEX", "effect_run_attempt"),

@@ -76,8 +76,8 @@ if reply["ok"]:
 
 ## 持久化格式
 
-格式 3 引入正式资产、不可变版本、名称占用、分块索引、流程与资产引用。格式 11 增加 `asset_tombstone`，保存已删除资产的标识、删除前的头版本、删除版本数和删除时间。墓碑与删除回执随备份保留。格式 12 通过 `draft_asset_ref` 记录草稿的直接绑定。格式 14 通过 `operation.asset_version` 记录单次输入持有的轨迹版本。备份与恢复只使用数据库格式 15，见[完整备份格式](../design/storage.md#完整备份格式)。直接打开旧格式工作空间的原地升级失败会回滚，旧版 Engine 无法打开升级后的库。
+数据库格式 15 保存正式资产、不可变版本、名称占用、分块索引、流程与资产引用。`asset_tombstone` 保存已删除资产的标识、删除前的头版本、删除版本数和删除时间。墓碑与删除回执随备份保留。`draft_asset_ref` 记录草稿的直接绑定。`operation.asset_version` 记录单次输入持有的轨迹版本。工作空间打开及备份恢复均使用数据库格式 15，见[完整备份格式](../design/storage.md#完整备份格式)。
 
 ## 验证
 
-`uv run --frozen python -m unittest discover -s tests -p "test_asset*.py" -q` 覆盖版本重开、名称冲突、图像和轨迹校验、依赖绑定、分页与读取范围、整项删除、在途备份、格式迁移和回执恢复。
+`uv run --frozen python -m unittest discover -s tests -p "test_asset*.py" -q` 覆盖版本重开、名称冲突、图像和轨迹校验、依赖绑定、分页与读取范围、整项删除、在途备份、当前格式结构核对和回执恢复。

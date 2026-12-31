@@ -25,12 +25,12 @@
 - 合成窗口支持 `input.trajectory`，按固定资产版本的事件顺序和原始时间回放。暂停后沿用原输入段和游标，需要恢复输入时仍须本地确认。
 - Engine 可通过独立连接分块上传轨迹，Agent 核对完整字节摘要、事件时间与按下释放配对后返回不可变资源引用。原控制会话结束时释放这些资源。
 - Engine 在发送运行输入段前登记段标识、原租约和参数摘要。可以按运行分页查询输入效果。断线后可核对原段，未确认的输入不会自动重发。
-- 数据库格式 10 增加备份作业和状态事件，格式 11 增加资产删除记录，格式 12 增加草稿、依赖引用和丢弃记录，格式 13 支持指定入口的运行计划，格式 14 保存单次输入作业及其租约和段回执，格式 15 保存工作空间运行设置。升级保留已有数据和回执，旧版 Engine 无法打开升级后的库。
+- 数据库统一使用格式 15：空格式 0 在单一事务内初始化，非空格式 0 返回 `STORAGE_CORRUPT`，直接打开格式 1～14 的工作空间返回 `SCHEMA_UNSUPPORTED`。运行历史、作业、回执和设置按当前结构读取。
 - 备份与恢复统一使用数据库格式 15。完成清单声明其他数据库格式时，恢复在创建目标目录前返回 `SCHEMA_UNSUPPORTED`。
 - 受信本地启动器可以通过 `workspace.open` 兑换一次性目录授权，创建或接入共享 Engine，读取工作空间身份、格式和当前权限。原业务客户端可通过 `request.status` 查询打开回执。
 - 具有 `desktop.stop` 权限的客户端可用 `emergency.stop` 急停当前桌面的输入。重连后可查询原回执，同一请求不会再次急停。
 - Engine 通过 `emergency.status` 提供只读急停查询。其他工作空间或全局快捷键触发急停时，涉及该桌面输入的运行会停止，清理结果随运行快照更新。无关的纯逻辑运行继续执行。解除锁定后，原运行不会自动恢复。
-- 工作空间数据库从格式 7 起保存输入租约。Engine 重启后会保留未核实的租约，取得原 Agent 的释放结果后才能重新申请。
+- 工作空间数据库保存输入租约。Engine 重启后会保留未核实的租约，取得原 Agent 的释放结果后才能重新申请。
 - Linux Wayland Portal 后端使用系统确认的全局快捷键触发急停。KDE 首选 `Ctrl+Shift+F9`，其他 Wayland 桌面首选 `Ctrl+Alt+Pause`，用户可在系统设置中改绑。已就绪的绑定被撤销或会话失效时，Agent 锁定急停并撤销当前租约。
 - KDE Wayland 的嵌入式宿主和启动器授权的独立窗口宿主可通过可选 KWin 组件确认解除急停。组件核对原窗口和物理 USB 鼠标的点击，独立 Engine 在签名前复核宿主及客户端授权，Agent 复核会话、急停代次和清理结果。
 - KDE Wayland 上，Agent 在人工接管时查询同一 KWin 会话的修饰键状态。修饰键按住或无法确认全部键鼠与先前释放的状态时，保留急停锁、不确定租约和输入段回执。
@@ -49,10 +49,10 @@
 - 建立 Rust 平台端口与四类桌面后端边界（`rust/platform-api`、`platform-windows`、`platform-macos`、`platform-linux-x11`、`platform-linux-wayland`）：提供 10 类端口抽象、12 项平台能力语义校验、2D 可逆仿射变换、Trajectory 1.0/1.1 与跨屏回放兼容校验、只读会话探测与可控内存替身；Rust Agent 接入服务端 `session` 绑定、1MiB 严格 JSON 控制信封路由及 `desktop.capabilities` / `desktop.topology`；Engine 扩展 `platform-capabilities-v1` / `display-coordinates-v1` 协商并注册公开方法 `system.capabilities`。
 - 完善 Rust Desktop Agent 跨 Engine 共享接入：原生多客户端监听（Windows 登录 SID DACL 命名管道与 Linux/macOS 私有 Unix socket）、`agent.json` 原子发现发布、连接优先并发首启、Ed25519 + HMAC 双向接入认证与 `idle_grace` 原子排空退出。
 - 增加 Rust Desktop Agent 连接基础：受控启动、原生对端核验、登录会话独占、存活探测和实例更换。
-- 接入公共运行服务与生命周期管理：新增 `run.prepare`、`run.start`、`run.pause`、`run.resume`、`run.stop`、`run.snapshot`、`debug.variables.read`、`event.subscribe`、`event.read`、`event.unsubscribe`、`workspace.catalog(kind="run")` 与 `query.read` 运行集合，支持原生异步事件帧推送、客户端与宿主退出生命周期协调及数据库格式 6 启动恢复。
-- 增加纯逻辑解释器、显式调用帧与协作调度，支持子流程、循环、全树控制、敏感标签及显式错误恢复；数据库格式 5 持久化执行位置、变量版本和调用结果。
+- 接入公共运行服务与生命周期管理：新增 `run.prepare`、`run.start`、`run.pause`、`run.resume`、`run.stop`、`run.snapshot`、`debug.variables.read`、`event.subscribe`、`event.read`、`event.unsubscribe`、`workspace.catalog(kind="run")` 与 `query.read` 运行集合，支持原生异步事件帧推送、客户端与宿主退出生命周期协调及持久运行视图和启动恢复。
+- 增加纯逻辑解释器、显式调用帧与协作调度，支持子流程、循环、全树控制、敏感标签及显式错误恢复；持久化执行位置、变量版本和调用结果。
 
-- 增加不可变运行计划、按版本索引的依赖解析及原子运行接收内部接口；数据库格式 4 保存根调用、运行事件和依赖强引用，通用回执保留既有流程保存请求。
+- 增加不可变运行计划、按版本索引的依赖解析及原子运行接收内部接口；数据库保存根调用、运行事件和依赖强引用，通用回执保留既有流程保存请求。
 
 - 正式图像与轨迹资产采用不可变版本，支持名称占用、内容完整性校验、范围读取和稳定分页目录；流程保存固定资产及子流程依赖，更新资产头保持历史绑定。
 

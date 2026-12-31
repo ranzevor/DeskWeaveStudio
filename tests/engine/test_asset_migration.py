@@ -1,7 +1,6 @@
 import io
 import sqlite3
 from contextlib import closing
-from unittest.mock import patch
 
 from deskweave.adapters.assets import Assets
 from deskweave.adapters.backup import backup_workspace, restore_workspace
@@ -11,68 +10,24 @@ from deskweave.errors import DeskWeaveError
 from deskweave.json import dumps
 from tests.engine import test_backup_jobs
 from tests.engine.test_assets import trajectory
-from tests.engine.test_draft_migration import drop_draft_tables
 from tests.engine.test_service import EngineCase
-from tests.engine.test_workspace_backup import update_database_manifest, use_legacy_operations
+from tests.engine.test_workspace_backup import update_database_manifest
 
 
-class AssetMigrationTests(test_backup_jobs.BackupCase):
+class AssetStorageTests(test_backup_jobs.BackupCase):
     def put(self, asset_id="line", *, base=None, x=1):
         return Assets(self.workspace).put(
             asset_id, "线条", "trajectory", io.BytesIO(dumps(trajectory(x))), expected_version=base
         )
 
-    def format_ten(self, *, occupied=False):
-        self.engine.close()
-        database = self.directory / "data/workspace.db"
-        with closing(sqlite3.connect(database)) as db, db:
-            db.execute("BEGIN")
-            db.execute("DROP TABLE workspace_settings")
-            drop_draft_tables(db)
-            db.execute("DROP TABLE asset_tombstone")
-            use_legacy_operations(db)
-            db.execute("PRAGMA user_version=10")
-            if occupied:
-                db.execute("CREATE VIEW ASSET_TOMBSTONE AS SELECT 1")
-        return database
-
-    def test_format_ten_rollback_and_retry_preserve_versions_and_completed_operations(self):
+    def test_current_reopen_preserves_versions_and_completed_operations(self):
         old = self.put()
         head = self.put(base=old["assetVersion"], x=2)
         operation = self.start()["operationId"]
         self.idle()
         completed = self.get(operation)
         self.assertEqual(completed["state"], "succeeded")
-        database = self.format_ten()
-        before = database.read_bytes()
-        connect = sqlite3.connect
-
-        class Interrupted(sqlite3.Connection):
-            def execute(self, sql, *args):
-                result = super().execute(sql, *args)
-                if sql.startswith(stage):
-                    raise sqlite3.OperationalError("migration interrupted")
-                return result
-
-            def commit(self):
-                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 15:
-                    raise sqlite3.OperationalError("migration interrupted")
-                super().commit()
-
-        for stage in ("CREATE TABLE asset_tombstone", "PRAGMA user_version=15", "commit"):
-            with self.subTest(stage=stage):
-                with (
-                    patch(
-                        "deskweave.adapters.workspace.sqlite3.connect",
-                        side_effect=lambda *args, **kwargs: connect(
-                            *args, factory=Interrupted, **kwargs
-                        ),
-                    ),
-                    self.assertRaisesRegex(sqlite3.OperationalError, "migration interrupted"),
-                ):
-                    Workspace(self.directory)
-                self.assertEqual(database.read_bytes(), before)
-
+        self.engine.close()
         self.workspace = Workspace(self.directory)
         with self.workspace.transaction() as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 15)
@@ -86,8 +41,12 @@ class AssetMigrationTests(test_backup_jobs.BackupCase):
             row = Assets(self.workspace).get(item["assetVersion"])
             self.assertEqual(row["content_hash"], item["sha256"])
 
-    def test_migration_refuses_a_reserved_object_without_replacing_it(self):
-        database = self.format_ten(occupied=True)
+    def test_current_workspace_refuses_a_replaced_tombstone_table(self):
+        self.engine.close()
+        database = self.directory / "data/workspace.db"
+        with closing(sqlite3.connect(database)) as db:
+            db.execute("DROP TABLE asset_tombstone")
+            db.execute("CREATE VIEW ASSET_TOMBSTONE AS SELECT 1")
         before = database.read_bytes()
         with self.assertRaises(DeskWeaveError) as caught, Workspace(self.directory):
             self.fail("Reserved name was adopted")

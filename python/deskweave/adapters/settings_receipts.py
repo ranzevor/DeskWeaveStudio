@@ -81,15 +81,10 @@ def read_result(row, checkpoint):
 
 
 def check_settings_receipts(db, checkpoint, workspace_id=None):
-    version = db.execute("PRAGMA user_version").fetchone()[0]
     rows = db.execute(
         "SELECT * FROM command_receipt WHERE subject_kind='settings' OR method='settings.update'"
     )
     rows.row_factory = sqlite3.Row
-    if version < 15:
-        if rows.fetchone() is not None:
-            raise _corrupt()
-        return
     current, overrides, restart = read_settings_state(db)
     latest = {}
     high = 0

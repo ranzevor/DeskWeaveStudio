@@ -94,6 +94,8 @@ Engine 消息结构见 [message.schema.json](../../contracts/message.schema.json
 
 `workspace.open` 要求可信本地宿主和 `workspace.manage`。启动器把选择器签发的单次目录能力绑定到当前连接，成功后返回工作空间身份、描述文件格式和当前业务权限。相同请求的重试读取原回执。目录授权不会随响应或工作空间连接转交。调用与关闭规则见[本地目录授权与工作空间打开](../development/workspace-coordination.md#本地目录授权与工作空间打开)。
 
+`workspace.open` 需要启动 Engine 并实际打开数据库时，Engine 在完成目录和工作空间身份核对并取得写锁后检查数据库版本。已有格式 1～14 或高于 15 的库返回 `SCHEMA_UNSUPPORTED`（`retry=never`）；空格式 0 原子初始化为 15，已有数据库结构但标记为 0 则返回 `STORAGE_CORRUPT`（`retry=never`）。已发现运行中的 Engine 时，宿主经现有接入授权完成实例认证并申请工作空间打开回执。成功响应中的 `formatVersion` 仍为工作空间描述文件格式 1.0。
+
 `workspace.restore` 需要具有 `workspace.manage` 的受信本地启动器。通过[两个独立的本地选择](../development/workspace-coordination.md#恢复作业与目录授权)提交备份来源和新目录，不能互换用途或用路径代替授权。受理时返回 `operationId`、`accepted=true` 和 `state=queued`。用 `operation.get` 查询状态。成功时 `result` 包含 `restoreId`、`backupId`、`workspaceId`、`formatVersion`、`manifestResource`、`manifestSha256`、`completedAt`、`integrity=verified` 和 `opened=false`。恢复仅写入新目录，不会覆盖或自动打开工作空间。
 
 恢复作业只恢复清单的 `storageVersion` 与实际数据库版本均为 15 的完整备份。因[格式不符](../design/storage.md#完整备份格式)结束时，`operation.get` 返回 `state=failed`，`error.retry=never`，`error.code` 为 `SCHEMA_UNSUPPORTED` 或 `STORAGE_CORRUPT`。格式核对失败不发布工作空间描述文件。作业的初次受理回执保持原样；已生效的取消或连接关闭仍按原规则处理。

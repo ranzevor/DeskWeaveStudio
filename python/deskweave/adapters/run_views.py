@@ -6,9 +6,6 @@ from deskweave.errors import DeskWeaveError
 
 
 def initialize_run_views(connection):
-    existing = connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_catalog_version'"
-    ).fetchone()
     for statement in (
         "CREATE INDEX IF NOT EXISTS execution_inspection_names ON "
         "execution_value(run_id,frame_id,scope,name COLLATE UTF16,version)",
@@ -37,21 +34,6 @@ def initialize_run_views(connection):
         "WHERE state NOT IN ('succeeded','failed','cancelled')",
     ):
         connection.execute(statement)
-    if existing is None:
-        connection.execute(
-            "INSERT INTO run_catalog_version(run_id,name,name_key,revision_id,state,updated_at) "
-            "SELECT r.id,v.name,fold(v.name),r.revision_id,r.state,r.updated_at "
-            "FROM run r JOIN revision v ON v.id=r.revision_id ORDER BY r.sequence"
-        )
-        connection.execute(
-            "INSERT INTO run_frame_version(run_id,frame_id,version,state,node_id) "
-            "SELECT f.run_id,f.id,r.data_version,f.state,f.node_id "
-            "FROM frame f JOIN run r ON r.id=f.run_id"
-        )
-        connection.execute(
-            "INSERT INTO run_metrics SELECT r.id,COUNT(f.id) FROM run r "
-            "LEFT JOIN frame f ON f.run_id=r.id GROUP BY r.id"
-        )
 
 
 def record_run(connection, run_id, state, updated_at, *, name=None, revision=None):

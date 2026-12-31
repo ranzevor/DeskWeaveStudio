@@ -193,10 +193,6 @@ def _check_content(db, key, row, snapshot, read_bytes, checkpoint):
 
 
 def check_drafts(db, read_bytes, checkpoint):
-    if db.execute("PRAGMA user_version").fetchone()[0] < 12:
-        if db.execute(f"SELECT 1 FROM command_receipt WHERE {_COMMANDS} LIMIT 1").fetchone():
-            raise _corrupt()
-        return
     for table in ("draft", "draft_workflow_ref", "draft_asset_ref"):
         if db.execute(f"PRAGMA foreign_key_check({table})").fetchone():
             raise _corrupt()

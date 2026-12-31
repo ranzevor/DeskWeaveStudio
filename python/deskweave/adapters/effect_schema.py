@@ -1,6 +1,4 @@
-"""Versioned tables and migrations for the workspace database."""
-
-import sqlite3
+"""Validated tables for the workspace database."""
 
 from deskweave.errors import DeskWeaveError
 
@@ -128,37 +126,25 @@ def _timestamp(column):
     )
 
 
-def _operation_table(*, input_jobs):
-    if input_jobs:
-        method = "method TEXT NOT NULL,"
-        output = "backup_id TEXT UNIQUE,output_ref TEXT,"
-        stage = "effect_stage TEXT NOT NULL,"
-        inputs = (
-            "run_id TEXT UNIQUE,intent_id TEXT,segment_id TEXT UNIQUE,"
-            "asset_version TEXT REFERENCES asset_version(id),"
-            "UNIQUE(owner_client_id,intent_id),"
-            "CHECK((method='workspace.backup' AND "
-            f"({_uuid4('backup_id')}) AND ({_hash('output_ref')}) "
-            "AND run_id IS NULL AND intent_id IS NULL AND segment_id IS NULL "
-            "AND asset_version IS NULL AND effect_stage IN "
-            "('queued','copying','publishing','published')) OR "
-            "(method='input.submit' AND backup_id IS NULL AND output_ref IS NULL "
-            f"AND ({_uuid4('run_id')}) AND ({_identifier('intent_id')}) "
-            f"AND ({_uuid4('segment_id')}) "
-            f"AND (asset_version IS NULL OR ({_identifier('asset_version')})) "
-            "AND effect_stage IN ('queued','acquiring','leased','dispatching','settled'))),"
-        )
-    else:
-        method = "method TEXT NOT NULL CHECK(method='workspace.backup'),"
-        output = (
-            f"backup_id TEXT NOT NULL UNIQUE CHECK({_uuid4('backup_id')}),"
-            f"output_ref TEXT NOT NULL CHECK({_hash('output_ref')}),"
-        )
-        stage = (
-            "effect_stage TEXT NOT NULL CHECK(effect_stage IN "
-            "('queued','copying','publishing','published')),"
-        )
-        inputs = ""
+def _operation_table():
+    method = "method TEXT NOT NULL,"
+    output = "backup_id TEXT UNIQUE,output_ref TEXT,"
+    stage = "effect_stage TEXT NOT NULL,"
+    inputs = (
+        "run_id TEXT UNIQUE,intent_id TEXT,segment_id TEXT UNIQUE,"
+        "asset_version TEXT REFERENCES asset_version(id),"
+        "UNIQUE(owner_client_id,intent_id),"
+        "CHECK((method='workspace.backup' AND "
+        f"({_uuid4('backup_id')}) AND ({_hash('output_ref')}) "
+        "AND run_id IS NULL AND intent_id IS NULL AND segment_id IS NULL "
+        "AND asset_version IS NULL AND effect_stage IN "
+        "('queued','copying','publishing','published')) OR "
+        "(method='input.submit' AND backup_id IS NULL AND output_ref IS NULL "
+        f"AND ({_uuid4('run_id')}) AND ({_identifier('intent_id')}) "
+        f"AND ({_uuid4('segment_id')}) "
+        f"AND (asset_version IS NULL OR ({_identifier('asset_version')})) "
+        "AND effect_stage IN ('queued','acquiring','leased','dispatching','settled'))),"
+    )
     return (
         "CREATE TABLE operation ("
         f"id TEXT PRIMARY KEY NOT NULL CHECK({_uuid4('id')}),"
@@ -187,8 +173,8 @@ def _operation_table(*, input_jobs):
     )
 
 
-LEGACY_OPERATIONS = {
-    "operation": _operation_table(input_jobs=False),
+_OPERATION = {
+    "operation": _operation_table(),
     "operation_state": "CREATE INDEX operation_state ON operation(state,id)",
     "object_event": (
         "CREATE TABLE object_event ("
@@ -200,11 +186,6 @@ LEGACY_OPERATIONS = {
         f"occurred_at TEXT NOT NULL CHECK({_timestamp('occurred_at')}),"
         "PRIMARY KEY(scope,object_id,seq))"
     ),
-}
-
-_OPERATION = {
-    **LEGACY_OPERATIONS,
-    "operation": _operation_table(input_jobs=True),
     "operation_asset_target": (
         "CREATE INDEX operation_asset_target ON operation(asset_version) "
         "WHERE asset_version IS NOT NULL"
@@ -308,13 +289,13 @@ _RUNTIME_SETTINGS = {
     ),
 }
 
-_FORMATS = (
-    (8, _SCHEMA, {"effect_intent": ["u"], "run_effect_version": ["c", "pk"]}, "输入段"),
-    (9, _PAUSE, {"pause_record": ["c", "pk"], "resume_plan": ["pk"]}, "暂停与继续"),
-    (10, _OPERATION, _OPERATION_INDEXES, "作业与事件"),
-    (11, _ASSET_DELETION, {"asset_tombstone": ["pk"]}, "资产删除"),
-    (12, _DRAFTS, {table: ["pk"] for table in DRAFT_TABLES}, "草稿"),
-    (15, _RUNTIME_SETTINGS, {"workspace_settings": []}, "运行设置"),
+_SCHEMAS = (
+    (_SCHEMA, {"effect_intent": ["u"], "run_effect_version": ["c", "pk"]}, "输入段"),
+    (_PAUSE, {"pause_record": ["c", "pk"], "resume_plan": ["pk"]}, "暂停与继续"),
+    (_OPERATION, _OPERATION_INDEXES, "作业与事件"),
+    (_ASSET_DELETION, {"asset_tombstone": ["pk"]}, "资产删除"),
+    (_DRAFTS, {table: ["pk"] for table in DRAFT_TABLES}, "草稿"),
+    (_RUNTIME_SETTINGS, {"workspace_settings": []}, "运行设置"),
 )
 
 
@@ -342,64 +323,15 @@ def _validate(connection, schema, tables, label, objects):
 
 
 def check_versioned_schema(connection):
-    # Check names before dropping any old query tables, indexes or triggers.
-    version = connection.execute("PRAGMA user_version").fetchone()[0]
-    for since, schema, tables, label in _FORMATS:
-        objects = _objects(connection, schema, tables)
-        if schema is _OPERATION and 10 <= version < 14:
-            schema = LEGACY_OPERATIONS
-            tables = {"operation": ["pk", "u"], "object_event": ["pk"]}
-        if version >= since:
-            _validate(connection, schema, tables, label, objects)
-        elif objects:
-            raise DeskWeaveError("STORAGE_CORRUPT", f"旧版工作空间中已有同名的{label}对象。")
-
-
-def _upgrade_operations(connection):
-    # The old table was checked against the exact format 10–13 DDL. Keep
-    # object_event in place and defer its references only until COMMIT.
-    if connection.execute(
-        "SELECT 1 FROM main.sqlite_schema s JOIN pragma_foreign_key_list(s.name) fk "
-        "WHERE s.type='table' AND fk.\"table\"='operation' COLLATE NOCASE "
-        "AND fk.on_delete<>'NO ACTION' LIMIT 1"
-    ).fetchone():
-        raise DeskWeaveError("STORAGE_CORRUPT", "原作业表存在不支持的级联引用。")
-    indexes = connection.execute(
-        "SELECT sql FROM main.sqlite_schema WHERE type='index' AND tbl_name='operation' "
-        "AND sql IS NOT NULL AND name<>'operation_state'"
-    ).fetchall()
-    connection.execute("PRAGMA defer_foreign_keys=ON")
-    connection.execute("CREATE TEMP TABLE backup_operations AS SELECT * FROM main.operation")
-    connection.execute("DROP TABLE main.operation")
-    connection.execute(_OPERATION["operation"])
-    connection.execute(
-        "INSERT INTO operation(id,method,workspace_id,owner_client_id,authorization_ref,"
-        "authorization_version,params_hash,backup_id,output_ref,state,state_version,effect_stage,"
-        "checkpoint_hash,result_hash,error_hash,cancel_requested_at,created_at,finished_at) "
-        "SELECT * FROM temp.backup_operations"
-    )
-    connection.execute("DROP TABLE temp.backup_operations")
-    connection.execute(_OPERATION["operation_state"])
-    connection.execute(_OPERATION["operation_asset_target"])
-    for (statement,) in indexes:
-        connection.execute(statement)
-    if connection.execute("PRAGMA foreign_key_check").fetchone():
-        raise DeskWeaveError("STORAGE_CORRUPT", "迁移后的作业或关联记录包含无效引用。")
+    # Check names before resetting query tables.
+    for schema, tables, label in _SCHEMAS:
+        _validate(connection, schema, tables, label, _objects(connection, schema, tables))
 
 
 def initialize_versioned_schema(connection):
-    version = connection.execute("PRAGMA user_version").fetchone()[0]
-    for since, schema, tables, label in _FORMATS:
-        if version < since:
-            for statement in schema.values():
-                connection.execute(statement)
-            if schema is _RUNTIME_SETTINGS:
-                connection.execute("INSERT INTO workspace_settings(id,version) VALUES(1,0)")
-        elif schema is _OPERATION and version < 14:
-            try:
-                _upgrade_operations(connection)
-            except sqlite3.IntegrityError as error:
-                raise DeskWeaveError("STORAGE_CORRUPT", "旧备份作业记录无效。") from error
-        else:
-            continue
+    for schema, tables, label in _SCHEMAS:
+        for statement in schema.values():
+            connection.execute(statement)
+        if schema is _RUNTIME_SETTINGS:
+            connection.execute("INSERT INTO workspace_settings(id,version) VALUES(1,0)")
         _validate(connection, schema, tables, label, _objects(connection, schema, tables))

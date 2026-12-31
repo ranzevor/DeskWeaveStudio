@@ -308,7 +308,7 @@ restored = restore_workspace(
 
 提交前失败或取消时保留未完成目录，重试另选新目录。标记重命名后若目录同步、身份核验或收尾失败，可能已经存在完整结果。收到 `STORAGE_ERROR` 且 `retry=afterQuery` 时先核对原目标目录、完成标记和内容完整性，再决定是否需要重新执行。
 
-在临时合成工作空间运行 `uv run --frozen python -m unittest tests.engine.test_workspace_backup tests.engine.test_workspace_backup_failures tests.engine.test_pause_backup tests.engine.test_operation_migration tests.engine.test_backup_jobs tests.engine.test_backup_job_recovery tests.engine.test_backup_host tests.engine.test_workspace_restore tests.engine.test_restore_ledger tests.engine.test_restore_restart tests.engine.test_restore_storage -q`，覆盖并发保存、历史版本、格式 15 恢复后编辑、旧备份拒绝、引用缺失、工作空间原地升级、目录替换、取消、回执丢失和进程中断。
+在临时合成工作空间运行 `uv run --frozen python -m unittest tests.engine.test_workspace_backup tests.engine.test_workspace_backup_failures tests.engine.test_pause_backup tests.engine.test_operation_migration tests.engine.test_draft_migration tests.engine.test_workspace_open tests.engine.test_backup_jobs tests.engine.test_backup_job_recovery tests.engine.test_backup_host tests.engine.test_workspace_restore tests.engine.test_restore_ledger tests.engine.test_restore_restart tests.engine.test_restore_storage -q`，覆盖并发保存、历史版本、格式 15 恢复后编辑、旧备份拒绝、引用缺失、当前格式重开、旧库拒绝与空库初始化回滚、目录替换、取消、回执丢失和进程中断。
 
 ## 分层设置
 
@@ -722,7 +722,7 @@ if reply["ok"]:
 
 表达式预览的完整参数和结果各限 256KiB，目录、版本和诊断查询的完整结果也限 256KiB。预算从方法 Schema 的 `x-maxUtf8Bytes` 读取，保留 `$ref` 同层注解。分页在达到字节上限前结束本页，游标从最后返回项之后继续；单项放不入页面时返回 `QUERY_ITEM_TOO_LARGE`。实际游标位置合计最多一百万条。
 
-工作空间数据库使用格式 15。首次打开格式 1～14 时，Engine 独占工作空间，在同一事务中升级表和索引，保留已有流程、运行、作业及回执。新增的工作空间设置初始版本为 0，没有显式覆盖。升级失败会回滚，排除故障后可以重新打开。升级成功后，最高支持格式 14 的 Engine 会以 `SCHEMA_UNSUPPORTED` 拒绝打开该库。详见[存储设计](../design/storage.md#提交顺序)。
+工作空间数据库使用格式 15。Engine 在实际目录、数据库对象及身份核对并取得独占锁后，拒绝格式 1～14 与高于 15 的数据库，返回 `SCHEMA_UNSUPPORTED`。空格式 0 在一个事务中创建当前结构和初始设置，初始设置版本为 0，两项覆盖为 `NULL`；格式 0 已含数据库结构则返回 `STORAGE_CORRUPT`。初始化失败会回滚，已发布描述的同身份空库可以重新打开。格式 15 打开时核对当前结构，保留原流程、运行、作业和回执。详见[存储设计](../design/storage.md#提交顺序)。
 
 Engine 启动时把未完成的运行标为 `interrupted`，取消未完成帧，保留已提交的结果和原请求回执。目标绑定、临时计划、查询、变量快照与事件订阅失效。旧租约的释放结果尚未确认时，新输入受到限制，纯逻辑流程仍可启动。重连条件见[运行服务的桌面急停处理](execution-core.md#桌面急停)。
 
