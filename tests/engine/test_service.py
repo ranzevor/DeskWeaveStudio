@@ -156,6 +156,71 @@ class ServiceTests(EngineCase):
         self.assertEqual(new["definition"]["name"], "已编辑")
         self.assertNotEqual(first["definitionHash"], second["definitionHash"])
 
+    def test_workflow_read_distinguishes_missing_workflow_and_revision(self):
+        first = self.save()
+        second = self.save(workflow(name="新版本"), first["revision"])
+        other = self.save(workflow("other", "另一流程"))
+        reader = self.engine.open_session("history-reader", {"workflow.read"})
+        restricted = self.engine.open_session(
+            "revision-reader", {"workflow.read"}, workflow_ids={"hello"}
+        )
+        version_missing = "指定版本标识不对应此流程的版本记录。"
+        cases = (
+            ("absent-workflow", first["revision"], "指定流程标识不对应当前工作空间的流程记录。"),
+            ("hello", "absent-revision", version_missing),
+            ("hello", other["revision"], version_missing),
+        )
+        for identity, revision, message in cases:
+            with self.subTest(workflow=identity, revision=revision):
+                params = {"workflowId": identity, "revision": revision}
+                response = self.request("workflow.read", params, session=reader)
+                validate("urn:deskweave:message:1", response)
+                self.assertFalse(response["ok"], response)
+                self.assertEqual(
+                    response["error"],
+                    {"code": "RESOURCE_NOT_FOUND", "message": message, "retry": "never"},
+                )
+                with self.assertRaises(DeskWeaveError) as internal:
+                    self.workspace.read(identity, revision)
+                self.assertEqual(
+                    internal.exception.as_dict(),
+                    {
+                        "code": "RESOURCE_NOT_FOUND",
+                        "message": "流程版本不存在。",
+                        "retry": "never",
+                    },
+                )
+
+        mismatch = self.request(
+            "workflow.read",
+            {"workflowId": "hello", "revision": other["revision"]},
+            session=restricted,
+        )
+        self.assertFalse(mismatch["ok"])
+        self.assertEqual(
+            mismatch["error"],
+            {"code": "RESOURCE_NOT_FOUND", "message": version_missing, "retry": "never"},
+        )
+        with patch.object(self.workspace, "read", wraps=self.workspace.read) as read:
+            for identity in ("other", "absent-workflow"):
+                denied = self.request(
+                    "workflow.read",
+                    {"workflowId": identity, "revision": other["revision"]},
+                    session=restricted,
+                )
+                self.assertFalse(denied["ok"])
+                self.assertEqual(denied["error"]["code"], "ACCESS_DENIED")
+            read.assert_not_called()
+        for saved, name in ((first, "问候"), (second, "新版本")):
+            result = self.success(
+                "workflow.read",
+                {"workflowId": "hello", "revision": saved["revision"]},
+                session=restricted,
+            )
+            self.assertEqual(result["revision"], saved["revision"])
+            self.assertEqual(result["definitionHash"], saved["definitionHash"])
+            self.assertEqual(result["definition"]["name"], name)
+
     def test_idempotency_conflict_and_restart(self):
         request_id = "save-one"
         first = self.save(request_id=request_id)
