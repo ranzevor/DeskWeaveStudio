@@ -14,15 +14,17 @@ from deskweave.json import digest
 from tests.engine import test_run_effects as effects
 from tests.engine import test_run_lease_recovery as recovery
 from tests.engine.test_run_emergency_monitor import LOCKED, RELEASED, pause_status
+from tests.engine.test_run_text import SyntheticAgent
 
 
 class RunLeaseControlTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, *, independent_window=False):
         case = self.case = recovery.RunLeaseRecoveryTests()
         self.addCleanup(case.doCleanups)
         case.setUp()
         self.addCleanup(case.tearDown)
-        self.run_id = case.borrowed()
+        self.window_target = None
+        self.run_id = self._borrow_window(case) if independent_window else case.borrowed()
         self.engine = case.engine
         self.runtime = case.runtime
         self.agent = case.agent
@@ -31,6 +33,19 @@ class RunLeaseControlTests(unittest.TestCase):
         case.editor = self.engine.open_session("owner", {"run.control", "run.read"}, local=True)
         self.version = case.history(self.run_id)["control_version"]
         self.agent.register_resume_confirmation = Mock(return_value="a" * 64)
+
+    def _borrow_window(self, case):
+        case.agent = case.engine._desktop_agent = SyntheticAgent(case.engine, case.engine.clock)
+        picker = case.engine.open_session("resume-window-picker", {"desktop.input"}, local=True)
+        picked = case.success("target.select", {"selectionGrant": "resume-window"}, session=picker)
+        self.assertEqual(picked["kind"], "window")
+        self.window_target = picked["targetToken"]
+        run = case.start()
+        case.runtime.pump()
+        case.agent.lease_acquire(run, [self.window_target])
+        self.assertEqual(case.agent.acquire.call_args.args[0]["targets"], [self.window_target])
+        self.assertEqual(case.association(run), ("epoch", "lease", 11, "pending"))
+        return run
 
     def use_lease_clock(self):
         # This synthetic Agent has no heartbeat worker. Advance the lease
@@ -231,9 +246,12 @@ class RunLeaseControlTests(unittest.TestCase):
 
     def submit_running(self, *, relative):
         params = effects.params()
+        if self.window_target is not None:
+            params["targetToken"] = self.window_target
         if relative:
             params["operation"]["action"] = "pointer.delta"
             params["operation"]["params"] = {"target": "main", "dx": -7, "dy": 3, "durationMs": 120}
+        if relative or self.window_target is not None:
             params["payloadHash"] = compute_segment_payload_hash(
                 params["targetToken"], params["operation"]
             )
@@ -828,7 +846,7 @@ class RunLeaseControlTests(unittest.TestCase):
         def status(at, identity):
             point = pause_status(
                 cursor={**cursor, "nextEventIndex": at, "activeElapsedUs": at * 2000},
-                token="test-only-target",
+                token=self.window_target or "test-only-target",
                 identity=identity,
             )
             return {**point, "reason": "INPUT_TIMING_OVERRUN"}
