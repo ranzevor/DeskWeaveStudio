@@ -9,6 +9,85 @@ async (page) => {
   const errors = [];
   const onError = error => errors.push(error.message || String(error));
   const results = [];
+
+  async function executionExtraFailure() {
+    function withoutMainRequest(requestRecord) {
+      return [requestRecord, "not-read-no-unique-main-request", "not-read-no-unique-main-request"];
+    }
+
+    async function scriptFacts() {
+      let script;
+      try {
+        script = new URL("src/views-config-extra.js", page.url()).href;
+      } catch {
+        return withoutMainRequest("script-location-resolution-failed");
+      }
+      let requests;
+      try {
+        requests = await page.requests();
+      } catch {
+        return withoutMainRequest("request-history-read-failed");
+      }
+      if (!Array.isArray(requests)) return withoutMainRequest("request-history-invalid");
+      let matching;
+      try {
+        matching = requests.filter(request =>
+          request.resourceType() === "script" && request.url() === script);
+      } catch {
+        return withoutMainRequest("script-match-read-failed");
+      }
+      if (matching.length === 0) return withoutMainRequest("script-record-absent");
+      if (matching.length !== 1) return withoutMainRequest("script-record-repeated");
+      const request = matching[0];
+      try {
+        if (request.frame() !== page.mainFrame()) {
+          return withoutMainRequest("script-record-not-main-frame");
+        }
+      } catch {
+        return withoutMainRequest("script-frame-read-failed");
+      }
+      const requestRecord = "unique-main-script-record";
+      let requestFailed;
+      try {
+        const failure = request.failure();
+        if (failure === null) requestFailed = "failure-record-absent";
+        else if (failure && typeof failure.errorText === "string") requestFailed = "failure-record-present";
+        else return [requestRecord, "failure-record-invalid", "not-read-invalid-failure-record"];
+      } catch {
+        return [requestRecord, "failure-record-read-failed", "not-read-failure-read-failed"];
+      }
+      let response;
+      try {
+        response = request.existingResponse();
+      } catch {
+        return [requestRecord, requestFailed, "response-record-read-failed"];
+      }
+      if (response === null) return [requestRecord, requestFailed, "response-record-absent"];
+      if (typeof response !== "object" || Array.isArray(response)) {
+        return [requestRecord, requestFailed, "response-record-invalid"];
+      }
+      try {
+        const status = response.status();
+        return [requestRecord, requestFailed,
+          Number.isInteger(status) && status >= 100 && status <= 599 ? status : "http-status-invalid"];
+      } catch {
+        return [requestRecord, requestFailed, "http-status-read-failed"];
+      }
+    }
+
+    const [requestRecord, requestFailed, http] = await scriptFacts();
+    let pageError;
+    try {
+      const pageErrors = await page.pageErrors({filter: "since-navigation"});
+      if (!Array.isArray(pageErrors)) pageError = "page-error-history-invalid";
+      else pageError = pageErrors.length ? "page-error-records-present" : "page-error-records-absent";
+    } catch {
+      pageError = "page-error-history-read-failed";
+    }
+    return `Missing view execution-extra; views-config-extra.js request-record=${requestRecord} ` +
+      `requestfailed=${requestFailed} http=${http}; pageerror-since-navigation=${pageError}`;
+  }
+
   try {
   if (deviceScaleFactor === 2) {
     const originalUrl = page.url();
@@ -34,7 +113,13 @@ async (page) => {
         screenWidth: screen.viewport.width, screenHeight: screen.viewport.height
       });
     }
-    await page.evaluate(id => window.DW_PROTOTYPE.renderScreen(id), screen.id);
+    try {
+      await page.evaluate(id => window.DW_PROTOTYPE.renderScreen(id), screen.id);
+    } catch (error) {
+      if (!config.checkOnly ||
+          !/^(?:page\.evaluate: )?(?:Error: )?Missing view execution-extra(?:\r?\n|$)/.test(error?.message)) throw error;
+      throw new Error(await executionExtraFailure());
+    }
     await page.waitForFunction(id => window.DW_READY === id, screen.id);
     await page.evaluate(() => document.fonts.ready);
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
