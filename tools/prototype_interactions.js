@@ -133,6 +133,85 @@ async (page) => {
   await expect("create-workspace","选择目录返回原表单");
   await page.keyboard.press("Escape");
   await expect("recent","取消新建返回最近工作空间");
+  {
+    await render("workspace");
+    const home=page.locator(".app-window[data-screen='workspace']");
+    const query=home.getByRole("textbox",{name:"搜索流程",exact:true});
+    const names=()=>home.locator(".panel tbody .text-link").allTextContents();
+    const originalNames=["月度报表下载","账单附件整理","批量数据录入","截图巡检"];
+    const checkNames=async(expected,label)=>{
+      if(JSON.stringify(await names())!==JSON.stringify(expected))throw Error(label);
+    };
+    const focused=()=>query.evaluate(e=>e===document.activeElement);
+    const visibleFocus=()=>query.evaluate(e=>{
+      const style=window.getComputedStyle(e);
+      return e.matches(":focus-visible")&&style.outlineStyle==="solid"
+        &&style.outlineWidth==="2px"&&style.outlineColor==="rgb(37, 99, 235)";
+    });
+    await checkNames(originalNames,"工作空间未按原顺序展示四条合成流程");
+    await query.fill("  账单  ");
+    await checkNames(["账单附件整理"],"工作空间未按流程名称缩小可见列表");
+    if(!await focused()||await home.locator(".panel tbody .pill").getAttribute("class")!=="pill blue"
+        ||await home.locator(".list-footer [role='status']").textContent()!=="当前列表匹配 1 个流程"
+        ||await home.locator(".summary-item").first().locator("b").textContent()!=="12 个"){
+      throw Error("筛选改变了输入焦点、行的状态色或工作空间原统计");
+    }
+    if(!await visibleFocus())throw Error("名称筛选后的搜索焦点轮廓不同于原2像素蓝色实线");
+    checks.push({name:"工作空间名称筛选保留原状态色及工作空间统计",result:"pass"});
+    await home.getByRole("button",{name:"账单附件整理",exact:true}).press("Enter");
+    await expect("editor-graph","匹配流程可通过原入口打开流程画布");
+
+    await render("workspace");
+    await query.fill("选定的月份");
+    await checkNames([],"零匹配仍显示仅描述包含关键词的流程");
+    if(await query.inputValue()!=="选定的月份"||await home.getByRole("heading",{name:"匹配 0 个流程",exact:true}).count()!==1
+        ||await home.locator(".list-footer [role='status']").textContent()!=="当前列表匹配 0 个流程"){
+      throw Error("零匹配未保留查询或未显示确切结果");
+    }
+    checks.push({name:"工作空间零匹配显示确切数量并保留查询",result:"pass"});
+    await home.getByRole("button",{name:"清除筛选",exact:true}).press("Enter");
+    await checkNames(originalNames,"清除后未恢复原流程顺序");
+    if(await query.inputValue()!==""||!await focused())throw Error("清除后未将焦点交还清空的搜索框");
+    if(!await visibleFocus())throw Error("清除筛选后的搜索焦点轮廓不同于原2像素蓝色实线");
+    checks.push({name:"清除工作空间筛选恢复原顺序和搜索焦点",result:"pass"});
+
+    await query.evaluate(input=>{
+      input.value="批量";
+      input.dispatchEvent(new InputEvent("input",{bubbles:true,isComposing:true}));
+    });
+    await checkNames(originalNames,"中文组合输入期间提前筛选流程");
+    await query.evaluate(input=>input.dispatchEvent(new CompositionEvent("compositionend",{bubbles:true,data:"批量"})));
+    await checkNames(["批量数据录入"],"中文组合输入提交后未应用筛选");
+    if(await query.inputValue()!=="批量"||!await focused()
+        ||await home.locator(".panel tbody .pill").getAttribute("class")!=="pill amber"){
+      throw Error("组合输入提交后改变了原输入焦点、原值或流程状态色");
+    }
+    checks.push({name:"工作空间名称筛选只在中文组合输入提交后更新",result:"pass"});
+
+    await render("new-flow");
+    const behind=page.locator(".app-window[data-screen='new-flow'] > .app-body > main.page");
+    await behind.locator(".searchbox input").evaluate(input=>{
+      input.value="账单";
+      input.dispatchEvent(new InputEvent("input",{bubbles:true}));
+      input.dispatchEvent(new CompositionEvent("compositionend",{bubbles:true,data:"账单"}));
+    });
+    if(JSON.stringify(await behind.locator(".panel tbody .text-link").allTextContents())!==JSON.stringify(originalNames)
+        ||await behind.locator(".list-footer > span").first().textContent()!=="共 12 个流程"){
+      throw Error("流程名称搜索改变了新建流程对话框的底页");
+    }
+    checks.push({name:"工作空间名称筛选不处理新建流程对话框底页",result:"pass"});
+
+    await render("search-empty");
+    const example=page.locator(".app-window[data-screen='search-empty']");
+    if(await example.getByRole("textbox",{name:"搜索流程",exact:true}).inputValue()!=="周报归档"){
+      throw Error("直接打开搜索空结果画板时丢失原示例查询");
+    }
+    await example.getByRole("button",{name:"清除筛选",exact:true}).press("Enter");
+    await expect("workspace","直接打开空结果画板可沿原路径清除筛选");
+    await checkNames(originalNames,"空结果画板返回后未恢复原流程顺序");
+    if(await query.inputValue()!==""||!await focused())throw Error("空结果画板返回后未聚焦清空的搜索框");
+    if(!await visibleFocus())throw Error("空结果画板返回后的搜索焦点轮廓不同于原2像素蓝色实线");
+  }
   await render("assets");
   await page.locator(".page-header [data-go='templates-source']").click();
   await expect("templates-source","资产进入批量模板制作");
