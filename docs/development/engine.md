@@ -45,7 +45,7 @@ M1 的四类后端提供只读会话和权限探测及能力查询。Windows 和
 
 具有 `desktop.stop` 权限的会话可用空参数调用 `emergency.stop`，锁定共享同一桌面 Agent 的所有工作空间的输入，撤销租约并开始释放按键和按钮。回执中的 `generation` 和 `cleanup` 是 Agent 受理时的锁定代次和清理结果。重复同一请求只读取原回执。另发新请求会推进代次并使旧的解除确认失效。连接中断时请先用 [`request.status` 核对原请求](../interfaces/local-protocol.md#幂等与外部效果)。
 
-用空参数调用 `emergency.status` 可查看当前的 `state`、`generation`、`cleanup` 和 `requiresManualTakeover`。未接入 Agent 时返回 `SESSION_UNAVAILABLE`。此查询不改变急停状态。解除锁定仍须通过下方各平台的可信本地窗口。
+用空参数调用 `emergency.status` 可查看当前的 `state`、`generation`、`cleanup` 和 `requiresManualTakeover`。未接入 Agent 时返回 `SESSION_UNAVAILABLE`。查询不发起停止或解除请求，不刷新原生急停快捷键的就绪证据，也不延长本地解除确认。macOS、Linux X11 和 Wayland Portal 后端在读取状态时复核已有证据；若原先已就绪的快捷键证据到期，Agent 按既有保护锁定，查询返回当前状态和代次，旧代次的解除确认随之失效。解除锁定仍须通过下方各平台的可信本地窗口。
 
 运行服务会跟踪输入计划和通过本 Engine 申请的运行租约。受信调用方使用 `Engine.start_desktop_agent` 返回的连接，以已接收的 `runId` 调用 `lease_acquire`。在等待授予期间也会观察急停。其他工作空间的停止请求和本机快捷键走同一条同步路径，客户端不必持续调用 `emergency.status`。每个运行的清理结果见 `run.snapshot.cleanup`，详细规则见[执行内核](execution-core.md#桌面急停)。
 
