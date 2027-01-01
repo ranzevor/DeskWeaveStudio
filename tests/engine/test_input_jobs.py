@@ -114,6 +114,89 @@ class InputJobsTests(EngineCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM workflow").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM operation").fetchone()[0], 1)
 
+    def test_window_loss_keeps_the_receipt_and_requires_a_fresh_input(self):
+        old_id = "closed-window"
+        connection = self.agent.epoch, self.agent.session
+        jobs = self.engine.inputs
+        observed = []
+
+        def dispatch(params):
+            if params["targetToken"] != self.token:
+                return self.agent.sent(params)
+            with jobs._guard:
+                task = jobs._active
+            receipt = self.success("request.status", {"requestId": old_id})
+            observed.append((task, receipt))
+            raise DeskWeaveError(
+                "TARGET_LOST",
+                "原合成窗口已关闭。",
+                details={"segmentAdmitted": False},
+            )
+
+        self.agent.send.side_effect = dispatch
+        old = self.success("input.submit", self.params, request_id=old_id)
+        final = wait_for(self, old)
+        self.assertEqual(final["state"], "failed", final)
+        self.assertEqual(len(observed), 1)
+        [(task, active)] = observed
+        self.assertIsNotNone(task)
+        self.assertEqual(task.identity, old["operationId"])
+        self.assertEqual(
+            (active["state"], active["operationId"], active["result"]),
+            ("accepted", old["operationId"], old),
+        )
+        self.assertTrue(old["accepted"])
+        self.assertTrue(task.done.wait(5))
+        self.assertEqual(
+            (final["error"]["code"], final["error"]["retry"]), ("TARGET_LOST", "never")
+        )
+        self.assertIsNone(final["result"])
+        self.assertTrue(task.segment_write.submitted)
+        self.assertTrue(task.segment_write.not_admitted)
+        self.agent.release.assert_called_once_with(
+            {"leaseId": "lease", "generation": 11, "reason": "cancelled"}
+        )
+
+        self.assertEqual(self.success("input.submit", self.params, request_id=old_id), old)
+        finished = self.success("request.status", {"requestId": old_id})
+        self.assertEqual(
+            (finished["state"], finished["operationId"], finished["result"]),
+            ("finished", old["operationId"], old),
+        )
+        self.agent.bind.return_value = {
+            **self.agent.issued,
+            "targetToken": "synthetic-fresh-window",
+            "displayName": "新合成窗口",
+        }
+        selected = self.success("target.select", {"selectionGrant": "replacement-picker"})
+        token = selected["targetToken"]
+        self.assertEqual(selected["kind"], "window")
+        self.assertNotEqual(token, self.token)
+        fresh = submit(token, intent="new-window-intent")
+        self.denied("REQUEST_CONFLICT", "input.submit", fresh, request_id=old_id)
+        same_intent = fresh | {"intentId": self.params["intentId"]}
+        self.denied("REQUEST_CONFLICT", "input.submit", same_intent, request_id="used-intent")
+        self.agent.acquire.assert_called_once()
+        self.agent.send.assert_called_once()
+        self.agent.query.assert_not_called()
+
+        new = self.success("input.submit", fresh, request_id="submit-new-window")
+        self.assertTrue(new["accepted"])
+        self.assertNotEqual(new["operationId"], old["operationId"])
+        result = wait_for(self, new)
+        self.assertEqual(result["state"], "succeeded", result)
+        self.assertEqual(result["result"]["intentId"], fresh["intentId"])
+        self.assertEqual(result["result"]["receipt"]["state"], "sent")
+        self.assertEqual(self.agent.acquire.call_count, 2)
+        self.assertEqual(self.agent.acquire.call_args.args[0]["targets"], [token])
+        self.assertEqual(self.agent.send.call_count, 2)
+        self.assertEqual(self.agent.send.call_args.args[0]["targetToken"], token)
+        self.assertEqual(self.agent.release.call_count, 2)
+        self.agent.query.assert_not_called()
+        self.assertIs(self.engine._desktop_agent, self.agent)
+        self.assertEqual((self.agent.epoch, self.agent.session), connection)
+        self.assertEqual(self.success("operation.get", {"operationId": old["operationId"]}), final)
+
     def test_busy_is_rejected_without_queueing_or_another_call(self):
         self.agent.acquire.side_effect = DeskWeaveError("DESKTOP_BUSY", "正在使用。")
         for _ in range(2):
