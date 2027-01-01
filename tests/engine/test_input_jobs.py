@@ -393,6 +393,50 @@ class InputJobsTests(EngineCase):
         self.agent.send.assert_not_called()
         self.agent.release.assert_called_once()
 
+    def test_lease_expiry_during_segment_write_guard_preserves_the_original_acceptance(self):
+        exchange = self.agent._exchange_frame
+        worker_clock = threading.local()
+        attempts = []
+
+        def expire(key, request, *, guarded_write, **options):
+            if request["method"] != "segment.submit":
+                return exchange(key, request, guarded_write=guarded_write, **options)
+            # The fixture grants two seconds. Keep the renewal thread on its original clock.
+            worker_clock.now = 3.0
+            params = request["params"]
+            try:
+                return exchange(key, request, guarded_write=guarded_write, **options)
+            finally:
+                del worker_clock.now
+                attempts.append(
+                    (
+                        params["leaseId"],
+                        params["generation"],
+                        guarded_write.submitted,
+                        guarded_write.refused,
+                    )
+                )
+
+        lease_clock = SimpleNamespace(monotonic=lambda: getattr(worker_clock, "now", 0.0))
+        with (
+            patch("deskweave.engine.input_task.time", lease_clock),
+            patch.object(self.agent, "_exchange_frame", expire),
+        ):
+            job = self.success("input.submit", self.params, request_id="expired-lease")
+            self.assertTrue(job["accepted"])
+            final = wait_for(self, job)
+            self.assertEqual(final["state"], "failed")
+            self.assertEqual(final["error"]["code"], "LEASE_EXPIRED")
+            replay = self.success("input.submit", self.params, request_id="expired-lease")
+            self.assertEqual(replay, job)
+        self.assertEqual(attempts, [("lease", 11, False, True)])
+        self.agent.acquire.assert_called_once()
+        self.agent.release.assert_called_once_with(
+            {"leaseId": "lease", "generation": 11, "reason": "cancelled"}
+        )
+        self.agent.send.assert_not_called()
+        self.agent.query.assert_not_called()
+
 
 class DisplayInputTests(EngineCase):
     make_engine = InputJobsTests.make_engine
