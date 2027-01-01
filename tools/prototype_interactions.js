@@ -81,6 +81,37 @@ async (page) => {
   await expect("editor-steps","画布切换步骤");
   await page.locator(".editor-mode [data-go='editor-source']").click();
   await expect("editor-source","步骤切换源码");
+  {
+    const modeButton=id=>page.locator(".editor-mode > button[data-go='"+id+"']");
+    const currentMode=page.locator(".editor-mode > button[aria-current]");
+    const focused=button=>button.evaluate(element=>element===document.activeElement);
+    const checkMode=async(id,focus)=>{
+      if(await currentMode.count()!==1||await currentMode.getAttribute("aria-current")!=="true"||
+         await currentMode.getAttribute("data-go")!==id)throw Error("当前编辑视图标记与画板不一致："+id);
+      if(await focused(modeButton(id))!==focus)throw Error(focus
+        ?"模式切换后焦点未留在新画板的当前视图："+id
+        :"直接绘制意外聚焦当前视图："+id);
+    };
+    await render("version-diff");
+    if(await currentMode.count())throw Error("版本差异误标为三种编辑视图之一");
+    await render("editor-graph");
+    await checkMode("editor-graph",false);
+    await modeButton("editor-steps").focus();
+    for(const [id,moves,key,label] of [
+      ["editor-steps",[],"Enter","按 Enter 从流程切换到步骤"],
+      ["editor-graph",["Shift+Tab"],"Space","按空格从步骤切换到流程"],
+      ["editor-source",["Tab","Tab"],"Enter","依次按 Tab 和 Enter 切换到源码"],
+    ]){
+      for(const move of moves)await page.keyboard.press(move);
+      if(!await focused(modeButton(id)))throw Error("顺序导航未聚焦目标编辑视图："+id);
+      await page.keyboard.press(key);
+      await expect(id,label);
+      await checkMode(id,true);
+    }
+    await page.evaluate(()=>window.DW_PROTOTYPE.refresh(window.DW_PROTOTYPE.getRoute()));
+    await expect("editor-source","直接重绘源码保留当前编辑视图标记");
+    await checkMode("editor-source",false);
+  }
   await page.keyboard.press("Control+k");
   await expect("command-palette","键盘打开命令菜单");
   await page.keyboard.press("Escape");
