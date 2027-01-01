@@ -5,7 +5,80 @@ V.state=s=>{
  const perm=s.variant==='permission';
  return shell(s,'<main class="page state-page"><div class="state-card"><div class="alert-icon '+(perm?'red':"")+'">'+icon(perm?'lock':'file',27)+'</div><h2>'+ (perm?'无法打开工作空间':'此工作空间需要较新版本')+'</h2><p>'+ (perm?'当前目录不可写。已有内容保持原样，请选择有权限的目录或恢复访问后重试。':'当前版本可以读取部分内容，但不能安全写回新的格式。')+'</p><div class="panel" style="margin:24px 0">'+table(['项目','内容'],perm?[['工作空间','个人自动化'],['位置','文档 / 自动化'],['问题','目录没有写入权限']]:[['工作空间','财务工作台'],['工作空间格式','2.0'],['当前可写格式','1.0']])+'</div><div class="row">'+btn(perm?'返回':'检查更新',perm?'recent':'update-available')+btn(perm?'重新选择目录':'只读打开',perm?'native-folder':'workspace-readonly','primary')+'</div></div></main>',{active:'workspace'});
 };
-V.native=s=>'<div class="native-desktop"><div class="native-dialog"><div class="native-title">'+icon('folder',16)+'选择文件夹<span class="spacer"></span>×</div><div class="native-toolbar">'+icon('back',16)+'　'+icon('refresh',16)+'<span class="native-address">此电脑　›　文档</span><span class="native-find">在“文档”中搜索</span></div><div class="native-content"><aside><span>快速访问</span><b>文档</b><span>下载</span><span>桌面</span><span>此电脑</span></aside><main><div class="native-columns"><span>名称</span><span>修改日期</span><span>类型</span></div>'+[['个人自动化','今天 09:30'],['工作资料','昨天 15:22'],['Exports','10月27日 11:10']].map(([t,d],i)=>'<div class="native-file '+(i===0?'selected':"")+'"><span>'+icon('folder',17)+' '+t+'</span><span>'+d+'</span><span>文件夹</span></div>').join("")+'</main></div><div class="native-bottom"><label>文件夹：<input aria-label="文件夹" value="个人自动化"></label><div class="row">'+btn('取消',s.parent||'recent')+btn('选择此文件夹',s.parent||'create-workspace','primary')+'</div></div></div></div>';
+const workspaceFolderRows=[['个人自动化','今天 09:30'],['工作资料','昨天 15:22'],['Exports','10月27日 11:10']];
+V.native=s=>'<div class="native-desktop"><div class="native-dialog"><div class="native-title">'+icon('folder',16)+'选择文件夹<span class="spacer"></span>×</div><div class="native-toolbar">'+icon('back',16)+'　'+icon('refresh',16)+'<span class="native-address">此电脑　›　文档</span><span class="native-find">在“文档”中搜索</span></div><div class="native-content"><aside><span>快速访问</span><b>文档</b><span>下载</span><span>桌面</span><span>此电脑</span></aside><main><div class="native-columns"><span>名称</span><span>修改日期</span><span>类型</span></div>'+workspaceFolderRows.map(([t,d],i)=>'<div class="native-file '+(i===0?'selected':"")+'"><span>'+icon('folder',17)+' '+t+'</span><span>'+d+'</span><span>文件夹</span></div>').join("")+'</main></div><div class="native-bottom"><label>文件夹：<input aria-label="文件夹" value="个人自动化"></label><div class="row">'+btn('取消',s.parent||'recent')+btn('选择此文件夹',s.parent||'create-workspace','primary')+'</div></div></div></div>';
+const workspaceFolderStage=document.getElementById('stage');
+const workspaceFolderTrips=new WeakMap(),workspaceFolderEscapes=new WeakMap();
+const mockFolderLocation=index=>'文档 / '+workspaceFolderRows[index][0];
+function workspaceFolderForm(frame){
+ const form=frame?.querySelector('[data-workspace-folder-draft]');
+ const name=form?.querySelector('label.field input'),location=form?.querySelector('input[aria-label="保存位置"]');
+ const trigger=form?.querySelector('button[data-go="native-folder"]');
+ return name&&location&&trigger?{name,location,trigger}:null;
+}
+function openWorkspaceFolder(form,frame){
+ const rows=[...frame.querySelectorAll('.native-content .native-file')],field=frame.querySelector('.native-bottom input');
+ if(!field||rows.length!==workspaceFolderRows.length)return;
+ const draft={name:form.name.value,location:form.location.value,selected:0};
+ const options=rows.map((row,index)=>{
+  const button=document.createElement('button');
+  button.type='button';
+  button.className=row.className;
+  button.style.cssText='appearance:none;width:100%;border:0;color:inherit;text-align:left';
+  button.setAttribute('aria-label',workspaceFolderRows[index][0]);
+  button.append(...row.childNodes);
+  row.replaceWith(button);
+  button.addEventListener('click',()=>select(index));
+  return button;
+ });
+ function select(index){
+  draft.selected=index;
+  field.value=workspaceFolderRows[index][0];
+  options.forEach((button,i)=>{
+   const selected=i===index;
+   button.classList.toggle('selected',selected);
+   button.setAttribute('aria-pressed',String(selected));
+   button.style.backgroundColor=selected?'':'transparent';
+  });
+ }
+ field.readOnly=true;
+ const previous=workspaceFolderRows.findIndex((_,index)=>mockFolderLocation(index)===draft.location);
+ select(previous<0?0:previous);
+ workspaceFolderTrips.set(frame,draft);
+ options[draft.selected].focus({preventScroll:true});
+}
+function returnWorkspaceFolder(source,confirmed){
+ const draft=workspaceFolderTrips.get(source),destination=workspaceFolderStage.firstElementChild;
+ if(!draft||source.isConnected||destination?.dataset.screen!=='create-workspace')return;
+ const form=workspaceFolderForm(destination);
+ if(!form)return;
+ workspaceFolderTrips.delete(source);
+ form.name.value=draft.name;
+ form.location.value=confirmed?mockFolderLocation(draft.selected):draft.location;
+ form.trigger.focus({preventScroll:true});
+}
+window.addEventListener('click',event=>{
+ const path=event.composedPath();
+ if(!path.includes(workspaceFolderStage))return;
+ const source=path.find(node=>node.matches?.('.app-window'));
+ if(!source||source.isConnected)return;
+ const destination=workspaceFolderStage.firstElementChild;
+ if(source.dataset.screen==='create-workspace'&&destination?.dataset.screen==='native-folder'){
+  const form=workspaceFolderForm(source);
+  if(form&&path.includes(form.trigger))openWorkspaceFolder(form,destination);
+ }else if(source.dataset.screen==='native-folder'){
+  const button=event.target.closest?.('.native-bottom button[data-go="create-workspace"]');
+  if(button)returnWorkspaceFolder(source,button.classList.contains('primary'));
+ }
+});
+document.addEventListener('keydown',event=>{
+ const frame=workspaceFolderStage.firstElementChild;
+ if(event.key==='Escape'&&workspaceFolderTrips.has(frame))workspaceFolderEscapes.set(event,frame);
+});
+window.addEventListener('keydown',event=>{
+ const frame=workspaceFolderEscapes.get(event);
+ if(frame&&event.defaultPrevented)returnWorkspaceFolder(frame,false);
+});
 function checklist(items){return'<div class="maintenance-checks">'+items.map(([t,d,state])=>'<div class="maintenance-step"><span class="step-symbol '+state+'">'+icon(state==='done'?'check':state==='fail'?'alert':state==='active'?'refresh':'clock',18)+'</span><div><strong>'+t+'</strong><p>'+d+'</p></div>'+pill(state==='done'?'已完成':state==='active'?'处理中':state==='fail'?'失败':'等待',state==='done'?'green':state==='fail'?'red':state==='active'?'blue':"")+'</div>').join("")+'</div>'}
 V.maintenance=s=>{
  let title,desc,steps,tail;

@@ -114,6 +114,76 @@ async (page) => {
   await expect("workspace-readonly","不兼容格式进入只读目录");
   if (await page.locator(".page-header").innerText().then(x=>x.includes("新建流程"))) throw new Error("只读模式出现写入口");
   checks.push({name:"只读模式关闭新建入口",result:"pass"});
+  {
+    const draft=page.locator(".app-window[data-screen='create-workspace']");
+    const picker=page.locator(".app-window[data-screen='native-folder']");
+    const name=draft.getByRole("textbox",{name:"工作空间名称",exact:true});
+    const location=draft.getByRole("textbox",{name:"保存位置",exact:true});
+    const trigger=draft.getByRole("button",{name:"选择目录",exact:true});
+    const currentFolder=picker.getByRole("textbox",{name:"文件夹",exact:true});
+    const folder=value=>picker.getByRole("button",{name:value,exact:true});
+    const choose=picker.getByRole("button",{name:"选择此文件夹",exact:true});
+    const cancel=picker.getByRole("button",{name:"取消",exact:true});
+    const focus=control=>control.evaluate(e=>e===document.activeElement&&e.matches(":focus-visible"));
+    const inputName='周报 <草稿> & 备注';
+    await render("create-workspace");
+    await name.fill(inputName);
+    await location.fill("原拟目录 & 原位置");
+    await trigger.press("Enter");
+    await expect("native-folder","从原表单按键打开合成目录选择");
+    if(await picker.locator("button.native-file").count()!==3
+        ||await currentFolder.inputValue()!=="个人自动化"||!await focus(folder("个人自动化"))
+        ||await folder("个人自动化").getAttribute("aria-pressed")!=="true"){
+      throw Error("合成目录选项未显示默认选择及键盘焦点");
+    }
+    await page.keyboard.press("Tab");
+    if(!await focus(folder("工作资料")))throw Error("Tab 未移至第二个目录选项");
+    await page.keyboard.press("Space");
+    if(await currentFolder.inputValue()!=="工作资料"||await folder("工作资料").getAttribute("aria-pressed")!=="true"
+        ||await folder("个人自动化").getAttribute("aria-pressed")!=="false"||!await focus(folder("工作资料"))){
+      throw Error("键盘选择未同步可见目录、按压状态及焦点");
+    }
+    await choose.press("Enter");
+    await expect("create-workspace","确认目录沿原路径回到新建表单");
+    if(await name.inputValue()!==inputName||await location.inputValue()!=="文档 / 工作资料"||!await focus(trigger)){
+      throw Error("确认目录未回填实际选择、保留名称或恢复焦点");
+    }
+    checks.push({name:"确认合成目录保留未提交名称并回填所选位置",result:"pass"});
+
+    await location.fill("表单位置 <保留> & 注记");
+    for(const method of ["取消按钮","Esc"]){
+      await trigger.press("Enter");
+      await expect("native-folder",method+"前进入原表单目录选择");
+      await folder("Exports").click();
+      if(await currentFolder.inputValue()!=="Exports")throw Error("点击目录未更新当前模拟选择");
+      if(method==="Esc")await page.keyboard.press("Escape");
+      else await cancel.press("Enter");
+      await expect("create-workspace",method+"沿原路径返回新建表单");
+      if(await name.inputValue()!==inputName||await location.inputValue()!=="表单位置 <保留> & 注记"||!await focus(trigger)){
+        throw Error(method+"未保留原表单输入与回程焦点");
+      }
+    }
+    await trigger.press("Enter");
+    await expect("native-folder","离开目录画板前从当前表单打开");
+    await folder("Exports").click();
+    await render("native-folder");
+    if(await picker.locator("button.native-file").count()!==0||await currentFolder.inputValue()!=="个人自动化"){
+      throw Error("直接重画目录沿用了前一次表单的模拟选择");
+    }
+    await choose.press("Enter");
+    await expect("create-workspace","直接目录画板保留原确认路径");
+    if(await name.inputValue()!=="个人自动化"||await location.inputValue()!=="文档 / 自动化"){
+      throw Error("直接目录画板回程带入了已离开表单的输入");
+    }
+    await render("recent");
+    await page.locator(".start-cards button[data-go='native-folder']").press("Enter");
+    await expect("native-folder","开始页旧打开入口进入目录选择");
+    if(await picker.locator("button.native-file").count()!==0||await currentFolder.inputValue()!=="个人自动化"){
+      throw Error("打开工作空间入口使用了新建表单的目录选择");
+    }
+    await choose.press("Enter");
+    await expect("recent","打开工作空间目录画板保持原回程");
+  }
   await render("editor-dark");
   await page.locator(".editor-toolbar [data-go='flow-parameters']").click();
   await expect("flow-parameters","暗色工作台打开参数抽屉");

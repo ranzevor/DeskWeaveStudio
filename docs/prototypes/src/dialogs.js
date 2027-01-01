@@ -8,7 +8,7 @@ function dialogData(s){
  switch(s.id){
  case 'create-workspace':
  subtitle='流程、资产和运行记录保存在独立目录。';
- body='<div class="stack">'+field('工作空间名称','个人自动化')+'<div class="field"><span class="field-label">保存位置</span><div class="inline-control"><input class="fake-input" aria-label="保存位置" value="文档 / 自动化">'+btn('选择目录','native-folder','small','folder')+'</div><small>将创建“个人自动化”目录。</small></div>'+notice('本地保存','无需连接模型服务即可编辑、录制和匹配模板。')+'</div>';break;
+ body='<div class="stack" data-workspace-folder-draft>'+field('工作空间名称','个人自动化')+'<div class="field"><span class="field-label">保存位置</span><div class="inline-control"><input class="fake-input" aria-label="保存位置" value="文档 / 自动化">'+btn('选择目录','native-folder','small','folder')+'</div><small>将创建“个人自动化”目录。</small></div>'+notice('本地保存','无需连接模型服务即可编辑、录制和匹配模板。')+'</div>';break;
  case 'new-flow':
  subtitle='为这段操作命名，之后可以随时修改。';
  body='<div class="stack">'+field('流程名称','月度报表下载')+'<div class="section-label">起点</div>'+choices([['空白流程','从一个动作开始编排。',true],['从录制开始','选择目标，录制后进入时间轴。',false],['复制已有流程','保留动作与资源引用，创建独立草稿。',false]])+'</div>';break;
