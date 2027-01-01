@@ -56,6 +56,14 @@ function layoutRects(){
   });
  }
 }
+function markCurrentScreen(id){
+ document.querySelectorAll('#screen-nav .review-link').forEach(link=>{
+  const active=link.dataset.screen===id;
+  link.classList.toggle('active',active);
+  if(active)link.setAttribute('aria-current','page');
+  else link.removeAttribute('aria-current');
+ });
+}
 function render(id,{preserve=false}={}){
  const renderedVersion=++navigationVersion;
  delete modalContexts.get('shortcuts-help')?.shortcutHelpOrigin;
@@ -97,7 +105,7 @@ function render(id,{preserve=false}={}){
   '<section><h3>画板</h3><p>'+s.viewport.width+' × '+s.viewport.height+' px</p><p>'+(s.theme==='dark'?'暗色':'明亮')+'主题</p></section>',
   '<section><h3>需求关联</h3>'+s.requirements.map(x=>'<span class="req">'+x+'</span>').join('')+'</section>',
  ].join('');
- document.querySelectorAll('.review-link').forEach(a=>a.classList.toggle('active',a.dataset.screen===s.id));
+ markCurrentScreen(s.id);
  document.title=s.title+' · DeskWeaveStudio 原型';
  fit();
  window.DW_COMPLETION?.afterRender?.(stage.querySelector('.app-window'),s);
@@ -155,8 +163,9 @@ function catalog(query=""){
  const q=query.trim().toLowerCase();let shown=0;
  document.getElementById('screen-nav').innerHTML=data.groups.map(g=>{
   const screens=data.screens.filter(s=>s.group===g.key&&(!q||(s.code+' '+s.title+' '+s.purpose).toLowerCase().includes(q)));shown+=screens.length;
-  return screens.length?'<div class="review-group">'+g.name+' <span style="float:right">'+screens.length+'</span></div>'+screens.map(s=>'<a href="#'+s.id+'" class="review-link '+(current?.id===s.id?'active':"")+'" data-screen="'+s.id+'"><span>'+s.code+'</span><span>'+s.title+'</span></a>').join(""):"";
+  return screens.length?'<div class="review-group">'+g.name+' <span style="float:right">'+screens.length+'</span></div>'+screens.map(s=>'<a href="#'+s.id+'" class="review-link" data-screen="'+s.id+'"><span>'+s.code+'</span><span>'+s.title+'</span></a>').join(""):"";
  }).join("");
+ markCurrentScreen(current?.id);
  document.getElementById('screen-count').textContent=shown+' / '+data.screens.length+' 个界面';
 }
 document.addEventListener('click',event=>{
@@ -208,7 +217,11 @@ document.addEventListener('keydown',event=>{
 document.getElementById('screen-search').addEventListener('input',e=>catalog(e.target.value));
 document.getElementById('previous').addEventListener('click',()=>{const i=data.screens.findIndex(s=>s.id===current.id);go(data.screens[(i-1+data.screens.length)%data.screens.length].id,false)});
 document.getElementById('next').addEventListener('click',()=>{const i=data.screens.findIndex(s=>s.id===current.id);go(data.screens[(i+1)%data.screens.length].id,false)});
-document.getElementById('focus-preview').addEventListener('click',()=>{document.body.classList.toggle('review-focus');fit();layoutRects()});
+document.getElementById('focus-preview').addEventListener('click',e=>{
+ const pressed=document.body.classList.toggle('review-focus');
+ e.currentTarget.setAttribute('aria-pressed',String(pressed));
+ fit();layoutRects();
+});
 window.addEventListener('hashchange',()=>render(location.hash.slice(1),{preserve:true}));
 window.addEventListener('resize',()=>{fit();requestAnimationFrame(layoutRects)});
 window.DW_PROTOTYPE={screens:data.screens,groups:data.groups,renderScreen:(id)=>{render(id);return id},go,layoutRects,
