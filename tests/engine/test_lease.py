@@ -3494,7 +3494,50 @@ class DesktopLeaseAgentIntegrationTests(unittest.TestCase):
                 if diagnose_embedded_rearm:
                     result = self._confirm_embedded_macos_rearm(client, window, generation)
                 else:
-                    result = window.confirm_rearm(generation)
+                    try:
+                        result = window.confirm_rearm(generation)
+                    except DeskWeaveError as error:
+                        if (
+                            fixture.independent
+                            and automatic
+                            and error.code == "RESOURCE_DENIED"
+                            and error.retry == "never"
+                            and error.message == "当前急停代次已变化。"
+                        ):
+                            from traceback import walk_tb
+
+                            from deskweave.coordination.emergency import HostEmergencyWindow
+                            from deskweave.process.control import ControlSession, RemoteFailure
+
+                            tail = [frame for frame, _ in walk_tb(error.__traceback__)][-3:]
+                            if type(error) is not RemoteFailure or len(tail) != 3:
+                                raise
+                            confirm, exchange, remote = tail
+                            if (
+                                confirm.f_code is not HostEmergencyWindow._confirm_rearm.__code__
+                                or exchange.f_code is not ControlSession._exchange.__code__
+                                or remote.f_code is not ControlSession._remote_error.__code__
+                                or exchange.f_locals.get("method") != "host.emergency.rearm"
+                            ):
+                                raise
+                            local = confirm.f_locals
+                            expected = local.get("expected_generation")
+                            if (
+                                local.get("self") is not window
+                                or type(expected) is not int
+                                or expected != generation
+                            ):
+                                raise
+                            phase = tuple(
+                                local.get(key) for key in ("prompted", "accepted", "may_submit")
+                            )
+                            if all(type(value) is bool for value in phase):
+                                error.add_note(
+                                    "独立 macOS 急停窗口本地命令标记："
+                                    f"prompted={phase[0]}, accepted={phase[1]}, "
+                                    f"may_submit={phase[2]}。"
+                                )
+                        raise
             if automatic:
                 context.evaluatePolicy_localizedReason_reply_.assert_called_once()
                 context.invalidate.assert_called_once_with()
