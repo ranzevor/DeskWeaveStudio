@@ -233,7 +233,11 @@ class LeaseControlAgentTests(EngineCase):
     def confirm(self, paused, checkpoint):
         params = control(paused)
         required = self.request("run.resume", params, session=self.controller)
-        self.assertEqual(required["error"]["code"], "LOCAL_CONFIRMATION_REQUIRED")
+        self.assertEqual(
+            required["error"]["code"],
+            "LOCAL_CONFIRMATION_REQUIRED",
+            msg=required["error"]["message"],
+        )
         plan = self.success("run.resume.prepare", params)
         self.assertIs(plan["requiresConfirmation"], True)
         if plan["pointerToRestore"] is not None:
