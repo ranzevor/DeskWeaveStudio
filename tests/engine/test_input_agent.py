@@ -1,6 +1,7 @@
 import io
 import math
 import time
+from contextlib import ExitStack
 from unittest.mock import patch
 
 from deskweave.adapters.assets import Assets
@@ -34,7 +35,7 @@ class InputAgentTests(EngineCase):
         )
 
     def test_display_and_desktop_click_stay_in_scope_and_replay_only_the_receipt(self):
-        with self._desktop(mode="--test-display-click") as (agent, _):
+        with self._desktop(mode="--test-display-click") as (agent, _), ExitStack() as observers:
             self.connect_displays()
             selected = self.success("target.select", {"selectionGrant": "click-grant-display-left"})
             left = selected["targetToken"]
@@ -58,14 +59,66 @@ class InputAgentTests(EngineCase):
             # and the last representable pixel position on the left display.
             last_x = math.nextafter(1920.0, 0.0)
             main_y = math.nextafter(100.0, math.inf)
+
+            initial_ref = "missing" if agent._channel is None else "present"
+            abort, close = agent._abort, agent.close
+            entries = {}
+
+            def observe_abort(error):
+                if "abort" not in entries:
+                    code = error.code if isinstance(error, DeskWeaveError) else None
+                    if type(code) is not str or code not in {
+                        "AUTHENTICATION_FAILED",
+                        "CANCELLED",
+                        "DEADLINE_EXCEEDED",
+                        "RESOURCE_DENIED",
+                        "SESSION_UNAVAILABLE",
+                        "TRANSPORT_CLOSED",
+                    }:
+                        code = "other"
+                    entries.setdefault("abort", code)
+                return abort(error)
+
+            def observe_close():
+                entries.setdefault("close", "entered")
+                return close()
+
+            def note_channel(error, phase):
+                sampled_ref = "missing" if agent._channel is None else "present"
+                seen = entries.copy()
+                error.add_note(
+                    f"Display click {phase}: initial_ref={initial_ref}; "
+                    f"sampled_ref={sampled_ref}; first_recorded={next(iter(seen), 'unknown')}; "
+                    f"abort_code={seen.get('abort', 'unknown')}; "
+                    f"close_entry={seen.get('close', 'unknown')}"
+                )
+
+            observers.enter_context(patch.object(agent, "_abort", observe_abort))
+            observers.enter_context(patch.object(agent, "close", observe_close))
             for intent, params in (
                 ("left", display_click(left, "left", last_x, 1079.5, "left")),
                 ("whole", display_click(desktop["targetToken"], "main", 2400, main_y, "whole")),
             ):
-                with self.subTest(intent=intent), transmitted_inputs(agent) as writes:
+                with self.subTest(intent=intent), ExitStack() as observation:
+                    try:
+                        writes = observation.enter_context(transmitted_inputs(agent))
+                    except AttributeError as error:
+                        if intent == "whole" and error.name == "send" and error.obj is None:
+                            note_channel(error, "whole-observer-entry")
+                        raise
                     job = self.success("input.submit", params, request_id=intent)
                     final = wait_for(self, job)
-                    self.assertEqual(final["state"], "succeeded", final)
+                    try:
+                        self.assertEqual(final["state"], "succeeded", final)
+                    except AssertionError as error:
+                        if intent == "left" and final["state"] == "uncertain":
+                            result_error = final.get("error")
+                            if (
+                                isinstance(result_error, dict)
+                                and result_error.get("code") == "EFFECT_UNCERTAIN"
+                            ):
+                                note_channel(error, "left-result")
+                        raise
                     self.assertEqual(final["result"]["receipt"]["state"], "sent")
                     self.engine.close_session(self.editor.id)
                     self.connect_displays()
