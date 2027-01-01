@@ -41,6 +41,65 @@ async page=>{
  await render('revision-query-expired');await check('历史到期禁止使用旧列表打开',()=>document.querySelector('[data-au-action="revision-open"]').disabled);await click('revision-read');await check('历史重新查询保留所选版本',()=>window.DW_DESIGN_STATE.authoring.revisions.selected==='11');
  await render('connection-browser');await collect('本地连接发现页','inspection.schema.json#/$defs/connectionPage',()=>window.DW_DESIGN_STATE.authoring.connections.page);await check('连接清单不返回凭据内容',()=>!JSON.stringify(window.DW_DESIGN_STATE.authoring.connections.page).includes('apiKey')&&window.DW_DESIGN_STATE.authoring.connections.page.items[1].credentialPresent);
  await click('connection-next');await check('连接分页读取后续成员',()=>window.DW_DESIGN_STATE.authoring.connections.page.items.length===1&&window.DW_DESIGN_STATE.authoring.connections.page.nextCursor===null);await click('connection-open');await check('选择连接打开对应端点与版本',()=>window.DW_DESIGN_STATE.authoring.test.draft.endpoint==='http://127.0.0.1:11437/v1'&&window.DW_DESIGN_STATE.authoring.test.savedVersion===5);
+ await render('connection-draft-test');
+ await render('connection-browser');
+ const connectionRow=id=>page.locator('button[data-au-action="connection-open"][data-au-connection="'+id+'"]');
+ const connectionRead=page.locator('button[data-au-action="connection-read"]'),connectionNext=page.locator('button[data-au-action="connection-next"]');
+ const connectionBack=page.locator('.au-page [data-go="connection-browser"]');
+ const pressConnection=async(control,key,screen='connection-browser')=>{
+  await control.press(key);
+  await page.waitForFunction(id=>!window.DW_AUTHORING_BUSY&&window.DW_READY===id,screen);
+ };
+ await check('连接清单初始三行具名、选择复位且草稿保持本地模型版本 2',()=>{
+  const {connections:c,test:t}=window.DW_DESIGN_STATE.authoring,rows=[...document.querySelectorAll('button[data-au-action="connection-open"]')];
+  return t.draft.model==='vision-local'&&t.savedVersion===2&&c.selected===null&&c.offset===0&&rows.length===3&&rows.every((row,i)=>row.dataset.auConnection===c.page.items[i].connectionId&&row.getAttribute('aria-label')==='编辑并测试：'+c.page.items[i].name&&!row.hasAttribute('aria-current'));
+ });
+ const firstConnectionSnapshot=await page.evaluate(()=>window.DW_DESIGN_STATE.authoring.connections.page.snapshotId);
+ await pressConnection(connectionNext,'Enter');
+ await check('键盘翻到连接末页保持快照并转移焦点',snapshot=>{
+  const c=window.DW_DESIGN_STATE.authoring.connections,last=document.querySelector('button[data-au-connection="connection-3"]');
+  return c.offset===3&&c.page.snapshotId===snapshot&&c.page.items.length===1&&c.page.items[0].connectionId==='connection-3'&&c.page.nextCursor===null&&document.querySelector('[data-au-action="connection-next"]').disabled&&document.activeElement===last;
+ },firstConnectionSnapshot);
+ await pressConnection(connectionRow('connection-3'),'Enter','connection-draft-test');
+ await check('键盘打开备用连接仍使用对应草稿和版本',()=>{
+  const {connections:c,test:t}=window.DW_DESIGN_STATE.authoring;
+  return c.selected?.connectionId==='connection-3'&&c.selected.name==='备用视觉服务'&&t.draft.endpoint==='http://127.0.0.1:11437/v1'&&t.draft.model==='vision-backup'&&t.savedVersion===5;
+ });
+ await pressConnection(connectionBack,'Enter');
+ await check('从连接草稿返回时保留当前行及键盘焦点',()=>{
+  const c=window.DW_DESIGN_STATE.authoring.connections,row=document.querySelector('button[data-au-connection="connection-3"]');
+  return c.selected?.connectionId==='connection-3'&&row.getAttribute('aria-current')==='true'&&row.closest('.au-connection').textContent.includes('当前选择')&&document.activeElement===row;
+ });
+ await pressConnection(connectionRead,'Enter');
+ await check('重新查询复位首页并保留页外连接的已读名称',snapshot=>{
+  const c=window.DW_DESIGN_STATE.authoring.connections,read=document.querySelector('[data-au-action="connection-read"]');
+  return c.offset===0&&c.page.snapshotId!==snapshot&&c.page.items.length===3&&c.selected?.connectionId==='connection-3'&&c.selected.name==='备用视觉服务'&&!document.querySelector('[data-au-action="connection-open"][aria-current]')&&read.closest('.between').querySelector('.muted').textContent==='当前选择：备用视觉服务（不在本页，名称来自已读记录）'&&document.activeElement===read;
+ },firstConnectionSnapshot);
+ const refreshedConnectionSnapshot=await page.evaluate(()=>window.DW_DESIGN_STATE.authoring.connections.page.snapshotId);
+ await pressConnection(connectionNext,'Space');
+ await check('新快照续页恢复同一连接的可见选择',snapshot=>{
+  const c=window.DW_DESIGN_STATE.authoring.connections,row=document.querySelector('button[data-au-connection="connection-3"]');
+  return c.page.snapshotId===snapshot&&c.selected?.connectionId==='connection-3'&&row.getAttribute('aria-current')==='true'&&row.closest('.au-connection').textContent.includes('当前选择')&&document.activeElement===row;
+ },refreshedConnectionSnapshot);
+ await page.evaluate(()=>{document.activeElement.blur();document.querySelector('[data-au-action="connection-read"]').click();});
+ await page.waitForFunction(()=>!window.DW_AUTHORING_BUSY&&window.DW_READY==='connection-browser');
+ await check('非焦点触发的连接重查不主动占用行或查询按钮焦点',()=>{
+  const c=window.DW_DESIGN_STATE.authoring.connections;
+  return c.offset===0&&c.selected?.connectionId==='connection-3'&&!document.activeElement?.matches('[data-au-action="connection-read"],[data-au-action="connection-open"],[data-au-action="connection-next"]');
+ });
+ await pressConnection(connectionRow('connection-0'),'Space','connection-draft-test');
+ await pressConnection(connectionBack,'Enter');
+ await check('选择其他连接后仅标记该连接并恢复触发行焦点',()=>{
+  const c=window.DW_DESIGN_STATE.authoring.connections,marked=[...document.querySelectorAll('[data-au-action="connection-open"][aria-current="true"]')];
+  return c.selected?.connectionId==='connection-0'&&c.selected.name==='本地视觉服务'&&marked.length===1&&marked[0].dataset.auConnection==='connection-0'&&marked[0].closest('.au-connection').textContent.includes('当前选择')&&document.activeElement===marked[0];
+ });
+ await pressConnection(connectionRead,'Enter');
+ await check('所选连接仍在首页时重查保留同行标记和重查焦点',()=>{
+  const c=window.DW_DESIGN_STATE.authoring.connections,read=document.querySelector('[data-au-action="connection-read"]');
+  return c.offset===0&&c.selected?.connectionId==='connection-0'&&document.querySelector('[data-au-connection="connection-0"]').getAttribute('aria-current')==='true'&&read.closest('.between').querySelector('.muted').textContent==='当前选择：本地视觉服务'&&document.activeElement===read;
+ });
+ await render('connection-browser');
+ await check('独立展示画板回到初始连接清单样例',()=>window.DW_DESIGN_STATE.authoring.connections.selected===null&&!document.querySelector('[data-au-action="connection-open"][aria-current]'));
  await render('connection-draft-test');await field('test-model').fill('vision-next');await field('test-model').press('Tab');await click('test-start');await check('一次测试显示当前配置结果并保留已保存连接',()=>{const t=window.DW_DESIGN_STATE.authoring.test;return t.status==='passed'&&t.result.modelAvailable&&t.result.editVersion===t.draft.editVersion&&t.saved.model==='vision-local'&&t.savedVersion===2;});
  await collect('未保存连接测试结果','authoring.schema.json#/$defs/draftTestResult',()=>window.DW_DESIGN_STATE.authoring.test.result);
  await page.evaluate(async()=>{const api=window.DW_AUTHORING.api,p=await api.beginTest();api.changeTest('model','vision-edited');api.finishTest(null,p);});await check('编辑期间的迟到测试不覆盖新草稿',()=>{const t=window.DW_DESIGN_STATE.authoring.test;return t.result===null&&t.status==='stale'&&t.draft.model==='vision-edited';});

@@ -39,11 +39,66 @@ function contentView(s){
   :'<div class="row">'+(pending?pendingActions:button(c.stage==='failed'?'重新保存':'保存流程','content-submit','primary',c.saving||done)+button('取消保存','content-cancel','',!c.saving&&!['uploading','sealed'].includes(c.stage)))+'</div>'+btn('返回制作工作台','editor-graph');
  return page(s,'<div class="au-metrics">'+metric('流程内容',(c.raw.length/1048576).toFixed(2)+' MiB',esc(c.model.definition.name))+metric('传输进度',percent+'%',c.offset===c.raw.length?'内容已传输':'当前流程内容')+metric('保存状态',stage,done?'版本 '+c.result.revision:'当前草稿保留')+'</div><div class="au-columns"><div class="stack">'+panel('保存流程','<div class="au-save-stages">'+['准备','传输','检查','保存'].map((t,i)=>'<div class="'+((i===0&&c.stage!=='draft'||i===1&&c.offset===c.raw.length||i===2&&c.ref||i===3&&done)?'complete':'')+'"><span>'+String(i+1)+'</span><strong>'+t+'</strong></div>').join('')+'</div><div class="au-progress"><i style="width:'+percent+'%"></i></div><div class="between"><span>已传输 '+(c.offset/1024).toFixed(0)+' KiB</span><span>共 '+(c.raw.length/1024).toFixed(0)+' KiB</span></div>'+feedback(c))+'</div>'+panel('流程与版本',table(['项目','本次保存'],[['流程',esc(c.model.definition.name)],['当前版本',c.currentRevision??'新流程'],...(conflict?[['草稿基于',c.baseRevision??'新流程']]:[]),['保存内容','当前编辑的流程'],['保存结果',done?'版本 '+c.result.revision:stage]])+actions)+'</div>',btn('返回流程','editor-graph'),'workspace','流程 / 版本保存');
 }
+let connectionFocus=null,connectionReturn=null;
+function changeConnectionPage(el,refresh){
+ const c=A.connections,focused=document.activeElement===el&&window.DW_PROTOTYPE.getRoute().id==='connection-browser'&&
+  el.closest('#stage > .app-window')?.dataset.screen==='connection-browser';
+ connectionFocus=null;
+ try{
+  if(!refresh)c.offset+=3;
+  return refresh?API.readConnections():API.readConnections(false);
+ }finally{
+  if(focused&&document.activeElement===el&&el.isConnected&&A.connections===c&&window.DW_PROTOTYPE.getRoute().id==='connection-browser'){
+   connectionFocus={connections:c,page:c.page,trigger:el,action:el.dataset.auAction};
+  }
+ }
+}
+function renderConnectionList(app,s){
+ const focus=connectionFocus,origin=connectionReturn;
+ connectionFocus=null;
+ const returning=origin&&origin.connections===A.connections&&origin.test===A.test;
+ if(s.id==='connection-draft-test'&&returning)return;
+ connectionReturn=null;
+ if(s.id!=='connection-browser')return;
+ const c=A.connections,rows=[...app.querySelectorAll('button[data-au-action="connection-open"]')],read=app.querySelector('button[data-au-action="connection-read"]');
+ for(const button of rows){
+  const item=c.page.items.find(x=>x.connectionId===button.dataset.auConnection);
+  button.setAttribute('aria-label','编辑并测试：'+item.name);
+  if(c.selected?.connectionId===item.connectionId){
+   button.setAttribute('aria-current','true');
+   button.closest('.au-connection').querySelector('strong').insertAdjacentHTML('afterend',' '+pill('当前选择','blue'));
+  }
+ }
+ if(c.selected){
+  const onPage=c.page.items.some(x=>x.connectionId===c.selected.connectionId);
+  read.closest('.between').querySelector('.muted').textContent='当前选择：'+c.selected.name+(onPage?'':'（不在本页，名称来自已读记录）');
+ }
+ const usable=control=>control&&!control.disabled&&control.getClientRects().length&&getComputedStyle(control).visibility==='visible';
+ let target=null;
+ if(focus&&focus.connections===c&&focus.page===c.page&&!focus.trigger.isConnected){
+  const replacement=app.querySelector('button[data-au-action="'+focus.action+'"]');
+  target=usable(replacement)?replacement:rows.find(usable)||read;
+ }else if(returning){
+  target=rows.find(row=>row.dataset.auConnection===origin.connectionId&&usable(row))||read;
+ }
+ const active=document.activeElement;
+ if(usable(target)&&(!active||active===document.body||active===document.documentElement))target.focus({preventScroll:true});
+}
 function currentStateKey(){return A.current.startsWith('variables')?'variables':A.current.startsWith('revision')?'revisions':A.current==='connection-browser'?'connections':A.current.startsWith('connection')?'test':A.current.startsWith('asset')?'edit':'content';}
 const handlers={
  'var-resource':()=>API.readVariableResource(),'var-read':()=>API.readVariables(),'var-next':()=>API.variablesNext(),'var-scope':el=>{A.variables.scope=el.dataset.auScope;API.readVariables();},
  'revision-read':()=>API.readRevisions(),'revision-next':()=>{A.revisions.offset+=3;return API.readRevisions(false);},'revision-select':el=>{A.revisions.selected=el.dataset.auRevision;},'revision-open':()=>{if(now()>=Date.parse(A.revisions.snapshot.expiresAt))throw Error('历史查询已过期，请重新查询。');A.revisions.opened=A.revisions.selected;},
- 'connection-read':()=>API.readConnections(),'connection-next':()=>{A.connections.offset+=3;return API.readConnections(false);},'connection-open':el=>{const row=A.connections.page.items.find(x=>x.connectionId===el.dataset.auConnection);A.test.draft.endpoint=row.endpoint;A.test.draft.model=row.model;A.test.draft.credential=row.credentialPresent?{mode:'saved',connectionId:row.connectionId,version:row.version}:{mode:'none'};A.test.saved=clone(A.test.draft);A.test.savedVersion=row.version;window.DW_PROTOTYPE.go('connection-draft-test');},
+ 'connection-read':el=>changeConnectionPage(el,true),
+ 'connection-next':el=>changeConnectionPage(el,false),
+ 'connection-open':el=>{
+  const c=A.connections,row=c.page.items.find(x=>x.connectionId===el.dataset.auConnection);
+  A.test.draft.endpoint=row.endpoint;A.test.draft.model=row.model;
+  A.test.draft.credential=row.credentialPresent?{mode:'saved',connectionId:row.connectionId,version:row.version}:{mode:'none'};
+  A.test.saved=clone(A.test.draft);A.test.savedVersion=row.version;
+  c.selected={connectionId:row.connectionId,name:row.name};
+  connectionReturn={connections:c,test:A.test,connectionId:row.connectionId};
+  window.DW_PROTOTYPE.go('connection-draft-test');
+ },
  'test-start':(_el,update)=>API.testConnection(update),'test-cancel':()=>{A.test.sequence++;A.test.pending=null;A.test.status='cancelled';A.test.result=null;A.test.message='测试已取消。';},'test-save':()=>{A.test.saved=clone(A.test.draft);A.test.savedVersion++;A.test.message='当前连接配置已保存为版本 '+A.test.savedVersion+'。';},
  'edit-submit':(_el,update)=>API.submitEdit(update),'edit-cancel':(_el,update)=>API.cancelEdit(update),'edit-query':()=>API.queryEdit(),'edit-review':()=>API.reviewEdit(),'edit-append':(_el,update)=>API.resolveEdit('newVersion',update),'edit-copy':(_el,update)=>API.resolveEdit('create',update),'edit-kind':el=>{API.changeEditKind(el.dataset.auKind);refresh();},
  'content-submit':(_el,update)=>API.submitContent(update),'content-cancel':(_el,update)=>API.cancelContent(update),'content-query':()=>API.queryContent(),'content-recover':(_el,update)=>API.recoverContent(update),'content-return':()=>{API.returnOriginalContent();refresh();},'content-open-copy':()=>{API.openContentCopy();refresh();},'content-copy':(_el,update)=>API.saveContentCopy(document.querySelector('[data-au-field="content-copy-name"]').value,update)
@@ -68,5 +123,5 @@ document.addEventListener('click',async ev=>{
  finally{try{update();}finally{window.DW_AUTHORING_BUSY--;}}
 },true);
 document.addEventListener('change',ev=>{const el=ev.target,k=el.dataset.auField;if(!k)return;if(k==='content-copy-name'){A.content.copyName=el.value;return;}if(k==='var-frame'){A.variables.frameId=el.value==='主流程'?'frame-main':'frame-child';API.readVariables();}else if(k==='test-endpoint'||k==='test-model')API.changeTest(k==='test-endpoint'?'endpoint':'model',el.value);else if(k==='edit-destination'){A.edit.destination=el.value==='创建独立资产'?'create':'newVersion';A.edit.plan=null;A.edit.result=null;}else if(k==='edit-name'){A.edit.name=el.value;return;}refresh();});
-window.DW_AUTHORING.afterRender=(_app,s)=>{if(s.view==='authoring')A.current=s.id;};
+window.DW_AUTHORING.afterRender=(app,s)=>{if(s.view==='authoring')A.current=s.id;renderConnectionList(app,s);};
 })();
