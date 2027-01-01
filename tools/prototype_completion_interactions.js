@@ -112,6 +112,53 @@ async page=>{
  await render('settings-conflict');await click('settings-save');await assert('设置冲突不发布部分批次',()=>{const x=window.DW_DESIGN_STATE.completion.settings;return x.result===null&&x.values['ui.theme']==='light'&&!!x.error;});await click('settings-refresh');await click('settings-save');await assert('设置重新读取后保留并保存本次编辑',()=>window.DW_DESIGN_STATE.completion.settings.result.snapshot.values['ui.theme']==='dark');
  await render('settings-overrides');await field('setting-mode:storage.runRetentionEnabled').selectOption({label:'设置覆盖'});await field('setting-value:storage.runRetentionEnabled').selectOption({label:'开启自动清理'});await click('settings-save');await assert('自动清理首次启用需要范围确认',()=>{const x=window.DW_DESIGN_STATE.completion.settings;return !x.result&&!x.values['storage.runRetentionEnabled'];});await assert('清理确认错误保留所选范围和全部待编辑值',()=>{const x=window.DW_DESIGN_STATE.completion.settings;return x.draft['storage.runRetentionEnabled'].value===true&&document.querySelector('[data-cp-field="setting-value:storage.runRetentionEnabled"]').value==='开启自动清理';});await click('settings-refresh');await assert('重新读取设置不要求提前确认清理',()=>{const x=window.DW_DESIGN_STATE.completion.settings;return !x.error&&x.draft['storage.runRetentionEnabled'].value===true&&!x.values['storage.runRetentionEnabled'];});await field('settings-clear-confirm').check();await click('settings-save');await assert('明确确认后仅启用所选清理范围',()=>{const x=window.DW_DESIGN_STATE.completion.settings;return x.values['storage.runRetentionEnabled']&&!x.values['storage.observationRetentionEnabled'];});
  await render('settings-overrides');await field('settings-scope').selectOption({label:'当前工作空间'});await assert('工作空间范围过滤用户专属设置',()=>!document.querySelector('[data-cp-field="setting-value:ui.theme"]')&&!document.querySelector('[data-cp-field="setting-value:agent.previewHz"]'));
+ await assert('首次切换设置范围按目的层的继承值初始化共享字段',()=>{
+  const c=window.DW_DESIGN_STATE.completion,x=c.settings,key='runtime.interruptPolicy',user=c.settingsLayers.user;
+  return x.scope==='workspace'&&x.values[key]==='pause'&&x.sources[key]==='default'&&x.inherited[key]==='pause'&&
+   !Object.hasOwn(x.overrides,key)&&!Object.hasOwn(x.draft,key)&&user.values[key]==='pause'&&user.draft[key]?.value==='ignore'&&
+   document.querySelector('[data-cp-field="setting-mode:'+key+'"]').value==='恢复继承'&&
+   document.querySelector('[data-cp-field="setting-value:'+key+'"]').value==='暂停运行';
+ });
+ const workspaceSettingsVersion=await page.evaluate(()=>window.DW_DESIGN_STATE.completion.settings.version);
+ await click('settings-save');
+ await assert('首次进入工作空间点击保存保留其继承值和版本',version=>{
+  const x=window.DW_DESIGN_STATE.completion.settings,key='runtime.interruptPolicy';
+  return x.scope==='workspace'&&x.version===version&&x.values[key]==='pause'&&x.sources[key]==='default'&&
+   !Object.hasOwn(x.overrides,key);
+ },workspaceSettingsVersion);
+ await field('settings-scope').selectOption({label:'当前用户'});
+ await assert('返回用户范围恢复其原表单编辑',()=>{
+  const x=window.DW_DESIGN_STATE.completion.settings,key='runtime.interruptPolicy';
+  return x.scope==='user'&&x.values[key]==='pause'&&x.sources[key]==='default'&&x.draft[key]?.value==='ignore'&&
+   document.querySelector('[data-cp-field="setting-mode:'+key+'"]').value==='设置覆盖'&&
+   document.querySelector('[data-cp-field="setting-value:'+key+'"]').value==='忽略普通操作'&&
+   document.querySelector('[data-cp-field="setting-value:ui.theme"]').value==='深色'&&
+   document.querySelector('[data-cp-field="setting-value:agent.previewHz"]').value==='20';
+ });
+ await field('setting-value:runtime.interruptPolicy').selectOption({label:'暂停运行'});
+ await field('settings-scope').selectOption({label:'当前工作空间'});
+ await assert('返回工作空间保留其原继承表单',()=>{
+  const x=window.DW_DESIGN_STATE.completion.settings,key='runtime.interruptPolicy';
+  return x.scope==='workspace'&&x.values[key]==='pause'&&!Object.hasOwn(x.draft,key)&&
+   document.querySelector('[data-cp-field="setting-mode:'+key+'"]').value==='恢复继承'&&
+   document.querySelector('[data-cp-field="setting-value:'+key+'"]').value==='暂停运行';
+ });
+ await field('setting-mode:runtime.interruptPolicy').selectOption({label:'设置覆盖'});
+ await field('setting-value:runtime.interruptPolicy').selectOption({label:'忽略普通操作'});
+ await field('settings-scope').selectOption({label:'当前用户'});
+ await assert('两层往返编辑保留各自用户表单',()=>{
+  const x=window.DW_DESIGN_STATE.completion.settings,key='runtime.interruptPolicy';
+  return x.scope==='user'&&x.values[key]==='pause'&&!Object.hasOwn(x.overrides,key)&&x.draft[key]?.value==='pause'&&
+   document.querySelector('[data-cp-field="setting-mode:'+key+'"]').value==='设置覆盖'&&
+   document.querySelector('[data-cp-field="setting-value:'+key+'"]').value==='暂停运行';
+ });
+ await field('settings-scope').selectOption({label:'当前工作空间'});
+ await assert('两层往返编辑保留各自工作空间表单',()=>{
+  const x=window.DW_DESIGN_STATE.completion.settings,key='runtime.interruptPolicy';
+  return x.scope==='workspace'&&x.values[key]==='pause'&&x.sources[key]==='default'&&!Object.hasOwn(x.overrides,key)&&x.draft[key]?.value==='ignore'&&
+   document.querySelector('[data-cp-field="setting-mode:'+key+'"]').value==='设置覆盖'&&
+   document.querySelector('[data-cp-field="setting-value:'+key+'"]').value==='忽略普通操作';
+ });
  await render('mcp-config-read');const active=await page.evaluate(()=>JSON.stringify(window.DW_DESIGN_STATE.completion.bridge.activeConfig));await click('bridge-read');if(!await page.evaluate(before=>JSON.stringify(window.DW_DESIGN_STATE.completion.bridge.activeConfig)===before,active))throw Error('读取监听配置改变活动配置');checks.push({name:'读取区分保存版本与活动版本且无副作用',result:'pass'});
  await collect('脱敏监听快照','bridge-management.schema.json#/$defs/bridgeSnapshot',()=>window.DW_COMPLETION.api.bridgeSnapshot());
  await render('mcp-token-revoke');await collect('所选令牌撤销影响页','bridge-management.schema.json#/$defs/tokenImpactPage',()=>window.DW_COMPLETION.api.tokenImpactPage());
