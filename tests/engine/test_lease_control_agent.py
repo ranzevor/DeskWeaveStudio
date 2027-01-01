@@ -37,10 +37,10 @@ def dispatches(client):
 
 
 @contextmanager
-def _idle_pause_failure_note(client, other):
+def _pause_failure_note(client, other, *, status_only=False):
     abort, close, process = client._abort, client.close, client._process
     first = {}
-    phase = ("setup", time.monotonic())
+    phase = ("pause" if status_only else "setup", time.monotonic())
 
     def mark(name):
         nonlocal phase
@@ -80,31 +80,41 @@ def _idle_pause_failure_note(client, other):
         remember("close")
         return close()
 
+    def annotate(error, label):
+        with suppress(Exception):
+            phase_ms = int((time.monotonic() - phase[1]) * 1000)
+            stopping = client._stopping.is_set()
+            session_present = client.session is not None
+            fatal = category(getattr(client, "_fatal_error", None))
+            other_lost = other.connection_lost
+            process_note = ""
+            if not status_only:
+                process_state = "unavailable"
+                with suppress(OSError):
+                    if process is not None:
+                        code = process.poll()
+                        process_state = "running" if code is None else f"exit:{code}"
+                process_note = f"process={process_state}; "
+            error.add_note(
+                f"{label}: scope_first={first.get('entry', 'unobserved')}; "
+                f"pause_ms={phase_ms}; stopping={stopping}; "
+                f"session_present={session_present}; latched={fatal}; "
+                f"{process_note}other_lost={other_lost}"
+            )
+
+    def note_status(error):
+        if error.code == "CANCELLED" and client._stopping.is_set():
+            annotate(error, "First paused lease status")
+
     with (
         patch.object(client, "_abort", observe_abort),
         patch.object(client, "close", observe_close),
     ):
         try:
-            yield mark
+            yield note_status if status_only else mark
         except DeskWeaveError as error:
-            if phase[0] == "pause" and error.code == "TRANSPORT_CLOSED":
-                with suppress(Exception):
-                    phase_ms = int((time.monotonic() - phase[1]) * 1000)
-                    stopping = client._stopping.is_set()
-                    session_present = client.session is not None
-                    fatal = category(getattr(client, "_fatal_error", None))
-                    other_lost = other.connection_lost
-                    process_state = "unavailable"
-                    with suppress(OSError):
-                        if process is not None:
-                            code = process.poll()
-                            process_state = "running" if code is None else f"exit:{code}"
-                    error.add_note(
-                        f"Idle pause: scope_first={first.get('entry', 'unobserved')}; "
-                        f"pause_ms={phase_ms}; stopping={stopping}; "
-                        f"session_present={session_present}; latched={fatal}; "
-                        f"process={process_state}; other_lost={other_lost}"
-                    )
+            if not status_only and phase[0] == "pause" and error.code == "TRANSPORT_CLOSED":
+                annotate(error, "Idle pause")
             raise
 
 
@@ -125,7 +135,7 @@ class LeaseControlAgentTests(EngineCase):
         )
         self.controller = self.engine.open_session("controller", {"run.control"})
 
-    def pause(self, client, lease, held):
+    def pause(self, client, lease, held, *, status_note=None):
         run = lease["runId"]
         before = self.success("run.snapshot", {"runId": run})
         params = control(before)
@@ -133,7 +143,13 @@ class LeaseControlAgentTests(EngineCase):
         paused = self._wait_for_state(run, "paused")
         self.assertGreater(paused["controlVersion"], before["controlVersion"])
         self.assertEqual(self.success("run.pause", params, request_id="pause"), receipt)
-        status = client.lease_status(lease["leaseId"])
+        try:
+            status = client.lease_status(lease["leaseId"])
+        except DeskWeaveError as error:
+            if status_note is not None:
+                with suppress(Exception):
+                    status_note(error)
+            raise
         self.assertEqual(status["state"], "paused")
         self.assertEqual(status["cleanup"], "succeeded" if held else "notRequired")
         checkpoint = status["pauseSnapshot"]
@@ -190,7 +206,7 @@ class LeaseControlAgentTests(EngineCase):
     def test_idle_pause_renews_and_resumes_the_same_lease_once(self):
         with (
             self._desktop() as (client, other),
-            _idle_pause_failure_note(client, other) as mark,
+            _pause_failure_note(client, other) as mark,
         ):
             accepted, queued = self._start_waiting_runs()
             run = accepted["runId"]
@@ -294,7 +310,7 @@ class LeaseControlAgentTests(EngineCase):
             )
 
     def test_drag_plan_uses_the_actual_target_and_discard_keeps_the_run_paused(self):
-        with self._desktop() as (client, _other):
+        with self._desktop() as (client, other):
             accepted, _ = self._start_waiting_runs()
             run = accepted["runId"]
             target = client.target_bind("test-grant-win-a")["targetToken"]
@@ -316,9 +332,13 @@ class LeaseControlAgentTests(EngineCase):
                 )
                 self.assertEqual(sent["state"], "sent")
             with dispatches(client) as writes:
-                paused, checkpoint = self.pause(
-                    client, lease, [{"kind": "button", "button": "left"}]
-                )
+                with _pause_failure_note(client, other, status_only=True) as note:
+                    paused, checkpoint = self.pause(
+                        client,
+                        lease,
+                        [{"kind": "button", "button": "left"}],
+                        status_note=note,
+                    )
                 self.assertIsNone(checkpoint["cursor"])
                 self.assertEqual(checkpoint["inputTargetToken"], target)
                 self.assertEqual(checkpoint["pointer"], {"x": 120, "y": 75})
@@ -340,7 +360,13 @@ class LeaseControlAgentTests(EngineCase):
             accepted, queued = self._start_waiting_runs()
             run = accepted["runId"]
             _, lease, _, _ = self._hold(client, run)
-            paused, checkpoint = self.pause(client, lease, [{"kind": "key", "key": "ShiftLeft"}])
+            with _pause_failure_note(client, other, status_only=True) as note:
+                paused, checkpoint = self.pause(
+                    client,
+                    lease,
+                    [{"kind": "key", "key": "ShiftLeft"}],
+                    status_note=note,
+                )
             _, confirmed = self.confirm(paused, checkpoint)
             session = client.session
             client.close()
