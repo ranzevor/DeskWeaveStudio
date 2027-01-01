@@ -15,7 +15,6 @@ from deskweave.domain.assets import validate_trajectory
 from deskweave.engine.run_planning import RunAccess, RunService
 from deskweave.errors import DeskWeaveError
 from deskweave.json import dumps
-from tests.engine.test_draft_migration import DRAFT_TABLES
 from tests.engine.test_service import ROOT, EngineCase, workflow
 
 
@@ -416,29 +415,8 @@ class AssetsTests(EngineCase):
         with self.assertRaises(DeskWeaveError):
             self.assets.read_range(asset["assetVersion"], 400000, 10)
 
-    def test_version_two_database_retains_saved_models(self):
+    def test_current_workspace_reopen_retains_saved_models(self):
         original = self.save()
-        with self.workspace.transaction() as connection:
-            for table in [
-                "workspace_settings",
-                *DRAFT_TABLES,
-                "asset_tombstone",
-                "object_event",
-                "operation",
-                "resume_plan",
-                "pause_record",
-                "run_effect_version",
-                "effect_intent",
-                "run_input_lease",
-                "revision_asset_ref",
-                "revision_workflow_ref",
-                "asset_name_claim",
-                "asset_version",
-                "asset",
-                "blob_chunk",
-            ]:
-                connection.execute(f"DROP TABLE {table}")
-            connection.execute("PRAGMA user_version=2")
         self.engine.close()
         self.workspace = Workspace(self.directory)
         self.engine = self.make_engine()

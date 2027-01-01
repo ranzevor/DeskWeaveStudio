@@ -19,7 +19,6 @@ from deskweave.adapters.effect_schema import check_versioned_schema, initialize_
 from deskweave.adapters.receipts import find_receipt, replay_receipt, write_receipt
 from deskweave.adapters.runtime_settings import read_runtime_settings
 from deskweave.adapters.workspace_files import only_engine_locks, publish_new
-from deskweave.domain.runs import validate_snapshot
 from deskweave.errors import DeskWeaveError
 from deskweave.json import digest, dumps, loads
 
@@ -31,24 +30,56 @@ def utc_time(timestamp: float | None = None) -> str:
     return value.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _check_legacy_plans(connection, read_bytes, checkpoint):
-    # Format 13 is the first workspace format that allows a non-default entry.
-    # Validate the old plan format before advancing the version in this transaction.
-    if connection.execute("PRAGMA user_version").fetchone()[0] >= 13:
-        return
-    for (identity,) in connection.execute("SELECT snapshot_hash FROM run"):
-        checkpoint()
-        if type(identity) is not str:
-            raise DeskWeaveError("STORAGE_CORRUPT", "旧运行的计划引用无效。")
-        try:
-            plan = loads(read_bytes(identity), max_bytes=33_554_432, checkpoint=checkpoint)
-            validate_snapshot(plan, checkpoint=checkpoint)
-        except DeskWeaveError as error:
-            if error.code not in {"INVALID_ARGUMENT", "LIMIT_EXCEEDED"}:
-                raise
-            raise DeskWeaveError("STORAGE_CORRUPT", "旧运行的计划内容损坏。") from error
-        if plan["formatVersion"] != "1.0":
-            raise DeskWeaveError("STORAGE_CORRUPT", "运行计划格式与旧工作空间版本不符。")
+def _check_storage_version(version):
+    if version not in (0, _STORAGE_VERSION):
+        if 1 <= version <= 14:
+            raise DeskWeaveError("SCHEMA_UNSUPPORTED", f"工作空间数据库格式 {version} 已停用。")
+        raise DeskWeaveError("SCHEMA_UNSUPPORTED", "工作空间数据库版本不受支持。")
+
+
+def _check_persistent_structure(connection):
+    # These structures were previously filled in by upgrade paths.
+    for table, columns, label in (
+        ("revision", ("name_key", "valid_until"), "流程版本索引"),
+        (
+            "command_receipt",
+            ("subject_id", "subject_kind", "authorization_ref", "authorization_version"),
+            "请求回执",
+        ),
+        (
+            "run_catalog_version",
+            (
+                "sequence",
+                "run_id",
+                "name",
+                "name_key",
+                "revision_id",
+                "state",
+                "updated_at",
+                "valid_until",
+            ),
+            "运行目录版本",
+        ),
+        (
+            "run_frame_version",
+            ("run_id", "frame_id", "version", "state", "node_id", "valid_until"),
+            "调用帧版本",
+        ),
+        ("run_metrics", ("run_id", "frame_count"), "运行计数"),
+    ):
+        kind = connection.execute(
+            "SELECT type FROM main.sqlite_schema WHERE name=?", (table,)
+        ).fetchone()
+        if kind is None:
+            raise DeskWeaveError("STORAGE_CORRUPT", f"工作空间的{label}表缺失。")
+        if kind[0] != "table":
+            raise DeskWeaveError("STORAGE_CORRUPT", f"工作空间的{label}对象不是表。")
+        actual = {row[1] for row in connection.execute(f"PRAGMA main.table_info({table})")}
+        missing = [name for name in columns if name not in actual]
+        if missing:
+            raise DeskWeaveError(
+                "STORAGE_CORRUPT", f"工作空间的{label}表缺少必要列：{', '.join(missing)}。"
+            )
 
 
 def register_workspace_sql(connection):
@@ -224,14 +255,13 @@ class Workspace:
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys=ON")
             version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if not 0 <= version <= _STORAGE_VERSION:
-                raise DeskWeaveError("SCHEMA_UNSUPPORTED", "工作空间数据库版本不受支持。")
+            _check_storage_version(version)
             connection.execute("PRAGMA synchronous=FULL")
             self._initialize_storage(
                 self.transaction(), self._read_bytes, self.check_deadline, workspace_id=self.id
             )
             if (
-                version >= 11
+                version == _STORAGE_VERSION
                 and connection.execute("SELECT 1 FROM asset_tombstone LIMIT 1").fetchone()
             ):
                 from deskweave.adapters.asset_reclamation import reclaim_on_open
@@ -247,7 +277,16 @@ class Workspace:
         transaction, read_bytes=None, checkpoint=lambda: None, *, workspace_id=None
     ) -> None:
         with transaction as connection:
-            check_versioned_schema(connection)
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            _check_storage_version(version)
+            if version == 0:
+                if connection.execute("SELECT 1 FROM main.sqlite_schema LIMIT 1").fetchone():
+                    raise DeskWeaveError(
+                        "STORAGE_CORRUPT", "工作空间数据库版本为 0，但已存在数据库对象。"
+                    )
+            else:
+                check_versioned_schema(connection)
+                _check_persistent_structure(connection)
             register_workspace_sql(connection)
             statements = [
                 "CREATE TABLE IF NOT EXISTS workflow (id TEXT PRIMARY KEY, name"
@@ -270,27 +309,12 @@ class Workspace:
             ]
             for statement in statements:
                 connection.execute(statement)
-            columns = {row[1] for row in connection.execute("PRAGMA table_info(revision)")}
-            if "name_key" not in columns:
-                connection.execute(
-                    "ALTER TABLE revision ADD COLUMN name_key TEXT NOT NULL DEFAULT ''"
-                )
-                connection.execute("UPDATE revision SET name_key=fold(name)")
-            if "valid_until" not in columns:
-                connection.execute("ALTER TABLE revision ADD COLUMN valid_until INTEGER")
-                connection.execute(
-                    "WITH bounds AS MATERIALIZED (SELECT sequence, LEAD(sequence) OVER "
-                    "(PARTITION BY workflow_id ORDER BY sequence) AS end_sequence FROM revision) "
-                    "UPDATE revision SET valid_until=(SELECT end_sequence FROM "
-                    "bounds WHERE bounds.sequence=revision.sequence)"
-                )
             for statement in (
                 "CREATE INDEX IF NOT EXISTS revision_catalog_name_asc ON "
                 "revision(name_key ASC, workflow_id ASC, sequence DESC)",
                 "CREATE INDEX IF NOT EXISTS revision_catalog_name_desc ON "
                 "revision(name_key DESC, workflow_id ASC, sequence DESC)",
                 "DROP TABLE IF EXISTS query_cursor",
-                "DROP TABLE IF EXISTS query_member",
                 "DROP TABLE IF EXISTS query_snapshot",
                 "CREATE TABLE query_snapshot (id TEXT PRIMARY KEY, owner TEXT "
                 "NOT NULL, authorization_version INTEGER NOT NULL, binding TEXT"
@@ -333,22 +357,6 @@ class Workspace:
             ):
                 connection.execute(statement)
 
-            receipt_columns = {
-                row[1] for row in connection.execute("PRAGMA table_info(command_receipt)")
-            }
-            if "workflow_id" in receipt_columns:
-                connection.execute(
-                    "ALTER TABLE command_receipt RENAME COLUMN workflow_id TO subject_id"
-                )
-            for name, definition in (
-                ("subject_kind", "TEXT NOT NULL DEFAULT 'workflow'"),
-                ("authorization_ref", "TEXT"),
-                ("authorization_version", "INTEGER"),
-            ):
-                if name not in receipt_columns:
-                    connection.execute(
-                        f"ALTER TABLE command_receipt ADD COLUMN {name} {definition}"
-                    )
             from deskweave.adapters.runs import initialize_run_storage
 
             initialize_run_storage(connection)
@@ -361,15 +369,15 @@ class Workspace:
             from deskweave.adapters.run_leases import initialize_run_leases
 
             initialize_run_leases(connection)
-            initialize_versioned_schema(connection)
+            if version == 0:
+                initialize_versioned_schema(connection)
+                connection.execute(f"PRAGMA user_version={_STORAGE_VERSION}")
             read_runtime_settings(connection)
             if read_bytes is not None:
                 from deskweave.adapters.settings_receipts import check_settings_receipts
 
                 check_settings_receipts(connection, checkpoint, workspace_id)
                 check_drafts(connection, read_bytes, checkpoint)
-                _check_legacy_plans(connection, read_bytes, checkpoint)
-            connection.execute(f"PRAGMA user_version={_STORAGE_VERSION}")
 
     @staticmethod
     def catalog_rows(connection, source, position, limit):

@@ -10,7 +10,6 @@ from deskweave.contracts import validate, validator
 from deskweave.errors import DeskWeaveError
 from deskweave.json import MAX_FRAME, dumps
 from deskweave.transport.protocol import ConnectionPolicy
-from tests.engine.test_draft_migration import drop_draft_tables
 from tests.engine.test_service import EngineCase, workflow
 from tests.engine.test_values import expr, path
 
@@ -721,53 +720,12 @@ class BoundaryTests(EngineCase):
                 connection.execute("SELECT COUNT(*) FROM query_snapshot").fetchone()[0], 0
             )
 
-    def prepare_version_one_database(self):
-        first = self.save(workflow(name="Cafe\u0301"), request_id="first-save")
-        second = self.save(workflow(name="Second"), first["revision"])
-        self.engine.close()
-        with closing(sqlite3.connect(self.directory / "data/workspace.db")) as connection:
-            connection.execute("DROP TABLE workspace_settings")
-            drop_draft_tables(connection)
-            connection.executescript("""
-                DROP TABLE asset_tombstone;
-                DROP TABLE object_event;
-                DROP TABLE operation;
-                DROP TABLE resume_plan;
-                DROP TABLE pause_record;
-                DROP TABLE run_effect_version;
-                DROP TABLE effect_intent;
-                DROP TABLE run_input_lease;
-                DROP INDEX execution_inspection_names;
-                DROP TABLE run_frame_version;
-                DROP TABLE run_catalog_version;
-                DROP TABLE run_metrics;
-                DROP INDEX revision_catalog_name_asc;
-                DROP INDEX revision_catalog_name_desc;
-                ALTER TABLE revision DROP COLUMN name_key;
-                ALTER TABLE revision DROP COLUMN valid_until;
-                DROP TABLE query_cursor;
-                DROP TABLE query_snapshot;
-                CREATE TABLE query_snapshot (
-                    id TEXT PRIMARY KEY, owner TEXT NOT NULL,
-                    authorization_version INTEGER NOT NULL,
-                    binding TEXT NOT NULL, created_at REAL NOT NULL,
-                    expires_at REAL NOT NULL, extra TEXT NOT NULL);
-                CREATE TABLE query_member (
-                    snapshot_id TEXT NOT NULL REFERENCES query_snapshot(id) ON DELETE CASCADE,
-                    ordinal INTEGER NOT NULL, value TEXT NOT NULL,
-                    PRIMARY KEY(snapshot_id, ordinal));
-                CREATE TABLE query_cursor (
-                    token TEXT PRIMARY KEY, snapshot_id TEXT NOT NULL
-                    REFERENCES query_snapshot(id) ON DELETE CASCADE,
-                    ordinal INTEGER NOT NULL, UNIQUE(snapshot_id, ordinal));
-                PRAGMA user_version=1;
-            """)
-        return first, second
-
     def test_existing_workspace_preserves_versions_and_receipts(self):
         from deskweave.adapters.workspace import Workspace
 
-        first, second = self.prepare_version_one_database()
+        first = self.save(workflow(name="Cafe\u0301"), request_id="first-save")
+        second = self.save(workflow(name="Second"), first["revision"])
+        self.engine.close()
         self.workspace = Workspace(self.directory)
         self.engine = self.make_engine()
         self.editor = self.engine.open_session(
@@ -793,25 +751,22 @@ class BoundaryTests(EngineCase):
         )
         self.save(workflow(name="Third"), second["revision"])
 
-    def test_storage_index_setup_failure_rolls_back_and_can_retry(self):
-        from deskweave.adapters.workspace import Workspace
+    def test_missing_persistent_revision_columns_are_not_backfilled(self):
+        from deskweave.adapters.workspace import Workspace, register_workspace_sql
 
-        first, _second = self.prepare_version_one_database()
-        with patch(
-            "deskweave.adapters.workspace.unicodedata.normalize",
-            side_effect=ValueError("index setup failed"),
-        ):
-            with self.assertRaises(sqlite3.OperationalError):
-                Workspace(self.directory)
-        with closing(sqlite3.connect(self.directory / "data/workspace.db")) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 1)
-            self.assertNotIn(
-                "name_key", {row[1] for row in connection.execute("PRAGMA table_info(revision)")}
-            )
-        self.workspace = Workspace(self.directory)
-        self.assertEqual(
-            self.workspace.read("hello", first["revision"])["definition"]["name"], "Cafe\u0301"
-        )
+        self.save(workflow(name="Cafe\u0301"), request_id="first-save")
+        self.engine.close()
+        database = self.directory / "data/workspace.db"
+        with closing(sqlite3.connect(database)) as db:
+            register_workspace_sql(db)
+            db.execute("DROP INDEX revision_catalog_name_asc")
+            db.execute("DROP INDEX revision_catalog_name_desc")
+            db.execute("ALTER TABLE revision DROP COLUMN name_key")
+        before = database.read_bytes()
+        with self.assertRaises(DeskWeaveError) as error, Workspace(self.directory):
+            self.fail("Missing revision column was silently added")
+        self.assertEqual(error.exception.code, "STORAGE_CORRUPT")
+        self.assertEqual(database.read_bytes(), before)
 
     def test_preview_budget_counts_json_escape_bytes(self):
         for length, allowed in ((130000, True), (140000, False)):

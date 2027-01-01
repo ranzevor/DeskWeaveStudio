@@ -276,6 +276,65 @@ class WorkspaceOpenTests(unittest.TestCase):
             _directory=self.selected.directory,
         )
 
+    def test_old_workspace_format_is_rejected_before_service_publication(self):
+        with self.create_in_selection() as workspace, workspace.transaction() as db:
+            db.execute("PRAGMA user_version=14")
+        database = self.selected.path / "data/workspace.db"
+        before = database.read_bytes()
+        descriptor = (self.selected.path / "workspace.json").read_bytes()
+        bootstrap = self.bootstrap()
+        response = bootstrap.open(request_id="retired", deadline_ms=90000)
+        self.rejected(response, "SCHEMA_UNSUPPORTED")
+        self.assertEqual(response["error"]["retry"], "never")
+        self.assertEqual(self.coordinator.sessions, set())
+        self.assertEqual(self.coordinator.pending, 0)
+        self.assertEqual(database.read_bytes(), before)
+        self.assertEqual((self.selected.path / "workspace.json").read_bytes(), descriptor)
+        with closing(sqlite3.connect(database)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 14)
+            self.assertIsNone(db.execute("SELECT 1 FROM command_receipt").fetchone())
+
+    def test_nonempty_zero_header_is_rejected_at_the_workspace_open_entry(self):
+        with self.create_in_selection() as workspace, workspace.transaction() as db:
+            db.execute("PRAGMA user_version=0")
+        database = self.selected.path / "data/workspace.db"
+        before = database.read_bytes()
+        response = self.bootstrap().open(request_id="invalid-zero", deadline_ms=90000)
+        self.rejected(response, "STORAGE_CORRUPT")
+        self.assertEqual(response["error"]["retry"], "never")
+        self.assertEqual(self.coordinator.sessions, set())
+        self.assertEqual(database.read_bytes(), before)
+
+    def test_empty_database_reconnect_initializes_same_workspace_id(self):
+        with (
+            patch.object(
+                Workspace,
+                "_initialize_storage",
+                side_effect=sqlite3.OperationalError("interrupted"),
+            ),
+            self.assertRaisesRegex(sqlite3.OperationalError, "interrupted"),
+        ):
+            self.create_in_selection()
+        descriptor = self.selected.path / "workspace.json"
+        before = descriptor.read_bytes()
+        database = self.selected.path / "data/workspace.db"
+        with closing(sqlite3.connect(database)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 0)
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_schema").fetchone())
+        bootstrap = self.bootstrap()
+        response = bootstrap.open(request_id="reconnect", deadline_ms=90000)
+        self.assertTrue(response["ok"], response)
+        self.assertEqual(response["result"]["workspaceId"], self.plan.workspace)
+        self.assertEqual(descriptor.read_bytes(), before)
+        host = bootstrap.take_host()
+        host.close()
+        self.finish()
+        with closing(sqlite3.connect(database)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 15)
+            self.assertEqual(
+                db.execute("SELECT request_id FROM command_receipt").fetchall(), [("reconnect",)]
+            )
+
     def test_new_descriptor_does_not_replace_a_concurrent_publication(self):
         folder = self.selected.path
         descriptor = folder / "workspace.json"

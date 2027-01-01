@@ -284,8 +284,8 @@ def _check_initial_values(db, run, root_frame, plan, parameters, checkpoint):
             value.labels(), checkpoint=checkpoint
         ):
             raise DeskWeaveError("STORAGE_CORRUPT", "运行初始值或敏感标签与计划不一致。")
-    # Formats 4 and 5 had no version-zero projection. Where present, the primary key
-    # makes membership plus count an exact comparison of the three initial scopes.
+    # Plan 1.0 permits an empty version-zero projection. Where present, the primary
+    # key makes membership plus count an exact comparison of the three initial scopes.
     if (count or plan["formatVersion"] == "1.1") and count != sum(
         len(entries) for entries in scopes.values()
     ):
@@ -354,7 +354,7 @@ def _label_paths(raw, labels, checkpoint):
 
 def _check_child_inputs(db, run, graph, read_document, checkpoint):
     # Each spawn writes loopLast and the immutable inputs in the same data version.
-    # The first frame view can be newer after a format 5 migration.
+    # The first frame view can be newer than the creation data version.
     for frame, revision, state_hash, created in db.execute(
         "SELECT f.id,f.revision_id,f.state_hash,m.version FROM frame f "
         "LEFT JOIN execution_value m ON m.run_id=f.run_id AND m.frame_id=f.id "

@@ -174,7 +174,7 @@ Engine 与原 Agent 建立新的认证连接后，在后台核对同一工作空
 
 ## 数据库格式与原子提交
 
-格式 5 在单次事务中建立以下执行表，保持格式 4 的运行计划、依赖强引用与原请求回执，随后在格式 6 中补齐运行视图与启动恢复索引：
+数据库格式 15 保存运行计划、依赖强引用、请求回执及以下执行表：
 
 | 表 | 用途 |
 |---|---|
@@ -185,16 +185,16 @@ Engine 与原 Agent 建立新的认证连接后，在后台核对同一工作空
 
 `frame.state_hash` 保存调用创建时的输入与局部初值；后续状态由 execution_frame 和 execution_value 的增量记录表示。循环前一轮输出和继承的循环值使用内部 runtime 范围持久化。每步只发布变化值对象，在短事务中原子更新调用状态、相关值版本、运行状态和事件序号；提交成功后再发布内存状态。失败回滚数据库并保留原内存状态，重试继续同一未提交步骤。
 
-完成调用从活动内存移除，历史结果按运行与帧索引读取；历史事件在存储中分页消费。格式 6 增加 `run_catalog_version`、`run_frame_version`、`run_metrics` 及 `execution_inspection_names`、`run_state_sequence`、`frame_unfinished` 索引，工作空间打开时把残留未完成运行统一标记为 `interrupted` 并取消未完成帧。调度线程遇到存储错误隔离受影响运行，其余运行继续调度。格式升级失败回滚全部结构和版本号，重新打开后可再次升级。
+完成调用从活动内存移除，历史结果按运行与帧索引读取；历史事件在存储中分页消费。`run_catalog_version`、`run_frame_version`、`run_metrics` 及 `execution_inspection_names`、`run_state_sequence`、`frame_unfinished` 索引支持运行视图。工作空间打开时把残留未完成运行统一标记为 `interrupted` 并取消未完成帧。调度线程遇到存储错误隔离受影响运行，其余运行继续调度。新建空库的结构和版本号在一个事务内建立，失败时回滚。
 
-格式 7 增加 `run_input_lease`。申请租约前先提交运行与 Agent 实例的关联，拿到授予后补齐租约标识和代次，然后才能交付给调用方。等待 Agent 回包时不占用数据库事务。运行终态、事件、历史视图和已核实关联的移除在同一事务中提交。未确认的关联在重启后仍然有效。若运行只是在停止时等待最后一次代次核对，且从未发出过租约申请，重启后标为 `interrupted/notRequired`。
+数据库保存 `run_input_lease`。申请租约前先提交运行与 Agent 实例的关联，拿到授予后补齐租约标识和代次，然后才能交付给调用方。等待 Agent 回包时不占用数据库事务。运行终态、事件、历史视图和已核实关联的移除在同一事务中提交。未确认的关联在重启后仍然有效。若运行只是在停止时等待最后一次代次核对，且从未发出过租约申请，重启后标为 `interrupted/notRequired`。
 
-格式 9 增加 `pause_record` 和 `resume_plan`。从工作空间可以核对原暂停与计划的使用状态，确认能力和可继续的事件游标只在原会话有效。
+数据库保存 `pause_record` 和 `resume_plan`。从工作空间可以核对原暂停与计划的使用状态，确认能力和可继续的事件游标只在原会话有效。
 
-格式 8 增加 `effect_intent` 和 `run_effect_version`。输入段标识在工作空间内唯一。公开效果变化与数据版本一起提交。运行进入终态时，清理结果、尚未确认的输入效果、帧和状态事件在同一事务中完成更新。
+数据库保存 `effect_intent` 和 `run_effect_version`。输入段标识在工作空间内唯一。公开效果变化与数据版本一起提交。运行进入终态时，清理结果、尚未确认的输入效果、帧和状态事件在同一事务中完成更新。
 
 ## 验证入口
 
-`uv run --frozen python -m unittest tests.engine.test_runtime tests.engine.test_runs tests.engine.test_run_service tests.engine.test_emergency_status tests.engine.test_emergency_scheduler tests.engine.test_run_emergency tests.engine.test_run_emergency_monitor tests.engine.test_run_lease_recovery tests.engine.test_effect_migration tests.engine.test_run_effects tests.engine.test_effect_queries -q` 覆盖动作、显式错误恢复、调用收拢、控制竞争、敏感标签、预算、版本一致性、公共运行服务、急停、升级回滚与断线恢复。构建测试版 Agent 后，`tests.engine.test_run_emergency_agent` 和 `tests.engine.test_effect_agent` 另以合成桌面验证跨工作空间停止、重连、回执归属与租约释放。三平台 Engine 工作流对源码及安装后的 wheel 运行相同契约测试。
+`uv run --frozen python -m unittest tests.engine.test_runtime tests.engine.test_runs tests.engine.test_run_service tests.engine.test_emergency_status tests.engine.test_emergency_scheduler tests.engine.test_run_emergency tests.engine.test_run_emergency_monitor tests.engine.test_run_lease_recovery tests.engine.test_effect_migration tests.engine.test_run_effects tests.engine.test_effect_queries -q` 覆盖动作、显式错误恢复、调用收拢、控制竞争、敏感标签、预算、版本一致性、公共运行服务、急停、旧库拒绝、当前库重开回滚与断线恢复。构建测试版 Agent 后，`tests.engine.test_run_emergency_agent` 和 `tests.engine.test_effect_agent` 另以合成桌面验证跨工作空间停止、重连、回执归属与租约释放。三平台 Engine 工作流对源码及安装后的 wheel 运行相同契约测试。
 
 [窗口选择与启动测试](../../tests/engine/test_run_text.py)覆盖权限、目标有效期、调用树预算与回包丢失。[动作端口测试](../../tests/engine/test_text_actions.py)核对等待帧提交、暂停和写入前的目标复核。[键鼠动作测试](../../tests/engine/test_window_actions.py)覆盖同一租约内的连续动作、事件预算和坐标求值。构建[测试版 Agent](engine.md#desktop-agent-连接基础)后，设置 `DESKWEAVE_AGENT_TEST_REQUIRED=1` 并运行 `uv run --frozen python -m unittest tests.engine.test_run_text_agent -q`，在合成窗口核对输入段、继续游标、停止、急停和断线后的原请求。

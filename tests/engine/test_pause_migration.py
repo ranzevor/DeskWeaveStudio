@@ -18,11 +18,14 @@ from deskweave.errors import DeskWeaveError
 from deskweave.json import digest, dumps, loads
 from tests.engine import test_runs
 from tests.engine.test_assets import trajectory
-from tests.engine.test_draft_migration import DRAFT_TABLES, drop_draft_tables
+from tests.engine.test_draft_migration import (
+    DRAFT_TABLES,
+    assert_reserved_name_rejected_before_query_reset,
+)
 from tests.engine.test_service import ROOT, EngineCase
 
 
-class PauseMigrationTests(EngineCase):
+class PauseStorageTests(EngineCase):
     saved = test_runs.RunTests.saved
 
     def make_engine(self):
@@ -102,18 +105,6 @@ class PauseMigrationTests(EngineCase):
             pause=checkpoint,
         )
 
-    def format_eight(self):
-        with self.workspace.transaction() as db:
-            db.execute("DROP TABLE workspace_settings")
-            drop_draft_tables(db)
-            db.execute("DROP TABLE asset_tombstone")
-            db.execute("DROP TABLE object_event")
-            db.execute("DROP TABLE operation")
-            db.execute("DROP TABLE resume_plan")
-            db.execute("DROP TABLE pause_record")
-            db.execute("PRAGMA user_version=8")
-        self.workspace.close()
-
     def contents(self):
         with closing(sqlite3.connect(self.database)) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -160,7 +151,7 @@ class PauseMigrationTests(EngineCase):
         self.assertEqual(caught.exception.code, code)
         self.assertEqual(self.contents(), before)
 
-    def test_upgrade_preserves_history_without_inventing_a_live_pause(self):
+    def test_current_reopen_preserves_history_without_inventing_a_live_pause(self):
         self.history()
         paused = self.pause_run(None)
         # The run pins the previous workflow revision and trajectory version.
@@ -172,30 +163,17 @@ class PauseMigrationTests(EngineCase):
             io.BytesIO(dumps(trajectory(5))),
             expected_version=self.asset_version,
         )
-        self.format_eight()
+        self.workspace.close()
         version, _, before = self.contents()
-        self.assertEqual(version, 8)
+        self.assertEqual(version, 15)
         self.assertEqual(len(before["revision"]), 2)
         self.assertEqual(len(before["asset_version"]), 2)
         self.assertEqual(before["run_asset_ref"], [(self.run_id, self.asset_version)])
-        self.assertNotIn("pause_record", before)
-        self.assertNotIn("resume_plan", before)
-        for phase in ("upgrade", "reopen"):
-            with self.subTest(phase=phase), Workspace(self.directory) as workspace:
-                version, _, rows = self.contents()
-                self.assertEqual(version, 15)
-                self.assertEqual(
-                    rows,
-                    before
-                    | {
-                        "pause_record": [],
-                        "resume_plan": [],
-                        "operation": [],
-                        "object_event": [],
-                        "asset_tombstone": [],
-                        **{name: [] for name in DRAFT_TABLES},
-                    },
-                )
+        self.assertEqual(before["pause_record"], [])
+        self.assertEqual(before["resume_plan"], [])
+        for opening in ("first", "second"):
+            with self.subTest(opening=opening), Workspace(self.directory) as workspace:
+                self.assertEqual(self.contents()[2], before)
                 self.assertEqual(
                     RunService(workspace).accept(self.access, "start", self.params), self.accepted
                 )
@@ -217,81 +195,54 @@ class PauseMigrationTests(EngineCase):
             self.assertEqual(recovered["resume_plan"], [])
             self.assertEqual(recovered["command_receipt"], before["command_receipt"])
 
-    def test_format_eight_rolls_back_partial_ddl_and_commit_then_retries(self):
-        self.history()
-        self.pause_run(None)
-        self.format_eight()
-        original = self.contents()
-        connect = sqlite3.connect
-
-        class FailingConnection(sqlite3.Connection):
-            def execute(self, sql, *args):
-                result = super().execute(sql, *args)
-                if sql.startswith(stage):
-                    raise sqlite3.OperationalError("migration interrupted")
-                return result
-
-            def commit(self):
-                if stage == "commit" and self.execute("PRAGMA user_version").fetchone()[0] == 15:
-                    raise sqlite3.OperationalError("migration interrupted")
-                super().commit()
-
-        for stage in ("CREATE TABLE pause_record", "CREATE INDEX resume_prepared", "commit"):
-            with self.subTest(stage=stage):
-                with (
-                    patch(
-                        "deskweave.adapters.workspace.sqlite3.connect",
-                        side_effect=lambda *args, **kwargs: connect(
-                            *args, factory=FailingConnection, **kwargs
-                        ),
-                    ),
-                    self.assertRaisesRegex(sqlite3.OperationalError, "migration interrupted"),
-                ):
-                    Workspace(self.directory)
-                self.assertEqual(self.contents(), original)
-        with Workspace(self.directory):
-            version, _, rows = self.contents()
-            self.assertEqual(version, 15)
-            self.assertEqual(
-                rows,
-                original[2]
-                | {
-                    "pause_record": [],
-                    "resume_plan": [],
-                    "operation": [],
-                    "object_event": [],
-                    "asset_tombstone": [],
-                    **{name: [] for name in DRAFT_TABLES},
-                },
-            )
-
-    def test_reserved_objects_are_rejected_before_their_query_tables_can_be_dropped(self):
-        self.format_eight()
-        for statement, drop in (
-            ("CREATE TABLE PAUSE_RECORD(id TEXT)", "DROP TABLE PAUSE_RECORD"),
-            ("CREATE VIEW Resume_Plan AS SELECT 1", "DROP VIEW Resume_Plan"),
-            ("CREATE INDEX pause_current ON query_cursor(token)", "DROP INDEX pause_current"),
-            (
-                "CREATE TRIGGER RESUME_PREPARED BEFORE DELETE ON query_snapshot "
-                "BEGIN SELECT RAISE(IGNORE); END",
-                "DROP TRIGGER RESUME_PREPARED",
-            ),
-        ):
-            with self.subTest(statement=statement), closing(sqlite3.connect(self.database)) as db:
-                db.execute(statement)
-                self.assert_rejected()
-                db.execute(drop)
+    def test_reserved_objects_are_rejected_before_query_tables_are_reset(self):
+        self.workspace.close()
+        with closing(sqlite3.connect(self.database)) as db:
+            for target, replace, statement, remove in (
+                (
+                    "pause_record",
+                    "DROP TABLE pause_record",
+                    "CREATE TABLE PAUSE_RECORD(id TEXT)",
+                    "DROP TABLE PAUSE_RECORD",
+                ),
+                (
+                    "resume_plan",
+                    "DROP TABLE resume_plan",
+                    "CREATE VIEW Resume_Plan AS SELECT 1",
+                    "DROP VIEW Resume_Plan",
+                ),
+                (
+                    "pause_current",
+                    "DROP INDEX pause_current",
+                    "CREATE INDEX pause_current ON query_cursor(token)",
+                    "DROP INDEX pause_current",
+                ),
+                (
+                    None,
+                    None,
+                    "CREATE TRIGGER RESUME_PLAN BEFORE DELETE ON query_snapshot "
+                    "BEGIN SELECT RAISE(IGNORE); END",
+                    "DROP TRIGGER RESUME_PLAN",
+                ),
+            ):
+                with self.subTest(statement=statement):
+                    schema = []
+                    if target is not None:
+                        schema = db.execute(
+                            "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL "
+                            "AND (name=? OR tbl_name=?) ORDER BY rowid",
+                            (target, target),
+                        ).fetchall()
+                        db.execute(replace)
+                    db.execute(statement)
+                    assert_reserved_name_rejected_before_query_reset(self)
+                    db.execute(remove)
+                    for (sql,) in schema:
+                        db.execute(sql)
         with Workspace(self.directory):
             self.assertEqual(self.contents()[0], 15)
 
-    def test_format_nine_refuses_missing_objects_or_weakened_constraints(self):
-        with self.workspace.transaction() as db:
-            db.execute("DROP TABLE workspace_settings")
-            drop_draft_tables(db)
-            db.execute("DROP TABLE asset_tombstone")
-            db.execute("DROP TABLE object_event")
-            db.execute("DROP TABLE operation")
-            db.execute("PRAGMA user_version=9")
+    def test_current_format_refuses_missing_objects_or_weakened_constraints(self):
         self.workspace.close()
         with closing(sqlite3.connect(self.database)) as db:
             schema = db.execute(

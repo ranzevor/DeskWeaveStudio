@@ -608,6 +608,71 @@ else:
         with Workspace(directory, create=True, name="新工作空间") as workspace:
             self.assertTrue(workspace.id)
 
+    def test_retired_database_versions_refuse_initialization_after_writer_lock(self):
+        folder = Path(self.temporary.name) / "retired"
+        database = folder / "data/workspace.db"
+        with Workspace(folder, create=True) as workspace, workspace.transaction() as db:
+            db.execute("PRAGMA user_version=14")
+            with self.assertRaises(DeskWeaveError) as error:
+                Workspace(folder)
+            self.assertEqual(error.exception.code, "WORKSPACE_BUSY")
+        for version in (*range(1, 15), 16):
+            with self.subTest(version=version):
+                with closing(sqlite3.connect(database)) as db:
+                    db.execute(f"PRAGMA user_version={version}")
+                before = database.read_bytes()
+                with (
+                    patch.object(
+                        Workspace,
+                        "_initialize_storage",
+                        side_effect=AssertionError("unsupported format reached initialization"),
+                    ),
+                    self.assertRaises(DeskWeaveError) as error,
+                ):
+                    Workspace(folder)
+                self.assertEqual(error.exception.code, "SCHEMA_UNSUPPORTED")
+                self.assertEqual(error.exception.retry, "never")
+                self.assertEqual(database.read_bytes(), before)
+
+    def test_nonempty_version_zero_cannot_be_adopted_as_an_empty_database(self):
+        folder = Path(self.temporary.name) / "uninitialized"
+        with (
+            patch.object(
+                Workspace,
+                "_initialize_storage",
+                side_effect=sqlite3.OperationalError("interrupted"),
+            ),
+            self.assertRaisesRegex(sqlite3.OperationalError, "interrupted"),
+        ):
+            Workspace(folder, create=True)
+        database = folder / "data/workspace.db"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("CREATE TABLE kept (value TEXT)")
+            db.execute("INSERT INTO kept VALUES('original')")
+        before = database.read_bytes()
+        with self.assertRaises(DeskWeaveError) as error:
+            Workspace(folder)
+        self.assertEqual(error.exception.code, "STORAGE_CORRUPT")
+        self.assertEqual(error.exception.retry, "never")
+        self.assertEqual(database.read_bytes(), before)
+
+    def test_current_missing_persistent_tables_and_columns_are_not_recreated(self):
+        for name, sql in (
+            ("run-catalog", "DROP TABLE run_catalog_version"),
+            ("run-frames", "DROP TABLE run_frame_version"),
+            ("run-metrics", "DROP TABLE run_metrics"),
+            ("receipt", "ALTER TABLE command_receipt DROP COLUMN authorization_ref"),
+        ):
+            folder = Path(self.temporary.name) / name
+            with Workspace(folder, create=True) as workspace, workspace.transaction() as db:
+                db.execute(sql)
+            database = folder / "data/workspace.db"
+            before = database.read_bytes()
+            with self.subTest(name=name), self.assertRaises(DeskWeaveError) as error:
+                Workspace(folder)
+            self.assertEqual(error.exception.code, "STORAGE_CORRUPT")
+            self.assertEqual(database.read_bytes(), before)
+
     def test_workspace_metadata_symlink_rejected(self):
         directory = Path(self.temporary.name) / "linked"
         directory.mkdir()

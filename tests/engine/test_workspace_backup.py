@@ -13,7 +13,6 @@ from unittest.mock import patch
 from deskweave.adapters.assets import Assets
 from deskweave.adapters.backup import backup_workspace, restore_workspace
 from deskweave.adapters.blobs import BLOCK
-from deskweave.adapters.effect_schema import LEGACY_OPERATIONS
 from deskweave.adapters.runs import RunStore
 from deskweave.adapters.workspace import Workspace, register_workspace_sql
 from deskweave.contracts import validate
@@ -25,7 +24,6 @@ from deskweave.engine.service import Engine
 from deskweave.errors import DeskWeaveError
 from deskweave.json import dumps, loads
 from tests.engine.test_assets import trajectory
-from tests.engine.test_draft_migration import drop_draft_tables
 from tests.engine.test_runs import definition
 from tests.engine.test_runtime import node
 from tests.engine.test_runtime import path as value_path
@@ -44,29 +42,6 @@ def _save(workspace, request, value, dependencies=None, base=None):
             "dependencies": dependencies or {},
         },
     )["revision"]
-
-
-def use_legacy_operations(db):
-    # Pre-14 fixtures must have the backup-only DDL, including its original keys.
-    jobs = db.execute("SELECT * FROM operation").fetchall()
-    events = db.execute("SELECT * FROM object_event").fetchall()
-    drop_operation_tables(db)
-    for statement in LEGACY_OPERATIONS.values():
-        db.execute(statement)
-    columns = [entry[1] for entry in db.execute("PRAGMA table_info(operation)")]
-    values = ",".join("?" for _ in columns)
-    db.executemany(f"INSERT INTO operation VALUES({values})", (row[: len(columns)] for row in jobs))
-    db.executemany("INSERT INTO object_event VALUES(?,?,?,?,?,?)", events)
-
-
-def drop_operation_tables(db):
-    db.execute("DROP TABLE object_event")
-    db.execute("DROP TABLE operation")
-
-
-def drop_pause_tables(db):
-    db.execute("DROP TABLE resume_plan")
-    db.execute("DROP TABLE pause_record")
 
 
 def update_database_manifest(source, *, storage_version=None):
@@ -737,32 +712,7 @@ class WorkspaceBackupTests(unittest.TestCase):
             db.execute("DELETE FROM execution_value WHERE name='count'")
         self.reject_backup("partial")
 
-    def reopen_format_five(self):
-        with self.workspace.transaction() as db:
-            self.assertEqual(
-                db.execute("SELECT min(version) FROM execution_value").fetchone()[0], 1
-            )
-            db.execute("DROP TABLE workspace_settings")
-            drop_draft_tables(db)
-            db.execute("DROP TABLE asset_tombstone")
-            drop_operation_tables(db)
-            drop_pause_tables(db)
-            for table in (
-                "run_effect_version",
-                "effect_intent",
-                "run_input_lease",
-                "run_catalog_version",
-                "run_frame_version",
-                "run_metrics",
-            ):
-                db.execute(f"DROP TABLE {table}")
-            for index in ("execution_inspection_names", "run_state_sequence", "frame_unfinished"):
-                db.execute(f"DROP INDEX {index}")
-            db.execute("PRAGMA user_version=5")
-        self.workspace.close()
-        self.workspace = self.enterContext(Workspace(self.workspace.path))
-
-    def test_format_five_runs_without_version_zero_keep_their_initial_state_and_typed_labels(self):
+    def test_current_format_plan_one_runs_preserve_sparse_projection_and_typed_labels(self):
         value = definition() | {
             "parameters": {"p": {"type": "integer", "required": True, "sensitive": True}},
             "variables": {"count": 1},
@@ -780,13 +730,12 @@ class WorkspaceBackupTests(unittest.TestCase):
         service = RunService(self.workspace)
         queued = service.accept(access, "queued", params)["runId"]
         finished = service.accept(access, "finished", params)["runId"]
-        # Format 5 only wrote the initial values once the runtime attached.
+        # Format 15 also accepts plan 1.0 without a version-zero projection.
         with self.workspace.transaction() as db:
             db.execute("DELETE FROM execution_value WHERE version=0")
         with closing(Runtime(self.workspace, threaded=False)) as runtime:
             runtime.attach(finished, access)
             runtime.pump()
-        self.reopen_format_five()
         self.roundtrip()
         with (
             Workspace(self.restored) as restored,
@@ -799,7 +748,7 @@ class WorkspaceBackupTests(unittest.TestCase):
             missing = engine.runs.runtime.read_value(queued, "inputs", "p", access=access)
             self.assertEqual(missing["visibility"], "unavailable")
 
-    def child_inputs(self, *, cancel=False, legacy=False):
+    def child_inputs(self, *, cancel=False, sparse_projection=False):
         secret = {"type": "integer", "required": True, "sensitive": True}
         ordinary = {**secret, "sensitive": False}
         child = definition("child") | {
@@ -884,7 +833,7 @@ class WorkspaceBackupTests(unittest.TestCase):
             "runtime", "grant", 1, frozenset({"workflow.read", "run.execute", "run.read"})
         )
         run = RunService(self.workspace).accept(access, "start", params)["runId"]
-        if legacy:
+        if sparse_projection:
             with self.workspace.transaction() as db:
                 db.execute("DELETE FROM execution_value WHERE version=0")
         with closing(Runtime(self.workspace, threaded=False)) as runtime:
@@ -896,8 +845,15 @@ class WorkspaceBackupTests(unittest.TestCase):
             ).fetchone()
         self.assertEqual(state, "cancelled" if cancel else "succeeded")
         _save(self.workspace, "new-child", definition("child"), base=revision)
-        if legacy:
-            self.reopen_format_five()
+        if sparse_projection:
+            with self.workspace.transaction() as db:
+                db.execute(
+                    "DELETE FROM run_frame_version WHERE run_id=? AND frame_id=? "
+                    "AND valid_until IS NOT NULL",
+                    (run, frame),
+                )
+            self.workspace.close()
+            self.workspace = self.enterContext(Workspace(self.workspace.path))
         return run, frame, access
 
     def test_restore_rejects_loss_of_a_declared_sensitive_child_input_label(self):
@@ -913,7 +869,7 @@ class WorkspaceBackupTests(unittest.TestCase):
         self.reject_backup("child-label-source")
 
     def test_cancelled_child_preserves_default_and_inherited_sensitive_inputs(self):
-        run, frame, access = self.child_inputs(cancel=True, legacy=True)
+        run, frame, access = self.child_inputs(cancel=True, sparse_projection=True)
         with self.workspace.transaction() as db:
             value_hash, labels_hash, created = db.execute(
                 "SELECT value_hash,labels_hash,version FROM execution_value "
@@ -1040,28 +996,38 @@ class WorkspaceBackupTests(unittest.TestCase):
                     run_permissions([action], has_assets=True), base | extra | {"asset.read"}
                 )
 
-    def reopen_format_three(self):
+    def format_fifteen_with_alternate_receipt_order(self):
         revision = _save(self.workspace, "one", definition())
-        # In-place upgrades append these columns after the original receipt fields.
+        columns = (
+            "client_id,request_id,method,subject_id,payload_hash,result,created_at,"
+            "subject_kind,authorization_ref,authorization_version"
+        )
+        # Construct the accepted format 15 layout independently of backup validation.
+        sql = (
+            "CREATE TABLE command_receipt (client_id TEXT NOT NULL, request_id TEXT NOT NULL, "
+            "method TEXT NOT NULL, subject_id TEXT NOT NULL, payload_hash TEXT NOT NULL, "
+            "result TEXT NOT NULL, created_at TEXT NOT NULL, "
+            "subject_kind TEXT NOT NULL DEFAULT 'workflow', authorization_ref TEXT, "
+            "authorization_version INTEGER, PRIMARY KEY(client_id, request_id))"
+        )
         with self.workspace.transaction() as db:
-            for name in ("subject_kind", "authorization_ref", "authorization_version"):
-                db.execute(f"ALTER TABLE command_receipt DROP COLUMN {name}")
-            db.execute("ALTER TABLE command_receipt RENAME COLUMN subject_id TO workflow_id")
-            db.execute("DROP TABLE workspace_settings")
-            drop_draft_tables(db)
-            db.execute("DROP TABLE asset_tombstone")
-            drop_operation_tables(db)
-            drop_pause_tables(db)
-            db.execute("DROP TABLE run_effect_version")
-            db.execute("DROP TABLE effect_intent")
-            db.execute("DROP TABLE run_input_lease")
-            db.execute("PRAGMA user_version=3")
+            db.execute("ALTER TABLE command_receipt RENAME TO original_receipts")
+            db.execute(sql)
+            db.execute(
+                f"INSERT INTO command_receipt({columns}) SELECT {columns} FROM original_receipts"
+            )
+            db.execute("DROP TABLE original_receipts")
+            actual = db.execute(
+                "SELECT sql FROM sqlite_schema WHERE name='command_receipt'"
+            ).fetchone()[0]
+            self.assertEqual(actual, sql)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 15)
         self.workspace.close()
         self.workspace = self.enterContext(Workspace(self.workspace.path))
         return revision
 
-    def test_migrated_receipt_column_order_and_old_engine_write_gate(self):
-        revision = self.reopen_format_three()
+    def test_current_receipt_column_orders_and_old_engine_write_gate(self):
+        revision = self.format_fifteen_with_alternate_receipt_order()
         self.roundtrip()
         database = self.restored / "data/workspace.db"
         before = database.read_bytes()

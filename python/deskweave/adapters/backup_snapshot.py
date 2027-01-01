@@ -58,27 +58,32 @@ def _structure(db):
     }
 
 
+# Both column orders are valid in format 15; use the exact second DDL signature.
+_ALTERNATE_RECEIPT = (
+    "CREATE TABLE command_receipt (client_id TEXT NOT NULL, request_id TEXT NOT NULL, "
+    "method TEXT NOT NULL, subject_id TEXT NOT NULL, payload_hash TEXT NOT NULL, "
+    "result TEXT NOT NULL, created_at TEXT NOT NULL, "
+    "subject_kind TEXT NOT NULL DEFAULT 'workflow', authorization_ref TEXT, "
+    "authorization_version INTEGER, PRIMARY KEY(client_id, request_id))"
+)
+
+
 @cache
 def _reference_structure():
     with closing(sqlite3.connect(":memory:")) as reference:
         Workspace._initialize_storage(reference)
         expected = _structure(reference)
-        # The format 3 upgrade renamed workflow_id and appended receipt fields. Reuse
-        # the migration itself to derive that layout, without relaxing other tables.
-        reference.execute("ALTER TABLE command_receipt RENAME COLUMN subject_id TO workflow_id")
-        for name in ("subject_kind", "authorization_ref", "authorization_version"):
-            reference.execute(f"ALTER TABLE command_receipt DROP COLUMN {name}")
-        Workspace._initialize_storage(reference)
-        receipt = ("table", "command_receipt")
-        migrated = _structure(reference)[receipt]
-        return expected, migrated
+    with closing(sqlite3.connect(":memory:")) as reference:
+        reference.execute(_ALTERNATE_RECEIPT)
+        alternate_receipt = _structure(reference)[("table", "command_receipt")]
+    return expected, alternate_receipt
 
 
 def _check_structure(db):
-    expected, migrated_receipt = _reference_structure()
+    expected, alternate_receipt = _reference_structure()
     actual = _structure(db)
     receipt = ("table", "command_receipt")
-    if actual.get(receipt) == migrated_receipt:
+    if actual.get(receipt) == alternate_receipt:
         actual[receipt] = expected[receipt]
     for key in actual.keys() - expected.keys():
         kind, name = key
