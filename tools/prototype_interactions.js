@@ -91,6 +91,65 @@ async (page) => {
   await expect("run-running","确认运行跳转到监控");
   await page.locator(".page-header [data-go='run-pausing']").click();
   await expect("run-pausing","暂停先进入处理中状态");
+  {
+    await render("runs");
+    const runList=page.locator("#stage > .app-window[data-screen='runs']");
+    const filter=runList.getByRole("combobox",{name:"运行状态",exact:true});
+    const expectedRows=[
+      ["running","月度报表下载","版本 12","正在运行","今天 09:42","00:04.8","run-running"],
+      ["succeeded","账单附件整理","版本 7","已完成","今天 09:20","00:18.3","run-succeeded"],
+      ["failed","月度报表下载","版本 11","运行失败","昨天 16:25","00:05.1","run-failed"],
+      ["cancelled","截图巡检","版本 3","已取消","昨天 15:10","00:03.6","run-cancelled"],
+      ["interrupted","批量数据录入","版本 4","运行已中断","10月27日 11:30","00:12.4","run-interrupted"]
+    ];
+    const visibleRows=()=>runList.locator(".run-state-samples tbody tr:visible").evaluateAll(rows=>rows.map(row=>[
+      row.querySelector("[data-run-sample-state]").dataset.runSampleState,
+      ...Array.from(row.cells).slice(0,5).map(cell=>cell.innerText.trim()),
+      row.querySelector("button[data-go]").dataset.go
+    ]));
+    const status=runList.locator("[data-run-state-summary]");
+    const assertRows=async expected=>{
+      if(JSON.stringify(await visibleRows())!==JSON.stringify(expected))throw Error("运行状态筛选改变了样例身份、内容或顺序");
+    };
+    if(await filter.inputValue()!==""||await status.getAttribute("role")!=="status"||await status.innerText()!=="")throw Error("运行列表初始条件已变化");
+    await assertRows(expectedRows);
+    await runList.getByRole("textbox",{name:"搜索流程或目标",exact:true}).press("Tab");
+    if(!await filter.evaluate(el=>document.activeElement===el&&el.matches(":focus-visible")&&getComputedStyle(el).outlineStyle!=="none"&&parseFloat(getComputedStyle(el).outlineWidth)>=2))throw Error("状态控件无法通过可见键盘焦点到达");
+    for(const expected of expectedRows){
+      await filter.selectOption(expected[0]);
+      if(await filter.inputValue()!==expected[0])throw Error("原生状态控件未选择实际样例状态");
+      await assertRows([expected]);
+      if(await runList.getByRole("button",{name:"查看",exact:true}).count()!==1)throw Error("被筛除的运行仍有可见查看入口");
+      if(!(await status.innerText()).includes("当前样例匹配 1 / 5 条")||!(await runList.locator(".list-footer").innerText()).includes("共 28 次运行"))throw Error("样例匹配数与运行总数未分开");
+      if(!await filter.evaluate(el=>document.activeElement===el&&el.matches(":focus-visible")&&getComputedStyle(el).outlineStyle!=="none"&&parseFloat(getComputedStyle(el).outlineWidth)>=2))throw Error("运行状态筛选未保留可见的控件焦点");
+    }
+    await filter.selectOption("");
+    if(await filter.inputValue()!==""||!(await status.innerText()).includes("当前样例匹配 5 / 5 条"))throw Error("全部状态未恢复");
+    await assertRows(expectedRows);
+    checks.push({name:"运行样例按状态筛选、恢复全部且保留可见焦点",result:"pass"});
+    await filter.selectOption("running");
+    await runList.getByRole("button",{name:"查看",exact:true}).press("Enter");
+    await expect("run-running","版本12原查看入口");
+    await render("runs");
+    await filter.selectOption("failed");
+    await assertRows([expectedRows[2]]);
+    await runList.getByRole("button",{name:"清理附件",exact:true}).press("Tab");
+    if(!await runList.getByRole("button",{name:"查看",exact:true}).evaluate(el=>document.activeElement===el))throw Error("键盘仍可到达被筛除的运行入口");
+    await page.keyboard.press("Enter");
+    await expect("run-failed","同名版本11原查看入口");
+    await render("runs");
+    await runList.locator(".workbar [data-go='command-palette']").click();
+    await expect("command-palette","运行列表打开原命令画板");
+    const bottom=page.locator("#stage > .app-window[data-screen='command-palette']");
+    if(await bottom.locator("[data-run-state-filter], [data-run-state-summary], [data-run-sample-state]").count()!==0||await bottom.locator(".filterbar button[data-go='runs']").first().textContent()!=="全部状态　⌄"||await bottom.locator(".panel .table tbody tr:visible").count()!==5)throw Error("运行状态筛选改变了弹层底页原控件或样例行");
+    await page.keyboard.press("Escape");
+    await expect("runs","命令画板返回运行列表");
+    await assertRows(expectedRows);
+    await render("runs-empty");
+    const empty=page.locator("#stage > .app-window[data-screen='runs-empty']");
+    if(await empty.locator("[data-run-state-filter]").count()!==0||!(await empty.locator(".list-footer").innerText()).includes("共 0 次运行")||await empty.getByRole("button",{name:"选择流程",exact:true}).getAttribute("data-go")!=="workspace")throw Error("空运行画板的原统计或入口改变");
+    checks.push({name:"运行状态筛选仅限运行列表并保留原空画板",result:"pass"});
+  }
   await render("emergency");
   if (!await page.locator("[data-confirm-button]").isDisabled()) throw new Error("接管确认缺少勾选门槛");
   await page.locator("[data-confirm-guard]").check();
