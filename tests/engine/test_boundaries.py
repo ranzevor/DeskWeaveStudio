@@ -752,12 +752,13 @@ class BoundaryTests(EngineCase):
         self.save(workflow(name="Third"), second["revision"])
 
     def test_missing_persistent_revision_columns_are_not_backfilled(self):
-        from deskweave.adapters.workspace import Workspace
+        from deskweave.adapters.workspace import Workspace, register_workspace_sql
 
         self.save(workflow(name="Cafe\u0301"), request_id="first-save")
         self.engine.close()
         database = self.directory / "data/workspace.db"
         with closing(sqlite3.connect(database)) as db:
+            register_workspace_sql(db)
             db.execute("DROP INDEX revision_catalog_name_asc")
             db.execute("DROP INDEX revision_catalog_name_desc")
             db.execute("ALTER TABLE revision DROP COLUMN name_key")
