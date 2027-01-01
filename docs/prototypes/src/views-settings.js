@@ -29,6 +29,39 @@ function storage(){return section('存储与保留','个人自动化 · 本地�
  '<div class="settings-card"><h3>运行附件</h3>'+row('保留时长','只清理符合条件的运行附件','<div style="width:170px">'+field('','30 天','',{select:['30 天','90 天','手动管理']})+'</div>')+row('附件容量上限','活动运行和未决效果引用不受自动清理影响','<div style="width:170px">'+field('','5 GiB')+'</div>')+row('图像缓存','可重建预览与匹配缓存 · 上限 256 MiB',btn('清理缓存','','small'))+'</div>'+
  '<div class="settings-card"><h3>备份</h3>'+row('最近一次备份','今天 08:30 · 已校验',btn('查看与恢复','backup-restore','small'))+row('用户流程与模板','默认不按时间删除',pill('保留'))+'</div>';
 }
+const supportStage=document.getElementById('stage');
+const supportVisits=new WeakSet(),supportEscapes=new WeakMap();
+const supportEntry='.settings-content .page-header button[data-go="support-export"]';
+const supportClose='.modal-header > button[data-go="settings-diagnostics"]';
+const supportCancel='.modal-footer > button[data-go="settings-diagnostics"]:first-child';
+function focusSupportControl(frame,selector){
+ const controls=frame.querySelectorAll(selector);
+ if(controls.length===1&&!controls[0].disabled&&controls[0].getClientRects().length)controls[0].focus({preventScroll:true});
+}
+function returnSupportFocus(preview){
+ const destination=supportStage.firstElementChild;
+ if(!preview.isConnected&&destination?.dataset.screen==='settings-diagnostics'&&supportVisits.delete(preview))focusSupportControl(destination,supportEntry);
+}
+window.addEventListener('click',event=>{
+ const path=event.composedPath();
+ if(!path.includes(supportStage))return;
+ const from=path.find(node=>node.matches?.('.app-window')),to=supportStage.firstElementChild;
+ if(!from||from.isConnected)return;
+ if(from.dataset.screen==='settings-diagnostics'&&to?.dataset.screen==='support-export'&&path.includes(from.querySelector(supportEntry))){
+  supportVisits.add(to);
+  focusSupportControl(to,supportClose);
+ }else if(from.dataset.screen==='support-export'&&(path.includes(from.querySelector(supportClose))||path.includes(from.querySelector(supportCancel)))){
+  returnSupportFocus(from);
+ }
+});
+document.addEventListener('keydown',event=>{
+ const preview=supportStage.firstElementChild;
+ if(event.key==='Escape'&&supportVisits.has(preview))supportEscapes.set(event,preview);
+});
+window.addEventListener('keydown',event=>{
+ const preview=supportEscapes.get(event);
+ if(preview&&event.defaultPrevented)returnSupportFocus(preview);
+});
 function diagnostics(){return section('诊断与支持','选择所需材料后导出',btn('预览支持包','support-export','primary','download'))+
  '<div class="settings-card"><h3>本地组件</h3>'+row('工作空间服务','最近连接：今天 09:42',pill('已连接','green'))+row('桌面控制','普通权限 · 急停热键可用',pill('可用','green'))+row('模型连接','本地视觉服务',btn('查看连接','settings-connections','small'))+'</div>'+
  '<div class="settings-card"><h3>导出范围</h3>'+row('应用与系统版本','帮助确认组件兼容性',toggle(true))+row('所选运行的摘要','流程名称、时间、状态与具体失败原因',toggle(true))+row('截图附件','导出前逐项预览',toggle(false))+row('详细错误日志','用于排查连接与运行故障，导出前可预览',toggle(false))+'</div>'+
