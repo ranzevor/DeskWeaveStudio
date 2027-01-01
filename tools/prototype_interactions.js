@@ -552,5 +552,78 @@ async (page) => {
   await page.locator("[data-extra='match-apply']").click();
   await expect("node-properties","修正匹配配置后应用节点");
   await assertState("匹配配置写入节点参数",()=>{const p=window.DW_CATALOG.fixture.workflow.nodes.find(x=>x.id==='locate').params;return p.scales.join(',')==='0.8,1,1.2'&&p.threshold===.93;});
+  {
+    await render("templates-candidates");
+    const selection=()=>page.locator("[data-ve-candidate]:checked").evaluateAll(items=>items.map(item=>item.value).join(","));
+    const originalSelection=await selection();
+    const detail=page.locator('.app-window[data-screen="templates-candidate"]');
+    const preview=detail.locator("[data-ve-candidate-preview]");
+    const smaller=preview.getByRole("button",{name:"缩小候选样片预览",exact:true});
+    const larger=preview.getByRole("button",{name:"放大候选样片预览",exact:true});
+    const kept=detail.locator("[data-ve-candidate-keep]");
+    const openCandidate=async(name,checkName)=>{
+      await page.getByRole("button",{name:"查看"+name+"原图边界",exact:true}).click();
+      await expect("templates-candidate",checkName);
+    };
+    const backToCandidates=async(checkName)=>{
+      await detail.locator(".page-header").getByRole("button",{name:"返回候选",exact:true}).click();
+      await expect("templates-candidates",checkName);
+      if(await selection()!==originalSelection)throw new Error("预览倍率操作改变了候选选集");
+    };
+    const checkZoom=async(level)=>{
+      const view=await preview.evaluate(root=>{
+        const clip=root.querySelector(".ve-candidate-preview-clip"),border=clip.parentElement;
+        const matrix=new DOMMatrixReadOnly(getComputedStyle(clip.firstElementChild).transform);
+        return {
+          label:root.querySelector("[data-ve-candidate-zoom-level]").textContent,
+          axes:[matrix.a,matrix.d],
+          crop:[border.offsetWidth,border.offsetHeight,border.offsetLeft,border.offsetTop,
+                clip.offsetWidth,clip.offsetHeight,border.querySelector(".ve-crop-size").textContent],
+          overflow:[getComputedStyle(border).overflow,getComputedStyle(clip).overflow],
+        };
+      });
+      if(view.label!==level+"%"||view.axes.some(axis=>axis!==level/100)||
+         await smaller.getAttribute("aria-disabled")!==String(level===100)||
+         await larger.getAttribute("aria-disabled")!==String(level===300)){
+        throw new Error("候选样片显示倍率或按钮边界错误："+level+"%");
+      }
+      if(view.overflow[0]!=="visible"||view.overflow[1]!=="hidden"||view.crop[0]<=0||view.crop[1]<=0){
+        throw new Error("候选样片裁切没有保持固定外框与独立内层");
+      }
+      return JSON.stringify(view.crop);
+    };
+    await openCandidate("下载所选","从选集打开下载候选样片");
+    const crop=await checkZoom(200),metadata=await detail.locator(".ve-pair").allTextContents();
+    if(!await kept.isChecked())throw new Error("已选候选打开后未保持选中");
+    await larger.click();
+    await checkZoom(250);
+    await larger.focus();
+    await page.keyboard.press("Enter");
+    const enlargedCrop=await checkZoom(300);
+    await page.keyboard.press("Enter");
+    await checkZoom(300);
+    await smaller.focus();
+    for(const level of [250,200,150,100]){
+      await page.keyboard.press("Space");
+      await checkZoom(level);
+    }
+    await page.keyboard.press("Space");
+    if(await checkZoom(100)!==crop||enlargedCrop!==crop||
+       JSON.stringify(await detail.locator(".ve-pair").allTextContents())!==JSON.stringify(metadata)||
+       !await kept.isChecked()){
+      throw new Error("调整候选样片倍率改变了裁剪边界、来源属性或选中状态");
+    }
+    checks.push({name:"候选样片使用鼠标和键盘缩放且保持裁剪边界与来源",result:"pass"});
+    await backToCandidates("缩放下载样片后返回原选集");
+    await openCandidate("下一页","打开原本三倍显示的下一页样片");
+    await checkZoom(300);
+    if(await kept.isChecked())throw new Error("打开样片改变了未选候选的选中状态");
+    await smaller.click();
+    await checkZoom(250);
+    await backToCandidates("缩小下一页样片后返回原选集");
+    await openCandidate("下载所选","另一个样片的倍率未延续到下载样片");
+    await checkZoom(200);
+    checks.push({name:"重开候选恢复各自的预览倍率且选集不变",result:"pass"});
+  }
   return {checks};
 }

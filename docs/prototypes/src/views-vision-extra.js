@@ -107,9 +107,38 @@ function namingView(s){
  '<button class="btn primary" type="button" data-ve-names-preview>重新生成预览</button>'+btn('检查 OCR 环境','templates-ocr','','settings')+'</div>')+'</aside></form>',2,
  btn('返回候选','templates-candidates')+'<button class="btn primary" type="button" data-ve-template-confirm data-ve-validate'+(!valid?' disabled':'')+'>确认名称</button>');
 }
+const candidatePreviewZoom={min:100,max:300,step:50};
+function candidatePreview(current){
+ const level=current.view==='next'?candidatePreviewZoom.max:200;
+ const {min,max}=candidatePreviewZoom;
+ return '<div data-ve-candidate-preview="'+level+'" style="--ve-candidate-scale:'+(level/100)+'">'+
+ '<div class="ve-large-crop checkerboard"><div class="ve-crop-border">'+
+ '<div class="ve-candidate-preview-clip">'+sample(current,true)+'</div>'+
+ '<span class="ve-crop-size">'+current.w+' × '+current.h+' px</span></div></div>'+
+ '<div class="ve-bottom">'+
+ '<button type="button" class="btn small" data-ve-candidate-zoom="out" aria-label="缩小候选样片预览" aria-disabled="'+(level===min)+'">−</button>'+
+ '<span class="pill " role="status" aria-atomic="true"><span class="sr-only">候选样片显示比例：</span><span data-ve-candidate-zoom-level>'+level+'%</span></span>'+
+ '<button type="button" class="btn small" data-ve-candidate-zoom="in" aria-label="放大候选样片预览" aria-disabled="'+(level===max)+'">+</button>'+
+ '<span class="spacer"></span><span>裁剪边界已固定</span></div></div>';
+}
+document.addEventListener('click',event=>{
+ const button=event.target instanceof Element?event.target.closest('button[data-ve-candidate-zoom]'):null;
+ if(!button?.closest('.app-window[data-screen="templates-candidate"]')||button.getAttribute('aria-disabled')==='true')return;
+ const preview=button.closest('[data-ve-candidate-preview]');
+ const action=button.dataset.veCandidateZoom;
+ if(!preview||(action!=='in'&&action!=='out'))return;
+ const {min,max,step}=candidatePreviewZoom,current=Number(preview.dataset.veCandidatePreview);
+ const level=Math.max(min,Math.min(max,current+(action==='in'?step:-step)));
+ if(level===current)return;
+ preview.dataset.veCandidatePreview=String(level);
+ preview.style.setProperty('--ve-candidate-scale',String(level/100));
+ preview.querySelector('[data-ve-candidate-zoom-level]').textContent=level+'%';
+ preview.querySelector('[data-ve-candidate-zoom="out"]').setAttribute('aria-disabled',String(level===min));
+ preview.querySelector('[data-ve-candidate-zoom="in"]').setAttribute('aria-disabled',String(level===max));
+});
 function candidateDetail(s){
  const current=candidates[T.detail]||candidates[0];
- return templateShell(s,'<div class="ve-layout"><div class="stack">'+panel(current.name+' · 原始像素','<div class="ve-large-crop checkerboard"><div class="ve-crop-border">'+sample(current,true)+'<span class="ve-crop-size">'+current.w+' × '+current.h+' px</span></div></div><div class="ve-bottom">'+btn('−','','small')+pill('200%')+btn('+','','small')+'<span class="spacer"></span><span>裁剪边界已固定</span></div>')+
+ return templateShell(s,'<div class="ve-layout"><div class="stack">'+panel(current.name+' · 原始像素',candidatePreview(current))+
  panel('源图位置','<div class="ve-crop-context">'+targetScene('preview')+'<span class="ve-context-box"></span></div>')+'</div><aside class="stack">'+panel('候选属性',pair('候选显示名称',esc(current.name))+pair('融合评分',pill(current.score.toFixed(2),'green'))+pair('算法来源',current.source)+pair('图像区域','左 '+current.x+' · 上 '+current.y)+pair('像素尺寸',current.w+' × '+current.h+' px')+pair('来源版本','报表中心截图 · 版本 3')+'<div class="ve-inline-actions">'+btn('调整来源范围','templates-source','','crop')+'</div>')+
  panel('选集',check('保留在本次选集',T.selected.includes(T.detail)).replace('<input','<input data-ve-candidate-keep="'+T.detail+'"')+'<div class="ve-inline-actions">'+btn('返回候选','templates-candidates')+'</div>')+'</aside></div>',2,btn('返回候选','templates-candidates')+btn('保留此候选','templates-candidates','primary').replace('data-go=','data-ve-keep-current data-go='));
 }
