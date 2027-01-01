@@ -10,6 +10,60 @@ async (page) => {
     try{await page.waitForFunction(id => window.DW_READY === id, id);}catch(error){throw new Error("原型目标 "+id+" 未完成；当前 "+await page.evaluate(()=>window.DW_READY)+"；上一检查 "+(checks.at(-1)?.name||"开始")+"；"+error.message);}
     checks.push({name, result:"pass"});
   };
+  {
+    const properties=page.locator("#stage > .app-window[data-screen='node-properties']");
+    const launcher=properties.locator(".premium-inspector .inline-control").getByRole("button",{name:"ƒx",exact:true});
+    const expression=page.locator("#stage > .app-window[data-screen='expression']")
+      .getByRole("dialog",{name:"表达式与变量",exact:true});
+    const close=expression.getByRole("button",{name:"关闭对话框",exact:true});
+    const cancel=expression.getByRole("button",{name:"取消",exact:true});
+    const focused=control=>control.evaluate(el=>el===document.activeElement);
+    const visibleFocus=(control,insideInspector=false)=>control.evaluate((el,insideInspector)=>{
+      const style=getComputedStyle(el);
+      if(el!==document.activeElement||!el.matches(":focus-visible")||style.outlineStyle!=="solid"||style.outlineWidth!=="2px")return false;
+      if(!insideInspector)return true;
+      const scroller=el.closest(".inspector-body"),button=el.getBoundingClientRect();
+      const top=scroller.getBoundingClientRect().top+scroller.clientTop;
+      return button.top>=top-1&&button.bottom<=top+scroller.clientHeight+1;
+    },insideInspector);
+    await render("node-properties");
+    for(const method of ["关闭按钮","取消按钮","Esc"]){
+      await launcher.press("Enter");
+      await expect("expression",method+"回程前从节点属性打开表达式");
+      if(!await visibleFocus(close))throw Error("表达式弹层未聚焦现有关闭按钮");
+      if(method==="关闭按钮")await page.keyboard.press("Enter");
+      else if(method==="取消按钮")await cancel.press("Enter");
+      else await page.keyboard.press("Escape");
+      await expect("node-properties",method+"沿原路径返回节点属性");
+      if(!await visibleFocus(launcher,true))throw Error(method+"回程未在属性滚动视区内恢复本次表达式入口的可见焦点");
+    }
+    checks.push({name:"表达式弹层三个关闭路径均恢复原表达式入口",result:"pass"});
+
+    await launcher.press("Enter");
+    await page.evaluate(()=>window.DW_PROTOTYPE.refresh(window.DW_PROTOTYPE.getRoute()));
+    await expect("expression","直接重绘仍显示表达式弹层");
+    if(await focused(close))throw Error("重绘复用了已离开的表达式关闭焦点");
+    await page.keyboard.press("Escape");
+    await expect("node-properties","重绘后的表达式弹层沿原路径返回节点属性");
+    if(await focused(launcher))throw Error("重绘后的回程误用旧表达式入口焦点");
+
+    await render("expression");
+    if(await focused(close))throw Error("直接进入表达式弹层自动移动了焦点");
+    await cancel.press("Enter");
+    await expect("node-properties","直接进入的表达式弹层仍可取消");
+    if(await focused(launcher))throw Error("直接进入的表达式弹层虚构节点属性来源");
+
+    await render("action-logic-branch");
+    const other=page.locator("#stage > .app-window[data-screen='action-logic-branch'] [data-parameter='condition']")
+      .getByRole("button",{name:"ƒx",exact:true});
+    await other.press("Enter");
+    await expect("expression","分支属性保留原同名表达式入口");
+    if(await focused(close))throw Error("分支属性同名入口误用节点属性焦点规则");
+    await page.keyboard.press("Escape");
+    await expect("action-logic-branch","从分支属性进入的表达式弹层沿原路径返回");
+    if(await focused(other))throw Error("分支属性的原回程被替换");
+    checks.push({name:"直接打开、重绘和其他属性入口不借用节点属性焦点",result:"pass"});
+  }
   const readiness=await page.evaluate(()=>{
     const original=window.requestAnimationFrame,queued=[];
     window.requestAnimationFrame=callback=>{queued.push(callback);return queued.length;};
