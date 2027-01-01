@@ -132,6 +132,12 @@ mcp serve 使用本地已批准的 stdio 配置与一次性连接材料，标准
 
 已有网络监听与请求的 stdio 配置不匹配时拒绝，不先停止或改写另一个监听实例。stdio 连接结束只关闭所属协议会话与引用，不停止其他网络客户端；对象继续或停止依其 detached 与原授权判断。
 
+## 受信宿主的内嵌命令
+
+Python 宿主可通过 `deskweave.cli.invoke_host_command` 执行 `workspace open` 与 `capabilities`。前者使用已完成本地目录选择的 `WorkspaceBootstrap`，后者使用已认证连接的 `NativeClient.call`。宿主提供原请求 ID；打开成功后仍由宿主从原 bootstrap 移交连接。调用与连接移交见[共享工作空间示例](../../examples/engine/coordination.py)。
+
+参数词只包含命令和可选的 `--format human|json`，默认 `human`。可用 `params_json` 传入已读取的 UTF-8 空对象。成功的 `stdout` 只包含服务结果，失败的 `stderr` 单独包含诊断；两个字段均为 UTF-8 字节，由宿主写入对应输出流。能力查询遇到原生 I/O 错误时，诊断使用 `TRANSPORT_CLOSED`。宿主继续负责本地交互、持久请求记录和进程退出；打开结果需要核定时，用原请求 ID 查询回执。此入口不注册独立的 `deskweave` 可执行命令。
+
 ## 验证
 
 实现验收使用合成工作空间和独立目标，覆盖命令目录发现、参数装配、所有权限拒绝、JSON 输出、wait/连续查询、Ctrl+C、启动竞争、原请求查询和 stdio 输出纯净性。运行结束还需验证真实输入释放，不能只检查 CLI 退出码。

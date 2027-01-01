@@ -12,6 +12,7 @@ if __package__:
 else:
     from process import development_launch
 
+from deskweave.cli import invoke_host_command
 from deskweave.coordination import (
     StartupAuthority,
     WorkspaceBootstrap,
@@ -53,9 +54,11 @@ def main():
         with WorkspaceBootstrap(
             coordinator, identity, grant, plan=plan, create=True, lifetime=30
         ) as bootstrap:
-            opened = bootstrap.open(request_id="example-request")
-            if not opened["ok"]:
-                raise RuntimeError(opened["error"])
+            opened = invoke_host_command(
+                ("workspace", "open"), bootstrap=bootstrap, request_id="example-request"
+            )
+            if opened.error is not None:
+                raise RuntimeError(opened.error)
             first = bootstrap.take_host()
         process = first.control
         try:
@@ -64,6 +67,13 @@ def main():
                     raise RuntimeError("工作空间实例不一致。")
                 first.close()
                 with second.connect() as client:
+                    capabilities = invoke_host_command(
+                        ("capabilities", "--format", "json"),
+                        engine_call=client.call,
+                        request_id="example-capabilities",
+                    )
+                    if capabilities.error is not None:
+                        raise RuntimeError(capabilities.error)
                     result = client.call(
                         "request.status",
                         {"requestId": "example-request"},
@@ -71,7 +81,7 @@ def main():
                     )
                     if not result["ok"]:
                         raise RuntimeError(result["error"])
-                    if result["result"]["result"] != opened["result"]:
+                    if result["result"]["result"] != opened.result:
                         raise RuntimeError("工作空间打开回执不一致。")
         finally:
             coordinator.close()

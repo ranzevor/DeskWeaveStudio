@@ -76,6 +76,10 @@ def settings_catalog() -> dict:
     return deepcopy(_catalogs()["settings-catalog.json"])
 
 
+def cli_catalog() -> dict:
+    return deepcopy(_catalogs()["cli-catalog.json"])
+
+
 @lru_cache(maxsize=1)
 def contract_digest() -> str:
     schemas, _ = contract_registry()
