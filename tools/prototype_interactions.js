@@ -311,6 +311,55 @@ async (page) => {
   await render("mcp-resources");
   if(await page.locator("[data-mcp-resource-select] option").count()!==12)throw new Error("资源目录不完整");
   checks.push({name:"完整资源模板目录",result:"pass"});
+  {
+    const image=page.locator("#stage > .app-window[data-screen='asset-image']");
+    const launcher=image.getByRole("button",{name:"查看引用",exact:true});
+    const references=page.locator("#stage > .app-window[data-screen='asset-references']")
+      .getByRole("dialog",{name:"资产引用",exact:true});
+    const close=references.getByRole("button",{name:"关闭对话框",exact:true});
+    const cancel=references.getByRole("button",{name:"取消",exact:true});
+    const focused=control=>control.evaluate(el=>el===document.activeElement);
+    const visibleFocus=control=>control.evaluate(el=>{
+      const style=getComputedStyle(el);
+      return el===document.activeElement&&el.matches(":focus-visible")&&style.outlineStyle==="solid"&&style.outlineWidth==="2px";
+    });
+    await render("asset-image");
+    for(const method of ["关闭按钮","取消按钮","Esc"]){
+      await launcher.press("Enter");
+      await expect("asset-references",method+"回程前从图像资产打开引用");
+      if(!await visibleFocus(close))throw Error("资产引用抽屉未聚焦现有关闭按钮");
+      if(method==="关闭按钮")await page.keyboard.press("Enter");
+      else if(method==="取消按钮")await cancel.press("Enter");
+      else await page.keyboard.press("Escape");
+      await expect("asset-image",method+"沿原路径返回图像资产详情");
+      if(!await visibleFocus(launcher))throw Error(method+"回程未恢复本次查看引用入口的可见焦点");
+    }
+    checks.push({name:"图像资产引用三种关闭路径均恢复原入口焦点",result:"pass"});
+
+    await launcher.press("Enter");
+    await page.evaluate(()=>window.DW_PROTOTYPE.refresh(window.DW_PROTOTYPE.getRoute()));
+    await expect("asset-references","重绘仍保留资产引用抽屉");
+    if(await focused(close))throw Error("重绘复用了已离开的资产引用关闭焦点");
+    await page.keyboard.press("Escape");
+    await expect("asset-image","重绘后的资产引用抽屉沿原路径返回图像资产");
+    if(await focused(launcher))throw Error("重绘后的回程误用旧查看引用入口焦点");
+
+    await render("asset-references");
+    if(await focused(close))throw Error("直接进入资产引用抽屉自动移动了焦点");
+    await cancel.press("Enter");
+    await expect("assets","直接进入的资产引用抽屉仍可返回资产库");
+
+    await render("asset-trajectory");
+    const other=page.locator("#stage > .app-window[data-screen='asset-trajectory']")
+      .getByRole("button",{name:"查看引用",exact:true});
+    await other.press("Enter");
+    await expect("asset-references","轨迹资产保留原同名入口");
+    if(await focused(close))throw Error("轨迹资产同名入口借用了图像资产的焦点规则");
+    await page.keyboard.press("Escape");
+    await expect("asset-trajectory","从轨迹资产进入的引用抽屉仍返回轨迹资产");
+    if(await focused(other))throw Error("轨迹资产的原回程焦点被替换");
+    checks.push({name:"直接打开、重绘和轨迹资产入口不借用图像资产来源",result:"pass"});
+  }
 
   await render("observations-detail");
   await page.getByRole("button",{name:"导出本条记录",exact:true}).click();
