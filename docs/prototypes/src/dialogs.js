@@ -112,6 +112,49 @@ function dialogData(s){
  }
  return {body,subtitle,wide};
 }
+const parametersStage=document.getElementById('stage');
+const parameterSources=new Set(window.DW_CATALOG.screens.filter(screen=>screen.view==='editor'&&screen.parent===null).map(screen=>screen.id));
+const parameterVisits=new WeakMap(),parameterEscapes=new WeakMap();
+const parameterEntry='.editor-toolbar > button[data-go="flow-parameters"]';
+const parameterClose='.modal-shade > .modal.drawer > .modal-header > button';
+const parameterCancel='.modal-shade > .modal.drawer > .modal-footer > button:first-child';
+function onlyParameterControl(frame,selector){
+ const controls=frame.querySelectorAll(selector);
+ return controls.length===1?controls[0]:null;
+}
+function focusParameterControl(control){
+ if(control&&!control.disabled&&control.getClientRects().length&&getComputedStyle(control).visibility==='visible')control.focus({preventScroll:true});
+}
+function returnParameterFocus(drawer){
+ const origin=parameterVisits.get(drawer),to=parametersStage.firstElementChild;
+ if(!drawer.isConnected&&origin&&to?.dataset.screen===origin){
+  parameterVisits.delete(drawer);
+  focusParameterControl(onlyParameterControl(to,parameterEntry));
+ }
+}
+window.addEventListener('click',event=>{
+ const path=event.composedPath();
+ if(!path.includes(parametersStage))return;
+ const from=path.find(node=>node.matches?.('.app-window')),to=parametersStage.firstElementChild;
+ if(!from||from.isConnected)return;
+ const origin=from.dataset.screen;
+ if(parameterSources.has(origin)&&to?.dataset.screen==='flow-parameters'&&path.includes(onlyParameterControl(from,parameterEntry))){
+  const close=onlyParameterControl(to,parameterClose);
+  if(!close)return;
+  parameterVisits.set(to,origin);
+  focusParameterControl(close);
+ }else if(origin==='flow-parameters'&&(path.includes(onlyParameterControl(from,parameterClose))||path.includes(onlyParameterControl(from,parameterCancel)))){
+  returnParameterFocus(from);
+ }
+});
+document.addEventListener('keydown',event=>{
+ const drawer=parametersStage.firstElementChild;
+ if(event.key==='Escape'&&parameterVisits.has(drawer))parameterEscapes.set(event,drawer);
+});
+window.addEventListener('keydown',event=>{
+ const drawer=parameterEscapes.get(event);
+ if(drawer&&event.defaultPrevented)returnParameterFocus(drawer);
+});
 window.DW_DIALOG=s=>{
  const d=dialogData(s),drawer=s.view==='drawer';
  const target=s.id==='emergency'?'workspace':s.primary;
