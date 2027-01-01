@@ -89,8 +89,18 @@ V.assets=s=>{
   return '<button type="button" class="asset-card premium-asset-card" data-go="'+(trajectory?'asset-trajectory':'asset-image')+'"><div class="asset-preview '+(trajectory?'trajectory-mini':'')+'"><span class="asset-type-label">'+icon(trajectory?'mouse':'image',11)+k+'</span>'+picture+'<span class="asset-preview-size">'+size+'</span></div><div class="asset-caption"><div class="row"><span class="asset-file-icon">'+icon(ico,15)+'</span><strong>'+t+'</strong><span class="spacer"></span><span class="asset-version">'+v+'</span></div><div class="asset-caption-meta"><span>'+icon('link',11)+refs+'</span><span>'+time+'</span></div></div></button>';
  }).join('');
  const content=empty?'<div class="panel"><div class="empty"><div class="empty-icon">'+icon('image',35)+'</div><h3>还没有资产</h3><p>采集目标窗口中的模板，或导入图像和输入轨迹。</p><div class="row">'+btn('批量制作','templates-source','','image')+btn('采集模板','capture-overlay','','crop')+btn('导入资产','asset-import','primary','upload')+'</div></div></div>':'<div class="asset-grid">'+cards+'</div><div class="asset-pagination"><span>显示 6 / 28 份资产</span><span class="spacer"></span>'+btn('1','assets','small primary')+btn('2','assets','small')+btn('3','assets','small')+iconBtn('chevron','下一页','assets')+'</div>';
- return shell(s,'<main class="page premium-assets">'+section('资产库','管理模板与轨迹，复用每一次操作',btn('批量制作','templates-source','','image')+btn('采集模板','capture-overlay','','crop')+btn('导入资产','asset-import','primary','upload'))+summary+'<div class="tabs"><button type="button" class="tab active" data-go="assets">全部资产</button><button type="button" class="tab" data-go="assets">图像模板</button><button type="button" class="tab" data-go="asset-trajectory">输入轨迹</button></div>'+'<div class="filterbar">'+search('搜索资产名称')+'<span class="asset-filter-label">全部类型 '+icon('down',11)+'</span><span class="spacer"></span>'+btn('最近更新','assets','ghost','down')+'<div class="asset-view-switch">'+iconBtn('grid','网格视图','assets')+iconBtn('list','列表视图','assets')+'</div></div>'+content+'</main>',{active:'assets'});
+ const viewOption=(mode,label)=>'<button type="button" class="icon-btn" aria-label="'+esc(label)+'" aria-pressed="'+(mode==='grid')+'" data-asset-view-option="'+mode+'">'+icon(mode,16)+'</button>';
+ return shell(s,'<main class="page premium-assets" data-asset-view-screen="'+esc(s.id)+'" data-asset-view-mode="grid">'+section('资产库','管理模板与轨迹，复用每一次操作',btn('批量制作','templates-source','','image')+btn('采集模板','capture-overlay','','crop')+btn('导入资产','asset-import','primary','upload'))+summary+'<div class="tabs"><button type="button" class="tab active" data-go="assets">全部资产</button><button type="button" class="tab" data-go="assets">图像模板</button><button type="button" class="tab" data-go="asset-trajectory">输入轨迹</button></div>'+'<div class="filterbar">'+search('搜索资产名称')+'<span class="asset-filter-label">全部类型 '+icon('down',11)+'</span><span class="spacer"></span>'+btn('最近更新','assets','ghost','down')+'<div class="asset-view-switch" role="group" aria-label="资产展示方式">'+viewOption('grid','网格视图')+viewOption('list','列表视图')+'</div></div>'+content+'</main>',{active:'assets'});
 };
+document.addEventListener('click',event=>{
+ const button=event.target.closest('[data-asset-view-option]');
+ if(!button)return;
+ const page=button.closest('[data-asset-view-screen]'),frame=button.closest('.app-window');
+ if(!page||!frame||page.dataset.assetViewScreen!==frame.dataset.screen)return;
+ page.dataset.assetViewMode=button.dataset.assetViewOption;
+ for(const option of page.querySelectorAll('[data-asset-view-option]'))option.setAttribute('aria-pressed',String(option===button));
+ button.focus({preventScroll:true});
+});
 
 V.asset=s=>{
  const trajectory=s.variant==='trajectory';
