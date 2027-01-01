@@ -1,6 +1,6 @@
 # 文档与契约检查
 
-在项目根目录安装检查依赖并执行：
+准备 Git、Python 3.12 或更高版本和 Node.js 22。[文档工作流](../../.github/workflows/docs.yml)使用 Python 3.12 和 Node.js 22.15.0。按[独立环境步骤](../development/engineering.md#当前工作入口)创建 `.venv-docs`。在 Git 工作副本根目录运行下列命令前，先激活该环境，或用该节所列的对应系统解释器路径替换 `python`。`pip` 只安装 Python 依赖。
 
 ```bash
 python -m pip install -r requirements-docs.txt -r requirements-prototypes.txt
@@ -11,6 +11,8 @@ node tools/check_canonical_json.js
 python tools/check_authoring_contracts.py
 node tools/check_update_signatures.js
 ```
+
+采用文档工作流的已跟踪文件模式时，将命令块中的 `python tools/check_repository.py` 改为 `python tools/check_repository.py --tracked`。本地默认模式、工作流模式与索引模式的读取范围见[仓库检查](../development/engineering.md#仓库检查)。
 
 `check_docs.py` 检查文档链接、导航、需求引用与 JSON 结构；`--contracts` 同时检查 Schema、示例、动作、方法及消息边界。摘要检查核对 Python 和 JavaScript 的规范编码；编辑检查覆盖资源、分页与事务边界；更新检查使用合成签名向量检验信任状态。
 
