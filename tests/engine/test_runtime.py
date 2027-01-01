@@ -445,6 +445,61 @@ class RuntimeTests(EngineCase):
                 else:
                     self.assertEqual(result["error"]["code"], "LIMIT_EXCEEDED")
 
+    def test_loop_last_output_distinguishes_zero_implicit_and_explicit_return(self):
+        implicit = self.child(
+            flow("implicitBody", [node("assign", "data.assign", {"name": "value", "value": 7})])
+        )
+        explicit = self.child(
+            flow("explicitBody", [node("done", "flow.return", {"values": {"value": 7}})])
+        )
+        completed = (
+            ("implicit", 1, implicit, {}),
+            ("explicit", 1, explicit, {"value": 7}),
+        )
+        for mode in ("repeat", "while", "until"):
+            cases = completed if mode == "until" else (("zero", 0, implicit, None), *completed)
+            for label, iterations, child, last_output in cases:
+                with self.subTest(mode=mode, result=label):
+                    params = {"workflow": "body", "inputs": {}}
+                    if mode == "repeat":
+                        action = "flow.repeat"
+                        params["count"] = iterations
+                    else:
+                        action = "flow.loop"
+                        params.update(
+                            mode=mode,
+                            condition=(
+                                operation("less", path("runtime", "loop", "index"), iterations)
+                                if mode == "while"
+                                else True
+                            ),
+                            maxIterations=2,
+                            timeoutMs=1000,
+                        )
+                    loop = node("loop", action, params, next="done")
+                    loop["store"] = "result"
+                    run = self.start(
+                        flow(
+                            f"{mode}{label}",
+                            [
+                                loop,
+                                node(
+                                    "done",
+                                    "flow.return",
+                                    {"values": {"result": path("vars", "result")}},
+                                ),
+                            ],
+                            resources={"body": {"kind": "workflow"}},
+                        ),
+                        {"body": child},
+                    )
+                    expected = {"iterations": iterations, "lastOutput": last_output}
+                    if mode != "repeat":
+                        expected["reason"] = "condition"
+                    result = self.result(run)
+                    self.assertEqual(result["state"], "succeeded")
+                    self.assertEqual(result["output"]["value"], {"result": expected})
+
     def test_loop_break_and_until(self):
         child = self.child(
             flow("body", [node("exit", "flow.break", {"values": {"found": True}})], kind="loopBody")
